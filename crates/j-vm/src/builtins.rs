@@ -2965,6 +2965,49 @@ fn b_islowercase(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     char_pred(it, a, "islowercase", char::is_lowercase)
 }
 
+
+// ---------------------------------------------------------------------------------- bitwise
+
+fn bitop(it: &mut Interp, name: &str, a: &[Value], fi: fn(i64, i64) -> i64, fb: Option<fn(bool, bool) -> bool>) -> R {
+    nargs(it, name, a, 2, 2)?;
+    match (&a[0], &a[1]) {
+        (Value::Bool(x), Value::Bool(y)) => match fb {
+            Some(f) => Ok(Value::Bool(f(*x, *y))),
+            None => Ok(Value::Int(fi(*x as i64, *y as i64))),
+        },
+        (Value::Int(_) | Value::Bool(_), Value::Int(_) | Value::Bool(_)) => Ok(Value::Int(fi(a[0].as_i64().unwrap(), a[1].as_i64().unwrap()))),
+        _ => Err(no_method(it, name, a)),
+    }
+}
+
+macro_rules! bit_builtin {
+    ($fname:ident, $name:expr, $fi:expr, $fb:expr) => {
+        fn $fname(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+            bitop(it, $name, a, $fi, $fb)
+        }
+    };
+}
+bit_builtin!(b_band, "&", |x, y| x & y, Some(|x: bool, y: bool| x & y));
+bit_builtin!(b_bor, "|", |x, y| x | y, Some(|x: bool, y: bool| x | y));
+bit_builtin!(b_xor, "xor", |x, y| x ^ y, Some(|x: bool, y: bool| x ^ y));
+bit_builtin!(b_shl, "<<", |x, y| if (0..64).contains(&y) { x.wrapping_shl(y as u32) } else { 0 }, None);
+bit_builtin!(b_shr, ">>", |x, y| if (0..64).contains(&y) { x >> y } else if x < 0 { -1 } else { 0 }, None);
+bit_builtin!(b_ushr, ">>>", |x, y| if (0..64).contains(&y) { ((x as u64) >> y) as i64 } else { 0 }, None);
+
+fn b_bnot(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "~", a, 1, 1)?;
+    match &a[0] {
+        Value::Int(x) => Ok(Value::Int(!x)),
+        Value::Bool(b) => Ok(Value::Bool(!b)),
+        _ => Err(no_method(it, "~", a)),
+    }
+}
+
+fn b_count_ones(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "count_ones", a, 1, 1)?;
+    Ok(Value::Int(to_i64(it, &a[0])?.count_ones() as i64))
+}
+
 // -------------------------------------------------------------------------------- registry
 
 pub fn register(it: &mut Interp) {
@@ -3134,6 +3177,15 @@ pub fn register(it: &mut Interp) {
         ("deepcopy", b_copy),
         ("collect", collect),
         ("vec", b_vec),
+        ("&", b_band),
+        ("|", b_bor),
+        ("xor", b_xor),
+        ("⊻", b_xor),
+        ("<<", b_shl),
+        (">>", b_shr),
+        (">>>", b_ushr),
+        ("~", b_bnot),
+        ("count_ones", b_count_ones),
         ("#typed_array", b_typed_array),
         ("reshape", b_reshape),
         ("push!", b_push),
