@@ -1,0 +1,401 @@
+1
+#---
+-1
+#---
+1.5
+#---
+1e3
+#---
+2.5e-3
+#---
+0x1f
+#---
+1_000_000
+#---
+"hello"
+#---
+"a\tb\n"
+#---
+'c'
+#---
+x
+#---
+true
+#---
+nothing
+#---
+1 + 2
+#---
+a + b + c
+#---
+a + b - c
+#---
+a * b * c
+#---
+a - b - c
+#---
+a + b * c
+#---
+(a + b) * c
+#---
+a ^ b ^ c
+#---
+-x
+#---
+-x^2
+#---
+-2^2
+#---
+2x
+#---
+2x^2
+#---
+-2x
+#---
+2(x + 1)
+#---
+!a
+#---
+!a && b
+#---
+a || b && c
+#---
+a < b
+#---
+a < b <= c
+#---
+a == b
+#---
+a != b
+#---
+a === b
+#---
+x in xs
+#---
+x isa Int
+#---
+x .+ y
+#---
+x .* y .+ 1
+#---
+f.(x)
+#---
+f.(x, y)
+#---
+x .= y
+#---
+a ? b : c
+#---
+a ? b : c ? d : e
+#---
+a:b
+#---
+a:s:b
+#---
+1:n-1
+#---
+x -> x + 1
+#---
+(x, y) -> x * y
+#---
+a => b
+#---
+x |> f
+#---
+a // b
+#---
+a << 2
+#---
+a % b
+#---
+a ÷ b
+#---
+x ≤ y
+#---
+x'
+#---
+A' * B
+#---
+x::Int
+#---
+f(x)
+#---
+f()
+#---
+f(x, y)
+#---
+f(x; k = 1)
+#---
+f(x, k = 1)
+#---
+f(xs...)
+#---
+a[1]
+#---
+a[i, j]
+#---
+a[end]
+#---
+a[2:end]
+#---
+a.b
+#---
+a.b.c
+#---
+a.b(c)
+#---
+Vector{Float64}
+#---
+Float64[]
+#---
+Float64[1, 2]
+#---
+()
+#---
+(1,)
+#---
+(1, 2)
+#---
+(a = 1, b = 2)
+#---
+[]
+#---
+[1, 2, 3]
+#---
+[1 2 3]
+#---
+[1 2; 3 4]
+#---
+[1; 2; 3]
+#---
+[a -b]
+#---
+[a - b]
+#---
+[x^2 for x in xs]
+#---
+[x for x in xs if x > 0]
+#---
+[i + j for i in 1:3, j in 1:4]
+#---
+sum(x^2 for x in xs)
+#---
+x = 1
+#---
+x += 1
+#---
+x *= 2
+#---
+a, b = 1, 2
+#---
+a[i] = v
+#---
+p.x = 3
+#---
+f(x) = 2x + 1
+#---
+f(x::Float64, y::Int) = x * y
+#---
+f(x::T) where T = x
+#---
+y ~ x + z
+#---
+function f(x)
+    return x + 1
+end
+#---
+function f(x, y)
+    z = x + y
+    z * 2
+end
+#---
+function f(x::Vector{Float64})::Float64
+    s = 0.0
+    for v in x
+        s += v
+    end
+    s
+end
+#---
+function g end
+#---
+if a
+    b
+end
+#---
+if a
+    b
+else
+    c
+end
+#---
+if a
+    b
+elseif c
+    d
+else
+    e
+end
+#---
+while i < n
+    i += 1
+end
+#---
+for i in 1:10
+    println(i)
+end
+#---
+for i = 1:10
+    s += i
+end
+#---
+for i in 1:3, j in 1:3
+    s += i * j
+end
+#---
+for x ∈ xs
+    s += x
+end
+#---
+begin
+    a
+    b
+end
+#---
+let x = 1
+    x + 1
+end
+#---
+let x = 1, y = 2
+    x + y
+end
+#---
+return
+#---
+return x
+#---
+break
+#---
+continue
+#---
+struct Point
+    x::Float64
+    y::Float64
+end
+#---
+mutable struct Counter
+    n::Int
+end
+#---
+struct Wrapper{T}
+    value::T
+end
+#---
+const N = 10
+#---
+local x = 1
+#---
+global y
+#---
+a; b
+#---
+x = [1, 2]; y = 2
+#---
+"x = $x"
+#---
+"sum is $(a + b)!"
+#---
+@time f(x)
+#---
+@assert x > 0
+#---
+@time(f(x))
+#---
+:sym
+#---
+f(x) do y
+    y + 1
+end
+#---
+try
+    f()
+catch e
+    println(e)
+end
+#---
+x::Float64 = 1.0
+#---
+a.b[i] = 2
+#---
+f(x)(y)
+#---
+xs[i][j]
+#---
+x -> begin
+    y = x
+    y
+end
+#---
+map(x -> x^2, xs)
+#---
+1 +
+    2
+#---
+f(a,
+  b)
+#---
+[1 2
+ 3 4]
+#---
+# a comment
+x = 1 # trailing
+#---
+#= block
+comment =# y = 2
+#---
+(a + b)
+#---
+(a; b)
+#---
+√x
+#---
+x .^ 2
+#---
+-x'
+#---
+a.b'
+#---
+x = y = 0
+#---
+n -> n <= 1 ? n : fib(n - 1) + fib(n - 2)
+#---
+1.0:0.5:3.0
+#---
+a[i] += 1
+#---
+module M
+x = 1
+end
+#---
+using Statistics
+#---
+import Base: show
+#---
+abstract type Shape end
+#---
+struct Circle <: Shape
+    r::Float64
+end
+#---
+"""
+docstring
+"""
+f(x) = x
+#---
+x.^2 .+ 1
+#---
+(-1)^n
+#---
+a[1, :]
+#---
+A[:, j]

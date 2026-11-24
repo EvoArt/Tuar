@@ -1,0 +1,7 @@
+/target
+# planning/agent docs are deliberately untracked
+/PLAN.md
+/CLAUDE.md
+/tests/syntax/corpus/
+/bench/out/
+*.svg.tmp

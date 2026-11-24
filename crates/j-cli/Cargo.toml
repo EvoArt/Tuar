@@ -1,0 +1,13 @@
+[package]
+name = "j-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "j"
+path = "src/main.rs"
+
+[dependencies]
+j-syntax = { path = "../j-syntax" }
+j-vm = { path = "../j-vm" }
