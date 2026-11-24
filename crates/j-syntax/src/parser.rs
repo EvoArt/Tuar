@@ -220,7 +220,7 @@ impl Parser {
             let save = self.pos;
             self.pos += 1;
             let next_ok = !matches!(&self.toks[self.pos].tok, Tok::Newline | Tok::Eof)
-                && !matches!(&self.toks[self.pos].tok, Tok::Ident(s) if s == "end");
+                && !matches!(&self.toks[self.pos].tok, Tok::Ident(s) if matches!(s.as_str(), "end" | "catch" | "finally" | "else" | "elseif"));
             if next_ok {
                 let def = self.parse_stmt()?;
                 return Ok(Expr::node("macrocall", vec![Expr::sym("Core.@doc"), e, def]));
@@ -236,6 +236,11 @@ impl Parser {
 
     /// Block of statements until one of the terminator keywords (not consumed).
     fn parse_block(&mut self, terms: &[&str]) -> PResult<Expr> {
+        self.parse_block_docs(terms, false)
+    }
+
+    /// `docs`: strings before definitions are docstrings (top level, `begin`, `module`).
+    fn parse_block_docs(&mut self, terms: &[&str], docs: bool) -> PResult<Expr> {
         self.push_ctx(|c| {
             c.nl = true;
             c.space = false;
@@ -256,7 +261,7 @@ impl Parser {
             }
             let line = self.toks[self.pos].line;
             out.push(Expr::Line(line));
-            let s = self.parse_docstring_stmt()?;
+            let s = if docs { self.parse_docstring_stmt()? } else { self.parse_stmt()? };
             out.push(s);
             match &self.toks[self.pos].tok {
                 Tok::Newline | Tok::Semi | Tok::Eof => {}
@@ -1308,7 +1313,7 @@ impl Parser {
             }
             "begin" => {
                 self.next();
-                let b = self.parse_block(&["end"])?;
+                let b = self.parse_block_docs(&["end"], true)?;
                 self.expect_end("`begin`")?;
                 Ok(b)
             }
@@ -1426,7 +1431,7 @@ impl Parser {
                     Tok::Ident(n) => n,
                     _ => return self.err("expected module name"),
                 };
-                let body = self.parse_block(&["end"])?;
+                let body = self.parse_block_docs(&["end"], true)?;
                 self.expect_end("`module`")?;
                 Ok(Expr::node("module", vec![Expr::Bool(s == "module"), Expr::Sym(name), body]))
             }

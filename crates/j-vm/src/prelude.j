@@ -1,0 +1,16 @@
+# J standard library: the parts written in J itself. Loaded at start-up (it is tiny, so parsing
+# it costs microseconds). Definitions here may extend standard-library functions; user code may not.
+
+# partial application, as in Julia: findfirst(==(3), xs), filter(>(0), xs)
+==(x) = y -> y == x
+!=(x) = y -> y != x
+≠(x) = y -> y != x
+<(x) = y -> y < x
+<=(x) = y -> y <= x
+≤(x) = y -> y <= x
+>(x) = y -> y > x
+>=(x) = y -> y >= x
+≥(x) = y -> y >= x
+isequal(x) = y -> isequal(y, x)
+in(xs) = y -> y in xs
+!(f::Function) = (args...) -> !f(args...)

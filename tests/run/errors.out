@@ -1,0 +1,6 @@
+caught: ErrorException("boom")
+bounds
+domain
+ErrorException("division by zero")
+finally runs
+-1

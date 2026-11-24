@@ -1,0 +1,364 @@
+//! Indexing (1-based, column-major) and indexed assignment with copy-on-write.
+use crate::value::*;
+use std::rc::Rc;
+
+enum Spec {
+    Scalar(usize),
+    List(Vec<usize>),
+}
+
+fn arr_desc(a: &Array) -> String {
+    let reg = TypeRegistry::default();
+    let t = reg.type_name(&Type::Array(Some(Box::new(match &a.data {
+        ArrData::F64(_) => Type::Float64,
+        ArrData::I64(_) => Type::Int64,
+        ArrData::Bool(_) => Type::Bool,
+        ArrData::Any(_) => Type::Any,
+    })), Some(a.dims.len() as u8)));
+    if a.dims.len() == 1 {
+        format!("{}-element {t}", a.dims[0])
+    } else {
+        format!("{} {t}", a.dims.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("×"))
+    }
+}
+
+fn bounds_err(a: &Array, idx: &[Value]) -> String {
+    let reg = TypeRegistry::default();
+    let s = idx.iter().map(|v| reg.show(v)).collect::<Vec<_>>().join(", ");
+    format!("BoundsError: attempt to access {} at index [{s}]", arr_desc(a))
+}
+
+/// Resolve one index value against an axis of length `n`.
+fn spec(v: &Value, n: usize) -> Result<Spec, String> {
+    match v {
+        Value::Int(i) => {
+            if *i < 1 || *i as usize > n {
+                return Err(String::new());
+            }
+            Ok(Spec::Scalar(*i as usize - 1))
+        }
+        Value::Sym(s) if &**s == ":" => Ok(Spec::List((0..n).collect())),
+        Value::Range(r) => {
+            let mut out = Vec::with_capacity(r.len());
+            for k in 0..r.len() {
+                match r.get(k) {
+                    Value::Int(i) if i >= 1 && (i as usize) <= n => out.push(i as usize - 1),
+                    _ => return Err(String::new()),
+                }
+            }
+            Ok(Spec::List(out))
+        }
+        Value::Arr(a) => match &a.data {
+            ArrData::I64(v) => {
+                let mut out = Vec::with_capacity(v.len());
+                for &i in v {
+                    if i < 1 || i as usize > n {
+                        return Err(String::new());
+                    }
+                    out.push(i as usize - 1);
+                }
+                Ok(Spec::List(out))
+            }
+            ArrData::Bool(m) => {
+                if m.len() != n {
+                    return Err(String::new());
+                }
+                Ok(Spec::List(m.iter().enumerate().filter(|(_, b)| **b).map(|(i, _)| i).collect()))
+            }
+            _ => Err("ArgumentError: invalid index: arrays of this type cannot be used as indices".into()),
+        },
+        Value::Float(_) => Err("ArgumentError: invalid index: Float64 indices are not allowed (use an integer)".into()),
+        Value::Bool(_) => Err("ArgumentError: invalid index: Bool indices are not allowed".into()),
+        _ => Err("ArgumentError: invalid index".into()),
+    }
+}
+
+fn select(a: &Array, positions: Vec<usize>, dims: Vec<usize>) -> Array {
+    let data = match &a.data {
+        ArrData::F64(v) => ArrData::F64(positions.iter().map(|&i| v[i]).collect()),
+        ArrData::I64(v) => ArrData::I64(positions.iter().map(|&i| v[i]).collect()),
+        ArrData::Bool(v) => ArrData::Bool(positions.iter().map(|&i| v[i]).collect()),
+        ArrData::Any(v) => ArrData::Any(positions.iter().map(|&i| v[i].clone()).collect()),
+    };
+    Array { dims, data }
+}
+
+/// Linear positions + result shape for an index tuple, or None for a scalar position.
+fn resolve(a: &Array, idx: &[Value]) -> Result<(Vec<usize>, Option<Vec<usize>>), String> {
+    let be = |m: String| if m.is_empty() { bounds_err(a, idx) } else { m };
+    if idx.len() == 1 {
+        return match spec(&idx[0], a.len()).map_err(be)? {
+            Spec::Scalar(i) => Ok((vec![i], None)),
+            Spec::List(l) => {
+                let n = l.len();
+                // logical-matrix or matrix-of-ints indexing keeps vector shape
+                Ok((l, Some(vec![n])))
+            }
+        };
+    }
+    // multi-dimensional; trailing singleton dims allowed
+    let nd = a.dims.len();
+    let dim = |k: usize| if k < nd { a.dims[k] } else { 1 };
+    if idx.len() < nd {
+        // fewer indices than dims: last index spans the remaining dims
+        let mut dims: Vec<usize> = (0..idx.len() - 1).map(dim).collect();
+        dims.push((idx.len() - 1..nd).map(dim).product());
+        let view = Array { dims, data: a.data.clone() };
+        return resolve(&view, idx);
+    }
+    let mut specs = Vec::with_capacity(idx.len());
+    for (k, v) in idx.iter().enumerate() {
+        specs.push(spec(v, dim(k)).map_err(be)?);
+    }
+    let all_scalar = specs.iter().all(|s| matches!(s, Spec::Scalar(_)));
+    let mut strides = Vec::with_capacity(idx.len());
+    let mut st = 1;
+    for k in 0..idx.len() {
+        strides.push(st);
+        st *= dim(k);
+    }
+    if all_scalar {
+        let mut p = 0;
+        for (k, s) in specs.iter().enumerate() {
+            if let Spec::Scalar(i) = s {
+                p += i * strides[k];
+            }
+        }
+        return Ok((vec![p], None));
+    }
+    let lists: Vec<Vec<usize>> = specs
+        .iter()
+        .map(|s| match s {
+            Spec::Scalar(i) => vec![*i],
+            Spec::List(l) => l.clone(),
+        })
+        .collect();
+    let shape: Vec<usize> = specs
+        .iter()
+        .zip(&lists)
+        .filter(|(s, _)| matches!(s, Spec::List(_)))
+        .map(|(_, l)| l.len())
+        .collect();
+    let total: usize = lists.iter().map(|l| l.len()).product();
+    let mut out = Vec::with_capacity(total);
+    if total > 0 {
+        let mut ctr = vec![0usize; lists.len()];
+        'outer: loop {
+            let mut p = 0;
+            for k in 0..lists.len() {
+                p += lists[k][ctr[k]] * strides[k];
+            }
+            out.push(p);
+            let mut k = 0;
+            loop {
+                ctr[k] += 1;
+                if ctr[k] < lists[k].len() {
+                    break;
+                }
+                ctr[k] = 0;
+                k += 1;
+                if k == lists.len() {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    Ok((out, Some(shape)))
+}
+
+pub fn getindex(b: &Value, idx: &[Value]) -> Result<Value, String> {
+    match b {
+        Value::Arr(a) => {
+            // fast path: a[i]
+            if let [Value::Int(i)] = idx {
+                let i = *i;
+                if i >= 1 && (i as usize) <= a.len() {
+                    return Ok(a.get(i as usize - 1));
+                }
+                return Err(bounds_err(a, idx));
+            }
+            if let [Value::Int(i), Value::Int(j)] = idx {
+                if a.dims.len() == 2 {
+                    let (m, n) = (a.dims[0], a.dims[1]);
+                    if *i >= 1 && (*i as usize) <= m && *j >= 1 && (*j as usize) <= n {
+                        return Ok(a.get((*i as usize - 1) + (*j as usize - 1) * m));
+                    }
+                    return Err(bounds_err(a, idx));
+                }
+            }
+            let (pos, shape) = resolve(a, idx)?;
+            match shape {
+                None => Ok(a.get(pos[0])),
+                Some(s) => Ok(Value::arr(select(a, pos, s))),
+            }
+        }
+        Value::Range(r) => {
+            if let [Value::Int(i)] = idx {
+                if *i >= 1 && (*i as usize) <= r.len() {
+                    return Ok(r.get(*i as usize - 1));
+                }
+                return Err(format!("BoundsError: attempt to access {}-element range at index [{i}]", r.len()));
+            }
+            let a = Array::from_values((0..r.len()).map(|i| r.get(i)).collect(), vec![r.len()]);
+            getindex(&Value::arr(a), idx)
+        }
+        Value::Tuple(t) => match idx {
+            [Value::Int(i)] if *i >= 1 && (*i as usize) <= t.len() => Ok(t[*i as usize - 1].clone()),
+            [Value::Int(i)] => Err(format!("BoundsError: attempt to access {}-element tuple at index [{i}]", t.len())),
+            [Value::Range(r)] => {
+                let mut out = Vec::new();
+                for k in 0..r.len() {
+                    match r.get(k) {
+                        Value::Int(i) if i >= 1 && (i as usize) <= t.len() => out.push(t[i as usize - 1].clone()),
+                        _ => return Err("BoundsError: tuple index out of range".into()),
+                    }
+                }
+                Ok(Value::tuple(out))
+            }
+            _ => Err("invalid tuple index".into()),
+        },
+        Value::NamedTuple(nt) => match idx {
+            [Value::Int(i)] if *i >= 1 && (*i as usize) <= nt.1.len() => Ok(nt.1[*i as usize - 1].clone()),
+            [Value::Sym(s)] => nt.0.iter().position(|k| k == s).map(|i| nt.1[i].clone()).ok_or_else(|| format!("type NamedTuple has no field {s}")),
+            _ => Err("invalid NamedTuple index".into()),
+        },
+        Value::Str(s) => match idx {
+            [Value::Int(i)] => {
+                let i = *i as usize;
+                if i < 1 || i > s.len() {
+                    return Err(format!("BoundsError: attempt to access {}-codeunit String at index [{i}]", s.len()));
+                }
+                s[i - 1..].chars().next().map(Value::Char).ok_or_else(|| "StringIndexError".into())
+            }
+            [Value::Range(r)] => {
+                if r.len() == 0 {
+                    return Ok(Value::str(""));
+                }
+                let (Value::Int(a), Value::Int(b)) = (r.get(0), r.get(r.len() - 1)) else { return Err("invalid string range".into()) };
+                let (a, b) = (a as usize, b as usize);
+                if a < 1 || b > s.len() {
+                    return Err("BoundsError: string index out of range".into());
+                }
+                let end = b - 1 + s[b - 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                Ok(Value::str(&s[a - 1..end]))
+            }
+            _ => Err("invalid string index".into()),
+        },
+        other => Err(format!("MethodError: no method matching getindex(::{})", TypeRegistry::default().value_type_name(other))),
+    }
+}
+
+fn convert_err(v: &Value, to: &str) -> String {
+    let t = TypeRegistry::default().value_type_name(v);
+    format!("MethodError: Cannot `convert` an object of type {t} to an object of type {to}")
+}
+
+fn set_elem(data: &mut ArrData, i: usize, v: Value) -> Result<(), String> {
+    match data {
+        ArrData::F64(d) => match v {
+            Value::Float(x) => d[i] = x,
+            Value::Int(x) => d[i] = x as f64,
+            Value::Bool(b) => d[i] = b as i64 as f64,
+            other => return Err(convert_err(&other, "Float64")),
+        },
+        ArrData::I64(d) => match v {
+            Value::Int(x) => d[i] = x,
+            Value::Bool(b) => d[i] = b as i64,
+            Value::Float(x) if x.fract() == 0.0 && x.abs() < 9.2e18 => d[i] = x as i64,
+            Value::Float(x) => return Err(format!("InexactError: Int64({})", j_syntax::fmt::fmt_float(x))),
+            other => return Err(convert_err(&other, "Int64")),
+        },
+        ArrData::Bool(d) => match v {
+            Value::Bool(b) => d[i] = b,
+            Value::Int(0) => d[i] = false,
+            Value::Int(1) => d[i] = true,
+            other => return Err(convert_err(&other, "Bool")),
+        },
+        ArrData::Any(d) => d[i] = v,
+    }
+    Ok(())
+}
+
+pub fn setindex(slot: &mut Value, idx: &[Value], v: Value, broadcast: bool) -> Result<(), String> {
+    let Value::Arr(rc) = slot else {
+        return match slot {
+            Value::Undef => Err("UndefVarError: indexed assignment into an undefined variable".into()),
+            other => Err(format!("MethodError: no method matching setindex!(::{}, ...) (only arrays support indexed assignment)", TypeRegistry::default().value_type_name(other))),
+        };
+    };
+    // fast path: a[i] = v on a uniquely-owned array
+    if let [Value::Int(i)] = idx {
+        let i = *i;
+        let n = rc.len();
+        if i < 1 || i as usize > n {
+            return Err(bounds_err(rc, idx));
+        }
+        let a = Rc::make_mut(rc);
+        return set_elem(&mut a.data, i as usize - 1, v);
+    }
+    let (pos, shape) = resolve(rc, idx)?;
+    let a = Rc::make_mut(rc);
+    match shape {
+        None => set_elem(&mut a.data, pos[0], v),
+        Some(_) => match v {
+            Value::Arr(src) => {
+                if src.len() != pos.len() {
+                    return Err(format!("DimensionMismatch: tried to assign {} elements to {} destinations", src.len(), pos.len()));
+                }
+                for (k, p) in pos.iter().enumerate() {
+                    set_elem(&mut a.data, *p, src.get(k))?;
+                }
+                Ok(())
+            }
+            Value::Range(r) => {
+                if r.len() != pos.len() {
+                    return Err(format!("DimensionMismatch: tried to assign {} elements to {} destinations", r.len(), pos.len()));
+                }
+                for (k, p) in pos.iter().enumerate() {
+                    set_elem(&mut a.data, *p, r.get(k))?;
+                }
+                Ok(())
+            }
+            scalar => {
+                if !broadcast {
+                    return Err("ArgumentError: indexed assignment with a single value to possibly many locations is not supported; perhaps use broadcasting `.=` instead?".into());
+                }
+                for p in pos {
+                    set_elem(&mut a.data, p, scalar.clone())?;
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+/// `x .= v`
+pub fn broadcast_assign(slot: &mut Value, v: Value) -> Result<(), String> {
+    let Value::Arr(rc) = slot else { return Err("`.=` needs an array on the left".into()) };
+    let n = rc.len();
+    let a = Rc::make_mut(rc);
+    match v {
+        Value::Arr(src) => {
+            if src.len() != n {
+                return Err(format!("DimensionMismatch: array could not be broadcast to match destination (lengths {} and {n})", src.len()));
+            }
+            for k in 0..n {
+                set_elem(&mut a.data, k, src.get(k))?;
+            }
+        }
+        Value::Range(r) => {
+            if r.len() != n {
+                return Err("DimensionMismatch".into());
+            }
+            for k in 0..n {
+                set_elem(&mut a.data, k, r.get(k))?;
+            }
+        }
+        scalar => {
+            for k in 0..n {
+                set_elem(&mut a.data, k, scalar.clone())?;
+            }
+        }
+    }
+    Ok(())
+}

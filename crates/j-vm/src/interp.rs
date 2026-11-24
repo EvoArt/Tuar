@@ -1,0 +1,1553 @@
+//! T0 tier: tree-walking interpreter over lowered `Node`s.
+use crate::lower::{Arg, BinOp, CallCache, LValue, Lambda, Lowerer, Node, Pattern};
+use crate::value::*;
+use j_syntax::Expr;
+use std::collections::HashMap;
+use std::io::Write;
+use std::rc::Rc;
+use std::time::Instant;
+
+// ------------------------------------------------------------------------------------- errors
+
+#[derive(Debug, Clone)]
+pub struct JError {
+    pub msg: String,
+    pub line: u32,
+    pub trace: Vec<(Sym, u32)>,
+    /// value passed to `throw`, if any
+    pub value: Option<Value>,
+}
+
+impl JError {
+    pub fn new(msg: impl Into<String>, line: u32) -> JError {
+        JError { msg: msg.into(), line, trace: Vec::new(), value: None }
+    }
+}
+
+pub enum Ctrl {
+    Return(Value),
+    Break,
+    Continue,
+    Err(Box<JError>),
+}
+
+impl From<JError> for Ctrl {
+    fn from(e: JError) -> Ctrl {
+        Ctrl::Err(Box::new(e))
+    }
+}
+
+pub type R = Result<Value, Ctrl>;
+pub type Builtin = fn(&mut Interp, &mut Vec<Value>, &[(Sym, Value)]) -> R;
+
+pub struct Method {
+    pub sig: Vec<Type>,
+    pub vararg: bool,
+    pub lambda: Rc<Lambda>,
+}
+
+pub struct Function {
+    pub name: Sym,
+    pub methods: Vec<Method>,
+    pub builtin: Option<Builtin>,
+    /// Owned by the J standard library: extending it requires one of your own types (closed dispatch).
+    pub base: bool,
+}
+
+const MAX_DEPTH: usize = 20_000;
+const NO_METHOD: u32 = u32::MAX;
+
+pub struct Interp {
+    pub globals: Vec<Value>,
+    pub global_names: Vec<Sym>,
+    global_ids: HashMap<Sym, u32>,
+    pub global_const: Vec<bool>,
+    pub fns: Vec<Function>,
+    fn_by_name: HashMap<Sym, u32>,
+    pub types: TypeRegistry,
+    pub stack: Vec<Value>,
+    pub base: usize,
+    depth: usize,
+    pub line: u32,
+    pub epoch: u32,
+    pub rng: crate::rng::Xoshiro,
+    pub out: Vec<u8>,
+    pub capture: bool,
+    pub start: Instant,
+    pub file: String,
+    /// Loading the standard library: may extend base functions, and new functions are base.
+    pub base_mode: bool,
+}
+
+impl Default for Interp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Interp {
+    pub fn new() -> Interp {
+        let mut it = Interp {
+            globals: Vec::new(),
+            global_names: Vec::new(),
+            global_ids: HashMap::new(),
+            global_const: Vec::new(),
+            fns: Vec::new(),
+            fn_by_name: HashMap::new(),
+            types: TypeRegistry::default(),
+            stack: Vec::with_capacity(1 << 16),
+            base: 0,
+            depth: 0,
+            line: 0,
+            epoch: 0,
+            rng: crate::rng::Xoshiro::seed(42),
+            out: Vec::with_capacity(1 << 16),
+            capture: false,
+            start: Instant::now(),
+            file: "none".into(),
+            base_mode: false,
+        };
+        crate::builtins::register(&mut it);
+        it.base_mode = true;
+        if let Err(e) = it.run_source(include_str!("prelude.j")) {
+            panic!("J prelude failed to load: {}", e.msg);
+        }
+        it.base_mode = false;
+        it
+    }
+
+    // -------------------------------------------------------------------------- globals
+
+    pub fn global_id(&mut self, name: &str) -> u32 {
+        if let Some(id) = self.global_ids.get(name) {
+            return *id;
+        }
+        let id = self.globals.len() as u32;
+        let s: Sym = Rc::from(name);
+        self.globals.push(Value::Undef);
+        self.global_names.push(s.clone());
+        self.global_const.push(false);
+        self.global_ids.insert(s, id);
+        id
+    }
+
+    pub fn global_value(&self, name: &str) -> Option<&Value> {
+        self.global_ids.get(name).map(|id| &self.globals[*id as usize]).filter(|v| !matches!(v, Value::Undef))
+    }
+
+    pub fn set_global(&mut self, name: &str, v: Value) {
+        let id = self.global_id(name);
+        self.globals[id as usize] = v;
+    }
+
+    pub fn def_builtin(&mut self, name: &str, f: Builtin) -> u32 {
+        let fid = self.builtin_fid(name);
+        self.fns[fid as usize].builtin = Some(f);
+        fid
+    }
+
+    /// Function id for a standard-library function name, creating an empty one if needed.
+    pub fn builtin_fid(&mut self, name: &str) -> u32 {
+        if let Some(f) = self.fn_by_name.get(name) {
+            return *f;
+        }
+        let fid = self.fns.len() as u32;
+        let s: Sym = Rc::from(name);
+        self.fns.push(Function { name: s.clone(), methods: Vec::new(), builtin: None, base: true });
+        self.fn_by_name.insert(s, fid);
+        self.set_global(name, Value::Func(fid));
+        fid
+    }
+
+    pub fn flush_out(&mut self) {
+        if !self.capture && !self.out.is_empty() {
+            let mut so = std::io::stdout().lock();
+            let _ = so.write_all(&self.out);
+            let _ = so.flush();
+            self.out.clear();
+        }
+    }
+
+    pub fn write_out(&mut self, s: &str) {
+        self.out.extend_from_slice(s.as_bytes());
+        if self.out.len() > (1 << 16) {
+            self.flush_out();
+        }
+    }
+
+    pub fn err(&self, msg: impl Into<String>) -> Ctrl {
+        Ctrl::Err(Box::new(JError::new(msg, self.line)))
+    }
+
+    pub fn type_name_of(&self, v: &Value) -> String {
+        self.types.value_type_name(v)
+    }
+
+    // ------------------------------------------------------------------------ top level
+
+    /// Parse and run source code; returns the value of the last statement.
+    pub fn run_source(&mut self, src: &str) -> Result<Value, JError> {
+        let ast = j_syntax::parse_toplevel(src).map_err(|e| JError::new(format!("syntax: {}", e.msg), e.line))?;
+        self.run_toplevel(&ast)
+    }
+
+    pub fn run_toplevel(&mut self, ast: &Expr) -> Result<Value, JError> {
+        let mut last = Value::Nothing;
+        let mut line = 0;
+        for s in ast.args() {
+            if let Expr::Line(l) = s {
+                line = *l;
+                continue;
+            }
+            last = self.run_stmt(s, line)?;
+        }
+        Ok(last)
+    }
+
+    fn run_stmt(&mut self, s: &Expr, line: u32) -> Result<Value, JError> {
+        self.line = line;
+        match s {
+            Expr::Node(h, a) if h == "toplevel" => {
+                let mut last = Value::Nothing;
+                let mut l = line;
+                for x in a {
+                    if let Expr::Line(n) = x {
+                        l = *n;
+                        continue;
+                    }
+                    last = self.run_stmt(x, l)?;
+                }
+                Ok(last)
+            }
+            Expr::Node(h, a) if h == "function" => {
+                if a.len() == 1 {
+                    let name = a[0].as_sym().unwrap_or("?").to_string();
+                    let fid = self.user_fid(&name, line)?;
+                    return Ok(Value::Func(fid));
+                }
+                self.define_method(&a[0], &a[1], line)
+            }
+            Expr::Node(h, a) if h == "=" && is_method_def(&a[0]) => self.define_method(&a[0], &a[1], line),
+            Expr::Node(h, a) if h == "struct" => self.define_struct(a, line),
+            Expr::Node(h, a) if h == "abstract" => self.define_abstract(&a[0], line),
+            Expr::Node(h, a) if h == "macrocall" && a[0].as_sym() == Some("Core.@doc") => self.run_stmt(&a[2], line),
+            Expr::Node(h, a) if h == "const" => {
+                let v = self.run_stmt(&a[0], line)?;
+                if let Expr::Node(_, b) = &a[0] {
+                    if let Some(n) = b[0].as_sym() {
+                        let id = self.global_id(n);
+                        self.global_const[id as usize] = true;
+                    }
+                }
+                Ok(v)
+            }
+            Expr::Node(h, a) if h == "module" => {
+                // flat namespace for now: run the body at top level
+                let mut last = Value::Nothing;
+                let mut l = line;
+                for x in a[2].args() {
+                    if let Expr::Line(n) = x {
+                        l = *n;
+                        continue;
+                    }
+                    last = self.run_stmt(x, l)?;
+                }
+                Ok(last)
+            }
+            Expr::Node(h, a) if h == "using" || h == "import" => {
+                for p in a {
+                    let p = if p.is_head(":") { &p.args()[0] } else { p };
+                    let name = p.args().first().and_then(|x| x.as_sym()).unwrap_or("");
+                    if !crate::lower::KNOWN_MODULES.contains(&name) {
+                        return Err(JError::new(format!("package `{name}` not found (J has a built-in standard library; packages are not supported yet)"), line));
+                    }
+                }
+                Ok(Value::Nothing)
+            }
+            _ => {
+                let lam = {
+                    let mut lw = Lowerer::new(self);
+                    lw.lower_thunk(s, line)?
+                };
+                let lam = Rc::new(lam);
+                match self.invoke(&lam, &mut Vec::new(), &[], &[]) {
+                    Ok(v) => Ok(v),
+                    Err(Ctrl::Err(e)) => Err(*e),
+                    Err(Ctrl::Return(v)) => Ok(v),
+                    Err(_) => Err(JError::new("break/continue outside of a loop", line)),
+                }
+            }
+        }
+    }
+
+    fn user_fid(&mut self, name: &str, line: u32) -> Result<u32, JError> {
+        match self.global_value(name).cloned() {
+            Some(Value::Func(f)) => Ok(f),
+            Some(Value::Type(t)) => match *t {
+                Type::Struct(id) => Ok(self.types.structs[id as usize].ctor),
+                _ => Err(JError::new(format!("cannot add methods to type `{name}`"), line)),
+            },
+            Some(_) => Err(JError::new(format!("cannot define function `{name}`: it is already a variable"), line)),
+            None => {
+                let fid = self.fns.len() as u32;
+                self.fns.push(Function { name: Rc::from(name), methods: Vec::new(), builtin: None, base: self.base_mode });
+                self.set_global(name, Value::Func(fid));
+                Ok(fid)
+            }
+        }
+    }
+
+    fn define_method(&mut self, sig_e: &Expr, body: &Expr, line: u32) -> Result<Value, JError> {
+        let sig = crate::lower::parse_signature(sig_e, line)?;
+        let fid = self.user_fid(&sig.name, line)?;
+        let mut where_vars = Vec::new();
+        for (v, bound) in &sig.where_vars {
+            let b = match bound {
+                Some(b) => Some(self.resolve_type(b, &where_vars, line)?),
+                None => None,
+            };
+            where_vars.push((v.clone(), b));
+        }
+        let mut types = Vec::new();
+        for p in &sig.params {
+            types.push(match &p.ty {
+                Some(t) => self.resolve_type(t, &where_vars, line)?,
+                None => Type::Any,
+            });
+        }
+        // closed dispatch: extending a standard-library function needs one of your own types
+        if self.fns[fid as usize].base && !self.base_mode {
+            let owns = types.iter().any(|t| self.involves_user_type(t));
+            if !owns {
+                let tys = types.iter().map(|t| format!("::{}", self.types.type_name(t))).collect::<Vec<_>>().join(", ");
+                return Err(JError::new(
+                    format!(
+                        "J has closed dispatch: `{}` belongs to the standard library, so methods can only be added for your own types (tried `{}({tys})`). Define a new function name instead.",
+                        sig.name, sig.name
+                    ),
+                    line,
+                ));
+            }
+        }
+        // optional positional arguments → one method per arity
+        let nreq = sig.params.iter().take_while(|p| p.default.is_none()).count();
+        let total = sig.params.len();
+        for k in nreq..=total {
+            let (params, body_e): (Vec<crate::lower::ParamSpec>, Expr) = if k == total {
+                (clone_params(&sig.params), body.clone())
+            } else {
+                // f(a, b=2) with 1 arg → f(a, 2)
+                let mut call = vec![Expr::Sym(sig.name.clone())];
+                for p in &sig.params[..k] {
+                    call.push(Expr::Sym(p.name.clone().unwrap_or_default()));
+                }
+                for p in &sig.params[k..] {
+                    call.push(p.default.clone().unwrap());
+                }
+                if !sig.kwparams.is_empty() {
+                    let kws = sig.kwparams.iter().map(|(n, _)| Expr::node("kw", vec![Expr::Sym(n.to_string()), Expr::Sym(n.to_string())])).collect();
+                    call.insert(1, Expr::node("parameters", kws));
+                }
+                (clone_params(&sig.params[..k]), Expr::node("call", call))
+            };
+            let (lam, _caps) = {
+                let mut lw = Lowerer::new(self);
+                lw.lower_lambda(&sig.name, &params, &sig.kwparams, &body_e, line)?
+            };
+            let m = Method { sig: types[..k].to_vec(), vararg: params.last().is_some_and(|p| p.vararg), lambda: Rc::new(lam) };
+            let f = &mut self.fns[fid as usize];
+            if let Some(existing) = f.methods.iter_mut().find(|x| x.sig == m.sig && x.vararg == m.vararg) {
+                *existing = m;
+            } else {
+                f.methods.push(m);
+            }
+        }
+        self.epoch += 1;
+        Ok(Value::Func(fid))
+    }
+
+    fn involves_user_type(&self, t: &Type) -> bool {
+        match t {
+            Type::Struct(_) | Type::Abstract(_) => true,
+            Type::Array(Some(e), _) => self.involves_user_type(e),
+            Type::Tuple(Some(ts)) => ts.iter().any(|t| self.involves_user_type(t)),
+            _ => false,
+        }
+    }
+
+    fn define_struct(&mut self, a: &[Expr], line: u32) -> Result<Value, JError> {
+        let mutable = matches!(a[0], Expr::Bool(true));
+        let mut name_e = &a[1];
+        let mut supertype = None;
+        if name_e.is_head("<:") {
+            let sup = self.resolve_type(&name_e.args()[1], &[], line)?;
+            match sup {
+                Type::Abstract(id) => supertype = Some(id),
+                Type::Any => {}
+                _ => return Err(JError::new("a struct's supertype must be an abstract type", line)),
+            }
+            name_e = &name_e.args()[0];
+        }
+        let mut params: Vec<(String, Option<Type>)> = Vec::new();
+        if name_e.is_head("curly") {
+            for p in &name_e.args()[1..] {
+                match p {
+                    Expr::Sym(s) => params.push((s.clone(), None)),
+                    Expr::Node(h, b) if h == "<:" => params.push((b[0].as_sym().unwrap_or("?").to_string(), None)),
+                    _ => {}
+                }
+            }
+            name_e = &name_e.args()[0];
+        }
+        let name = name_e.as_sym().ok_or_else(|| JError::new("invalid struct name", line))?.to_string();
+        let mut fields = Vec::new();
+        let mut ftypes = Vec::new();
+        for f in a[2].args() {
+            match f {
+                Expr::Line(_) => {}
+                Expr::Sym(s) => {
+                    fields.push(Rc::from(s.as_str()));
+                    ftypes.push(Type::Any);
+                }
+                Expr::Node(h, b) if h == "::" => {
+                    fields.push(Rc::from(b[0].as_sym().unwrap_or("?")));
+                    ftypes.push(self.resolve_type(&b[1], &params, line)?);
+                }
+                Expr::Str(_) => {}
+                _ => return Err(JError::new("inner constructors are not supported yet; define an outer constructor `Name(args) = Name(...)`", line)),
+            }
+        }
+        // identical redefinition (e.g. re-running a file in the REPL) is a no-op
+        if let Some(Value::Type(t)) = self.global_value(&name).cloned() {
+            if let Type::Struct(id) = *t {
+                let d = &self.types.structs[id as usize];
+                if d.fields == fields && d.types == ftypes && d.mutable == mutable {
+                    return Ok(Value::Nothing);
+                }
+                return Err(JError::new(format!("invalid redefinition of struct `{name}`"), line));
+            }
+        }
+        let sid = self.types.structs.len() as u32;
+        let ctor = self.fns.len() as u32;
+        self.fns.push(Function { name: Rc::from(name.as_str()), methods: Vec::new(), builtin: None, base: false });
+        let n = fields.len();
+        let lam = Lambda {
+            name: Rc::from(name.as_str()),
+            nparams: n,
+            vararg: false,
+            capture_slots: vec![],
+            kwparams: vec![],
+            nslots: n,
+            body: Node::NewStruct(sid, n),
+            inout: false,
+            slot_names: fields.clone(),
+            line,
+        };
+        self.fns[ctor as usize].methods.push(Method { sig: vec![Type::Any; n], vararg: false, lambda: Rc::new(lam) });
+        self.types.structs.push(StructDef { name: Rc::from(name.as_str()), fields, types: ftypes, mutable, supertype, ctor });
+        self.set_global(&name, Value::Type(Rc::new(Type::Struct(sid))));
+        self.epoch += 1;
+        Ok(Value::Nothing)
+    }
+
+    fn define_abstract(&mut self, e: &Expr, line: u32) -> Result<Value, JError> {
+        let (name_e, sup) = if e.is_head("<:") { (&e.args()[0], Some(&e.args()[1])) } else { (e, None) };
+        let name_e = if name_e.is_head("curly") { &name_e.args()[0] } else { name_e };
+        let name = name_e.as_sym().ok_or_else(|| JError::new("invalid abstract type name", line))?.to_string();
+        let supertype = match sup {
+            Some(s) => match self.resolve_type(s, &[], line)? {
+                Type::Abstract(id) => Some(id),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some(Value::Type(_)) = self.global_value(&name) {
+            return Ok(Value::Nothing);
+        }
+        let id = self.types.abstracts.len() as u32;
+        self.types.abstracts.push(AbstractDef { name: Rc::from(name.as_str()), supertype });
+        self.set_global(&name, Value::Type(Rc::new(Type::Abstract(id))));
+        Ok(Value::Nothing)
+    }
+
+    /// Resolve a type expression. `vars` are `where` type variables (with optional upper bound).
+    pub fn resolve_type(&mut self, e: &Expr, vars: &[(String, Option<Type>)], line: u32) -> Result<Type, JError> {
+        self.resolve_type_inner(e, vars, line, false).map(|t| t.unwrap_or(Type::Any))
+    }
+
+    /// Returns `None` for an unconstrained type variable (meaningful in eltype position).
+    fn resolve_type_inner(&mut self, e: &Expr, vars: &[(String, Option<Type>)], line: u32, param: bool) -> Result<Option<Type>, JError> {
+        match e {
+            Expr::Sym(s) => {
+                if let Some((_, b)) = vars.iter().find(|(v, _)| v == s) {
+                    return Ok(if param { None } else { Some(b.clone().unwrap_or(Type::Any)) });
+                }
+                let t = match s.as_str() {
+                    "Any" => Type::Any,
+                    "Nothing" => Type::Nothing,
+                    "Bool" => Type::Bool,
+                    "Int" | "Int64" => Type::Int64,
+                    "Float64" => Type::Float64,
+                    "Char" => Type::Char,
+                    "String" => Type::String,
+                    "Symbol" => Type::Symbol,
+                    "Number" => Type::Number,
+                    "Real" => Type::Real,
+                    "Integer" | "Signed" => Type::Integer,
+                    "AbstractFloat" => Type::AbstractFloat,
+                    "AbstractString" => Type::AbstractString,
+                    "AbstractArray" => Type::Array(None, None),
+                    "AbstractVector" | "Vector" => Type::Array(None, Some(1)),
+                    "AbstractMatrix" | "Matrix" => Type::Array(None, Some(2)),
+                    "Array" => Type::Array(None, None),
+                    "Tuple" => Type::Tuple(None),
+                    "NamedTuple" => Type::NamedTuple,
+                    "Function" => Type::Function,
+                    "AbstractRange" | "UnitRange" | "StepRange" | "StepRangeLen" | "OrdinalRange" => Type::Range,
+                    "DataType" | "Type" => Type::DataType,
+                    "Float32" | "Float16" | "Int32" | "Int16" | "Int8" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "UInt" | "Int128" | "BigInt" | "BigFloat" => {
+                        return Err(JError::new(format!("`{s}` is not part of J's numeric tower (Bool, Int64, Float64)"), line))
+                    }
+                    _ => match self.global_value(s) {
+                        Some(Value::Type(t)) => (**t).clone(),
+                        _ => return Err(JError::new(format!("UndefVarError: type `{s}` not defined"), line)),
+                    },
+                };
+                Ok(Some(t))
+            }
+            Expr::Node(h, a) if h == "curly" => {
+                let base = a[0].as_sym().unwrap_or("");
+                let ps: Vec<Option<Type>> = a[1..]
+                    .iter()
+                    .map(|p| match p {
+                        Expr::Int(_) => Ok(None),
+                        Expr::Node(h, _) if h == "<:" => Ok(None),
+                        _ => self.resolve_type_inner(p, vars, line, true),
+                    })
+                    .collect::<Result<_, _>>()?;
+                let int_param = |i: usize| -> Option<u8> {
+                    match a.get(i) {
+                        Some(Expr::Int(n)) => Some(*n as u8),
+                        _ => None,
+                    }
+                };
+                let elt = |i: usize| ps.get(i).cloned().flatten().map(Box::new);
+                Ok(Some(match base {
+                    "Vector" | "AbstractVector" => Type::Array(elt(0), Some(1)),
+                    "Matrix" | "AbstractMatrix" => Type::Array(elt(0), Some(2)),
+                    "Array" | "AbstractArray" => Type::Array(elt(0), int_param(2)),
+                    "Tuple" => Type::Tuple(if ps.iter().all(|p| p.is_some()) { Some(ps.into_iter().flatten().collect()) } else { None }),
+                    "UnitRange" | "AbstractRange" | "StepRange" => Type::Range,
+                    "Type" => Type::DataType,
+                    "Union" => Type::Any,
+                    _ => match self.global_value(base) {
+                        Some(Value::Type(t)) => (**t).clone(),
+                        _ => return Err(JError::new(format!("UndefVarError: type `{base}` not defined"), line)),
+                    },
+                }))
+            }
+            Expr::Node(h, a) if h == "." => {
+                // Base.Float64 etc.
+                match a.get(1) {
+                    Some(Expr::Node(ih, n)) if ih == "inert" => self.resolve_type_inner(&n[0], vars, line, param),
+                    _ => Err(JError::new("invalid type expression", line)),
+                }
+            }
+            _ => Err(JError::new(format!("invalid type expression `{}`", j_syntax::sexpr::sexpr(e)), line)),
+        }
+    }
+
+    // ---------------------------------------------------------------------------- calls
+
+    pub fn call_value(&mut self, f: &Value, args: &mut Vec<Value>, kw: &[(Sym, Value)]) -> R {
+        self.call_value_cached(f, args, kw, None)
+    }
+
+    fn call_value_cached(&mut self, f: &Value, args: &mut Vec<Value>, kw: &[(Sym, Value)], cache: Option<&CallCache>) -> R {
+        match f {
+            Value::Func(fid) => self.call_fid(*fid, args, kw, cache),
+            Value::Closure(c) => {
+                let c = c.clone();
+                self.invoke(&c.lambda, args, kw, &c.captures)
+            }
+            Value::Type(t) => {
+                let t = t.clone();
+                crate::builtins::construct(self, &t, args, kw)
+            }
+            other => {
+                let t = self.type_name_of(other);
+                Err(self.err(format!("MethodError: objects of type {t} are not callable")))
+            }
+        }
+    }
+
+    pub fn call_fid(&mut self, fid: u32, args: &mut Vec<Value>, kw: &[(Sym, Value)], cache: Option<&CallCache>) -> R {
+        let f = &self.fns[fid as usize];
+        if f.methods.is_empty() {
+            if let Some(b) = f.builtin {
+                return b(self, args, kw);
+            }
+            let name = f.name.clone();
+            return Err(self.err(format!("UndefVarError: function `{name}` has no methods")));
+        }
+        let key = arg_key(args);
+        let m = match cache {
+            Some(c) if key != 0 && c.key.get() == key && c.fid.get() == fid && c.epoch.get() == self.epoch => c.method.get(),
+            _ => {
+                let m = self.dispatch(fid, args);
+                if let Some(c) = cache {
+                    if key != 0 {
+                        c.key.set(key);
+                        c.fid.set(fid);
+                        c.epoch.set(self.epoch);
+                        c.method.set(m);
+                    }
+                }
+                m
+            }
+        };
+        if m == NO_METHOD {
+            if let Some(b) = self.fns[fid as usize].builtin {
+                return b(self, args, kw);
+            }
+            return Err(self.method_error(fid, args));
+        }
+        let lam = self.fns[fid as usize].methods[m as usize].lambda.clone();
+        self.invoke(&lam, args, kw, &[])
+    }
+
+    pub fn method_error(&self, fid: u32, args: &[Value]) -> Ctrl {
+        let f = &self.fns[fid as usize];
+        let tys = args.iter().map(|a| format!("::{}", self.type_name_of(a))).collect::<Vec<_>>().join(", ");
+        let mut msg = format!("MethodError: no method matching {}({tys})", f.name);
+        if !f.methods.is_empty() {
+            msg.push_str("\n\nClosest candidates are:");
+            for m in &f.methods {
+                let s = m.sig.iter().map(|t| format!("::{}", self.types.type_name(t))).collect::<Vec<_>>().join(", ");
+                msg.push_str(&format!("\n  {}({s})", f.name));
+            }
+        }
+        self.err(msg)
+    }
+
+    /// Most specific applicable method, or NO_METHOD.
+    fn dispatch(&self, fid: u32, args: &[Value]) -> u32 {
+        let f = &self.fns[fid as usize];
+        let mut best: Option<usize> = None;
+        for (i, m) in f.methods.iter().enumerate() {
+            let n = m.sig.len();
+            let arity_ok = if m.vararg { args.len() + 1 >= n } else { args.len() == n };
+            if !arity_ok {
+                continue;
+            }
+            let ok = args.iter().enumerate().all(|(k, a)| {
+                let t = if k < n { &m.sig[k] } else { &m.sig[n - 1] };
+                self.types.isa(a, t)
+            });
+            if !ok {
+                continue;
+            }
+            best = match best {
+                None => Some(i),
+                Some(b) => {
+                    if self.more_specific(&m.sig, &f.methods[b].sig) {
+                        Some(i)
+                    } else {
+                        Some(b)
+                    }
+                }
+            };
+        }
+        best.map(|b| b as u32).unwrap_or(NO_METHOD)
+    }
+
+    fn more_specific(&self, a: &[Type], b: &[Type]) -> bool {
+        a.len() >= b.len() && a.iter().zip(b).all(|(x, y)| self.types.subtype(x, y)) && a != b
+    }
+
+    pub fn invoke(&mut self, lam: &Rc<Lambda>, args: &mut Vec<Value>, kw: &[(Sym, Value)], caps: &[Value]) -> R {
+        if self.depth > MAX_DEPTH {
+            return Err(self.err("StackOverflowError: recursion too deep"));
+        }
+        let base = self.stack.len();
+        let np = lam.nparams;
+        if lam.vararg {
+            if args.len() + 1 < np {
+                return Err(self.err(format!("MethodError: {} needs at least {} arguments", lam.name, np - 1)));
+            }
+            let rest: Vec<Value> = args.drain(np - 1..).collect();
+            self.stack.append(args);
+            self.stack.push(Value::tuple(rest));
+        } else {
+            if args.len() != np {
+                return Err(self.err(format!("MethodError: {} takes {} arguments, got {}", lam.name, np, args.len())));
+            }
+            self.stack.append(args);
+        }
+        self.stack.resize(base + lam.nslots.max(np), Value::Undef);
+        for (i, s) in lam.capture_slots.iter().enumerate() {
+            self.stack[base + *s as usize] = caps[i].clone();
+        }
+        let saved_base = self.base;
+        let saved_line = self.line;
+        self.base = base;
+        self.depth += 1;
+        let mut r: R = Ok(Value::Nothing);
+        // keyword arguments
+        for (k, _) in kw {
+            if !lam.kwparams.iter().any(|p| p.name == *k) {
+                r = Err(self.err(format!("MethodError: {} got unsupported keyword argument \"{k}\"", lam.name)));
+            }
+        }
+        if r.is_ok() {
+            for p in &lam.kwparams {
+                let v = match kw.iter().find(|(k, _)| *k == p.name) {
+                    Some((_, v)) => Ok(v.clone()),
+                    None => match &p.default {
+                        Some(d) => self.eval(d),
+                        None => Err(self.err(format!("UndefKeywordError: keyword argument `{}` not assigned", p.name))),
+                    },
+                };
+                match v {
+                    Ok(v) => self.stack[base + p.slot as usize] = v,
+                    Err(e) => {
+                        r = Err(e);
+                        break;
+                    }
+                }
+            }
+        }
+        if r.is_ok() {
+            r = self.eval(&lam.body);
+        }
+        let r = match r {
+            Ok(v) | Err(Ctrl::Return(v)) => Ok(v),
+            Err(Ctrl::Err(mut e)) => {
+                e.trace.push((lam.name.clone(), self.line));
+                Err(Ctrl::Err(e))
+            }
+            Err(_) => Err(self.err("syntax: break or continue outside a loop")),
+        };
+        if lam.inout {
+            args.clear();
+            args.push(std::mem::replace(&mut self.stack[base], Value::Nothing));
+        }
+        self.stack.truncate(base);
+        self.base = saved_base;
+        self.line = saved_line;
+        self.depth -= 1;
+        r
+    }
+
+    fn eval_args(&mut self, args: &[Arg]) -> Result<Vec<Value>, Ctrl> {
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            let v = self.eval(&a.node)?;
+            if a.splat {
+                self.splat_into(v, &mut out)?;
+            } else {
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
+    fn splat_into(&mut self, v: Value, out: &mut Vec<Value>) -> Result<(), Ctrl> {
+        match v {
+            Value::Tuple(t) => out.extend(t.iter().cloned()),
+            Value::Arr(a) => out.extend(a.to_values()),
+            Value::Range(r) => out.extend((0..r.len()).map(|i| r.get(i))),
+            Value::NamedTuple(nt) => out.extend(nt.1.iter().cloned()),
+            other => out.push(other),
+        }
+        Ok(())
+    }
+
+    fn lv_slot(&mut self, lv: LValue) -> &mut Value {
+        match lv {
+            LValue::Local(s) => &mut self.stack[self.base + s as usize],
+            LValue::Global(g) => &mut self.globals[g as usize],
+        }
+    }
+
+    fn assign(&mut self, lv: LValue, v: Value) -> Result<(), Ctrl> {
+        if let LValue::Global(g) = lv {
+            if self.global_const[g as usize] && !matches!(self.globals[g as usize], Value::Undef) {
+                let name = self.global_names[g as usize].clone();
+                return Err(self.err(format!("invalid assignment to constant `{name}`")));
+            }
+        }
+        *self.lv_slot(lv) = v;
+        Ok(())
+    }
+
+    fn undef_global(&self, g: u32) -> Ctrl {
+        let name = &self.global_names[g as usize];
+        self.err(format!("UndefVarError: `{name}` not defined"))
+    }
+
+    // ------------------------------------------------------------------------------ eval
+
+    pub fn eval(&mut self, n: &Node) -> R {
+        match n {
+            Node::Const(v) => Ok(v.clone()),
+            Node::Local(s) => {
+                let v = &self.stack[self.base + *s as usize];
+                if let Value::Undef = v {
+                    return Err(self.err("UndefVarError: local variable used before assignment"));
+                }
+                Ok(v.clone())
+            }
+            Node::SetLocal(s, v) => {
+                let x = self.eval(v)?;
+                self.stack[self.base + *s as usize] = x.clone();
+                Ok(x)
+            }
+            Node::Global(g) => {
+                let v = &self.globals[*g as usize];
+                if let Value::Undef = v {
+                    return Err(self.undef_global(*g));
+                }
+                Ok(v.clone())
+            }
+            Node::SetGlobal(g, v) => {
+                let x = self.eval(v)?;
+                self.assign(LValue::Global(*g), x.clone())?;
+                Ok(x)
+            }
+            Node::Line(l) => {
+                self.line = *l;
+                Ok(Value::Nothing)
+            }
+            Node::Block(ns) => {
+                let mut last = Value::Nothing;
+                for x in ns {
+                    last = self.eval(x)?;
+                }
+                Ok(last)
+            }
+            Node::If(c, t, e) => {
+                if self.cond(c)? {
+                    self.eval(t)
+                } else {
+                    self.eval(e)
+                }
+            }
+            Node::And(a, b) => {
+                if !self.cond(a)? {
+                    return Ok(Value::Bool(false));
+                }
+                self.eval(b)
+            }
+            Node::Or(a, b) => {
+                if self.cond(a)? {
+                    return Ok(Value::Bool(true));
+                }
+                self.eval(b)
+            }
+            Node::Not(a) => {
+                let v = self.eval(a)?;
+                match v {
+                    Value::Bool(b) => Ok(Value::Bool(!b)),
+                    other => {
+                        let fid = self.builtin_fid("!");
+                        self.call_fid(fid, &mut vec![other], &[], None)
+                    }
+                }
+            }
+            Node::While(c, body) => {
+                while self.cond(c)? {
+                    match self.eval(body) {
+                        Ok(_) | Err(Ctrl::Continue) => {}
+                        Err(Ctrl::Break) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(Value::Nothing)
+            }
+            Node::ForRange { slot, start, step, stop, body } => self.for_range(*slot, start, step.as_deref(), stop, body),
+            Node::ForIter { pat, iter, body } => {
+                let it = self.eval(iter)?;
+                let items = self.iter_source(it)?;
+                let n = items.len();
+                for i in 0..n {
+                    let x = items.get(i);
+                    self.bind_pattern(pat, x)?;
+                    match self.eval(body) {
+                        Ok(_) | Err(Ctrl::Continue) => {}
+                        Err(Ctrl::Break) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(Value::Nothing)
+            }
+            Node::Return(v) => {
+                let x = self.eval(v)?;
+                Err(Ctrl::Return(x))
+            }
+            Node::Break => Err(Ctrl::Break),
+            Node::Continue => Err(Ctrl::Continue),
+            Node::Bin(op, fid, a, b) => {
+                let x = self.eval(a)?;
+                let y = self.eval(b)?;
+                self.binop(*op, *fid, x, y)
+            }
+            Node::Neg(fid, a) => match self.eval(a)? {
+                Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
+                Value::Float(x) => Ok(Value::Float(-x)),
+                other => self.call_fid(*fid, &mut vec![other], &[], None),
+            },
+            Node::Call { f, args, kw, cache } => {
+                let fv = self.eval(f)?;
+                let mut argv = self.eval_args(args)?;
+                let kwv = if kw.is_empty() { Vec::new() } else { self.eval_kw(kw)? };
+                self.call_value_cached(&fv, &mut argv, &kwv, Some(cache))
+            }
+            Node::CallInout { f, args, kw, target } => {
+                let fv = self.eval(f)?;
+                let mut argv = Vec::with_capacity(args.len());
+                argv.push(Value::Nothing);
+                for a in &args[1..] {
+                    let v = self.eval(&a.node)?;
+                    if a.splat {
+                        self.splat_into(v, &mut argv)?;
+                    } else {
+                        argv.push(v);
+                    }
+                }
+                let kwv = if kw.is_empty() { Vec::new() } else { self.eval_kw(kw)? };
+                let cur = std::mem::replace(self.lv_slot(*target), Value::Nothing);
+                if let Value::Undef = cur {
+                    *self.lv_slot(*target) = cur;
+                    return Err(self.err("UndefVarError: variable passed to a `!` function is not defined"));
+                }
+                argv[0] = cur;
+                let r = self.call_value(&fv, &mut argv, &kwv);
+                if !argv.is_empty() {
+                    let v = std::mem::replace(&mut argv[0], Value::Nothing);
+                    *self.lv_slot(*target) = v;
+                }
+                r
+            }
+            Node::Tuple(args) => Ok(Value::tuple(self.eval_args(args)?)),
+            Node::NamedTuple(names, vals) => {
+                let mut vs = Vec::with_capacity(vals.len());
+                for v in vals {
+                    vs.push(self.eval(v)?);
+                }
+                Ok(Value::NamedTuple(Rc::new((names.clone(), vs))))
+            }
+            Node::Vect(args) => {
+                let vals = self.eval_args(args)?;
+                let n = vals.len();
+                Ok(Value::arr(Array::from_values(vals, vec![n])))
+            }
+            Node::HCat(xs) => {
+                let mut vals = Vec::with_capacity(xs.len());
+                for x in xs {
+                    vals.push(self.eval(x)?);
+                }
+                crate::builtins::hcat_values(self, vals)
+            }
+            Node::VCat(rows) => {
+                let mut rv = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let mut vals = Vec::with_capacity(r.len());
+                    for x in r {
+                        vals.push(self.eval(x)?);
+                    }
+                    rv.push(if vals.len() == 1 { vals.pop().unwrap() } else { crate::builtins::hcat_values(self, vals)? });
+                }
+                crate::builtins::vcat_values(self, rv)
+            }
+            Node::TypedVect(t, elts) => {
+                let tv = self.eval(t)?;
+                let mut vals = Vec::with_capacity(elts.len());
+                for x in elts {
+                    vals.push(self.eval(x)?);
+                }
+                match tv {
+                    Value::Type(t) => crate::builtins::typed_vector(self, &t, vals),
+                    _ => Err(self.err("typed array literal needs a type")),
+                }
+            }
+            Node::Comprehension { specs, filter, body } => self.comprehension(specs, filter.as_deref(), body),
+            Node::Index(base, idx) => {
+                let mut iv = Vec::with_capacity(idx.len());
+                if let Node::Local(s) = **base {
+                    for x in idx {
+                        iv.push(self.eval(x)?);
+                    }
+                    let b = &self.stack[self.base + s as usize];
+                    return crate::index::getindex(b, &iv).map_err(|m| self.err(m));
+                }
+                let b = self.eval(base)?;
+                for x in idx {
+                    iv.push(self.eval(x)?);
+                }
+                if let Value::Struct(_) | Value::MStruct(_) = b {
+                    let fid = self.builtin_fid("getindex");
+                    let mut args = vec![b];
+                    args.extend(iv);
+                    return self.call_fid(fid, &mut args, &[], None);
+                }
+                crate::index::getindex(&b, &iv).map_err(|m| self.err(m))
+            }
+            Node::SetIndex { target, idx, val, broadcast } => {
+                let v = self.eval(val)?;
+                let mut iv = Vec::with_capacity(idx.len());
+                for x in idx {
+                    iv.push(self.eval(x)?);
+                }
+                let lv = *target;
+                let line = self.line;
+                let slot = self.lv_slot(lv);
+                crate::index::setindex(slot, &iv, v.clone(), *broadcast).map_err(|m| Ctrl::Err(Box::new(JError::new(m, line))))?;
+                Ok(v)
+            }
+            Node::GetField(obj, field) => {
+                let o = self.eval(obj)?;
+                self.getfield(&o, field)
+            }
+            Node::SetField { obj, field, val } => {
+                let o = self.eval(obj)?;
+                let v = self.eval(val)?;
+                match &o {
+                    Value::MStruct(s) => {
+                        let def = s.borrow().def;
+                        let d = &self.types.structs[def as usize];
+                        let Some(i) = d.fields.iter().position(|f| f == field) else {
+                            let name = d.name.clone();
+                            return Err(self.err(format!("type {name} has no field {field}")));
+                        };
+                        let t = d.types[i].clone();
+                        let v = crate::builtins::convert_to(self, &t, v)?;
+                        s.borrow_mut().fields[i] = v.clone();
+                        Ok(v)
+                    }
+                    Value::Struct(s) => {
+                        let name = self.types.structs[s.def as usize].name.clone();
+                        Err(self.err(format!("setfield!: immutable struct of type {name} cannot be changed (use `mutable struct`, or build a new value)")))
+                    }
+                    other => {
+                        let t = self.type_name_of(other);
+                        Err(self.err(format!("cannot set field `{field}` of a value of type {t}")))
+                    }
+                }
+            }
+            Node::MakeClosure { lam, captures } => {
+                let mut caps = Vec::with_capacity(captures.len());
+                for c in captures {
+                    caps.push(self.eval(c)?);
+                }
+                Ok(Value::Closure(Rc::new(Closure { lambda: lam.clone(), captures: caps })))
+            }
+            Node::StrCat(parts) => {
+                let mut s = String::new();
+                for p in parts {
+                    let v = self.eval(p)?;
+                    s.push_str(&crate::builtins::print_string(self, &v)?);
+                }
+                Ok(Value::str(&s))
+            }
+            Node::Broadcast { f, op, args, kw } => {
+                let fv = self.eval(f)?;
+                let mut av = Vec::with_capacity(args.len());
+                for a in args {
+                    av.push(self.eval(a)?);
+                }
+                let kwv = if kw.is_empty() { Vec::new() } else { self.eval_kw(kw)? };
+                crate::broadcast::broadcast_kw(self, &fv, *op, av, &kwv)
+            }
+            Node::BroadcastAssign { target, val } => {
+                let v = self.eval(val)?;
+                let lv = *target;
+                let line = self.line;
+                let slot = self.lv_slot(lv);
+                crate::index::broadcast_assign(slot, v.clone()).map_err(|m| Ctrl::Err(Box::new(JError::new(m, line))))?;
+                Ok(v)
+            }
+            Node::Destructure { targets, val } => {
+                let v = self.eval(val)?;
+                let items = self.iter_source(v.clone())?;
+                if items.len() < targets.len() {
+                    return Err(self.err(format!("BoundsError: cannot destructure {} values into {} variables", items.len(), targets.len())));
+                }
+                for (i, t) in targets.iter().enumerate() {
+                    self.assign(*t, items.get(i))?;
+                }
+                Ok(v)
+            }
+            Node::TypeAssert(v, t) => {
+                let x = self.eval(v)?;
+                if self.types.isa(&x, t) {
+                    return Ok(x);
+                }
+                crate::builtins::convert_to(self, t, x)
+            }
+            Node::Try { body, var, catch, finally } => {
+                let r = self.eval(body);
+                let r = match r {
+                    Err(Ctrl::Err(e)) => {
+                        if let Some(v) = var {
+                            let ev = match e.value.clone() {
+                                Some(v) => v,
+                                None => crate::builtins::error_exception(self, &e.msg),
+                            };
+                            self.assign(*v, ev)?;
+                        }
+                        self.eval(catch)
+                    }
+                    other => other,
+                };
+                if let Some(f) = finally {
+                    self.eval(f)?;
+                }
+                r
+            }
+            Node::Time(b) => {
+                let t0 = Instant::now();
+                let v = self.eval(b)?;
+                let dt = t0.elapsed().as_secs_f64();
+                self.write_out(&format!("  {dt:.6} seconds\n"));
+                Ok(v)
+            }
+            Node::Elapsed(b) => {
+                let t0 = Instant::now();
+                self.eval(b)?;
+                Ok(Value::Float(t0.elapsed().as_secs_f64()))
+            }
+            Node::Assert(c, msg) => {
+                if self.cond(c)? {
+                    Ok(Value::Nothing)
+                } else {
+                    Err(self.err(msg.clone()))
+                }
+            }
+            Node::Show(text, v) => {
+                let x = self.eval(v)?;
+                let s = crate::builtins::show_string(self, &x)?;
+                self.write_out(&format!("{text} = {s}\n"));
+                Ok(x)
+            }
+            Node::NewStruct(def, n) => {
+                let d = &self.types.structs[*def as usize];
+                let types = d.types.clone();
+                let mutable = d.mutable;
+                let mut fields = Vec::with_capacity(*n);
+                for (i, t) in types.iter().enumerate().take(*n) {
+                    let v = std::mem::replace(&mut self.stack[self.base + i], Value::Nothing);
+                    fields.push(if *t == Type::Any { v } else { crate::builtins::convert_to(self, t, v)? });
+                }
+                let sv = StructVal { def: *def, fields };
+                Ok(if mutable { Value::MStruct(Rc::new(std::cell::RefCell::new(sv))) } else { Value::Struct(Rc::new(sv)) })
+            }
+            Node::TypeVal(t) => Ok(Value::Type(Rc::new(t.clone()))),
+        }
+    }
+
+    fn eval_kw(&mut self, kw: &[(Sym, Node)]) -> Result<Vec<(Sym, Value)>, Ctrl> {
+        let mut out = Vec::with_capacity(kw.len());
+        for (k, n) in kw {
+            out.push((k.clone(), self.eval(n)?));
+        }
+        Ok(out)
+    }
+
+    fn cond(&mut self, c: &Node) -> Result<bool, Ctrl> {
+        match self.eval(c)? {
+            Value::Bool(b) => Ok(b),
+            other => {
+                let t = self.type_name_of(&other);
+                Err(self.err(format!("TypeError: non-boolean ({t}) used in boolean context")))
+            }
+        }
+    }
+
+    fn for_range(&mut self, slot: u32, start: &Node, step: Option<&Node>, stop: &Node, body: &Node) -> R {
+        let a = self.eval(start)?;
+        let s = match step {
+            Some(s) => Some(self.eval(s)?),
+            None => None,
+        };
+        let b = self.eval(stop)?;
+        let slot = slot as usize;
+        if let (Value::Int(a), Value::Int(b)) = (&a, &b) {
+            let step = match s {
+                None => 1,
+                Some(Value::Int(k)) => k,
+                Some(other) => return self.for_generic_range(slot, Value::Int(*a), Some(other), Value::Int(*b), body),
+            };
+            if step == 0 {
+                return Err(self.err("ArgumentError: step cannot be zero"));
+            }
+            let (a, b) = (*a, *b);
+            let mut i = a;
+            while (step > 0 && i <= b) || (step < 0 && i >= b) {
+                self.stack[self.base + slot] = Value::Int(i);
+                match self.eval(body) {
+                    Ok(_) | Err(Ctrl::Continue) => {}
+                    Err(Ctrl::Break) => break,
+                    Err(e) => return Err(e),
+                }
+                i += step;
+            }
+            return Ok(Value::Nothing);
+        }
+        self.for_generic_range(slot, a, s, b, body)
+    }
+
+    fn for_generic_range(&mut self, slot: usize, a: Value, s: Option<Value>, b: Value, body: &Node) -> R {
+        let fid = self.builtin_fid(":");
+        let mut args = match s {
+            Some(s) => vec![a, s, b],
+            None => vec![a, b],
+        };
+        let r = self.call_fid(fid, &mut args, &[], None)?;
+        let items = self.iter_source(r)?;
+        for i in 0..items.len() {
+            self.stack[self.base + slot] = items.get(i);
+            match self.eval(body) {
+                Ok(_) | Err(Ctrl::Continue) => {}
+                Err(Ctrl::Break) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Value::Nothing)
+    }
+
+    fn bind_pattern(&mut self, p: &Pattern, v: Value) -> Result<(), Ctrl> {
+        match p {
+            Pattern::Slot(s) => {
+                self.stack[self.base + *s as usize] = v;
+                Ok(())
+            }
+            Pattern::Tuple(ps) => {
+                let items = self.iter_source(v)?;
+                if items.len() < ps.len() {
+                    return Err(self.err("BoundsError: not enough values to destructure"));
+                }
+                for (i, q) in ps.iter().enumerate() {
+                    self.bind_pattern(q, items.get(i))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn iter_source(&mut self, v: Value) -> Result<IterSource, Ctrl> {
+        Ok(match v {
+            Value::Arr(a) => IterSource::Arr(a),
+            Value::Range(r) => IterSource::Range(r),
+            Value::Tuple(t) => IterSource::Vals(t),
+            Value::NamedTuple(nt) => IterSource::Vals(Rc::new(nt.1.clone())),
+            Value::Str(s) => IterSource::Vals(Rc::new(s.chars().map(Value::Char).collect())),
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) => IterSource::Vals(Rc::new(vec![v])),
+            other => {
+                let t = self.type_name_of(&other);
+                return Err(self.err(format!("MethodError: no method matching iterate(::{t})")));
+            }
+        })
+    }
+
+    fn comprehension(&mut self, specs: &[(Pattern, Node)], filter: Option<&Node>, body: &Node) -> R {
+        let mut sources = Vec::with_capacity(specs.len());
+        for (_, it) in specs {
+            let v = self.eval(it)?;
+            sources.push(self.iter_source(v)?);
+        }
+        let dims: Vec<usize> = sources.iter().map(|s| s.len()).collect();
+        let total: usize = dims.iter().product();
+        let mut out = Vec::with_capacity(total);
+        let mut idx = vec![0usize; specs.len()];
+        if total > 0 {
+            'outer: loop {
+                for (k, (p, _)) in specs.iter().enumerate() {
+                    let x = sources[k].get(idx[k]);
+                    self.bind_pattern(p, x)?;
+                }
+                let keep = match filter {
+                    Some(f) => self.cond(f)?,
+                    None => true,
+                };
+                if keep {
+                    out.push(self.eval(body)?);
+                }
+                // first index varies fastest (column-major)
+                let mut k = 0;
+                loop {
+                    idx[k] += 1;
+                    if idx[k] < dims[k] {
+                        break;
+                    }
+                    idx[k] = 0;
+                    k += 1;
+                    if k == dims.len() {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let shape = if filter.is_some() || dims.len() == 1 { vec![out.len()] } else { dims };
+        Ok(Value::arr(Array::from_values(out, shape)))
+    }
+
+    pub fn getfield(&mut self, o: &Value, field: &str) -> R {
+        match o {
+            Value::Struct(s) => {
+                let d = &self.types.structs[s.def as usize];
+                match d.fields.iter().position(|f| &**f == field) {
+                    Some(i) => Ok(s.fields[i].clone()),
+                    None => {
+                        let name = d.name.clone();
+                        Err(self.err(format!("type {name} has no field {field}")))
+                    }
+                }
+            }
+            Value::MStruct(s) => {
+                let s = s.borrow();
+                let d = &self.types.structs[s.def as usize];
+                match d.fields.iter().position(|f| &**f == field) {
+                    Some(i) => Ok(s.fields[i].clone()),
+                    None => {
+                        let name = d.name.clone();
+                        Err(self.err(format!("type {name} has no field {field}")))
+                    }
+                }
+            }
+            Value::NamedTuple(nt) => match nt.0.iter().position(|f| &**f == field) {
+                Some(i) => Ok(nt.1[i].clone()),
+                None => Err(self.err(format!("type NamedTuple has no field {field}"))),
+            },
+            Value::Range(r) => match (field, &**r) {
+                ("start", Range::Int { start, .. }) => Ok(Value::Int(*start)),
+                ("stop", Range::Int { stop, .. }) => Ok(Value::Int(*stop)),
+                ("step", Range::Int { step, .. }) => Ok(Value::Int(*step)),
+                _ => Err(self.err(format!("range has no field {field}"))),
+            },
+            other => {
+                let t = self.type_name_of(other);
+                Err(self.err(format!("type {t} has no field {field}")))
+            }
+        }
+    }
+
+    pub fn binop(&mut self, op: BinOp, fid: u32, x: Value, y: Value) -> R {
+        use BinOp::*;
+        match (&x, &y) {
+            (Value::Int(a), Value::Int(b)) => {
+                let (a, b) = (*a, *b);
+                Ok(match op {
+                    Add => Value::Int(a.wrapping_add(b)),
+                    Sub => Value::Int(a.wrapping_sub(b)),
+                    Mul => Value::Int(a.wrapping_mul(b)),
+                    Div => Value::Float(a as f64 / b as f64),
+                    Pow => {
+                        if b < 0 {
+                            if a == 1 {
+                                return Ok(Value::Int(1));
+                            }
+                            if a == -1 {
+                                return Ok(Value::Int(if b % 2 == 0 { 1 } else { -1 }));
+                            }
+                            return Err(self.err(format!("DomainError with {b}:\nCannot raise an integer x to a negative power {b}.\nConvert input to float.")));
+                        }
+                        Value::Int(a.wrapping_pow(b as u32))
+                    }
+                    Rem => {
+                        if b == 0 {
+                            return Err(self.err("DivideError: integer division error"));
+                        }
+                        Value::Int(a.wrapping_rem(b))
+                    }
+                    IntDiv => {
+                        if b == 0 {
+                            return Err(self.err("DivideError: integer division error"));
+                        }
+                        Value::Int(a.wrapping_div(b))
+                    }
+                    Lt => Value::Bool(a < b),
+                    Le => Value::Bool(a <= b),
+                    Gt => Value::Bool(a > b),
+                    Ge => Value::Bool(a >= b),
+                    Eq | Egal => Value::Bool(a == b),
+                    Ne | NotEgal => Value::Bool(a != b),
+                })
+            }
+            (Value::Float(a), Value::Float(b)) => self.float_op(op, *a, *b, false),
+            (Value::Int(a), Value::Float(b)) => {
+                if matches!(op, Egal | NotEgal) {
+                    return Ok(Value::Bool(op == NotEgal));
+                }
+                self.float_op(op, *a as f64, *b, false)
+            }
+            (Value::Float(a), Value::Int(b)) => {
+                if matches!(op, Egal | NotEgal) {
+                    return Ok(Value::Bool(op == NotEgal));
+                }
+                if op == Pow {
+                    return Ok(Value::Float(pow_int(*a, *b)));
+                }
+                self.float_op(op, *a, *b as f64, false)
+            }
+            _ => {
+                if matches!(op, Egal | NotEgal) {
+                    let same = crate::builtins::egal(&x, &y);
+                    return Ok(Value::Bool(same == (op == Egal)));
+                }
+                if op == Ne {
+                    let eq = self.builtin_fid("==");
+                    let r = self.call_fid(eq, &mut vec![x, y], &[], None)?;
+                    return Ok(match r {
+                        Value::Bool(b) => Value::Bool(!b),
+                        other => other,
+                    });
+                }
+                self.call_fid(fid, &mut vec![x, y], &[], None)
+            }
+        }
+    }
+
+    fn float_op(&mut self, op: BinOp, a: f64, b: f64, _: bool) -> R {
+        use BinOp::*;
+        Ok(match op {
+            Add => Value::Float(a + b),
+            Sub => Value::Float(a - b),
+            Mul => Value::Float(a * b),
+            Div => Value::Float(a / b),
+            Pow => {
+                if a < 0.0 && b.fract() != 0.0 && b.is_finite() {
+                    return Err(self.err(format!(
+                        "DomainError with {}:\nExponentiation yielding a complex result requires a complex argument.",
+                        j_syntax::fmt::fmt_float(a)
+                    )));
+                }
+                if b.fract() == 0.0 && b.abs() < 1024.0 {
+                    Value::Float(pow_int(a, b as i64))
+                } else {
+                    Value::Float(a.powf(b))
+                }
+            }
+            Rem => Value::Float(a % b),
+            IntDiv => Value::Float((a / b).trunc()),
+            Lt => Value::Bool(a < b),
+            Le => Value::Bool(a <= b),
+            Gt => Value::Bool(a > b),
+            Ge => Value::Bool(a >= b),
+            Eq => Value::Bool(a == b),
+            Ne => Value::Bool(a != b),
+            Egal => Value::Bool(a.to_bits() == b.to_bits()),
+            NotEgal => Value::Bool(a.to_bits() != b.to_bits()),
+        })
+    }
+
+    /// Format an error with its J stack trace, Julia style.
+    pub fn format_error(&self, e: &JError) -> String {
+        let mut s = format!("ERROR: {}", e.msg);
+        let mut frames = e.trace.clone();
+        if frames.is_empty() || frames.last().map(|f| &*f.0) != Some("top-level scope") {
+            frames.push((Rc::from("top-level scope"), e.line));
+        }
+        s.push_str("\nStacktrace:");
+        for (i, (name, line)) in frames.iter().enumerate() {
+            s.push_str(&format!("\n [{}] {name}\n   @ {}:{line}", i + 1, self.file));
+        }
+        s
+    }
+}
+
+/// Julia-compatible `x^n` for integer n (power by squaring; exact for small n).
+pub fn pow_int(x: f64, n: i64) -> f64 {
+    match n {
+        0 => 1.0,
+        1 => x,
+        2 => x * x,
+        3 => x * x * x,
+        -1 => 1.0 / x,
+        -2 => 1.0 / (x * x),
+        _ => x.powi(n as i32),
+    }
+}
+
+fn is_method_def(lhs: &Expr) -> bool {
+    match lhs {
+        Expr::Node(h, a) if h == "call" => !matches!(a.first(), Some(Expr::Node(ih, _)) if ih == "curly") || true,
+        Expr::Node(h, a) if h == "where" => is_method_def(&a[0]),
+        Expr::Node(h, a) if h == "::" && a.len() == 2 => a[0].is_head("call"),
+        _ => false,
+    }
+}
+
+fn clone_params(p: &[crate::lower::ParamSpec]) -> Vec<crate::lower::ParamSpec> {
+    p.iter()
+        .map(|x| crate::lower::ParamSpec { name: x.name.clone(), ty: x.ty.clone(), default: x.default.clone(), vararg: x.vararg })
+        .collect()
+}
+
+/// Cheap type key of up to 4 arguments for inline caches; 0 means "don't cache".
+fn arg_key(args: &[Value]) -> u64 {
+    if args.len() > 4 {
+        return 0;
+    }
+    let mut key = 0u64;
+    for (i, a) in args.iter().enumerate() {
+        let t: u64 = match a {
+            Value::Nothing => 1,
+            Value::Bool(_) => 2,
+            Value::Int(_) => 3,
+            Value::Float(_) => 4,
+            Value::Char(_) => 5,
+            Value::Str(_) => 6,
+            Value::Sym(_) => 7,
+            Value::Arr(a) => match (&a.data, a.dims.len()) {
+                (ArrData::F64(_), 1) => 8,
+                (ArrData::F64(_), 2) => 9,
+                (ArrData::I64(_), 1) => 10,
+                (ArrData::I64(_), 2) => 11,
+                (ArrData::Bool(_), 1) => 12,
+                _ => return 0,
+            },
+            Value::Range(r) => match **r {
+                Range::Int { .. } => 14,
+                Range::Float { .. } => 15,
+            },
+            Value::Func(_) => 16,
+            Value::Closure(_) => 17,
+            Value::Struct(s) => 100 + s.def as u64,
+            Value::MStruct(s) => 100 + s.borrow().def as u64,
+            _ => return 0,
+        };
+        if t > 0xffff {
+            return 0;
+        }
+        key |= t << (16 * i);
+    }
+    key | ((args.len() as u64) << 60)
+}
+
+/// Random-access view over something iterable.
+pub enum IterSource {
+    Arr(Rc<Array>),
+    Range(Rc<Range>),
+    Vals(Rc<Vec<Value>>),
+}
+
+impl IterSource {
+    pub fn len(&self) -> usize {
+        match self {
+            IterSource::Arr(a) => a.len(),
+            IterSource::Range(r) => r.len(),
+            IterSource::Vals(v) => v.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn get(&self, i: usize) -> Value {
+        match self {
+            IterSource::Arr(a) => a.get(i),
+            IterSource::Range(r) => r.get(i),
+            IterSource::Vals(v) => v[i].clone(),
+        }
+    }
+}

@@ -1,0 +1,3261 @@
+//! Built-in functions (the Rust-implemented part of the standard library).
+use crate::interp::{Ctrl, Interp, R};
+use crate::lower::BinOp;
+use crate::value::*;
+use j_syntax::fmt::fmt_float;
+use std::rc::Rc;
+
+pub type Kw<'a> = &'a [(Sym, Value)];
+
+// ------------------------------------------------------------------------------------ helpers
+
+pub fn kwarg<'a>(kw: Kw<'a>, name: &str) -> Option<&'a Value> {
+    kw.iter().find(|(k, _)| &**k == name).map(|(_, v)| v)
+}
+
+pub fn nargs(it: &Interp, name: &str, a: &[Value], lo: usize, hi: usize) -> Result<(), Ctrl> {
+    if a.len() < lo || a.len() > hi {
+        let tys = a.iter().map(|x| format!("::{}", it.type_name_of(x))).collect::<Vec<_>>().join(", ");
+        return Err(it.err(format!("MethodError: no method matching {name}({tys})")));
+    }
+    Ok(())
+}
+
+pub fn no_method(it: &Interp, name: &str, a: &[Value]) -> Ctrl {
+    let tys = a.iter().map(|x| format!("::{}", it.type_name_of(x))).collect::<Vec<_>>().join(", ");
+    it.err(format!("MethodError: no method matching {name}({tys})"))
+}
+
+pub fn to_f64(it: &Interp, v: &Value) -> Result<f64, Ctrl> {
+    v.as_f64().ok_or_else(|| {
+        let t = it.type_name_of(v);
+        it.err(format!("MethodError: expected a number, got a value of type {t}"))
+    })
+}
+
+pub fn to_i64(it: &Interp, v: &Value) -> Result<i64, Ctrl> {
+    match v {
+        Value::Int(i) => Ok(*i),
+        Value::Bool(b) => Ok(*b as i64),
+        Value::Float(x) if x.fract() == 0.0 => Ok(*x as i64),
+        Value::Float(x) => Err(it.err(format!("InexactError: Int64({})", fmt_float(*x)))),
+        other => {
+            let t = it.type_name_of(other);
+            Err(it.err(format!("MethodError: expected an integer, got a value of type {t}")))
+        }
+    }
+}
+
+/// Dimensions given as `f(3, 4)` or `f((3, 4))`.
+pub fn dims_from(it: &Interp, a: &[Value]) -> Result<Vec<usize>, Ctrl> {
+    if let [Value::Tuple(t)] = a {
+        return t.iter().map(|x| to_i64(it, x).map(|i| i.max(0) as usize)).collect();
+    }
+    a.iter().map(|x| to_i64(it, x).map(|i| i.max(0) as usize)).collect()
+}
+
+/// All elements of an iterable value.
+pub fn values_of(it: &mut Interp, v: &Value) -> Result<Vec<Value>, Ctrl> {
+    let src = it.iter_source(v.clone())?;
+    Ok((0..src.len()).map(|i| src.get(i)).collect())
+}
+
+/// Numeric elements as f64 (arrays, ranges, tuples).
+pub fn f64s(it: &mut Interp, v: &Value) -> Result<Vec<f64>, Ctrl> {
+    match v {
+        Value::Arr(a) => match &a.data {
+            ArrData::F64(d) => Ok(d.clone()),
+            ArrData::I64(d) => Ok(d.iter().map(|x| *x as f64).collect()),
+            ArrData::Bool(d) => Ok(d.iter().map(|x| *x as i64 as f64).collect()),
+            ArrData::Any(d) => d.iter().map(|x| to_f64(it, x)).collect(),
+        },
+        Value::Range(r) => Ok((0..r.len()).map(|i| r.get(i).as_f64().unwrap()).collect()),
+        other => {
+            let vals = values_of(it, other)?;
+            vals.iter().map(|x| to_f64(it, x)).collect()
+        }
+    }
+}
+
+fn arr_f64(v: Vec<f64>, dims: Vec<usize>) -> Value {
+    Value::arr(Array { dims, data: ArrData::F64(v) })
+}
+
+pub fn print_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
+    match v {
+        Value::Str(_) | Value::Char(_) | Value::Sym(_) => Ok(it.types.print_str(v)),
+        _ => show_string(it, v),
+    }
+}
+
+pub fn show_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
+    if let Some(s) = user_show(it, v)? {
+        return Ok(s);
+    }
+    // containers whose elements may have user-defined `show`
+    if has_user_show(it) {
+        match v {
+            Value::Arr(a) if a.dims.len() == 1 && matches!(a.data, ArrData::Any(_)) => {
+                let mut s = it.types.elt_prefix(a);
+                s.push('[');
+                for i in 0..a.len() {
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
+                    s.push_str(&show_string(it, &a.get(i))?);
+                }
+                s.push(']');
+                return Ok(s);
+            }
+            Value::Tuple(t) => {
+                let mut s = String::from("(");
+                for (i, x) in t.iter().enumerate() {
+                    if i > 0 {
+                        s.push_str(", ");
+                    }
+                    s.push_str(&show_string(it, x)?);
+                }
+                if t.len() == 1 {
+                    s.push(',');
+                }
+                s.push(')');
+                return Ok(s);
+            }
+            _ => {}
+        }
+    }
+    Ok(it.types.show(v))
+}
+
+fn has_user_show(it: &mut Interp) -> bool {
+    let fid = it.builtin_fid("show");
+    !it.fns[fid as usize].methods.is_empty()
+}
+
+/// User-defined `show(io, x)` for structs: call it with a string buffer.
+fn user_show(it: &mut Interp, v: &Value) -> Result<Option<String>, Ctrl> {
+    if !matches!(v, Value::Struct(_) | Value::MStruct(_)) {
+        return Ok(None);
+    }
+    let fid = it.builtin_fid("show");
+    if it.fns[fid as usize].methods.is_empty() {
+        return Ok(None);
+    }
+    let io = new_iobuffer(it);
+    let mut args = vec![io.clone(), v.clone()];
+    it.call_fid(fid, &mut args, &[], None)?;
+    Ok(Some(take_iobuffer(&io)))
+}
+
+// IO buffers are mutable structs with one String field, registered at startup.
+fn new_iobuffer(it: &mut Interp) -> Value {
+    let def = iobuffer_def(it);
+    Value::MStruct(Rc::new(std::cell::RefCell::new(StructVal { def, fields: vec![Value::str("")] })))
+}
+
+fn iobuffer_def(it: &Interp) -> u32 {
+    match it.global_value("IOBuffer") {
+        Some(Value::Type(t)) => match **t {
+            Type::Struct(id) => id,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn take_iobuffer(io: &Value) -> String {
+    match io {
+        Value::MStruct(s) => match &s.borrow().fields[0] {
+            Value::Str(s) => s.to_string(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
+fn is_io(it: &Interp, v: &Value) -> bool {
+    match v {
+        Value::MStruct(s) => s.borrow().def == iobuffer_def(it),
+        Value::Sym(s) => &**s == "stdout",
+        _ => false,
+    }
+}
+
+fn io_write(it: &mut Interp, io: &Value, s: &str) {
+    match io {
+        Value::MStruct(m) => {
+            let mut b = m.borrow_mut();
+            let cur = match &b.fields[0] {
+                Value::Str(x) => x.to_string(),
+                _ => String::new(),
+            };
+            b.fields[0] = Value::str(&(cur + s));
+        }
+        _ => it.write_out(s),
+    }
+}
+
+pub fn egal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Nothing, Value::Nothing) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+        (Value::Char(x), Value::Char(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Sym(x), Value::Sym(y)) => x == y,
+        (Value::Arr(x), Value::Arr(y)) => Rc::ptr_eq(x, y),
+        (Value::Tuple(x), Value::Tuple(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| egal(p, q)),
+        (Value::Struct(x), Value::Struct(y)) => x.def == y.def && x.fields.iter().zip(&y.fields).all(|(p, q)| egal(p, q)),
+        (Value::MStruct(x), Value::MStruct(y)) => Rc::ptr_eq(x, y),
+        (Value::Func(x), Value::Func(y)) => x == y,
+        (Value::Type(x), Value::Type(y)) => x == y,
+        (Value::Range(x), Value::Range(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn values_equal(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
+    Ok(match (a, b) {
+        (Value::Int(_) | Value::Float(_) | Value::Bool(_), Value::Int(_) | Value::Float(_) | Value::Bool(_)) => match (a, b) {
+            (Value::Int(x), Value::Int(y)) => x == y,
+            _ => a.as_f64() == b.as_f64(),
+        },
+        (Value::Arr(_) | Value::Range(_), Value::Arr(_) | Value::Range(_)) => {
+            let (da, db) = (dims_of(a), dims_of(b));
+            if da != db {
+                return Ok(false);
+            }
+            let (va, vb) = (values_of(it, a)?, values_of(it, b)?);
+            for (x, y) in va.iter().zip(&vb) {
+                if !values_equal(it, x, y)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        (Value::Tuple(x), Value::Tuple(y)) => {
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (p, q) in x.iter().zip(y.iter()) {
+                if !values_equal(it, p, q)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        (Value::Struct(x), Value::Struct(y)) => {
+            if x.def != y.def {
+                return Ok(false);
+            }
+            for (p, q) in x.fields.iter().zip(&y.fields) {
+                if !values_equal(it, p, q)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        _ => egal(a, b),
+    })
+}
+
+fn dims_of(v: &Value) -> Vec<usize> {
+    match v {
+        Value::Arr(a) => a.dims.clone(),
+        Value::Range(r) => vec![r.len()],
+        _ => vec![],
+    }
+}
+
+/// Julia `isless` ordering (NaN last, strings lexicographic, tuples lexicographic).
+pub fn isless(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
+    Ok(match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x < y,
+        (Value::Str(x), Value::Str(y)) => x < y,
+        (Value::Char(x), Value::Char(y)) => x < y,
+        (Value::Bool(x), Value::Bool(y)) => !x & y,
+        (Value::Tuple(x), Value::Tuple(y)) => {
+            for (p, q) in x.iter().zip(y.iter()) {
+                if isless(it, p, q)? {
+                    return Ok(true);
+                }
+                if isless(it, q, p)? {
+                    return Ok(false);
+                }
+            }
+            x.len() < y.len()
+        }
+        _ => match (a.as_f64(), b.as_f64()) {
+            (Some(x), Some(y)) => {
+                if x.is_nan() {
+                    false
+                } else if y.is_nan() {
+                    true
+                } else {
+                    x < y
+                }
+            }
+            _ => {
+                let fid = it.builtin_fid("isless");
+                if it.fns[fid as usize].methods.is_empty() {
+                    return Err(no_method(it, "isless", &[a.clone(), b.clone()]));
+                }
+                let r = it.call_fid(fid, &mut vec![a.clone(), b.clone()], &[], None)?;
+                matches!(r, Value::Bool(true))
+            }
+        },
+    })
+}
+
+// --------------------------------------------------------------------------------- conversion
+
+pub fn convert_to(it: &mut Interp, t: &Type, v: Value) -> R {
+    if it.types.isa(&v, t) {
+        return Ok(v);
+    }
+    match (t, &v) {
+        (Type::Float64 | Type::AbstractFloat, Value::Int(i)) => Ok(Value::Float(*i as f64)),
+        (Type::Float64 | Type::AbstractFloat, Value::Bool(b)) => Ok(Value::Float(*b as i64 as f64)),
+        (Type::Int64 | Type::Integer, Value::Float(x)) => {
+            if x.fract() == 0.0 && x.abs() < 9.2e18 {
+                Ok(Value::Int(*x as i64))
+            } else {
+                Err(it.err(format!("InexactError: Int64({})", fmt_float(*x))))
+            }
+        }
+        (Type::Int64 | Type::Integer, Value::Bool(b)) => Ok(Value::Int(*b as i64)),
+        (Type::Bool, Value::Int(0)) => Ok(Value::Bool(false)),
+        (Type::Bool, Value::Int(1)) => Ok(Value::Bool(true)),
+        (Type::Array(Some(e), _), Value::Arr(_) | Value::Range(_)) => {
+            let vals = values_of(it, &v)?;
+            let dims = dims_of(&v);
+            let mut out = Vec::with_capacity(vals.len());
+            for x in vals {
+                out.push(convert_to(it, e, x)?);
+            }
+            Ok(Value::arr(typed_array(it, e, out, dims)?))
+        }
+        (Type::Array(None, _), Value::Range(_)) => {
+            let vals = values_of(it, &v)?;
+            let n = vals.len();
+            Ok(Value::arr(Array::from_values(vals, vec![n])))
+        }
+        _ => {
+            let from = it.type_name_of(&v);
+            let to = it.types.type_name(t);
+            Err(it.err(format!("MethodError: Cannot `convert` an object of type {from} to an object of type {to}")))
+        }
+    }
+}
+
+fn typed_array(it: &mut Interp, e: &Type, vals: Vec<Value>, dims: Vec<usize>) -> Result<Array, Ctrl> {
+    let data = match e {
+        Type::Float64 => ArrData::F64(vals.iter().map(|x| to_f64(it, x)).collect::<Result<_, _>>()?),
+        Type::Int64 => ArrData::I64(vals.iter().map(|x| to_i64(it, x)).collect::<Result<_, _>>()?),
+        Type::Bool => ArrData::Bool(vals.iter().map(|x| matches!(x, Value::Bool(true))).collect()),
+        _ => ArrData::Any(vals),
+    };
+    Ok(Array { dims, data })
+}
+
+pub fn typed_vector(it: &mut Interp, t: &Type, vals: Vec<Value>) -> R {
+    let n = vals.len();
+    let mut out = Vec::with_capacity(n);
+    for v in vals {
+        out.push(convert_to(it, t, v)?);
+    }
+    Ok(Value::arr(typed_array(it, t, out, vec![n])?))
+}
+
+fn filled(t: &Type, dims: Vec<usize>, v: f64) -> Array {
+    let n: usize = dims.iter().product();
+    let data = match t {
+        Type::Int64 => ArrData::I64(vec![v as i64; n]),
+        Type::Bool => ArrData::Bool(vec![v != 0.0; n]),
+        Type::Any => ArrData::Any(vec![if v == 0.0 { Value::Nothing } else { Value::Float(v) }; n]),
+        _ => ArrData::F64(vec![v; n]),
+    };
+    Array { dims, data }
+}
+
+/// Calling a type: conversion (`Float64(3)`), struct construction, `Vector{T}(undef, n)`.
+pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R {
+    match t {
+        Type::Struct(id) => {
+            let ctor = it.types.structs[*id as usize].ctor;
+            it.call_fid(ctor, args, kw, None)
+        }
+        Type::Float64 | Type::Int64 | Type::Bool => {
+            nargs(it, &it.types.type_name(t), args, 1, 1)?;
+            let v = args.pop().unwrap();
+            if let (Type::Int64, Value::Char(c)) = (t, &v) {
+                return Ok(Value::Int(*c as i64));
+            }
+            convert_to(it, t, v)
+        }
+        Type::String => {
+            let mut s = String::new();
+            for a in args.iter() {
+                s.push_str(&print_string(it, a)?);
+            }
+            Ok(Value::str(&s))
+        }
+        Type::Char => match args.as_slice() {
+            [Value::Int(i)] => Ok(Value::Char(char::from_u32(*i as u32).unwrap_or('\u{fffd}'))),
+            _ => Err(no_method(it, "Char", args)),
+        },
+        Type::Symbol => match args.as_slice() {
+            [Value::Str(s)] => Ok(Value::Sym(Rc::from(&**s))),
+            _ => Err(no_method(it, "Symbol", args)),
+        },
+        Type::Array(e, nd) => {
+            if matches!(args.first(), Some(Value::Sym(s)) if &**s == "undef") {
+                let dims = dims_from(it, &args[1..])?;
+                if let Some(n) = nd {
+                    if dims.len() != *n as usize {
+                        return Err(it.err("DimensionMismatch: wrong number of dimensions for array constructor"));
+                    }
+                }
+                let e = e.as_deref().cloned().unwrap_or(Type::Any);
+                return Ok(Value::arr(filled(&e, dims, 0.0)));
+            }
+            if args.len() == 1 {
+                let v = args.pop().unwrap();
+                return match e {
+                    Some(e) => convert_to(it, &Type::Array(Some(e.clone()), *nd), v),
+                    None => collect(it, &mut vec![v], &[]),
+                };
+            }
+            Err(no_method(it, "Array", args))
+        }
+        Type::Tuple(_) => {
+            let v = args.pop().unwrap_or(Value::tuple(vec![]));
+            Ok(Value::tuple(values_of(it, &v)?))
+        }
+        _ => {
+            let n = it.types.type_name(t);
+            Err(it.err(format!("cannot construct a value of type {n}")))
+        }
+    }
+}
+
+// ------------------------------------------------------------------------- concatenation
+
+pub fn hcat_values(it: &mut Interp, vals: Vec<Value>) -> R {
+    if vals.iter().all(|v| !matches!(v, Value::Arr(_) | Value::Range(_))) {
+        let n = vals.len();
+        return Ok(Value::arr(Array::from_values(vals, vec![1, n])));
+    }
+    // columns: each vector → one column, each matrix → its columns
+    let mut cols: Vec<Vec<Value>> = Vec::new();
+    let mut rows = None;
+    for v in &vals {
+        let (m, ncol, items) = match v {
+            Value::Arr(a) if a.dims.len() == 2 => (a.dims[0], a.dims[1], a.to_values()),
+            Value::Arr(a) => (a.len(), 1, a.to_values()),
+            Value::Range(_) => {
+                let items = values_of(it, v)?;
+                (items.len(), 1, items)
+            }
+            scalar => (1, 1, vec![scalar.clone()]),
+        };
+        if *rows.get_or_insert(m) != m {
+            return Err(it.err("ArgumentError: number of rows of each array must match"));
+        }
+        for j in 0..ncol {
+            cols.push(items[j * m..(j + 1) * m].to_vec());
+        }
+    }
+    let m = rows.unwrap_or(0);
+    let n = cols.len();
+    Ok(Value::arr(Array::from_values(cols.into_iter().flatten().collect(), vec![m, n])))
+}
+
+pub fn vcat_values(it: &mut Interp, vals: Vec<Value>) -> R {
+    // all vectors/scalars → vector
+    let all_vecish = vals.iter().all(|v| match v {
+        Value::Arr(a) => a.dims.len() == 1,
+        _ => true,
+    });
+    if all_vecish {
+        let mut out = Vec::new();
+        for v in &vals {
+            match v {
+                Value::Arr(_) | Value::Range(_) => out.extend(values_of(it, v)?),
+                s => out.push(s.clone()),
+            }
+        }
+        let n = out.len();
+        return Ok(Value::arr(Array::from_values(out, vec![n])));
+    }
+    // stack rows of matrices
+    let mut blocks = Vec::new();
+    let mut ncols = None;
+    for v in &vals {
+        let (m, n, items) = match v {
+            Value::Arr(a) if a.dims.len() == 2 => (a.dims[0], a.dims[1], a.to_values()),
+            Value::Arr(a) => (1, a.len(), a.to_values()),
+            s => (1, 1, vec![s.clone()]),
+        };
+        if *ncols.get_or_insert(n) != n {
+            return Err(it.err("ArgumentError: number of columns of each array must match"));
+        }
+        blocks.push((m, items));
+    }
+    let n = ncols.unwrap_or(0);
+    let total_m: usize = blocks.iter().map(|b| b.0).sum();
+    let mut out = vec![Value::Nothing; total_m * n];
+    let mut r0 = 0;
+    for (m, items) in blocks {
+        for j in 0..n {
+            for i in 0..m {
+                out[(r0 + i) + j * total_m] = items[i + j * m].clone();
+            }
+        }
+        r0 += m;
+    }
+    Ok(Value::arr(Array::from_values(out, vec![total_m, n])))
+}
+
+// ------------------------------------------------------------------------------- arithmetic
+
+fn elementwise(it: &mut Interp, op: BinOp, a: &Value, b: &Value) -> R {
+    let (da, db) = (dims_of(a), dims_of(b));
+    if da != db {
+        return Err(it.err(format!(
+            "DimensionMismatch: dimensions must match: a has dims {:?}, b has dims {:?}",
+            da, db
+        )));
+    }
+    let f = it.builtin_fid(op.name());
+    crate::broadcast::broadcast(it, &Value::Func(f), Some(op), vec![a.clone(), b.clone()])
+}
+
+fn arith(it: &mut Interp, op: BinOp, a: &mut Vec<Value>) -> R {
+    if a.len() != 2 {
+        if a.len() == 1 && op == BinOp::Sub {
+            return neg(it, a, &[]);
+        }
+        if a.len() == 1 && (op == BinOp::Add || op == BinOp::Mul) {
+            return Ok(a.pop().unwrap());
+        }
+        if a.len() > 2 && (op == BinOp::Add || op == BinOp::Mul) {
+            let fid = it.builtin_fid(op.name());
+            let mut acc = a[0].clone();
+            for x in a[1..].iter() {
+                acc = it.binop(op, fid, acc, x.clone())?;
+            }
+            return Ok(acc);
+        }
+        return Err(no_method(it, op.name(), a));
+    }
+    let y = a.pop().unwrap();
+    let x = a.pop().unwrap();
+    let fid = it.builtin_fid(op.name());
+    if op == BinOp::Eq {
+        return Ok(Value::Bool(values_equal(it, &x, &y)?));
+    }
+    if matches!(x, Value::Int(_) | Value::Float(_)) && matches!(y, Value::Int(_) | Value::Float(_)) {
+        return it.binop(op, fid, x, y);
+    }
+    match (&x, &y) {
+        (Value::Bool(_), _) | (_, Value::Bool(_)) if x.as_f64().is_some() && y.as_f64().is_some() => {
+            let p = if let Value::Bool(b) = x { Value::Int(b as i64) } else { x };
+            let q = if let Value::Bool(b) = y { Value::Int(b as i64) } else { y };
+            it.binop(op, fid, p, q)
+        }
+        (Value::Arr(_) | Value::Range(_), Value::Arr(_) | Value::Range(_)) => match op {
+            BinOp::Add | BinOp::Sub => elementwise(it, op, &x, &y),
+            BinOp::Mul => matmul(it, &x, &y),
+            _ => Err(no_method(it, op.name(), &[x, y])),
+        },
+        (Value::Arr(_) | Value::Range(_), _) if y.as_f64().is_some() && matches!(op, BinOp::Mul | BinOp::Div) => {
+            crate::broadcast::broadcast(it, &Value::Func(fid), Some(op), vec![x, y])
+        }
+        (_, Value::Arr(_) | Value::Range(_)) if x.as_f64().is_some() && op == BinOp::Mul => {
+            crate::broadcast::broadcast(it, &Value::Func(fid), Some(op), vec![x, y])
+        }
+        (Value::Str(p), Value::Str(q)) if op == BinOp::Mul => Ok(Value::str(&format!("{p}{q}"))),
+        (Value::Str(_) | Value::Char(_), Value::Str(_) | Value::Char(_)) if op == BinOp::Mul => {
+            let p = it.types.print_str(&x);
+            let q = it.types.print_str(&y);
+            Ok(Value::str(&format!("{p}{q}")))
+        }
+        (Value::Str(p), Value::Int(n)) if op == BinOp::Pow => Ok(Value::str(&p.repeat((*n).max(0) as usize))),
+        (Value::Str(p), Value::Str(q)) => match op {
+            BinOp::Lt => Ok(Value::Bool(p < q)),
+            BinOp::Le => Ok(Value::Bool(p <= q)),
+            BinOp::Gt => Ok(Value::Bool(p > q)),
+            BinOp::Ge => Ok(Value::Bool(p >= q)),
+            BinOp::Eq => Ok(Value::Bool(p == q)),
+            _ => Err(no_method(it, op.name(), &[x, y])),
+        },
+        (Value::Char(p), Value::Char(q)) => match op {
+            BinOp::Lt => Ok(Value::Bool(p < q)),
+            BinOp::Le => Ok(Value::Bool(p <= q)),
+            BinOp::Gt => Ok(Value::Bool(p > q)),
+            BinOp::Ge => Ok(Value::Bool(p >= q)),
+            BinOp::Eq => Ok(Value::Bool(p == q)),
+            _ => Err(no_method(it, op.name(), &[x, y])),
+        },
+        (Value::Char(c), Value::Int(i)) if op == BinOp::Add => Ok(Value::Char(char::from_u32((*c as i64 + i) as u32).unwrap_or('?'))),
+        (Value::Char(c), Value::Int(i)) if op == BinOp::Sub => Ok(Value::Char(char::from_u32((*c as i64 - i) as u32).unwrap_or('?'))),
+        (Value::Char(c), Value::Char(d)) if op == BinOp::Sub => Ok(Value::Int(*c as i64 - *d as i64)),
+        _ => match op {
+            BinOp::Eq => Ok(Value::Bool(values_equal(it, &x, &y)?)),
+            BinOp::Lt => Ok(Value::Bool(isless(it, &x, &y)?)),
+            BinOp::Gt => Ok(Value::Bool(isless(it, &y, &x)?)),
+            BinOp::Le => Ok(Value::Bool(!isless(it, &y, &x)?)),
+            BinOp::Ge => Ok(Value::Bool(!isless(it, &x, &y)?)),
+            _ => Err(no_method(it, op.name(), &[x, y])),
+        },
+    }
+}
+
+fn matmul(it: &mut Interp, x: &Value, y: &Value) -> R {
+    let (dx, dy) = (dims_of(x), dims_of(y));
+    let a = f64s(it, x)?;
+    let b = f64s(it, y)?;
+    let (m, k) = match dx.len() {
+        2 => (dx[0], dx[1]),
+        1 => (dx[0], 1),
+        _ => return Err(it.err("matrix multiplication needs vectors or matrices")),
+    };
+    let (k2, n) = match dy.len() {
+        2 => (dy[0], dy[1]),
+        1 => (dy[0], 1),
+        _ => return Err(it.err("matrix multiplication needs vectors or matrices")),
+    };
+    if k != k2 {
+        return Err(it.err(format!("DimensionMismatch: matrix A has dimensions ({m},{k}), matrix B has dimensions ({k2},{n})")));
+    }
+    let mut c = vec![0.0; m * n];
+    for j in 0..n {
+        for p in 0..k {
+            let bpj = b[p + j * k];
+            if bpj == 0.0 {
+                continue;
+            }
+            let col = &a[p * m..(p + 1) * m];
+            let out = &mut c[j * m..(j + 1) * m];
+            for i in 0..m {
+                out[i] += col[i] * bpj;
+            }
+        }
+    }
+    let dims = if dy.len() == 1 { vec![m] } else { vec![m, n] };
+    Ok(arr_f64(c, dims))
+}
+
+macro_rules! arith_builtin {
+    ($fname:ident, $op:expr) => {
+        fn $fname(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+            arith(it, $op, a)
+        }
+    };
+}
+arith_builtin!(b_add, BinOp::Add);
+arith_builtin!(b_sub, BinOp::Sub);
+arith_builtin!(b_mul, BinOp::Mul);
+arith_builtin!(b_div, BinOp::Div);
+arith_builtin!(b_pow, BinOp::Pow);
+arith_builtin!(b_rem, BinOp::Rem);
+arith_builtin!(b_intdiv, BinOp::IntDiv);
+arith_builtin!(b_lt, BinOp::Lt);
+arith_builtin!(b_le, BinOp::Le);
+arith_builtin!(b_gt, BinOp::Gt);
+arith_builtin!(b_ge, BinOp::Ge);
+arith_builtin!(b_eq, BinOp::Eq);
+
+fn neg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "-", a, 1, 2)?;
+    if a.len() == 2 {
+        return arith(it, BinOp::Sub, a);
+    }
+    match a.pop().unwrap() {
+        Value::Int(i) => Ok(Value::Int(-i)),
+        Value::Float(x) => Ok(Value::Float(-x)),
+        Value::Bool(b) => Ok(Value::Int(-(b as i64))),
+        v @ (Value::Arr(_) | Value::Range(_)) => {
+            let d = dims_of(&v);
+            let vals = values_of(it, &v)?;
+            let mut out = Vec::with_capacity(vals.len());
+            for x in vals {
+                out.push(neg(it, &mut vec![x], &[])?);
+            }
+            Ok(Value::arr(Array::from_values(out, d)))
+        }
+        other => Err(no_method(it, "-", &[other])),
+    }
+}
+
+fn b_not(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "!", a, 1, 1)?;
+    match &a[0] {
+        Value::Bool(b) => Ok(Value::Bool(!b)),
+        _ => Err(no_method(it, "!", a)),
+    }
+}
+
+fn b_egal(_: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::Bool(a.len() == 2 && egal(&a[0], &a[1])))
+}
+
+fn b_ne(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "!=", a, 2, 2)?;
+    Ok(Value::Bool(!values_equal(it, &a[0], &a[1])?))
+}
+
+fn b_isequal(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "isequal", a, 2, 2)?;
+    if let (Value::Float(x), Value::Float(y)) = (&a[0], &a[1]) {
+        return Ok(Value::Bool((x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()));
+    }
+    Ok(Value::Bool(values_equal(it, &a[0], &a[1])?))
+}
+
+fn b_isless(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "isless", a, 2, 2)?;
+    let (x, y) = (a[0].clone(), a[1].clone());
+    if matches!(x, Value::Struct(_) | Value::MStruct(_)) {
+        return Err(no_method(it, "isless", a));
+    }
+    Ok(Value::Bool(isless(it, &x, &y)?))
+}
+
+fn b_colon(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, ":", a, 2, 3)?;
+    let (start, step, stop) = if a.len() == 2 { (&a[0], None, &a[1]) } else { (&a[0], Some(&a[1]), &a[2]) };
+    let all_int = matches!(start, Value::Int(_)) && matches!(stop, Value::Int(_)) && step.is_none_or(|s| matches!(s, Value::Int(_)));
+    if all_int {
+        let s = step.map(|x| x.as_i64().unwrap()).unwrap_or(1);
+        if s == 0 {
+            return Err(it.err("ArgumentError: step cannot be zero"));
+        }
+        return Ok(Value::Range(Rc::new(Range::int(start.as_i64().unwrap(), s, stop.as_i64().unwrap()))));
+    }
+    let a0 = to_f64(it, start)?;
+    let b0 = to_f64(it, stop)?;
+    let s = match step {
+        Some(s) => to_f64(it, s)?,
+        None => 1.0,
+    };
+    if s == 0.0 {
+        return Err(it.err("ArgumentError: range step cannot be zero"));
+    }
+    Ok(Value::Range(Rc::new(Range::float(a0, s, b0))))
+}
+
+// ----------------------------------------------------------------------------------- math
+
+fn unary_float(it: &mut Interp, name: &str, a: &mut Vec<Value>, f: fn(f64) -> f64) -> R {
+    nargs(it, name, a, 1, 1)?;
+    let x = match &a[0] {
+        Value::Int(i) => *i as f64,
+        Value::Float(x) => *x,
+        Value::Bool(b) => *b as i64 as f64,
+        Value::Arr(_) | Value::Range(_) => {
+            return Err(it.err(format!("MethodError: no method matching {name}(::{}). Use broadcasting: `{name}.(x)`", it.type_name_of(&a[0]))))
+        }
+        _ => return Err(no_method(it, name, a)),
+    };
+    let y = f(x);
+    if y.is_nan() && !x.is_nan() {
+        return Err(it.err(format!(
+            "DomainError with {}:\n{name} was called with an argument outside its real domain.",
+            fmt_float(x)
+        )));
+    }
+    Ok(Value::Float(y))
+}
+
+macro_rules! math1 {
+    ($it:expr, $name:expr, $f:expr) => {{
+        fn b(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+            unary_float(it, $name, a, $f)
+        }
+        $it.def_builtin($name, b);
+    }};
+}
+
+fn b_abs(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "abs", a, 1, 1)?;
+    match &a[0] {
+        Value::Int(i) => Ok(Value::Int(i.wrapping_abs())),
+        Value::Float(x) => Ok(Value::Float(x.abs())),
+        Value::Bool(b) => Ok(Value::Bool(*b)),
+        _ => Err(no_method(it, "abs", a)),
+    }
+}
+
+fn b_abs2(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "abs2", a, 1, 1)?;
+    match &a[0] {
+        Value::Int(i) => Ok(Value::Int(i * i)),
+        Value::Float(x) => Ok(Value::Float(x * x)),
+        _ => Err(no_method(it, "abs2", a)),
+    }
+}
+
+fn b_sign(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "sign", a, 1, 1)?;
+    match &a[0] {
+        Value::Int(i) => Ok(Value::Int(i.signum())),
+        Value::Float(x) => Ok(Value::Float(if *x == 0.0 || x.is_nan() { *x } else { x.signum() })),
+        _ => Err(no_method(it, "sign", a)),
+    }
+}
+
+fn rounding(it: &mut Interp, name: &str, a: &mut Vec<Value>, kw: Kw, f: fn(f64) -> f64) -> R {
+    nargs(it, name, a, 1, 2)?;
+    // floor(Int, x)
+    if a.len() == 2 {
+        if let Value::Type(t) = &a[0] {
+            let x = to_f64(it, &a[1])?;
+            let y = f(x);
+            return match **t {
+                Type::Int64 | Type::Integer => {
+                    if !y.is_finite() || y.abs() > 9.2e18 {
+                        return Err(it.err(format!("InexactError: {name}(Int64, {})", fmt_float(x))));
+                    }
+                    Ok(Value::Int(y as i64))
+                }
+                _ => Ok(Value::Float(y)),
+            };
+        }
+        return Err(no_method(it, name, a));
+    }
+    match &a[0] {
+        Value::Int(i) => Ok(Value::Int(*i)),
+        Value::Float(x) => {
+            if let Some(d) = kwarg(kw, "digits") {
+                let d = to_i64(it, d)?;
+                let p = 10f64.powi(d as i32);
+                return Ok(Value::Float(f(x * p) / p));
+            }
+            if let Some(d) = kwarg(kw, "sigdigits") {
+                let d = to_i64(it, d)?;
+                if *x == 0.0 {
+                    return Ok(Value::Float(0.0));
+                }
+                let e = x.abs().log10().floor() as i32;
+                let p = 10f64.powi(d as i32 - 1 - e);
+                return Ok(Value::Float(f(x * p) / p));
+            }
+            Ok(Value::Float(f(*x)))
+        }
+        _ => Err(no_method(it, name, a)),
+    }
+}
+
+fn round_half_even(x: f64) -> f64 {
+    let r = x.round();
+    if (x - x.trunc()).abs() == 0.5 {
+        2.0 * (x / 2.0).round()
+    } else {
+        r
+    }
+}
+
+macro_rules! round_builtin {
+    ($fname:ident, $name:expr, $f:expr) => {
+        fn $fname(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+            rounding(it, $name, a, kw, $f)
+        }
+    };
+}
+round_builtin!(b_floor, "floor", f64::floor);
+round_builtin!(b_ceil, "ceil", f64::ceil);
+round_builtin!(b_round, "round", round_half_even);
+round_builtin!(b_trunc, "trunc", f64::trunc);
+
+fn minmax_impl(it: &mut Interp, name: &str, a: &mut Vec<Value>, want_max: bool) -> R {
+    if a.is_empty() {
+        return Err(no_method(it, name, a));
+    }
+    if a.len() == 1 {
+        return Err(it.err(format!("MethodError: no method matching {name}(::{}). Did you mean `{name}imum`?", it.type_name_of(&a[0]))));
+    }
+    let mut best = a[0].clone();
+    for x in a[1..].iter() {
+        // NaN propagates like Julia's min/max
+        if let (Some(p), Some(q)) = (best.as_f64(), x.as_f64()) {
+            if q.is_nan() {
+                best = x.clone();
+                continue;
+            }
+            if p.is_nan() {
+                continue;
+            }
+        }
+        let better = if want_max { isless(it, &best, x)? } else { isless(it, x, &best)? };
+        if better {
+            best = x.clone();
+        }
+    }
+    // promote Int/Float mixtures
+    if a.iter().any(|v| matches!(v, Value::Float(_))) {
+        if let Value::Int(i) = best {
+            return Ok(Value::Float(i as f64));
+        }
+    }
+    Ok(best)
+}
+
+fn b_min(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    minmax_impl(it, "min", a, false)
+}
+fn b_max(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    minmax_impl(it, "max", a, true)
+}
+
+fn b_clamp(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "clamp", a, 3, 3)?;
+    let mut lo = vec![a[0].clone(), a[1].clone()];
+    let x = minmax_impl(it, "max", &mut lo, true)?;
+    let mut hi = vec![x, a[2].clone()];
+    minmax_impl(it, "min", &mut hi, false)
+}
+
+fn int_fn(it: &mut Interp, name: &str, a: &[Value], f: fn(i64, i64) -> Option<i64>, ff: fn(f64, f64) -> f64) -> R {
+    nargs(it, name, a, 2, 2)?;
+    match (&a[0], &a[1]) {
+        (Value::Int(x), Value::Int(y)) => f(*x, *y).map(Value::Int).ok_or_else(|| it.err("DivideError: integer division error")),
+        _ => {
+            let x = to_f64(it, &a[0])?;
+            let y = to_f64(it, &a[1])?;
+            Ok(Value::Float(ff(x, y)))
+        }
+    }
+}
+
+fn b_mod(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    int_fn(it, "mod", a, |x, y| if y == 0 { None } else { Some(x.rem_euclid(y) + if y < 0 && x.rem_euclid(y) != 0 { y } else { 0 }) }, |x, y| {
+        let r = x % y;
+        if r != 0.0 && (r < 0.0) != (y < 0.0) { r + y } else { r }
+    })
+}
+fn b_fld(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    int_fn(it, "fld", a, |x, y| if y == 0 { None } else { Some(x.div_euclid(y) - if y < 0 && x.rem_euclid(y) != 0 { 1 } else { 0 }) }, |x, y| (x / y).floor())
+}
+fn b_cld(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    int_fn(it, "cld", a, |x, y| if y == 0 { None } else { Some(-((-x).div_euclid(y) - if y < 0 && (-x).rem_euclid(y) != 0 { 1 } else { 0 })) }, |x, y| (x / y).ceil())
+}
+fn b_gcd(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    int_fn(it, "gcd", a, |mut x, mut y| {
+        while y != 0 {
+            let t = y;
+            y = x % y;
+            x = t;
+        }
+        Some(x.abs())
+    }, |_, _| f64::NAN)
+}
+fn b_lcm(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    int_fn(it, "lcm", a, |x, y| {
+        let (mut p, mut q) = (x, y);
+        while q != 0 {
+            let t = q;
+            q = p % q;
+            p = t;
+        }
+        if p == 0 { Some(0) } else { Some((x / p * y).abs()) }
+    }, |_, _| f64::NAN)
+}
+
+fn b_atan(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "atan", a, 1, 2)?;
+    if a.len() == 2 {
+        let y = to_f64(it, &a[0])?;
+        let x = to_f64(it, &a[1])?;
+        return Ok(Value::Float(y.atan2(x)));
+    }
+    unary_float(it, "atan", a, f64::atan)
+}
+
+fn b_log(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "log", a, 1, 2)?;
+    if a.len() == 2 {
+        let b = to_f64(it, &a[0])?;
+        let x = to_f64(it, &a[1])?;
+        if b <= 0.0 || x < 0.0 {
+            return Err(it.err("DomainError: log was called with a negative real argument"));
+        }
+        return Ok(Value::Float(x.ln() / b.ln()));
+    }
+    unary_float(it, "log", a, |x| if x < 0.0 { f64::NAN } else { x.ln() })
+}
+
+fn b_hypot(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "hypot", a, 2, 2)?;
+    let x = to_f64(it, &a[0])?;
+    let y = to_f64(it, &a[1])?;
+    Ok(Value::Float(x.hypot(y)))
+}
+
+fn b_muladd(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "muladd", a, 3, 3)?;
+    let x = to_f64(it, &a[0])?;
+    let y = to_f64(it, &a[1])?;
+    let z = to_f64(it, &a[2])?;
+    Ok(Value::Float(x * y + z))
+}
+
+fn b_fma(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "fma", a, 3, 3)?;
+    let x = to_f64(it, &a[0])?;
+    let y = to_f64(it, &a[1])?;
+    let z = to_f64(it, &a[2])?;
+    Ok(Value::Float(x.mul_add(y, z)))
+}
+
+fn pred(it: &mut Interp, name: &str, a: &[Value], fi: fn(i64) -> bool, ff: fn(f64) -> bool) -> R {
+    nargs(it, name, a, 1, 1)?;
+    match &a[0] {
+        Value::Int(i) => Ok(Value::Bool(fi(*i))),
+        Value::Bool(b) => Ok(Value::Bool(fi(*b as i64))),
+        Value::Float(x) => Ok(Value::Bool(ff(*x))),
+        _ => Err(no_method(it, name, a)),
+    }
+}
+
+macro_rules! pred_builtin {
+    ($fname:ident, $name:expr, $fi:expr, $ff:expr) => {
+        fn $fname(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+            pred(it, $name, a, $fi, $ff)
+        }
+    };
+}
+pred_builtin!(b_isnan, "isnan", |_| false, f64::is_nan);
+pred_builtin!(b_isinf, "isinf", |_| false, f64::is_infinite);
+pred_builtin!(b_isfinite, "isfinite", |_| true, f64::is_finite);
+pred_builtin!(b_iseven, "iseven", |i| i % 2 == 0, |x| x % 2.0 == 0.0);
+pred_builtin!(b_isodd, "isodd", |i| i % 2 != 0, |x| x % 2.0 != 0.0);
+pred_builtin!(b_iszero, "iszero", |i| i == 0, |x| x == 0.0);
+pred_builtin!(b_isone, "isone", |i| i == 1, |x| x == 1.0);
+pred_builtin!(b_isinteger, "isinteger", |_| true, |x| x.fract() == 0.0);
+
+fn zero_like(it: &mut Interp, name: &str, a: &[Value], one: bool) -> R {
+    nargs(it, name, a, 1, 1)?;
+    let v = if one { 1 } else { 0 };
+    match &a[0] {
+        Value::Int(_) => Ok(Value::Int(v)),
+        Value::Float(_) => Ok(Value::Float(v as f64)),
+        Value::Bool(_) => Ok(Value::Bool(one)),
+        Value::Type(t) => match **t {
+            Type::Int64 | Type::Integer => Ok(Value::Int(v)),
+            Type::Bool => Ok(Value::Bool(one)),
+            _ => Ok(Value::Float(v as f64)),
+        },
+        Value::Arr(arr) if !one => Ok(Value::arr(filled(&arr.eltype(), arr.dims.clone(), 0.0))),
+        _ => Err(no_method(it, name, a)),
+    }
+}
+fn b_zero(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    zero_like(it, "zero", a, false)
+}
+fn b_one(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    zero_like(it, "one", a, true)
+}
+
+fn b_float(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "float", a, 1, 1)?;
+    match &a[0] {
+        Value::Arr(_) | Value::Range(_) => {
+            let d = dims_of(&a[0]);
+            Ok(arr_f64(f64s(it, &a[0])?, d))
+        }
+        v => Ok(Value::Float(to_f64(it, v)?)),
+    }
+}
+
+fn b_inv(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "inv", a, 1, 1)?;
+    match &a[0] {
+        Value::Arr(_) => crate::linalg::inv(it, &a[0]),
+        v => Ok(Value::Float(1.0 / to_f64(it, v)?)),
+    }
+}
+
+fn b_eps(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "eps", a, 0, 1)?;
+    match a.first() {
+        None | Some(Value::Type(_)) => Ok(Value::Float(f64::EPSILON)),
+        Some(v) => {
+            let x = to_f64(it, v)?.abs();
+            let next = f64::from_bits(x.to_bits() + 1);
+            Ok(Value::Float(next - x))
+        }
+    }
+}
+
+fn b_typemax(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    match a.first() {
+        Some(Value::Type(t)) => match **t {
+            Type::Int64 => Ok(Value::Int(i64::MAX)),
+            Type::Float64 => Ok(Value::Float(f64::INFINITY)),
+            _ => Err(no_method(it, "typemax", a)),
+        },
+        _ => Err(no_method(it, "typemax", a)),
+    }
+}
+fn b_typemin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    match a.first() {
+        Some(Value::Type(t)) => match **t {
+            Type::Int64 => Ok(Value::Int(i64::MIN)),
+            Type::Float64 => Ok(Value::Float(f64::NEG_INFINITY)),
+            _ => Err(no_method(it, "typemin", a)),
+        },
+        _ => Err(no_method(it, "typemin", a)),
+    }
+}
+
+fn b_factorial(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "factorial", a, 1, 1)?;
+    let n = to_i64(it, &a[0])?;
+    if !(0..=20).contains(&n) {
+        return Err(it.err(format!("OverflowError: {n} is too large to look up in the table; consider using `factorial(big({n}))` instead")));
+    }
+    Ok(Value::Int((1..=n).product::<i64>().max(1)))
+}
+
+fn b_binomial(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "binomial", a, 2, 2)?;
+    let n = to_i64(it, &a[0])?;
+    let k = to_i64(it, &a[1])?;
+    if k < 0 || k > n {
+        return Ok(Value::Int(0));
+    }
+    let k = k.min(n - k);
+    let mut r: i128 = 1;
+    for i in 0..k {
+        r = r * (n - i) as i128 / (i + 1) as i128;
+    }
+    if r > i64::MAX as i128 {
+        return Err(it.err("OverflowError: binomial overflow"));
+    }
+    Ok(Value::Int(r as i64))
+}
+
+// ------------------------------------------------------------------------------- printing
+
+fn print_args(it: &mut Interp, a: &[Value]) -> Result<String, Ctrl> {
+    let mut s = String::new();
+    for x in a {
+        s.push_str(&print_string(it, x)?);
+    }
+    Ok(s)
+}
+
+fn b_print(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if let Some(io) = a.first().cloned() {
+        if is_io(it, &io) {
+            let s = print_args(it, &a[1..])?;
+            io_write(it, &io, &s);
+            return Ok(Value::Nothing);
+        }
+    }
+    let s = print_args(it, a)?;
+    it.write_out(&s);
+    Ok(Value::Nothing)
+}
+
+fn b_println(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if let Some(io) = a.first().cloned() {
+        if is_io(it, &io) {
+            let mut s = print_args(it, &a[1..])?;
+            s.push('\n');
+            io_write(it, &io, &s);
+            return Ok(Value::Nothing);
+        }
+    }
+    let mut s = print_args(it, a)?;
+    s.push('\n');
+    it.write_out(&s);
+    Ok(Value::Nothing)
+}
+
+fn b_show(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "show", a, 1, 2)?;
+    if a.len() == 2 {
+        let io = a[0].clone();
+        let s = it.types.show(&a[1]);
+        io_write(it, &io, &s);
+        return Ok(Value::Nothing);
+    }
+    let s = show_string(it, &a[0])?;
+    it.write_out(&s);
+    Ok(Value::Nothing)
+}
+
+fn b_display(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "display", a, 1, 1)?;
+    let s = display_string(it, &a[0])?;
+    it.write_out(&s);
+    it.write_out("\n");
+    Ok(Value::Nothing)
+}
+
+pub fn display_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
+    if let Some(s) = user_show(it, v)? {
+        return Ok(s);
+    }
+    Ok(match v {
+        Value::Func(fid) => {
+            let f = &it.fns[*fid as usize];
+            let n = f.methods.len() + f.builtin.is_some() as usize;
+            format!("{} (generic function with {n} method{})", f.name, if n == 1 { "" } else { "s" })
+        }
+        Value::Closure(c) => format!("#{} (generic function with 1 method)", c.lambda.name.trim_start_matches('#')),
+        _ => it.types.display(v),
+    })
+}
+
+fn b_string(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::str(&print_args(it, a)?))
+}
+
+fn b_repr(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "repr", a, 1, 1)?;
+    Ok(Value::str(&show_string(it, &a[0])?))
+}
+
+fn b_iobuffer(it: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    Ok(new_iobuffer(it))
+}
+
+fn b_take(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "take!", a, 1, 1)?;
+    let s = take_iobuffer(&a[0]);
+    if let Value::MStruct(m) = &a[0] {
+        m.borrow_mut().fields[0] = Value::str("");
+    }
+    Ok(Value::str(&s))
+}
+
+fn b_sprint(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    // sprint(f, args...) = String(f(io, args...))
+    if a.is_empty() {
+        return Err(no_method(it, "sprint", a));
+    }
+    let f = a.remove(0);
+    let io = new_iobuffer(it);
+    let mut args = vec![io.clone()];
+    args.extend(a.drain(..));
+    it.call_value(&f, &mut args, &[])?;
+    Ok(Value::str(&take_iobuffer(&io)))
+}
+
+/// Minimal C-style formatting for `@printf` / `@sprintf`.
+pub fn cformat(it: &mut Interp, fmt: &str, args: &[Value]) -> Result<String, Ctrl> {
+    let mut out = String::new();
+    let mut chars = fmt.chars().peekable();
+    let mut ai = 0;
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'%') {
+            chars.next();
+            out.push('%');
+            continue;
+        }
+        let mut flags = String::new();
+        while let Some(&f) = chars.peek() {
+            if "-+ 0#".contains(f) {
+                flags.push(f);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let mut width = String::new();
+        while let Some(&d) = chars.peek() {
+            if d.is_ascii_digit() {
+                width.push(d);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let mut prec: Option<usize> = None;
+        if chars.peek() == Some(&'.') {
+            chars.next();
+            let mut p = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    p.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            prec = Some(p.parse().unwrap_or(0));
+        }
+        let conv = chars.next().unwrap_or('s');
+        let Some(arg) = args.get(ai) else { return Err(it.err("@printf: not enough arguments")) };
+        ai += 1;
+        let body = match conv {
+            'd' | 'i' => format!("{}", to_i64(it, arg).or_else(|_| to_f64(it, arg).map(|x| x.round() as i64))?),
+            'f' | 'F' => format!("{:.*}", prec.unwrap_or(6), to_f64(it, arg)?),
+            'e' | 'E' => {
+                let x = to_f64(it, arg)?;
+                let s = format!("{:.*e}", prec.unwrap_or(6), x);
+                // C style exponent: e+05
+                let (m, e) = s.split_once('e').unwrap();
+                let ei: i32 = e.parse().unwrap();
+                let r = format!("{m}e{}{:02}", if ei < 0 { '-' } else { '+' }, ei.abs());
+                if conv == 'E' { r.to_uppercase() } else { r }
+            }
+            'g' | 'G' => {
+                let x = to_f64(it, arg)?;
+                let p = prec.unwrap_or(6).max(1);
+                let e = if x == 0.0 { 0 } else { x.abs().log10().floor() as i32 };
+                if e < -4 || e >= p as i32 {
+                    let s = format!("{:.*e}", p - 1, x);
+                    let (m, ex) = s.split_once('e').unwrap();
+                    let m = if m.contains('.') { m.trim_end_matches('0').trim_end_matches('.') } else { m };
+                    let ei: i32 = ex.parse().unwrap();
+                    format!("{m}e{}{:02}", if ei < 0 { '-' } else { '+' }, ei.abs())
+                } else {
+                    let s = format!("{:.*}", (p as i32 - 1 - e).max(0) as usize, x);
+                    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+                }
+            }
+            's' => {
+                let s = print_string(it, arg)?;
+                match prec {
+                    Some(p) => s.chars().take(p).collect(),
+                    None => s,
+                }
+            }
+            'c' => print_string(it, arg)?,
+            'x' => format!("{:x}", to_i64(it, arg)?),
+            'X' => format!("{:X}", to_i64(it, arg)?),
+            'o' => format!("{:o}", to_i64(it, arg)?),
+            _ => return Err(it.err(format!("@printf: unsupported format %{conv}"))),
+        };
+        let body = if flags.contains('+') && !body.starts_with('-') && "dfeEgG".contains(conv) { format!("+{body}") } else { body };
+        let w: usize = width.parse().unwrap_or(0);
+        let len = body.chars().count();
+        if len < w {
+            if flags.contains('-') {
+                out.push_str(&body);
+                out.push_str(&" ".repeat(w - len));
+            } else if flags.contains('0') && conv != 's' {
+                let (sign, digits) = if body.starts_with('-') || body.starts_with('+') { body.split_at(1) } else { ("", body.as_str()) };
+                out.push_str(sign);
+                out.push_str(&"0".repeat(w - len));
+                out.push_str(digits);
+            } else {
+                out.push_str(&" ".repeat(w - len));
+                out.push_str(&body);
+            }
+        } else {
+            out.push_str(&body);
+        }
+    }
+    Ok(out)
+}
+
+fn b_printf(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (io, rest) = match a.first() {
+        Some(v) if is_io(it, v) => (Some(v.clone()), &a[1..]),
+        _ => (None, &a[..]),
+    };
+    let Some(Value::Str(fmt)) = rest.first() else { return Err(it.err("@printf: first argument must be a format string")) };
+    let fmt = fmt.clone();
+    let s = cformat(it, &fmt, &rest[1..])?;
+    match io {
+        Some(io) => io_write(it, &io, &s),
+        None => it.write_out(&s),
+    }
+    Ok(Value::Nothing)
+}
+
+fn b_sprintf(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let Some(Value::Str(fmt)) = a.first() else { return Err(it.err("@sprintf: first argument must be a format string")) };
+    let fmt = fmt.clone();
+    Ok(Value::str(&cformat(it, &fmt, &a[1..])?))
+}
+
+// ------------------------------------------------------------------------------ reflection
+
+fn b_typeof(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "typeof", a, 1, 1)?;
+    Ok(match &a[0] {
+        Value::Range(r) => match **r {
+            Range::Int { .. } => Value::Type(Rc::new(Type::Range)),
+            Range::Float { .. } => Value::Type(Rc::new(Type::Range)),
+        },
+        v => Value::Type(Rc::new(type_of_simple(v))),
+    })
+}
+
+fn b_isa(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "isa", a, 2, 2)?;
+    match &a[1] {
+        Value::Type(t) => Ok(Value::Bool(it.types.isa(&a[0], t))),
+        _ => Err(it.err("TypeError: isa: second argument must be a type")),
+    }
+}
+
+fn b_subtype(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "<:", a, 2, 2)?;
+    match (&a[0], &a[1]) {
+        (Value::Type(x), Value::Type(y)) => Ok(Value::Bool(it.types.subtype(x, y))),
+        _ => Err(no_method(it, "<:", a)),
+    }
+}
+
+fn b_eltype(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "eltype", a, 1, 1)?;
+    Ok(Value::Type(Rc::new(match &a[0] {
+        Value::Arr(x) => x.eltype(),
+        Value::Range(r) => match **r {
+            Range::Int { .. } => Type::Int64,
+            Range::Float { .. } => Type::Float64,
+        },
+        Value::Str(_) => Type::Char,
+        _ => Type::Any,
+    })))
+}
+
+fn b_fieldnames(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "fieldnames", a, 1, 1)?;
+    match &a[0] {
+        Value::Type(t) => match **t {
+            Type::Struct(id) => Ok(Value::tuple(it.types.structs[id as usize].fields.iter().map(|f| Value::Sym(f.clone())).collect())),
+            _ => Ok(Value::tuple(vec![])),
+        },
+        _ => Err(no_method(it, "fieldnames", a)),
+    }
+}
+
+fn b_getfield(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "getfield", a, 2, 2)?;
+    let name = match &a[1] {
+        Value::Sym(s) => s.clone(),
+        _ => return Err(it.err("getfield: field name must be a Symbol")),
+    };
+    let o = a[0].clone();
+    it.getfield(&o, &name)
+}
+
+fn b_error(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let s = print_args(it, a)?;
+    Err(it.err(s))
+}
+
+fn b_throw(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "throw", a, 1, 1)?;
+    let v = a.pop().unwrap();
+    let msg = print_string(it, &v)?;
+    let mut e = crate::interp::JError::new(msg, it.line);
+    e.value = Some(v);
+    Err(Ctrl::Err(Box::new(e)))
+}
+
+fn b_identity(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "identity", a, 1, 1)?;
+    Ok(a.pop().unwrap())
+}
+
+fn b_time_ns(it: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::Int(it.start.elapsed().as_nanos() as i64))
+}
+
+fn b_time(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    Ok(Value::Float(t))
+}
+
+fn b_include(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "include", a, 1, 1)?;
+    let Value::Str(path) = &a[0] else { return Err(it.err("include: path must be a string")) };
+    let base = std::path::Path::new(&it.file).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let full = base.join(&**path);
+    let src = std::fs::read_to_string(&full).map_err(|e| it.err(format!("SystemError: opening file \"{}\": {e}", full.display())))?;
+    let saved = std::mem::replace(&mut it.file, full.display().to_string());
+    let r = it.run_source(&src);
+    it.file = saved;
+    r.map_err(|e| Ctrl::Err(Box::new(e)))
+}
+
+fn b_exit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let code = match a.first() {
+        Some(v) => to_i64(it, v)? as i32,
+        None => 0,
+    };
+    it.flush_out();
+    std::process::exit(code);
+}
+
+// ---------------------------------------------------------------------------------- arrays
+
+fn b_length(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "length", a, 1, 1)?;
+    Ok(Value::Int(match &a[0] {
+        Value::Arr(x) => x.len() as i64,
+        Value::Range(r) => r.len() as i64,
+        Value::Tuple(t) => t.len() as i64,
+        Value::NamedTuple(t) => t.0.len() as i64,
+        Value::Str(s) => s.chars().count() as i64,
+        Value::Int(_) | Value::Float(_) | Value::Bool(_) => 1,
+        _ => return Err(no_method(it, "length", a)),
+    }))
+}
+
+fn b_ncodeunits(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    match a.as_slice() {
+        [Value::Str(s)] => Ok(Value::Int(s.len() as i64)),
+        _ => Err(no_method(it, "ncodeunits", a)),
+    }
+}
+
+fn b_size(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "size", a, 1, 2)?;
+    let d = match &a[0] {
+        Value::Arr(x) => x.dims.clone(),
+        Value::Range(r) => vec![r.len()],
+        Value::Tuple(t) => vec![t.len()],
+        Value::Int(_) | Value::Float(_) => vec![],
+        _ => return Err(no_method(it, "size", a)),
+    };
+    if a.len() == 2 {
+        let k = to_i64(it, &a[1])?;
+        if k < 1 {
+            return Err(it.err("ArgumentError: dimension out of range"));
+        }
+        return Ok(Value::Int(d.get(k as usize - 1).copied().unwrap_or(1) as i64));
+    }
+    Ok(Value::tuple(d.into_iter().map(|x| Value::Int(x as i64)).collect()))
+}
+
+fn b_ndims(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "ndims", a, 1, 1)?;
+    Ok(Value::Int(match &a[0] {
+        Value::Arr(x) => x.dims.len() as i64,
+        Value::Range(_) => 1,
+        _ => 0,
+    }))
+}
+
+fn b_lastindex(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "lastindex", a, 1, 2)?;
+    if a.len() == 2 {
+        let mut args = vec![a[0].clone(), a[1].clone()];
+        return b_size(it, &mut args, &[]);
+    }
+    match &a[0] {
+        Value::Str(s) => {
+            // index of the last character's first byte
+            let n = s.char_indices().last().map(|(i, _)| i + 1).unwrap_or(0);
+            Ok(Value::Int(n as i64))
+        }
+        _ => b_length(it, a, &[]),
+    }
+}
+
+fn b_firstindex(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::Int(1))
+}
+
+fn b_eachindex(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "eachindex", a, 1, 8)?;
+    let n = match b_length(it, &mut vec![a[0].clone()], &[])? {
+        Value::Int(n) => n,
+        _ => 0,
+    };
+    for other in a[1..].iter() {
+        let m = match b_length(it, &mut vec![other.clone()], &[])? {
+            Value::Int(n) => n,
+            _ => 0,
+        };
+        if m != n {
+            return Err(it.err("DimensionMismatch: all inputs to eachindex must have the same indices"));
+        }
+    }
+    Ok(Value::Range(Rc::new(Range::int(1, 1, n))))
+}
+
+fn b_axes(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "axes", a, 1, 2)?;
+    let d = dims_of(&a[0]);
+    if a.len() == 2 {
+        let k = to_i64(it, &a[1])? as usize;
+        return Ok(Value::Range(Rc::new(Range::int(1, 1, d.get(k - 1).copied().unwrap_or(1) as i64))));
+    }
+    Ok(Value::tuple(d.into_iter().map(|n| Value::Range(Rc::new(Range::int(1, 1, n as i64)))).collect()))
+}
+
+fn fill_impl(it: &mut Interp, name: &str, a: &mut Vec<Value>, v: f64) -> R {
+    let (t, rest) = match a.first() {
+        Some(Value::Type(t)) => ((**t).clone(), &a[1..]),
+        _ => (Type::Float64, &a[..]),
+    };
+    let _ = name;
+    let dims = dims_from(it, rest)?;
+    Ok(Value::arr(filled(&t, dims, v)))
+}
+
+fn b_zeros(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    fill_impl(it, "zeros", a, 0.0)
+}
+fn b_ones(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    fill_impl(it, "ones", a, 1.0)
+}
+fn b_falses(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let dims = dims_from(it, a)?;
+    Ok(Value::arr(filled(&Type::Bool, dims, 0.0)))
+}
+fn b_trues(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let dims = dims_from(it, a)?;
+    Ok(Value::arr(filled(&Type::Bool, dims, 1.0)))
+}
+
+fn b_fill(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.is_empty() {
+        return Err(no_method(it, "fill", a));
+    }
+    let v = a[0].clone();
+    let dims = dims_from(it, &a[1..])?;
+    let n: usize = dims.iter().product();
+    let data = match v {
+        Value::Float(x) => ArrData::F64(vec![x; n]),
+        Value::Int(x) => ArrData::I64(vec![x; n]),
+        Value::Bool(x) => ArrData::Bool(vec![x; n]),
+        other => ArrData::Any(vec![other; n]),
+    };
+    Ok(Value::arr(Array { dims, data }))
+}
+
+fn b_fill_inplace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "fill!", a, 2, 2)?;
+    let v = a[1].clone();
+    crate::index::broadcast_assign(&mut a[0], v).map_err(|m| it.err(m))?;
+    Ok(a[0].clone())
+}
+
+fn b_similar(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "similar", a, 1, 8)?;
+    let (et, dims) = match &a[0] {
+        Value::Arr(x) => {
+            let t = match a.get(1) {
+                Some(Value::Type(t)) => (**t).clone(),
+                _ => x.eltype(),
+            };
+            let rest = if matches!(a.get(1), Some(Value::Type(_))) { &a[2..] } else { &a[1..] };
+            (t, if rest.is_empty() { x.dims.clone() } else { dims_from(it, rest)? })
+        }
+        Value::Range(r) => (Type::Float64, vec![r.len()]),
+        _ => return Err(no_method(it, "similar", a)),
+    };
+    Ok(Value::arr(filled(&et, dims, 0.0)))
+}
+
+fn b_copy(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "copy", a, 1, 1)?;
+    // value semantics: a copy is the same value (copy-on-write handles the rest)
+    Ok(match &a[0] {
+        Value::MStruct(s) => Value::MStruct(Rc::new(std::cell::RefCell::new(s.borrow().clone()))),
+        Value::Range(_) => return collect(it, a, &[]),
+        v => v.clone(),
+    })
+}
+
+pub fn collect(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "collect", a, 1, 2)?;
+    if a.len() == 2 {
+        if let Value::Type(t) = &a[0] {
+            let t = (**t).clone();
+            let vals = values_of(it, &a[1])?;
+            return typed_vector(it, &t, vals);
+        }
+    }
+    match &a[0] {
+        Value::Arr(_) => Ok(a[0].clone()),
+        Value::Range(r) => Ok(Value::arr(match **r {
+            Range::Int { .. } => Array::vec_i64((0..r.len()).map(|i| r.get(i).as_i64().unwrap()).collect()),
+            Range::Float { .. } => Array::vec_f64((0..r.len()).map(|i| r.get(i).as_f64().unwrap()).collect()),
+        })),
+        Value::Str(s) => Ok(Value::arr(Array::vec_any(s.chars().map(Value::Char).collect()))),
+        v => {
+            let vals = values_of(it, v)?;
+            let n = vals.len();
+            Ok(Value::arr(Array::from_values(vals, vec![n])))
+        }
+    }
+}
+
+fn b_vec(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "vec", a, 1, 1)?;
+    match a.pop().unwrap() {
+        Value::Arr(x) => {
+            let mut x = (*x).clone();
+            x.dims = vec![x.len()];
+            Ok(Value::arr(x))
+        }
+        v => collect(it, &mut vec![v], &[]),
+    }
+}
+
+fn b_reshape(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.is_empty() {
+        return Err(no_method(it, "reshape", a));
+    }
+    let src = collect(it, &mut vec![a[0].clone()], &[])?;
+    let Value::Arr(x) = src else { return Err(no_method(it, "reshape", a)) };
+    let n = x.len();
+    // allow one `:` dimension
+    let rest = &a[1..];
+    let rest: Vec<Value> = if let [Value::Tuple(t)] = rest { t.to_vec() } else { rest.to_vec() };
+    let mut dims = Vec::new();
+    let mut colon = None;
+    for (k, d) in rest.iter().enumerate() {
+        match d {
+            Value::Sym(s) if &**s == ":" => {
+                colon = Some(k);
+                dims.push(1);
+            }
+            v => dims.push(to_i64(it, v)? as usize),
+        }
+    }
+    if let Some(k) = colon {
+        let p: usize = dims.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, d)| *d).product();
+        dims[k] = if p == 0 { 0 } else { n / p };
+    }
+    if dims.iter().product::<usize>() != n {
+        return Err(it.err(format!("DimensionMismatch: new dimensions {:?} must be consistent with array length {n}", dims)));
+    }
+    let mut y = (*x).clone();
+    y.dims = dims;
+    Ok(Value::arr(y))
+}
+
+fn arr_mut<'a>(it: &Interp, v: &'a mut Value, name: &str) -> Result<&'a mut Array, Ctrl> {
+    match v {
+        Value::Arr(rc) => Ok(Rc::make_mut(rc)),
+        other => {
+            let t = it.type_name_of(other);
+            Err(it.err(format!("MethodError: no method matching {name}(::{t}, ...)")))
+        }
+    }
+}
+
+fn push_value(it: &Interp, arr: &mut Array, v: Value) -> Result<(), Ctrl> {
+    if arr.dims.len() != 1 {
+        return Err(it.err("push! is only defined for vectors"));
+    }
+    match (&mut arr.data, v) {
+        (ArrData::F64(d), Value::Float(x)) => d.push(x),
+        (ArrData::F64(d), Value::Int(x)) => d.push(x as f64),
+        (ArrData::I64(d), Value::Int(x)) => d.push(x),
+        (ArrData::I64(d), Value::Float(x)) if x.fract() == 0.0 => d.push(x as i64),
+        (ArrData::I64(_), Value::Float(x)) => return Err(it.err(format!("InexactError: Int64({})", fmt_float(x)))),
+        (ArrData::Bool(d), Value::Bool(x)) => d.push(x),
+        (ArrData::Any(d), v) => d.push(v),
+        (data, v) => {
+            let et = match data {
+                ArrData::F64(_) => "Float64",
+                ArrData::I64(_) => "Int64",
+                ArrData::Bool(_) => "Bool",
+                ArrData::Any(_) => "Any",
+            };
+            let t = it.type_name_of(&v);
+            return Err(it.err(format!("MethodError: Cannot `convert` an object of type {t} to an object of type {et}")));
+        }
+    }
+    arr.dims[0] += 1;
+    Ok(())
+}
+
+fn b_push(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.len() < 2 {
+        return Err(no_method(it, "push!", a));
+    }
+    let items: Vec<Value> = a.drain(1..).collect();
+    // an empty untyped vector `[]` adopts nothing: it stays Vector{Any}, as in Julia
+    let arr = arr_mut(it, &mut a[0], "push!")?;
+    for v in items {
+        push_value(it, arr, v)?;
+    }
+    Ok(a[0].clone())
+}
+
+fn b_append(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "append!", a, 2, 2)?;
+    let items = values_of(it, &a[1])?;
+    let arr = arr_mut(it, &mut a[0], "append!")?;
+    for v in items {
+        push_value(it, arr, v)?;
+    }
+    a.truncate(1);
+    Ok(a[0].clone())
+}
+
+fn b_pop(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "pop!", a, 1, 1)?;
+    let arr = arr_mut(it, &mut a[0], "pop!")?;
+    if arr.len() == 0 {
+        return Err(it.err("ArgumentError: array must be non-empty"));
+    }
+    let n = arr.len() - 1;
+    let v = arr.get(n);
+    match &mut arr.data {
+        ArrData::F64(d) => {
+            d.pop();
+        }
+        ArrData::I64(d) => {
+            d.pop();
+        }
+        ArrData::Bool(d) => {
+            d.pop();
+        }
+        ArrData::Any(d) => {
+            d.pop();
+        }
+    }
+    arr.dims = vec![n];
+    Ok(v)
+}
+
+fn b_popfirst(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "popfirst!", a, 1, 1)?;
+    let arr = arr_mut(it, &mut a[0], "popfirst!")?;
+    if arr.len() == 0 {
+        return Err(it.err("ArgumentError: array must be non-empty"));
+    }
+    let v = arr.get(0);
+    match &mut arr.data {
+        ArrData::F64(d) => {
+            d.remove(0);
+        }
+        ArrData::I64(d) => {
+            d.remove(0);
+        }
+        ArrData::Bool(d) => {
+            d.remove(0);
+        }
+        ArrData::Any(d) => {
+            d.remove(0);
+        }
+    }
+    arr.dims = vec![arr.len()];
+    Ok(v)
+}
+
+fn b_pushfirst(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "pushfirst!", a, 2, 2)?;
+    let v = a.pop().unwrap();
+    let mut vals = values_of(it, &a[0])?;
+    vals.insert(0, v);
+    let n = vals.len();
+    let et = if let Value::Arr(x) = &a[0] { x.eltype() } else { Type::Any };
+    a[0] = Value::arr(typed_array(it, &et, vals, vec![n])?);
+    Ok(a[0].clone())
+}
+
+fn b_insert(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "insert!", a, 3, 3)?;
+    let v = a.pop().unwrap();
+    let i = to_i64(it, &a[1])? as usize;
+    let mut vals = values_of(it, &a[0])?;
+    if i < 1 || i > vals.len() + 1 {
+        return Err(it.err("BoundsError: insert! index out of range"));
+    }
+    vals.insert(i - 1, v);
+    let n = vals.len();
+    let et = if let Value::Arr(x) = &a[0] { x.eltype() } else { Type::Any };
+    a[0] = Value::arr(typed_array(it, &et, vals, vec![n])?);
+    a.truncate(1);
+    Ok(a[0].clone())
+}
+
+fn b_deleteat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "deleteat!", a, 2, 2)?;
+    let mut vals = values_of(it, &a[0])?;
+    let mut idx: Vec<usize> = match &a[1] {
+        Value::Int(i) => vec![*i as usize],
+        other => values_of(it, other)?.iter().map(|v| v.as_i64().unwrap_or(0) as usize).collect(),
+    };
+    idx.sort_unstable();
+    idx.dedup();
+    for i in idx.iter().rev() {
+        if *i < 1 || *i > vals.len() {
+            return Err(it.err("BoundsError: deleteat! index out of range"));
+        }
+        vals.remove(i - 1);
+    }
+    let n = vals.len();
+    let et = if let Value::Arr(x) = &a[0] { x.eltype() } else { Type::Any };
+    a[0] = Value::arr(typed_array(it, &et, vals, vec![n])?);
+    a.truncate(1);
+    Ok(a[0].clone())
+}
+
+fn b_empty(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "empty!", a, 1, 1)?;
+    let et = if let Value::Arr(x) = &a[0] { x.eltype() } else { Type::Any };
+    a[0] = Value::arr(typed_array(it, &et, vec![], vec![0])?);
+    Ok(a[0].clone())
+}
+
+fn b_resize(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "resize!", a, 2, 2)?;
+    let n = to_i64(it, &a[1])?.max(0) as usize;
+    let arr = arr_mut(it, &mut a[0], "resize!")?;
+    match &mut arr.data {
+        ArrData::F64(d) => d.resize(n, 0.0),
+        ArrData::I64(d) => d.resize(n, 0),
+        ArrData::Bool(d) => d.resize(n, false),
+        ArrData::Any(d) => d.resize(n, Value::Nothing),
+    }
+    arr.dims = vec![n];
+    a.truncate(1);
+    Ok(a[0].clone())
+}
+
+/// Julia-style pairwise summation (accurate; matches Julia closely).
+pub fn pairwise_sum(x: &[f64]) -> f64 {
+    if x.len() <= 1024 {
+        // 4 accumulators, like Julia's @simd reduction
+        let mut acc = [0.0f64; 4];
+        let chunks = x.chunks_exact(4);
+        let rem = chunks.remainder();
+        for c in chunks {
+            acc[0] += c[0];
+            acc[1] += c[1];
+            acc[2] += c[2];
+            acc[3] += c[3];
+        }
+        let mut s = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        for v in rem {
+            s += v;
+        }
+        return s;
+    }
+    let mid = x.len() / 2;
+    pairwise_sum(&x[..mid]) + pairwise_sum(&x[mid..])
+}
+
+/// Apply optional `f` to every element.
+fn mapped(it: &mut Interp, a: &mut Vec<Value>, name: &str) -> Result<(Vec<Value>, Option<Vec<usize>>), Ctrl> {
+    nargs(it, name, a, 1, 2)?;
+    if a.len() == 2 {
+        let f = a[0].clone();
+        let vals = values_of(it, &a[1])?;
+        let mut out = Vec::with_capacity(vals.len());
+        for v in vals {
+            out.push(it.call_value(&f, &mut vec![v], &[])?);
+        }
+        return Ok((out, None));
+    }
+    Ok((values_of(it, &a[0])?, Some(dims_of(&a[0]))))
+}
+
+fn dims_kw(it: &mut Interp, kw: Kw) -> Result<Option<usize>, Ctrl> {
+    match kwarg(kw, "dims") {
+        Some(d) => Ok(Some(to_i64(it, d)? as usize)),
+        None => Ok(None),
+    }
+}
+
+/// Reduce a matrix along `dims` with `f` applied to each column/row vector.
+fn reduce_dims(it: &mut Interp, v: &Value, dim: usize, f: &dyn Fn(&mut Interp, Vec<f64>) -> Result<f64, Ctrl>) -> R {
+    let Value::Arr(arr) = v else { return Err(it.err("dims keyword needs an array")) };
+    if arr.dims.len() != 2 {
+        if arr.dims.len() == 1 && dim == 1 {
+            let x = f64s(it, v)?;
+            let r = f(it, x)?;
+            return Ok(arr_f64(vec![r], vec![1]));
+        }
+        return Err(it.err("dims keyword is only supported for vectors and matrices"));
+    }
+    let x = f64s(it, v)?;
+    let (m, n) = (arr.dims[0], arr.dims[1]);
+    match dim {
+        1 => {
+            let mut out = Vec::with_capacity(n);
+            for j in 0..n {
+                out.push(f(it, x[j * m..(j + 1) * m].to_vec())?);
+            }
+            Ok(arr_f64(out, vec![1, n]))
+        }
+        2 => {
+            let mut out = Vec::with_capacity(m);
+            for i in 0..m {
+                out.push(f(it, (0..n).map(|j| x[i + j * m]).collect())?);
+            }
+            Ok(arr_f64(out, vec![m, 1]))
+        }
+        _ => Err(it.err("dims must be 1 or 2")),
+    }
+}
+
+fn b_sum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(d) = dims_kw(it, kw)? {
+        return reduce_dims(it, &a[0].clone(), d, &|_, x| Ok(pairwise_sum(&x)));
+    }
+    if a.len() == 1 {
+        if let Value::Arr(x) = &a[0] {
+            match &x.data {
+                ArrData::F64(d) => return Ok(Value::Float(pairwise_sum(d))),
+                ArrData::I64(d) => return Ok(Value::Int(d.iter().fold(0i64, |s, v| s.wrapping_add(*v)))),
+                ArrData::Bool(d) => return Ok(Value::Int(d.iter().filter(|b| **b).count() as i64)),
+                _ => {}
+            }
+        }
+        if let Value::Range(r) = &a[0] {
+            if let Range::Int { start, stop, .. } = **r {
+                let n = r.len() as i64;
+                if n == 0 {
+                    return Ok(Value::Int(0));
+                }
+                return Ok(Value::Int((start + stop) * n / 2));
+            }
+        }
+    }
+    let (vals, _) = mapped(it, a, "sum")?;
+    if vals.is_empty() {
+        return match kwarg(kw, "init") {
+            Some(v) => Ok(v.clone()),
+            None => Ok(Value::Int(0)),
+        };
+    }
+    if vals.iter().all(|v| matches!(v, Value::Float(_))) {
+        let xs: Vec<f64> = vals.iter().map(|v| v.as_f64().unwrap()).collect();
+        return Ok(Value::Float(pairwise_sum(&xs)));
+    }
+    let fid = it.builtin_fid("+");
+    let mut acc = match kwarg(kw, "init") {
+        Some(v) => v.clone(),
+        None => Value::Int(0),
+    };
+    let mut first = kwarg(kw, "init").is_none();
+    for v in vals {
+        if first {
+            acc = if let Value::Bool(b) = v { Value::Int(b as i64) } else { v };
+            first = false;
+            continue;
+        }
+        acc = it.binop(BinOp::Add, fid, acc, v)?;
+    }
+    Ok(acc)
+}
+
+fn b_prod(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (vals, _) = mapped(it, a, "prod")?;
+    let fid = it.builtin_fid("*");
+    let mut acc = Value::Int(1);
+    for v in vals {
+        acc = it.binop(BinOp::Mul, fid, acc, v)?;
+    }
+    Ok(acc)
+}
+
+fn extreme(it: &mut Interp, a: &mut Vec<Value>, kw: Kw, name: &str, want_max: bool) -> R {
+    if let Some(d) = dims_kw(it, kw)? {
+        let f: &dyn Fn(&mut Interp, Vec<f64>) -> Result<f64, Ctrl> = if want_max {
+            &|_, x| Ok(x.iter().cloned().fold(f64::NEG_INFINITY, f64::max))
+        } else {
+            &|_, x| Ok(x.iter().cloned().fold(f64::INFINITY, f64::min))
+        };
+        return reduce_dims(it, &a[0].clone(), d, f);
+    }
+    let (vals, _) = mapped(it, a, name)?;
+    if vals.is_empty() {
+        return Err(it.err(format!("ArgumentError: reducing over an empty collection is not allowed; consider supplying `init` to the reducer")));
+    }
+    let mut best = vals[0].clone();
+    for v in vals.iter().skip(1) {
+        if let Some(x) = v.as_f64() {
+            if x.is_nan() {
+                return Ok(v.clone());
+            }
+        }
+        let better = if want_max { isless(it, &best, v)? } else { isless(it, v, &best)? };
+        if better {
+            best = v.clone();
+        }
+    }
+    Ok(best)
+}
+
+fn b_maximum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    extreme(it, a, kw, "maximum", true)
+}
+fn b_minimum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    extreme(it, a, kw, "minimum", false)
+}
+
+fn b_extrema(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    let lo = extreme(it, &mut a.clone(), kw, "extrema", false)?;
+    let hi = extreme(it, a, kw, "extrema", true)?;
+    Ok(Value::tuple(vec![lo, hi]))
+}
+
+fn arg_extreme(it: &mut Interp, a: &mut Vec<Value>, name: &str, want_max: bool, with_value: bool) -> R {
+    let (vals, _) = mapped(it, a, name)?;
+    if vals.is_empty() {
+        return Err(it.err("ArgumentError: collection must be non-empty"));
+    }
+    let mut bi = 0;
+    for (i, v) in vals.iter().enumerate().skip(1) {
+        if let Some(x) = v.as_f64() {
+            if x.is_nan() {
+                bi = i;
+                break;
+            }
+        }
+        let better = if want_max { isless(it, &vals[bi], v)? } else { isless(it, v, &vals[bi])? };
+        if better {
+            bi = i;
+        }
+    }
+    let idx = Value::Int(bi as i64 + 1);
+    if with_value {
+        return Ok(Value::tuple(vec![vals[bi].clone(), idx]));
+    }
+    Ok(idx)
+}
+
+fn b_argmax(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    arg_extreme(it, a, "argmax", true, false)
+}
+fn b_argmin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    arg_extreme(it, a, "argmin", false, false)
+}
+fn b_findmax(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    arg_extreme(it, a, "findmax", true, true)
+}
+fn b_findmin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    arg_extreme(it, a, "findmin", false, true)
+}
+
+fn b_cumsum(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "cumsum", a, 1, 1)?;
+    let fid = it.builtin_fid("+");
+    let vals = values_of(it, &a[0])?;
+    let mut out = Vec::with_capacity(vals.len());
+    let mut acc: Option<Value> = None;
+    for v in vals {
+        let next = match acc {
+            None => v,
+            Some(s) => it.binop(BinOp::Add, fid, s, v)?,
+        };
+        out.push(next.clone());
+        acc = Some(next);
+    }
+    let n = out.len();
+    Ok(Value::arr(Array::from_values(out, vec![n])))
+}
+
+fn b_cumprod(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "cumprod", a, 1, 1)?;
+    let fid = it.builtin_fid("*");
+    let vals = values_of(it, &a[0])?;
+    let mut out = Vec::with_capacity(vals.len());
+    let mut acc: Option<Value> = None;
+    for v in vals {
+        let next = match acc {
+            None => v,
+            Some(s) => it.binop(BinOp::Mul, fid, s, v)?,
+        };
+        out.push(next.clone());
+        acc = Some(next);
+    }
+    let n = out.len();
+    Ok(Value::arr(Array::from_values(out, vec![n])))
+}
+
+fn b_map(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.len() < 2 {
+        return Err(no_method(it, "map", a));
+    }
+    let f = a[0].clone();
+    let shape = dims_of(&a[1]);
+    let cols: Vec<Vec<Value>> = a[1..].iter().map(|x| values_of(it, x)).collect::<Result<_, _>>()?;
+    let n = cols.iter().map(|c| c.len()).min().unwrap_or(0);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut args: Vec<Value> = cols.iter().map(|c| c[i].clone()).collect();
+        out.push(it.call_value(&f, &mut args, &[])?);
+    }
+    if let Value::Tuple(_) = a[1] {
+        return Ok(Value::tuple(out));
+    }
+    let dims = if shape.iter().product::<usize>() == n && !shape.is_empty() { shape } else { vec![n] };
+    Ok(Value::arr(Array::from_values(out, dims)))
+}
+
+fn b_foreach(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.len() < 2 {
+        return Err(no_method(it, "foreach", a));
+    }
+    let f = a[0].clone();
+    let cols: Vec<Vec<Value>> = a[1..].iter().map(|x| values_of(it, x)).collect::<Result<_, _>>()?;
+    let n = cols.iter().map(|c| c.len()).min().unwrap_or(0);
+    for i in 0..n {
+        let mut args: Vec<Value> = cols.iter().map(|c| c[i].clone()).collect();
+        it.call_value(&f, &mut args, &[])?;
+    }
+    Ok(Value::Nothing)
+}
+
+fn b_filter(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "filter", a, 2, 2)?;
+    let f = a[0].clone();
+    let vals = values_of(it, &a[1])?;
+    let mut out = Vec::new();
+    for v in vals {
+        match it.call_value(&f, &mut vec![v.clone()], &[])? {
+            Value::Bool(true) => out.push(v),
+            Value::Bool(false) => {}
+            _ => return Err(it.err("TypeError: filter predicate must return a Bool")),
+        }
+    }
+    let n = out.len();
+    let et = if let Value::Arr(x) = &a[1] { x.eltype() } else { Type::Any };
+    if let Value::Str(_) = a[1] {
+        let s: String = out.iter().map(|c| if let Value::Char(c) = c { *c } else { '?' }).collect();
+        return Ok(Value::str(&s));
+    }
+    if et != Type::Any {
+        return Ok(Value::arr(typed_array(it, &et, out, vec![n])?));
+    }
+    Ok(Value::arr(Array::from_values(out, vec![n])))
+}
+
+fn b_filter_inplace(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    nargs(it, "filter!", a, 2, 2)?;
+    let mut args = vec![a[0].clone(), a[1].clone()];
+    let r = b_filter(it, &mut args, kw)?;
+    a[1] = r.clone();
+    // in-out convention applies to the first argument; filter!(f, v) mutates its second.
+    Ok(r)
+}
+
+fn b_reduce(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    nargs(it, "reduce", a, 2, 2)?;
+    let f = a[0].clone();
+    let vals = values_of(it, &a[1])?;
+    let mut acc = kwarg(kw, "init").cloned();
+    for v in vals {
+        acc = Some(match acc {
+            None => v,
+            Some(s) => it.call_value(&f, &mut vec![s, v], &[])?,
+        });
+    }
+    acc.ok_or_else(|| it.err("ArgumentError: reducing over an empty collection is not allowed; consider supplying `init` to the reducer"))
+}
+
+fn b_mapreduce(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    nargs(it, "mapreduce", a, 3, 3)?;
+    let (f, op) = (a[0].clone(), a[1].clone());
+    let vals = values_of(it, &a[2])?;
+    let mut acc = kwarg(kw, "init").cloned();
+    for v in vals {
+        let y = it.call_value(&f, &mut vec![v], &[])?;
+        acc = Some(match acc {
+            None => y,
+            Some(s) => it.call_value(&op, &mut vec![s, y], &[])?,
+        });
+    }
+    acc.ok_or_else(|| it.err("ArgumentError: reducing over an empty collection is not allowed"))
+}
+
+fn truthy_count(it: &mut Interp, a: &mut Vec<Value>, name: &str) -> Result<(usize, usize), Ctrl> {
+    let (vals, _) = mapped(it, a, name)?;
+    let mut t = 0;
+    for v in &vals {
+        match v {
+            Value::Bool(true) => t += 1,
+            Value::Bool(false) => {}
+            _ => return Err(it.err(format!("TypeError: non-boolean used in {name}"))),
+        }
+    }
+    Ok((t, vals.len()))
+}
+
+fn b_any(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (t, _) = truthy_count(it, a, "any")?;
+    Ok(Value::Bool(t > 0))
+}
+fn b_all(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (t, n) = truthy_count(it, a, "all")?;
+    Ok(Value::Bool(t == n))
+}
+fn b_count(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (t, _) = truthy_count(it, a, "count")?;
+    Ok(Value::Int(t as i64))
+}
+
+fn find_pred(it: &mut Interp, a: &mut Vec<Value>, name: &str) -> Result<Vec<bool>, Ctrl> {
+    nargs(it, name, a, 1, 2)?;
+    let (f, coll) = if a.len() == 2 { (Some(a[0].clone()), a[1].clone()) } else { (None, a[0].clone()) };
+    let vals = values_of(it, &coll)?;
+    let mut out = Vec::with_capacity(vals.len());
+    for v in vals {
+        let r = match &f {
+            Some(f) => it.call_value(f, &mut vec![v], &[])?,
+            None => v,
+        };
+        out.push(matches!(r, Value::Bool(true)));
+    }
+    Ok(out)
+}
+
+fn b_findfirst(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let m = find_pred(it, a, "findfirst")?;
+    Ok(m.iter().position(|b| *b).map(|i| Value::Int(i as i64 + 1)).unwrap_or(Value::Nothing))
+}
+fn b_findlast(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let m = find_pred(it, a, "findlast")?;
+    Ok(m.iter().rposition(|b| *b).map(|i| Value::Int(i as i64 + 1)).unwrap_or(Value::Nothing))
+}
+fn b_findall(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let m = find_pred(it, a, "findall")?;
+    Ok(Value::arr(Array::vec_i64(m.iter().enumerate().filter(|(_, b)| **b).map(|(i, _)| i as i64 + 1).collect())))
+}
+
+fn b_in(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "in", a, 2, 2)?;
+    let x = a[0].clone();
+    if let Value::Range(r) = &a[1] {
+        if let (Range::Int { start, step, stop }, Value::Int(v)) = (&**r, &x) {
+            let inr = if *step > 0 { v >= start && v <= stop } else { v <= start && v >= stop };
+            return Ok(Value::Bool(inr && (v - start) % step == 0));
+        }
+    }
+    if let (Value::Str(s), Value::Char(c)) = (&a[1], &x) {
+        return Ok(Value::Bool(s.contains(*c)));
+    }
+    let vals = values_of(it, &a[1])?;
+    for v in vals {
+        if values_equal(it, &x, &v)? {
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(Value::Bool(false))
+}
+
+fn b_isempty(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "isempty", a, 1, 1)?;
+    match b_length(it, a, &[])? {
+        Value::Int(n) => Ok(Value::Bool(n == 0)),
+        _ => Ok(Value::Bool(false)),
+    }
+}
+
+fn b_first(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "first", a, 1, 2)?;
+    let vals = values_of(it, &a[0])?;
+    if a.len() == 2 {
+        let n = (to_i64(it, &a[1])?.max(0) as usize).min(vals.len());
+        let v = vals[..n].to_vec();
+        return Ok(Value::arr(Array::from_values(v, vec![n])));
+    }
+    vals.first().cloned().ok_or_else(|| it.err("BoundsError: attempt to access empty collection"))
+}
+
+fn b_last(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "last", a, 1, 2)?;
+    let vals = values_of(it, &a[0])?;
+    if a.len() == 2 {
+        let n = (to_i64(it, &a[1])?.max(0) as usize).min(vals.len());
+        let v = vals[vals.len() - n..].to_vec();
+        return Ok(Value::arr(Array::from_values(v, vec![n])));
+    }
+    vals.last().cloned().ok_or_else(|| it.err("BoundsError: attempt to access empty collection"))
+}
+
+fn b_unique(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "unique", a, 1, 1)?;
+    let vals = values_of(it, &a[0])?;
+    let mut out: Vec<Value> = Vec::new();
+    for v in vals {
+        let mut seen = false;
+        for u in &out {
+            if values_equal(it, u, &v)? {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            out.push(v);
+        }
+    }
+    let n = out.len();
+    Ok(Value::arr(Array::from_values(out, vec![n])))
+}
+
+fn b_reverse(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "reverse", a, 1, 1)?;
+    if let Value::Str(s) = &a[0] {
+        return Ok(Value::str(&s.chars().rev().collect::<String>()));
+    }
+    let mut vals = values_of(it, &a[0])?;
+    vals.reverse();
+    let n = vals.len();
+    let et = if let Value::Arr(x) = &a[0] { x.eltype() } else { Type::Any };
+    if let Value::Tuple(_) = a[0] {
+        return Ok(Value::tuple(vals));
+    }
+    if et != Type::Any {
+        return Ok(Value::arr(typed_array(it, &et, vals, vec![n])?));
+    }
+    Ok(Value::arr(Array::from_values(vals, vec![n])))
+}
+
+fn b_reverse_inplace(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    let r = b_reverse(it, &mut vec![a[0].clone()], kw)?;
+    a[0] = r.clone();
+    Ok(r)
+}
+
+fn sort_values(it: &mut Interp, mut vals: Vec<Value>, kw: Kw) -> Result<Vec<Value>, Ctrl> {
+    let by = kwarg(kw, "by").cloned();
+    let lt = kwarg(kw, "lt").cloned();
+    let rev = matches!(kwarg(kw, "rev"), Some(Value::Bool(true)));
+    // fast path: plain numbers
+    if by.is_none() && lt.is_none() && vals.iter().all(|v| matches!(v, Value::Float(_) | Value::Int(_))) {
+        if vals.iter().all(|v| matches!(v, Value::Int(_))) {
+            vals.sort_by_key(|v| v.as_i64().unwrap());
+        } else {
+            vals.sort_by(|x, y| {
+                let (p, q) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+                match (p.is_nan(), q.is_nan()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    _ => p.partial_cmp(&q).unwrap(),
+                }
+            });
+        }
+        if rev {
+            vals.reverse();
+        }
+        return Ok(vals);
+    }
+    let keys: Vec<Value> = match &by {
+        Some(f) => vals.iter().map(|v| it.call_value(f, &mut vec![v.clone()], &[])).collect::<Result<_, _>>()?,
+        None => vals.clone(),
+    };
+    let mut idx: Vec<usize> = (0..vals.len()).collect();
+    // merge sort with fallible comparator (stable, like Julia's default for non-numbers)
+    let mut err = None;
+    let mut less = |i: usize, j: usize, it: &mut Interp| -> bool {
+        if err.is_some() {
+            return false;
+        }
+        let r = match &lt {
+            Some(f) => it.call_value(f, &mut vec![keys[i].clone(), keys[j].clone()], &[]).map(|v| matches!(v, Value::Bool(true))),
+            None => isless(it, &keys[i], &keys[j]),
+        };
+        match r {
+            Ok(b) => b,
+            Err(e) => {
+                err = Some(e);
+                false
+            }
+        }
+    };
+    let mut buf = idx.clone();
+    merge_sort(&mut idx, &mut buf, &mut |i, j| less(i, j, it));
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let mut out: Vec<Value> = idx.into_iter().map(|i| vals[i].clone()).collect();
+    if rev {
+        out.reverse();
+    }
+    Ok(out)
+}
+
+fn merge_sort(v: &mut [usize], buf: &mut [usize], less: &mut dyn FnMut(usize, usize) -> bool) {
+    let n = v.len();
+    if n <= 1 {
+        return;
+    }
+    let mid = n / 2;
+    {
+        let (l, r) = v.split_at_mut(mid);
+        let (bl, br) = buf.split_at_mut(mid);
+        merge_sort(l, bl, less);
+        merge_sort(r, br, less);
+    }
+    let (mut i, mut j, mut k) = (0, mid, 0);
+    while i < mid && j < n {
+        if less(v[j], v[i]) {
+            buf[k] = v[j];
+            j += 1;
+        } else {
+            buf[k] = v[i];
+            i += 1;
+        }
+        k += 1;
+    }
+    while i < mid {
+        buf[k] = v[i];
+        i += 1;
+        k += 1;
+    }
+    while j < n {
+        buf[k] = v[j];
+        j += 1;
+        k += 1;
+    }
+    v.copy_from_slice(&buf[..n]);
+}
+
+fn b_sort(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    nargs(it, "sort", a, 1, 1)?;
+    let vals = values_of(it, &a[0])?;
+    let sorted = sort_values(it, vals, kw)?;
+    let n = sorted.len();
+    let et = if let Value::Arr(x) = &a[0] { x.eltype() } else { Type::Any };
+    if et != Type::Any {
+        return Ok(Value::arr(typed_array(it, &et, sorted, vec![n])?));
+    }
+    Ok(Value::arr(Array::from_values(sorted, vec![n])))
+}
+
+fn b_sort_inplace(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    let r = b_sort(it, &mut vec![a[0].clone()], kw)?;
+    a[0] = r.clone();
+    Ok(r)
+}
+
+fn b_sortperm(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    nargs(it, "sortperm", a, 1, 1)?;
+    let vals = values_of(it, &a[0])?;
+    let pairs: Vec<Value> = vals.into_iter().enumerate().map(|(i, v)| Value::tuple(vec![v, Value::Int(i as i64 + 1)])).collect();
+    let by = kwarg(kw, "by").cloned();
+    let rev = kwarg(kw, "rev").cloned();
+    let mut kws: Vec<(Sym, Value)> = Vec::new();
+    // sort pairs by (key(value), index) for stability
+    let key_fn = Value::Func(it.builtin_fid("first"));
+    let key = match by {
+        Some(f) => {
+            // compose: x -> f(first(x))
+            let fs = vec![f, key_fn];
+            Value::tuple(fs)
+        }
+        None => key_fn,
+    };
+    if let Value::Tuple(fs) = &key {
+        let (f, g) = (fs[0].clone(), fs[1].clone());
+        let mut keys = Vec::with_capacity(pairs.len());
+        for p in &pairs {
+            let k = it.call_value(&g, &mut vec![p.clone()], &[])?;
+            keys.push(it.call_value(&f, &mut vec![k], &[])?);
+        }
+        let mut idx: Vec<usize> = (0..pairs.len()).collect();
+        let mut buf = idx.clone();
+        let mut err = None;
+        merge_sort(&mut idx, &mut buf, &mut |i, j| match isless(it, &keys[i], &keys[j]) {
+            Ok(b) => b,
+            Err(e) => {
+                err = Some(e);
+                false
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if matches!(rev, Some(Value::Bool(true))) {
+            idx.reverse();
+        }
+        return Ok(Value::arr(Array::vec_i64(idx.into_iter().map(|i| i as i64 + 1).collect())));
+    }
+    kws.push((Rc::from("by"), key));
+    if let Some(r) = rev {
+        kws.push((Rc::from("rev"), r));
+    }
+    let sorted = sort_values(it, pairs, &kws)?;
+    Ok(Value::arr(Array::vec_i64(sorted.iter().map(|p| if let Value::Tuple(t) = p { t[1].as_i64().unwrap() } else { 0 }).collect())))
+}
+
+fn b_enumerate(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "enumerate", a, 1, 1)?;
+    let vals = values_of(it, &a[0])?;
+    let out: Vec<Value> = vals.into_iter().enumerate().map(|(i, v)| Value::tuple(vec![Value::Int(i as i64 + 1), v])).collect();
+    let n = out.len();
+    Ok(Value::arr(Array::from_values(out, vec![n])))
+}
+
+fn b_zip(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let cols: Vec<Vec<Value>> = a.iter().map(|x| values_of(it, x)).collect::<Result<_, _>>()?;
+    let n = cols.iter().map(|c| c.len()).min().unwrap_or(0);
+    let out: Vec<Value> = (0..n).map(|i| Value::tuple(cols.iter().map(|c| c[i].clone()).collect())).collect();
+    Ok(Value::arr(Array::from_values(out, vec![n])))
+}
+
+fn b_range(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    let start = match a.first() {
+        Some(v) => v.clone(),
+        None => kwarg(kw, "start").cloned().ok_or_else(|| it.err("range: start required"))?,
+    };
+    let stop = a.get(1).cloned().or_else(|| kwarg(kw, "stop").cloned());
+    let len = kwarg(kw, "length").cloned().or_else(|| a.get(2).cloned());
+    let step = kwarg(kw, "step").cloned();
+    match (stop, len, step) {
+        (Some(stop), Some(len), None) => {
+            let n = to_i64(it, &len)?;
+            let (s0, s1) = (to_f64(it, &start)?, to_f64(it, &stop)?);
+            let step = if n > 1 { (s1 - s0) / (n - 1) as f64 } else { 0.0 };
+            Ok(Value::Range(Rc::new(Range::Float { start: s0, step, len: n.max(0) as usize })))
+        }
+        (Some(stop), None, Some(step)) => {
+            let mut args = vec![start, step, stop];
+            b_colon(it, &mut args, &[])
+        }
+        (Some(stop), None, None) => {
+            let mut args = vec![start, stop];
+            b_colon(it, &mut args, &[])
+        }
+        (None, Some(len), step) => {
+            let n = to_i64(it, &len)?;
+            let st = match step {
+                Some(s) => s,
+                None => Value::Int(1),
+            };
+            if let (Value::Int(s0), Value::Int(k)) = (&start, &st) {
+                return Ok(Value::Range(Rc::new(Range::int(*s0, *k, s0 + k * (n - 1)))));
+            }
+            let (s0, k) = (to_f64(it, &start)?, to_f64(it, &st)?);
+            Ok(Value::Range(Rc::new(Range::Float { start: s0, step: k, len: n.max(0) as usize })))
+        }
+        _ => Err(it.err("range: specify stop, length or step")),
+    }
+}
+
+fn b_linrange(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "LinRange", a, 3, 3)?;
+    let len = a.pop().unwrap();
+    let kw = vec![(Rc::from("length"), len)];
+    b_range(it, a, &kw)
+}
+
+fn b_transpose(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "transpose", a, 1, 1)?;
+    match &a[0] {
+        Value::Arr(x) => {
+            let (m, n) = match x.dims.len() {
+                1 => (x.dims[0], 1),
+                2 => (x.dims[0], x.dims[1]),
+                _ => return Err(it.err("transpose is only defined for vectors and matrices")),
+            };
+            let vals = x.to_values();
+            let mut out = Vec::with_capacity(m * n);
+            for i in 0..m {
+                for j in 0..n {
+                    out.push(vals[i + j * m].clone());
+                }
+            }
+            // result is n×m
+            let mut arr = Array::from_values(out, vec![n, m]);
+            if let (ArrData::Any(_), ArrData::F64(_)) = (&arr.data, &x.data) {
+                arr = typed_array(it, &Type::Float64, arr.to_values(), vec![n, m])?;
+            }
+            Ok(Value::arr(arr))
+        }
+        Value::Range(_) => {
+            let c = collect(it, a, &[])?;
+            b_transpose(it, &mut vec![c], &[])
+        }
+        v @ (Value::Int(_) | Value::Float(_) | Value::Bool(_)) => Ok(v.clone()),
+        _ => Err(no_method(it, "transpose", a)),
+    }
+}
+
+fn b_permutedims(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    b_transpose(it, a, kw)
+}
+
+fn b_hcat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let vals = std::mem::take(a);
+    hcat_values(it, vals)
+}
+
+fn b_vcat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let vals = std::mem::take(a);
+    vcat_values(it, vals)
+}
+
+fn b_dot(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "dot", a, 2, 2)?;
+    if let (Value::Arr(p), Value::Arr(q)) = (&a[0], &a[1]) {
+        if let (ArrData::I64(x), ArrData::I64(y)) = (&p.data, &q.data) {
+            if x.len() == y.len() {
+                return Ok(Value::Int(x.iter().zip(y).fold(0i64, |s, (u, v)| s.wrapping_add(u.wrapping_mul(*v)))));
+            }
+        }
+    }
+    let x = f64s(it, &a[0])?;
+    let y = f64s(it, &a[1])?;
+    if x.len() != y.len() {
+        return Err(it.err(format!("DimensionMismatch: first array has length {} which does not match the length of the second, {}.", x.len(), y.len())));
+    }
+    Ok(Value::Float(x.iter().zip(&y).map(|(p, q)| p * q).sum()))
+}
+
+fn b_norm(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "norm", a, 1, 2)?;
+    let x = f64s(it, &a[0])?;
+    let p = match a.get(1) {
+        Some(v) => to_f64(it, v)?,
+        None => 2.0,
+    };
+    Ok(Value::Float(if p == 2.0 {
+        x.iter().map(|v| v * v).sum::<f64>().sqrt()
+    } else if p == 1.0 {
+        x.iter().map(|v| v.abs()).sum()
+    } else if p.is_infinite() {
+        x.iter().fold(0.0f64, |m, v| m.max(v.abs()))
+    } else {
+        x.iter().map(|v| v.abs().powf(p)).sum::<f64>().powf(1.0 / p)
+    }))
+}
+
+fn b_keys(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "keys", a, 1, 1)?;
+    match &a[0] {
+        Value::NamedTuple(nt) => Ok(Value::tuple(nt.0.iter().map(|k| Value::Sym(k.clone())).collect())),
+        _ => b_eachindex(it, a, &[]),
+    }
+}
+
+fn b_values(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "values", a, 1, 1)?;
+    match &a[0] {
+        Value::NamedTuple(nt) => Ok(Value::tuple(nt.1.clone())),
+        v => Ok(v.clone()),
+    }
+}
+
+fn b_ntuple(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "ntuple", a, 2, 2)?;
+    let f = a[0].clone();
+    let n = to_i64(it, &a[1])?;
+    let mut out = Vec::new();
+    for i in 1..=n {
+        out.push(it.call_value(&f, &mut vec![Value::Int(i)], &[])?);
+    }
+    Ok(Value::tuple(out))
+}
+
+// --------------------------------------------------------------------------------- strings
+
+fn str_arg<'a>(it: &Interp, v: &'a Value, name: &str) -> Result<&'a str, Ctrl> {
+    match v {
+        Value::Str(s) => Ok(s),
+        other => {
+            let t = it.type_name_of(other);
+            Err(it.err(format!("MethodError: no method matching {name}(::{t})")))
+        }
+    }
+}
+
+fn b_uppercase(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "uppercase", a, 1, 1)?;
+    match &a[0] {
+        Value::Char(c) => Ok(Value::Char(c.to_uppercase().next().unwrap_or(*c))),
+        v => Ok(Value::str(&str_arg(it, v, "uppercase")?.to_uppercase())),
+    }
+}
+fn b_lowercase(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "lowercase", a, 1, 1)?;
+    match &a[0] {
+        Value::Char(c) => Ok(Value::Char(c.to_lowercase().next().unwrap_or(*c))),
+        v => Ok(Value::str(&str_arg(it, v, "lowercase")?.to_lowercase())),
+    }
+}
+
+fn b_split(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "split", a, 1, 2)?;
+    let s = str_arg(it, &a[0], "split")?.to_string();
+    let parts: Vec<Value> = match a.get(1) {
+        None => s.split_whitespace().map(Value::str).collect(),
+        Some(Value::Str(d)) => s.split(&**d).map(Value::str).collect(),
+        Some(Value::Char(c)) => s.split(*c).map(Value::str).collect(),
+        Some(_) => return Err(no_method(it, "split", a)),
+    };
+    let n = parts.len();
+    Ok(Value::arr(Array::from_values(parts, vec![n])))
+}
+
+fn b_join(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "join", a, 1, 2)?;
+    let vals = values_of(it, &a[0])?;
+    let delim = match a.get(1) {
+        Some(d) => print_string(it, d)?,
+        None => String::new(),
+    };
+    let mut parts = Vec::with_capacity(vals.len());
+    for v in &vals {
+        parts.push(print_string(it, v)?);
+    }
+    Ok(Value::str(&parts.join(&delim)))
+}
+
+fn b_replace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "replace", a, 2, 8)?;
+    let mut s = str_arg(it, &a[0], "replace")?.to_string();
+    for p in a[1..].iter() {
+        match p {
+            Value::Tuple(t) if t.len() == 2 => {
+                let from = print_string(it, &t[0])?;
+                let to = print_string(it, &t[1])?;
+                s = s.replace(&from, &to);
+            }
+            _ => return Err(it.err("replace: patterns must be `old => new` pairs")),
+        }
+    }
+    Ok(Value::str(&s))
+}
+
+fn b_pair(_: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::tuple(std::mem::take(a)))
+}
+
+fn two_strs(it: &Interp, a: &[Value], name: &str) -> Result<(String, String), Ctrl> {
+    nargs(it, name, a, 2, 2)?;
+    let s = str_arg(it, &a[0], name)?.to_string();
+    let p = match &a[1] {
+        Value::Str(p) => p.to_string(),
+        Value::Char(c) => c.to_string(),
+        _ => return Err(no_method(it, name, a)),
+    };
+    Ok((s, p))
+}
+
+fn b_startswith(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (s, p) = two_strs(it, a, "startswith")?;
+    Ok(Value::Bool(s.starts_with(&p)))
+}
+fn b_endswith(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (s, p) = two_strs(it, a, "endswith")?;
+    Ok(Value::Bool(s.ends_with(&p)))
+}
+fn b_occursin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "occursin", a, 2, 2)?;
+    let mut b = vec![a[1].clone(), a[0].clone()];
+    let (s, p) = two_strs(it, &b, "occursin")?;
+    b.clear();
+    Ok(Value::Bool(s.contains(&p)))
+}
+fn b_contains(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (s, p) = two_strs(it, a, "contains")?;
+    Ok(Value::Bool(s.contains(&p)))
+}
+
+fn b_strip(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "strip", a, 1, 1)?;
+    Ok(Value::str(str_arg(it, &a[0], "strip")?.trim()))
+}
+fn b_lstrip(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "lstrip", a, 1, 1)?;
+    Ok(Value::str(str_arg(it, &a[0], "lstrip")?.trim_start()))
+}
+fn b_rstrip(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "rstrip", a, 1, 1)?;
+    Ok(Value::str(str_arg(it, &a[0], "rstrip")?.trim_end()))
+}
+fn b_chomp(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "chomp", a, 1, 1)?;
+    let s = str_arg(it, &a[0], "chomp")?;
+    Ok(Value::str(s.strip_suffix('\n').unwrap_or(s)))
+}
+
+fn pad(it: &mut Interp, a: &mut Vec<Value>, left: bool) -> R {
+    nargs(it, if left { "lpad" } else { "rpad" }, a, 2, 3)?;
+    let s = print_string(it, &a[0])?;
+    let n = to_i64(it, &a[1])?.max(0) as usize;
+    let p = match a.get(2) {
+        Some(v) => print_string(it, v)?,
+        None => " ".into(),
+    };
+    let len = s.chars().count();
+    if len >= n || p.is_empty() {
+        return Ok(Value::str(&s));
+    }
+    let fill: String = p.chars().cycle().take(n - len).collect();
+    Ok(Value::str(&if left { fill + &s } else { s + &fill }))
+}
+fn b_lpad(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    pad(it, a, true)
+}
+fn b_rpad(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    pad(it, a, false)
+}
+
+fn b_repeat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "repeat", a, 2, 2)?;
+    let n = to_i64(it, &a[1])?.max(0) as usize;
+    match &a[0] {
+        Value::Str(s) => Ok(Value::str(&s.repeat(n))),
+        Value::Char(c) => Ok(Value::str(&c.to_string().repeat(n))),
+        v => {
+            let vals = values_of(it, v)?;
+            let et = if let Value::Arr(x) = v { x.eltype() } else { Type::Any };
+            let out: Vec<Value> = (0..n).flat_map(|_| vals.clone()).collect();
+            let m = out.len();
+            Ok(Value::arr(typed_array(it, &et, out, vec![m])?))
+        }
+    }
+}
+
+fn b_parse(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "parse", a, 2, 2)?;
+    let Value::Type(t) = &a[0] else { return Err(no_method(it, "parse", a)) };
+    let s = str_arg(it, &a[1], "parse")?.trim().to_string();
+    match **t {
+        Type::Int64 => s.parse::<i64>().map(Value::Int).map_err(|_| it.err(format!("ArgumentError: invalid base 10 digit in \"{s}\""))),
+        Type::Float64 => s.parse::<f64>().map(Value::Float).map_err(|_| it.err(format!("ArgumentError: cannot parse \"{s}\" as Float64"))),
+        Type::Bool => match s.as_str() {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err(it.err(format!("ArgumentError: invalid Bool \"{s}\""))),
+        },
+        _ => Err(no_method(it, "parse", a)),
+    }
+}
+
+fn b_tryparse(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    match b_parse(it, a, kw) {
+        Ok(v) => Ok(v),
+        Err(Ctrl::Err(_)) => Ok(Value::Nothing),
+        Err(e) => Err(e),
+    }
+}
+
+fn char_pred(it: &mut Interp, a: &[Value], name: &str, f: fn(char) -> bool) -> R {
+    nargs(it, name, a, 1, 1)?;
+    match &a[0] {
+        Value::Char(c) => Ok(Value::Bool(f(*c))),
+        _ => Err(no_method(it, name, a)),
+    }
+}
+fn b_isdigit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    char_pred(it, a, "isdigit", |c| c.is_ascii_digit())
+}
+fn b_isletter(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    char_pred(it, a, "isletter", char::is_alphabetic)
+}
+fn b_isspace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    char_pred(it, a, "isspace", char::is_whitespace)
+}
+fn b_isuppercase(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    char_pred(it, a, "isuppercase", char::is_uppercase)
+}
+fn b_islowercase(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    char_pred(it, a, "islowercase", char::is_lowercase)
+}
+
+// -------------------------------------------------------------------------------- registry
+
+pub fn register(it: &mut Interp) {
+    // types and constants
+    for (name, t) in [
+        ("Any", Type::Any),
+        ("Nothing", Type::Nothing),
+        ("Bool", Type::Bool),
+        ("Int", Type::Int64),
+        ("Int64", Type::Int64),
+        ("Float64", Type::Float64),
+        ("Char", Type::Char),
+        ("String", Type::String),
+        ("Symbol", Type::Symbol),
+        ("Number", Type::Number),
+        ("Real", Type::Real),
+        ("Integer", Type::Integer),
+        ("AbstractFloat", Type::AbstractFloat),
+        ("AbstractString", Type::AbstractString),
+        ("AbstractArray", Type::Array(None, None)),
+        ("AbstractVector", Type::Array(None, Some(1))),
+        ("AbstractMatrix", Type::Array(None, Some(2))),
+        ("Vector", Type::Array(None, Some(1))),
+        ("Matrix", Type::Array(None, Some(2))),
+        ("Array", Type::Array(None, None)),
+        ("Tuple", Type::Tuple(None)),
+        ("NamedTuple", Type::NamedTuple),
+        ("Function", Type::Function),
+        ("AbstractRange", Type::Range),
+        ("UnitRange", Type::Range),
+        ("DataType", Type::DataType),
+    ] {
+        it.set_global(name, Value::Type(Rc::new(t)));
+    }
+    it.set_global("nothing", Value::Nothing);
+    it.set_global("undef", Value::Sym(Rc::from("undef")));
+    it.set_global("stdout", Value::Sym(Rc::from("stdout")));
+    it.set_global("pi", Value::Float(std::f64::consts::PI));
+    it.set_global("π", Value::Float(std::f64::consts::PI));
+    it.set_global("ℯ", Value::Float(std::f64::consts::E));
+    it.set_global("Inf", Value::Float(f64::INFINITY));
+    it.set_global("NaN", Value::Float(f64::NAN));
+    it.set_global("missing", Value::Nothing);
+    for name in ["pi", "π", "ℯ", "Inf", "NaN", "nothing"] {
+        let id = it.global_id(name);
+        it.global_const[id as usize] = true;
+    }
+
+    // IOBuffer is a built-in mutable struct with one string field
+    let sid = it.types.structs.len() as u32;
+    let ctor = it.builtin_fid("IOBuffer");
+    it.def_builtin("IOBuffer", b_iobuffer);
+    it.types.structs.push(StructDef { name: Rc::from("IOBuffer"), fields: vec![Rc::from("data")], types: vec![Type::String], mutable: true, supertype: None, ctor });
+    it.set_global("IOBuffer", Value::Type(Rc::new(Type::Struct(sid))));
+    it.set_global("IO", Value::Type(Rc::new(Type::Any)));
+
+    // ErrorException(msg): the value bound by `catch e` for `error(...)`
+    let eid = it.types.structs.len() as u32;
+    let ector = it.builtin_fid("ErrorException");
+    it.types.structs.push(StructDef { name: Rc::from("ErrorException"), fields: vec![Rc::from("msg")], types: vec![Type::String], mutable: false, supertype: None, ctor: ector });
+    it.set_global("ErrorException", Value::Type(Rc::new(Type::Struct(eid))));
+    it.def_builtin("ErrorException", b_error_exception);
+
+    let table: &[(&str, crate::interp::Builtin)] = &[
+        ("+", b_add),
+        ("-", b_sub),
+        ("*", b_mul),
+        ("/", b_div),
+        ("^", b_pow),
+        ("%", b_rem),
+        ("rem", b_rem),
+        ("÷", b_intdiv),
+        ("div", b_intdiv),
+        ("<", b_lt),
+        ("<=", b_le),
+        ("≤", b_le),
+        (">", b_gt),
+        (">=", b_ge),
+        ("≥", b_ge),
+        ("==", b_eq),
+        ("!=", b_ne),
+        ("≠", b_ne),
+        ("===", b_egal),
+        ("≡", b_egal),
+        ("!", b_not),
+        ("isequal", b_isequal),
+        ("isless", b_isless),
+        (":", b_colon),
+        ("=>", b_pair),
+        ("abs", b_abs),
+        ("abs2", b_abs2),
+        ("sign", b_sign),
+        ("floor", b_floor),
+        ("ceil", b_ceil),
+        ("round", b_round),
+        ("trunc", b_trunc),
+        ("min", b_min),
+        ("max", b_max),
+        ("clamp", b_clamp),
+        ("mod", b_mod),
+        ("fld", b_fld),
+        ("cld", b_cld),
+        ("gcd", b_gcd),
+        ("lcm", b_lcm),
+        ("atan", b_atan),
+        ("log", b_log),
+        ("hypot", b_hypot),
+        ("muladd", b_muladd),
+        ("fma", b_fma),
+        ("isnan", b_isnan),
+        ("isinf", b_isinf),
+        ("isfinite", b_isfinite),
+        ("iseven", b_iseven),
+        ("isodd", b_isodd),
+        ("iszero", b_iszero),
+        ("isone", b_isone),
+        ("isinteger", b_isinteger),
+        ("zero", b_zero),
+        ("one", b_one),
+        ("float", b_float),
+        ("inv", b_inv),
+        ("eps", b_eps),
+        ("typemax", b_typemax),
+        ("typemin", b_typemin),
+        ("factorial", b_factorial),
+        ("binomial", b_binomial),
+        ("print", b_print),
+        ("println", b_println),
+        ("show", b_show),
+        ("display", b_display),
+        ("string", b_string),
+        ("repr", b_repr),
+        ("take!", b_take),
+        ("sprint", b_sprint),
+        ("@printf", b_printf),
+        ("@sprintf", b_sprintf),
+        ("printf", b_printf),
+        ("typeof", b_typeof),
+        ("isa", b_isa),
+        ("<:", b_subtype),
+        ("eltype", b_eltype),
+        ("fieldnames", b_fieldnames),
+        ("getfield", b_getfield),
+        ("error", b_error),
+        ("throw", b_throw),
+        ("identity", b_identity),
+        ("time_ns", b_time_ns),
+        ("time", b_time),
+        ("include", b_include),
+        ("exit", b_exit),
+        ("length", b_length),
+        ("ncodeunits", b_ncodeunits),
+        ("size", b_size),
+        ("ndims", b_ndims),
+        ("lastindex", b_lastindex),
+        ("firstindex", b_firstindex),
+        ("eachindex", b_eachindex),
+        ("axes", b_axes),
+        ("zeros", b_zeros),
+        ("ones", b_ones),
+        ("falses", b_falses),
+        ("trues", b_trues),
+        ("fill", b_fill),
+        ("fill!", b_fill_inplace),
+        ("similar", b_similar),
+        ("copy", b_copy),
+        ("deepcopy", b_copy),
+        ("collect", collect),
+        ("vec", b_vec),
+        ("reshape", b_reshape),
+        ("push!", b_push),
+        ("append!", b_append),
+        ("pop!", b_pop),
+        ("popfirst!", b_popfirst),
+        ("pushfirst!", b_pushfirst),
+        ("insert!", b_insert),
+        ("deleteat!", b_deleteat),
+        ("empty!", b_empty),
+        ("resize!", b_resize),
+        ("sum", b_sum),
+        ("prod", b_prod),
+        ("maximum", b_maximum),
+        ("minimum", b_minimum),
+        ("extrema", b_extrema),
+        ("argmax", b_argmax),
+        ("argmin", b_argmin),
+        ("findmax", b_findmax),
+        ("findmin", b_findmin),
+        ("cumsum", b_cumsum),
+        ("cumprod", b_cumprod),
+        ("map", b_map),
+        ("foreach", b_foreach),
+        ("filter", b_filter),
+        ("filter!", b_filter_inplace),
+        ("reduce", b_reduce),
+        ("foldl", b_reduce),
+        ("mapreduce", b_mapreduce),
+        ("any", b_any),
+        ("all", b_all),
+        ("count", b_count),
+        ("findfirst", b_findfirst),
+        ("findlast", b_findlast),
+        ("findall", b_findall),
+        ("in", b_in),
+        ("∈", b_in),
+        ("isempty", b_isempty),
+        ("first", b_first),
+        ("last", b_last),
+        ("unique", b_unique),
+        ("reverse", b_reverse),
+        ("reverse!", b_reverse_inplace),
+        ("sort", b_sort),
+        ("sort!", b_sort_inplace),
+        ("sortperm", b_sortperm),
+        ("enumerate", b_enumerate),
+        ("zip", b_zip),
+        ("range", b_range),
+        ("LinRange", b_linrange),
+        ("transpose", b_transpose),
+        ("adjoint", b_transpose),
+        ("permutedims", b_permutedims),
+        ("hcat", b_hcat),
+        ("vcat", b_vcat),
+        ("dot", b_dot),
+        ("⋅", b_dot),
+        ("norm", b_norm),
+        ("keys", b_keys),
+        ("values", b_values),
+        ("ntuple", b_ntuple),
+        ("uppercase", b_uppercase),
+        ("lowercase", b_lowercase),
+        ("split", b_split),
+        ("join", b_join),
+        ("replace", b_replace),
+        ("startswith", b_startswith),
+        ("endswith", b_endswith),
+        ("occursin", b_occursin),
+        ("contains", b_contains),
+        ("strip", b_strip),
+        ("lstrip", b_lstrip),
+        ("rstrip", b_rstrip),
+        ("chomp", b_chomp),
+        ("lpad", b_lpad),
+        ("rpad", b_rpad),
+        ("repeat", b_repeat),
+        ("parse", b_parse),
+        ("tryparse", b_tryparse),
+        ("isdigit", b_isdigit),
+        ("isletter", b_isletter),
+        ("isspace", b_isspace),
+        ("isuppercase", b_isuppercase),
+        ("islowercase", b_islowercase),
+    ];
+    for (name, f) in table {
+        it.def_builtin(name, *f);
+    }
+
+    math1!(it, "sqrt", |x| if x < 0.0 { f64::NAN } else { x.sqrt() });
+    math1!(it, "√", |x| if x < 0.0 { f64::NAN } else { x.sqrt() });
+    math1!(it, "cbrt", f64::cbrt);
+    math1!(it, "exp", f64::exp);
+    math1!(it, "exp2", f64::exp2);
+    math1!(it, "exp10", |x| 10f64.powf(x));
+    math1!(it, "expm1", f64::exp_m1);
+    math1!(it, "log2", |x| if x < 0.0 { f64::NAN } else { x.log2() });
+    math1!(it, "log10", |x| if x < 0.0 { f64::NAN } else { x.log10() });
+    math1!(it, "log1p", |x| if x < -1.0 { f64::NAN } else { x.ln_1p() });
+    math1!(it, "sin", f64::sin);
+    math1!(it, "cos", f64::cos);
+    math1!(it, "tan", f64::tan);
+    math1!(it, "asin", f64::asin);
+    math1!(it, "acos", f64::acos);
+    math1!(it, "sinh", f64::sinh);
+    math1!(it, "cosh", f64::cosh);
+    math1!(it, "tanh", f64::tanh);
+    math1!(it, "asinh", f64::asinh);
+    math1!(it, "acosh", f64::acosh);
+    math1!(it, "atanh", f64::atanh);
+    math1!(it, "sinpi", |x| (std::f64::consts::PI * x).sin());
+    math1!(it, "cospi", |x| (std::f64::consts::PI * x).cos());
+    math1!(it, "deg2rad", f64::to_radians);
+    math1!(it, "rad2deg", f64::to_degrees);
+    it.def_builtin("-", neg);
+    // `-` must handle both unary and binary; neg dispatches on arity
+    crate::stats::register(it);
+}
+
+fn b_error_exception(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "ErrorException", a, 1, 1)?;
+    let msg = print_string(it, &a[0].clone())?;
+    Ok(error_exception(it, &msg))
+}
+
+pub fn error_exception(it: &Interp, msg: &str) -> Value {
+    let def = match it.global_value("ErrorException") {
+        Some(Value::Type(t)) => match **t {
+            Type::Struct(id) => id,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    Value::Struct(Rc::new(StructVal { def, fields: vec![Value::str(msg)] }))
+}

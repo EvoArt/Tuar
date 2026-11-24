@@ -399,3 +399,19 @@ x.^2 .+ 1
 a[1, :]
 #---
 A[:, j]
+#---
+begin
+    "doc"
+    f(x) = x
+end
+#---
+function g()
+    "doc"
+    x
+end
+#---
+r = try
+    "no"
+catch
+    "yes"
+end

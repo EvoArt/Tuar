@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 j-syntax = { path = "../j-syntax" }
+libm = "0.2"
