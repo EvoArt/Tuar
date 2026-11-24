@@ -2,6 +2,7 @@
 # planning/agent docs are deliberately untracked
 /PLAN.md
 /CLAUDE.md
+/HANDOVER.md
 /tests/syntax/corpus/
 /bench/out/
 *.svg.tmp
