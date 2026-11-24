@@ -159,15 +159,43 @@ fn parse_check(args: &[String]) -> i32 {
     let expected = conformance::read_expected(&std::fs::read_to_string(&args[1]).unwrap_or_default());
     let r = conformance::check(&cases, &expected, &Default::default());
     if summary {
-        // group failures by the first differing head for a quick picture
-        let mut shown = 0;
+        // group failures by what Julia had at the first point of difference
+        let mut groups: std::collections::BTreeMap<String, (usize, String)> = Default::default();
         for f in &r.failures {
-            if shown >= 15 {
-                break;
+            let key = if f.got == "ERROR" {
+                let msg = j_syntax::parse_toplevel(&f.src).err().map(|e| e.msg).unwrap_or_default();
+                format!("J parse error: {}", msg.chars().take(70).collect::<String>())
+            } else {
+                let k = first_diff(&f.expected, &f.got);
+                let ctx: String = f.expected[k..].chars().take(40).collect();
+                format!("differs at: {ctx}")
+            };
+            let e = groups.entry(key).or_insert((0, String::new()));
+            e.0 += 1;
+            if e.1.is_empty() {
+                e.1 = f.src.lines().next().unwrap_or("").chars().take(90).collect();
             }
-            let first: String = f.src.lines().next().unwrap_or("").chars().take(100).collect();
-            println!("--- {}: {first}\n  julia: {}\n  j:     {}", f.name, trunc(&f.expected), trunc(&f.got));
-            shown += 1;
+        }
+        if let Some(pat) = args.iter().position(|a| a == "--examples").and_then(|i| args.get(i + 1)) {
+            let mut ex: Vec<&conformance::Failure> = r
+                .failures
+                .iter()
+                .filter(|f| {
+                    let msg = j_syntax::parse_toplevel(&f.src).err().map(|e| e.msg).unwrap_or_default();
+                    msg.contains(pat.as_str()) || f.expected.contains(pat.as_str())
+                })
+                .collect();
+            ex.sort_by_key(|f| f.src.len());
+            for f in ex.iter().take(6) {
+                let err = j_syntax::parse_toplevel(&f.src).err().map(|e| format!("line {}: {}", e.line, e.msg)).unwrap_or_default();
+                println!("--- {} [{err}]\n{}\n", f.name, f.src.chars().take(600).collect::<String>());
+            }
+            return 1;
+        }
+        let mut v: Vec<_> = groups.into_iter().collect();
+        v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        for (k, (n, ex)) in v.iter().take(40) {
+            println!("{n:6}  {k}\n        e.g. {ex}");
         }
     } else {
         for f in &r.failures {
@@ -185,4 +213,16 @@ fn trunc(s: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+fn first_diff(a: &str, b: &str) -> usize {
+    let mut k = 0;
+    for ((i, x), y) in a.char_indices().zip(b.chars()) {
+        if x != y {
+            return i;
+        }
+        k = i + x.len_utf8();
+    }
+    // back up to the start of the token
+    a[..k].rfind([' ', '(']).map(|p| p + 1).unwrap_or(k)
 }

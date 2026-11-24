@@ -1690,6 +1690,15 @@ pub fn collect(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }
 }
 
+/// `T[...]` literals: convert elements to `T`, keeping the shape.
+fn b_typed_array(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "#typed_array", a, 2, 2)?;
+    let Value::Type(t) = &a[0] else { return Err(it.err("typed array literal needs a type")) };
+    let t = (**t).clone();
+    let v = a.pop().unwrap();
+    convert_to(it, &Type::Array(Some(Box::new(t)), None), v)
+}
+
 fn b_vec(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "vec", a, 1, 1)?;
     match a.pop().unwrap() {
@@ -3125,6 +3134,7 @@ pub fn register(it: &mut Interp) {
         ("deepcopy", b_copy),
         ("collect", collect),
         ("vec", b_vec),
+        ("#typed_array", b_typed_array),
         ("reshape", b_reshape),
         ("push!", b_push),
         ("append!", b_append),

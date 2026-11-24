@@ -13,7 +13,7 @@ sexpr_head(h::Symbol) = string(h)
 sx(x::Symbol) = string(x)
 sx(x::QuoteNode) = "(inert " * sx(x.value) * ")"
 sx(x::Bool) = string(x)
-sx(x::Integer) = string(Int64(x))
+sx(x::Integer) = typemin(Int64) <= x <= typemax(UInt64) ? string(x % Int64) : "(bigint)"
 sx(x::AbstractFloat) = repr(Float64(x))
 sx(x::AbstractString) = repr(String(x))
 sx(x::Char) = repr(x)

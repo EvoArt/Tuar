@@ -51,7 +51,7 @@ println(ncase, " top-level statements from ", length(files), " files → ", outd
 
 exe = joinpath(root, "target", "release", Sys.iswindows() ? "j.exe" : "j")
 if isfile(exe)
-    run(`$exe parse-check $(joinpath(outdir, "cases.jl")) $(joinpath(outdir, "expected.txt")) --summary`)
+    run(ignorestatus(`$exe parse-check $(joinpath(outdir, "cases.jl")) $(joinpath(outdir, "expected.txt")) --summary`))
 else
     println("build J (cargo build --release) and run:\n  j parse-check tests/syntax/corpus/cases.jl tests/syntax/corpus/expected.txt --summary")
 end

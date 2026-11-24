@@ -311,7 +311,7 @@ impl Parser {
         Ok(match op.as_str() {
             "=" => {
                 if is_short_function_lhs(&lhs) {
-                    let rhs = wrap_block(rhs, 0);
+                    let rhs = if rhs.is_head("block") { rhs } else { wrap_block(rhs, 0) };
                     Expr::node("=", vec![lhs, rhs])
                 } else {
                     Expr::node("=", vec![lhs, rhs])
@@ -585,6 +585,7 @@ impl Parser {
         let mut e = self.parse_juxtapose()?;
         while self.is_ident("where") {
             self.next();
+            self.skip_newlines();
             let mut args = vec![e];
             if matches!(self.peek().tok, Tok::LBrace) {
                 self.next();
@@ -756,10 +757,28 @@ impl Parser {
                 }
                 Tok::LBracket if !t.ws => {
                     self.next();
-                    let idx = self.parse_index_args()?;
+                    // indexing shares the bracket grammar: a[i, j], T[a b], T[a; b], T[x for x in xs]
+                    self.push_ctx(|c| {
+                        c.nl = true;
+                        c.space = true;
+                        c.ternary = false;
+                        c.index = true;
+                        c.no_eq = false;
+                    });
+                    let inner = self.parse_bracket_inner();
+                    self.pop_ctx();
+                    let Expr::Node(h, args) = inner? else { unreachable!() };
+                    let head = match h.as_str() {
+                        "vect" => "ref",
+                        "hcat" => "typed_hcat",
+                        "vcat" => "typed_vcat",
+                        "comprehension" => "typed_comprehension",
+                        "ncat" => "typed_ncat",
+                        other => return self.err(format!("unexpected `{other}` in indexing")),
+                    };
                     let mut v = vec![e];
-                    v.extend(idx);
-                    e = Expr::node("ref", v);
+                    v.extend(args);
+                    e = Expr::node(head, v);
                 }
                 Tok::LBrace if !t.ws => {
                     self.next();
@@ -790,12 +809,22 @@ impl Parser {
                             e = Expr::node(".", vec![e, Expr::node("inert", vec![Expr::Sym(name.clone())])]);
                         }
                         Tok::Op(o2) if o2 == ":" => {
-                            // `Base.:+`
+                            // `Base.:+`, `Base.:(==)`
                             self.pos += 2;
                             let opt = self.next();
                             let name = match opt.tok {
                                 Tok::Op(o) => o,
                                 Tok::Ident(s) => s,
+                                Tok::LParen => {
+                                    let inner = self.next();
+                                    let n = match inner.tok {
+                                        Tok::Op(o) => o,
+                                        Tok::Ident(s) => s,
+                                        _ => return self.err("expected operator in `.:(op)`"),
+                                    };
+                                    self.expect(Tok::RParen, "`)`")?;
+                                    n
+                                }
                                 _ => return self.err("expected operator after `.:`"),
                             };
                             e = Expr::node(".", vec![e, Expr::node("inert", vec![Expr::Sym(name)])]);
@@ -804,10 +833,10 @@ impl Parser {
                             self.pos += 2;
                             let m = m.clone();
                             let inner = self.parse_macrocall_rest(m)?;
-                            // `A.@m args` → (macrocall (. A @m) args)
+                            // `A.@m args` → (macrocall (. A (inert @m)) args)
                             if let Expr::Node(h, mut a) = inner {
                                 let name = a.remove(0);
-                                a.insert(0, Expr::node(".", vec![e, name]));
+                                a.insert(0, Expr::node(".", vec![e, Expr::node("inert", vec![name])]));
                                 e = Expr::Node(h, a);
                             }
                         }
@@ -823,7 +852,15 @@ impl Parser {
                             Tok::Str(parts) => raw_concat(&parts),
                             _ => unreachable!(),
                         };
-                        e = Expr::node("macrocall", vec![Expr::Sym(format!("@{name}_str")), Expr::Str(lit)]);
+                        let mut m = vec![Expr::Sym(format!("@{name}_str")), Expr::Str(lit)];
+                        // flags: r"..."i
+                        if let Tok::Ident(flags) = &self.toks[self.pos].tok {
+                            if !self.toks[self.pos].ws {
+                                m.push(Expr::Str(flags.clone()));
+                                self.pos += 1;
+                            }
+                        }
+                        e = Expr::node("macrocall", m);
                     } else {
                         break;
                     }
@@ -858,7 +895,6 @@ impl Parser {
             c.nl = false;
             c.space = false;
             c.ternary = false;
-            c.index = false;
             c.no_eq = false;
         });
         let mut args = Vec::new();
@@ -899,51 +935,19 @@ impl Parser {
         Ok((args, params.map(|p| Expr::node("parameters", p))))
     }
 
-    fn parse_index_args(&mut self) -> PResult<Vec<Expr>> {
-        self.push_ctx(|c| {
-            c.nl = false;
-            c.space = false;
-            c.ternary = false;
-            c.index = true;
-            c.no_eq = false;
-        });
-        let mut args = Vec::new();
-        loop {
-            if matches!(self.peek().tok, Tok::RBracket) {
-                self.next();
-                break;
-            }
-            if self.is_op(":") && matches!(self.peek2().tok, Tok::Comma | Tok::RBracket) {
-                self.next();
-                args.push(Expr::sym(":"));
-            } else {
-                let mut a = self.parse_eq_star()?;
-                if self.is_ident("for") {
-                    a = self.parse_generator(a)?;
-                    a = Expr::node("comprehension", vec![a]);
-                }
-                args.push(a);
-            }
-            match self.peek().tok {
-                Tok::Comma => {
-                    self.next();
-                }
-                Tok::RBracket => {}
-                _ => {
-                    let found = describe(&self.peek().tok.clone());
-                    self.pop_ctx();
-                    return self.err(format!("expected `,` or `]` in indexing, found {found}"));
-                }
-            }
-        }
-        self.pop_ctx();
-        Ok(args)
-    }
-
-    /// `elt for x in xs, y in ys if cond`
+    /// `elt for x in xs, y in ys if cond`; a further `for` nests: `(flatten (generator inner outer))`
     fn parse_generator(&mut self, elt: Expr) -> PResult<Expr> {
         self.next(); // for
-        self.push_ctx(|c| c.space = false);
+        self.push_ctx(|c| {
+            c.space = false;
+            c.nl = false;
+        });
+        let r = self.parse_generator_rest(elt);
+        self.pop_ctx();
+        r
+    }
+
+    fn parse_generator_rest(&mut self, elt: Expr) -> PResult<Expr> {
         let mut specs = Vec::new();
         loop {
             specs.push(self.parse_iter_spec()?);
@@ -953,17 +957,24 @@ impl Parser {
             }
             break;
         }
-        let mut gen_args = vec![elt];
-        if self.is_ident("if") {
+        let specs = if self.is_ident("if") {
             self.next();
             let cond = self.parse_pair()?;
             let mut f = vec![cond];
             f.extend(specs);
-            gen_args.push(Expr::node("filter", f));
+            vec![Expr::node("filter", f)]
         } else {
-            gen_args.extend(specs);
+            specs
+        };
+        if self.is_ident("for") {
+            self.next();
+            let inner = self.parse_generator_rest(elt)?;
+            let mut g = vec![inner];
+            g.extend(specs);
+            return Ok(Expr::node("flatten", vec![Expr::node("generator", g)]));
         }
-        self.pop_ctx();
+        let mut gen_args = vec![elt];
+        gen_args.extend(specs);
         Ok(Expr::node("generator", gen_args))
     }
 
@@ -1038,6 +1049,16 @@ impl Parser {
                     }
                 }
                 Ok(Expr::sym(":"))
+            }
+            Tok::Op(o) if o == "::" => {
+                // unnamed typed parameter: f(::Int)
+                self.next();
+                let t = self.parse_call()?;
+                Ok(Expr::node("::", vec![t]))
+            }
+            Tok::Cmd(c) => {
+                self.next();
+                Ok(Expr::node("macrocall", vec![Expr::sym("Core.@cmd"), Expr::Str(c.clone())]))
             }
             Tok::Op(o) => {
                 // operator as a value / function name: `+(a, b)`, `(+)`
@@ -1122,7 +1143,7 @@ impl Parser {
             c.nl = false;
             c.space = false;
             c.ternary = false;
-            c.index = false;
+            // `index` inherited: a[(end - 1)]
             c.no_eq = false;
         });
         let r = self.parse_paren_inner();
@@ -1214,7 +1235,7 @@ impl Parser {
             c.nl = true;
             c.space = true;
             c.ternary = false;
-            c.index = false;
+            // `index` inherited: a[[1, end]]
             c.no_eq = false;
         });
         let r = self.parse_bracket_inner();
@@ -1229,12 +1250,15 @@ impl Parser {
             return Ok(Expr::node("vect", vec![]));
         }
         let first = self.parse_eq_star()?;
+        let save = self.pos;
+        self.skip_newlines();
         if self.is_ident("for") {
             let g = self.parse_generator(first)?;
             self.skip_newlines();
             self.expect(Tok::RBracket, "`]`")?;
             return Ok(Expr::node("comprehension", vec![g]));
         }
+        self.pos = save;
         // comma-separated vector
         if matches!(self.peek().tok, Tok::Comma) {
             let mut items = vec![first];
@@ -1445,11 +1469,13 @@ impl Parser {
                 loop {
                     match self.next().tok {
                         Tok::Ident(n) => names.push(Expr::Sym(n)),
+                        Tok::Macro(m) => names.push(Expr::Sym(m)),
                         Tok::Op(o) => names.push(Expr::Sym(o)),
                         _ => return self.err("expected name in export list"),
                     }
                     if matches!(self.toks[self.pos].tok, Tok::Comma) {
                         self.pos += 1;
+                        self.skip_newlines();
                     } else {
                         break;
                     }
@@ -1587,7 +1613,8 @@ impl Parser {
         loop {
             match self.next().tok {
                 Tok::Ident(n) => parts.push(Expr::Sym(n)),
-                Tok::Op(o) if o == "." || o == ".." => {
+                Tok::Macro(m) => parts.push(Expr::Sym(m)),
+                Tok::Op(o) if o == "." || o == ".." || o == "..." => {
                     for _ in 0..o.len() {
                         parts.push(Expr::sym("."));
                     }
@@ -1600,20 +1627,39 @@ impl Parser {
                 self.pos += 1;
                 continue;
             }
+            // `Base.+` lexes as `Base` `.+`
+            if let Tok::Op(o) = &self.toks[self.pos].tok {
+                if o.len() > 1 && o.starts_with('.') && !self.toks[self.pos].ws && o != ".." && o != "..." {
+                    parts.push(Expr::Sym(o[1..].to_string()));
+                    self.pos += 1;
+                }
+            }
             break;
         }
-        Ok(Expr::node(".", parts))
+        let path = Expr::node(".", parts);
+        if self.is_ident("as") {
+            self.next();
+            let name = match self.next().tok {
+                Tok::Ident(n) => n,
+                Tok::Macro(m) => m,
+                _ => return self.err("expected name after `as`"),
+            };
+            return Ok(Expr::node("as", vec![path, Expr::Sym(name)]));
+        }
+        Ok(path)
     }
 
     fn parse_using(&mut self, kw: String) -> PResult<Expr> {
         let first = self.parse_dotted_path()?;
         if self.is_op(":") {
             self.next();
+            self.skip_newlines();
             let mut names = vec![first];
             loop {
                 names.push(self.parse_dotted_path()?);
                 if matches!(self.toks[self.pos].tok, Tok::Comma) {
                     self.pos += 1;
+                    self.skip_newlines();
                 } else {
                     break;
                 }
@@ -1623,6 +1669,7 @@ impl Parser {
         let mut paths = vec![first];
         while matches!(self.toks[self.pos].tok, Tok::Comma) {
             self.pos += 1;
+            self.skip_newlines();
             paths.push(self.parse_dotted_path()?);
         }
         Ok(Expr::Node(kw, paths))
@@ -1696,6 +1743,7 @@ fn describe(t: &Tok) -> String {
         Tok::Op(o) => format!("`{o}`"),
         Tok::Prime => "`'`".into(),
         Tok::Macro(m) => format!("`{m}`"),
+        Tok::Cmd(_) => "command literal".into(),
         Tok::LParen => "`(`".into(),
         Tok::RParen => "`)`".into(),
         Tok::LBracket => "`[`".into(),

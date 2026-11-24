@@ -415,3 +415,46 @@ r = try
 catch
     "yes"
 end
+#---
+[f(x,y) for y in b for x in a]
+#---
+[x for y in b for x in y if x > 0]
+#---
+import Printf as P
+#---
+using Base.Threads: @spawn, fetch
+#---
+`ls -l`
+#---
+Base.:(==)(a, b) = 1
+#---
+f(::Int) = 1
+#---
+Float64[x for x in xs]
+#---
+T[a b]
+#---
+T[a; b]
+#---
+r"\d+\("
+#---
+raw"a\b"
+#---
+x̄ = 1
+#---
+∏ = 2
+#---
+x[f(end)]
+#---
+export a, @m
+#---
+f(x) where
+{T} = x
+#---
+using ..Foo
+#---
+import Base.+
+#---
+r"a"i
+#---
+s"\$x"

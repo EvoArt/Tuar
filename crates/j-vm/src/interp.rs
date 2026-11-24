@@ -971,7 +971,7 @@ impl Interp {
                     _ => Err(self.err("typed array literal needs a type")),
                 }
             }
-            Node::Comprehension { specs, filter, body } => self.comprehension(specs, filter.as_deref(), body),
+            Node::Comprehension { specs, filter, body, flatten } => self.comprehension(specs, filter.as_deref(), body, *flatten),
             Node::Index(base, idx) => {
                 let mut iv = Vec::with_capacity(idx.len());
                 if let Node::Local(s) = **base {
@@ -1250,7 +1250,7 @@ impl Interp {
         })
     }
 
-    fn comprehension(&mut self, specs: &[(Pattern, Node)], filter: Option<&Node>, body: &Node) -> R {
+    fn comprehension(&mut self, specs: &[(Pattern, Node)], filter: Option<&Node>, body: &Node, flatten: bool) -> R {
         let mut sources = Vec::with_capacity(specs.len());
         for (_, it) in specs {
             let v = self.eval(it)?;
@@ -1271,7 +1271,15 @@ impl Interp {
                     None => true,
                 };
                 if keep {
-                    out.push(self.eval(body)?);
+                    let v = self.eval(body)?;
+                    if flatten {
+                        let src = self.iter_source(v)?;
+                        for k in 0..src.len() {
+                            out.push(src.get(k));
+                        }
+                    } else {
+                        out.push(v);
+                    }
                 }
                 // first index varies fastest (column-major)
                 let mut k = 0;
@@ -1288,7 +1296,7 @@ impl Interp {
                 }
             }
         }
-        let shape = if filter.is_some() || dims.len() == 1 { vec![out.len()] } else { dims };
+        let shape = if filter.is_some() || flatten || dims.len() == 1 { vec![out.len()] } else { dims };
         Ok(Value::arr(Array::from_values(out, shape)))
     }
 

@@ -126,7 +126,8 @@ pub enum Node {
     HCat(Vec<Node>),
     VCat(Vec<Vec<Node>>),
     TypedVect(Box<Node>, Vec<Node>),
-    Comprehension { specs: Vec<(Pattern, Node)>, filter: Option<Box<Node>>, body: Box<Node> },
+    /// `flatten`: nested `for`; each body value is a vector to concatenate
+    Comprehension { specs: Vec<(Pattern, Node)>, filter: Option<Box<Node>>, body: Box<Node>, flatten: bool },
     Index(Box<Node>, Vec<Node>),
     SetIndex { target: LValue, idx: Vec<Node>, val: Box<Node>, broadcast: bool },
     GetField(Box<Node>, Sym),
@@ -602,7 +603,20 @@ impl<'a> Lowerer<'a> {
                 Ok(Node::VCat(rows))
             }
             "comprehension" => self.lower_generator(&a[0]),
-            "generator" => self.lower_generator(whole),
+            "generator" | "flatten" => self.lower_generator(whole),
+            "typed_comprehension" => {
+                let t = self.lower(&a[0])?;
+                let c = self.lower_generator(&a[1])?;
+                let fid = self.it.builtin_fid("#typed_array");
+                Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args: vec![Arg { node: t, splat: false }, Arg { node: c, splat: false }], kw: vec![], cache: CallCache::default() })
+            }
+            "typed_hcat" | "typed_vcat" => {
+                let t = self.lower(&a[0])?;
+                let inner = Expr::Node(h[6..].to_string(), a[1..].to_vec());
+                let c = self.lower(&inner)?;
+                let fid = self.it.builtin_fid("#typed_array");
+                Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args: vec![Arg { node: t, splat: false }, Arg { node: c, splat: false }], kw: vec![], cache: CallCache::default() })
+            }
             "ref" => self.lower_ref(a),
             "." => self.lower_dot(a),
             "'" => self.lower_call(&[Expr::sym("adjoint"), a[0].clone()]),
@@ -1005,6 +1019,7 @@ impl<'a> Lowerer<'a> {
 
     fn lower_generator(&mut self, g: &Expr) -> LResult<Node> {
         let line = self.line;
+        let (g, flatten) = if g.is_head("flatten") { (&g.args()[0], true) } else { (g, false) };
         let a = g.args();
         if !g.is_head("generator") {
             return err(line, "invalid comprehension");
@@ -1032,8 +1047,8 @@ impl<'a> Lowerer<'a> {
                 Some(f) => Some(Box::new(self.lower(f)?)),
                 None => None,
             };
-            let b = self.lower(body)?;
-            Ok(Node::Comprehension { specs: lspecs, filter: f, body: Box::new(b) })
+            let b = if flatten { self.lower_generator(body)? } else { self.lower(body)? };
+            Ok(Node::Comprehension { specs: lspecs, filter: f, body: Box::new(b), flatten })
         })();
         self.cur().scopes.pop();
         r

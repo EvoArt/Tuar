@@ -22,6 +22,8 @@ pub enum Tok {
     /// Postfix adjoint `'`
     Prime,
     Macro(String),
+    /// backtick command literal (raw text)
+    Cmd(String),
     LParen,
     RParen,
     LBracket,
@@ -59,13 +61,32 @@ fn is_ident_start(c: char) -> bool {
     c.is_alphabetic() || c == '_' || (c as u32 > 0x7f && is_unicode_ident_extra(c))
 }
 
+/// Non-letter Unicode characters Julia accepts in identifiers (maths symbols, emoji, ...).
 fn is_unicode_ident_extra(c: char) -> bool {
-    // Greek and maths letters are alphabetic already; allow a few extra symbol letters Julia allows.
-    matches!(c, '∇' | '∂' | 'ℯ' | '℘' | '℮' | '∞')
+    matches!(c, '∇' | '∂' | 'ℯ' | '℘' | '℮' | '∞' | '∑' | '∏' | '∐' | '∅' | 'ℏ' | '°')
+        || ('\u{2100}'..='\u{214F}').contains(&c)
+        || ('\u{1D400}'..='\u{1D7FF}').contains(&c)
+        || ('\u{1F300}'..='\u{1FAFF}').contains(&c)
+}
+
+fn is_combining(c: char) -> bool {
+    ('\u{0300}'..='\u{036F}').contains(&c)
+        || ('\u{1AB0}'..='\u{1AFF}').contains(&c)
+        || ('\u{1DC0}'..='\u{1DFF}').contains(&c)
+        || ('\u{20D0}'..='\u{20FF}').contains(&c)
+        || ('\u{FE20}'..='\u{FE2F}').contains(&c)
 }
 
 fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '!' || c == '′' || c == '″' || c == '‴' || is_unicode_ident_extra(c)
+    c.is_alphanumeric()
+        || c == '_'
+        || c == '!'
+        || c == '′'
+        || c == '″'
+        || c == '‴'
+        || is_combining(c)
+        || ('\u{2070}'..='\u{209F}').contains(&c)
+        || is_unicode_ident_extra(c)
 }
 
 pub struct Lexer<'a> {
@@ -164,7 +185,32 @@ impl<'a> Lexer<'a> {
                     self.i += 1;
                     Tok::Semi
                 }
-                '"' => self.string()?,
+                '"' => {
+                    // `name"..."` is a string macro: raw contents, no escapes or interpolation
+                    let raw = !ws && matches!(self.toks.last().map(|t| &t.tok), Some(Tok::Ident(_)));
+                    if raw { self.raw_string()? } else { self.string()? }
+                }
+                '`' => {
+                    self.i += 1;
+                    let mut s = String::new();
+                    loop {
+                        match self.peekc(0) {
+                            None => return self.err("unterminated command literal", true),
+                            Some('`') => {
+                                self.i += 1;
+                                break;
+                            }
+                            Some(c) => {
+                                if c == '\n' {
+                                    self.line += 1;
+                                }
+                                s.push(c);
+                                self.i += 1;
+                            }
+                        }
+                    }
+                    Tok::Cmd(s)
+                }
                 '\'' => {
                     if self.prime_allowed(ws) {
                         self.i += 1;
@@ -473,6 +519,41 @@ impl<'a> Lexer<'a> {
         if !lit.is_empty() || parts.is_empty() {
             parts.push(StrPart::Lit(lit));
         }
+        if triple {
+            dedent_triple(&mut parts);
+        }
+        Ok(Tok::Str(parts))
+    }
+
+    /// Contents of a string macro literal: kept verbatim except `\"` becomes `"`.
+    fn raw_string(&mut self) -> Result<Tok, LexError> {
+        let triple = self.peekc(1) == Some('"') && self.peekc(2) == Some('"');
+        self.i += if triple { 3 } else { 1 };
+        let mut lit = String::new();
+        loop {
+            let Some(c) = self.peekc(0) else { return self.err("unterminated string", true) };
+            if c == '"' {
+                if !triple {
+                    self.i += 1;
+                    break;
+                }
+                if self.peekc(1) == Some('"') && self.peekc(2) == Some('"') {
+                    self.i += 3;
+                    break;
+                }
+            }
+            if c == '\\' && self.peekc(1) == Some('"') {
+                lit.push('"');
+                self.i += 2;
+                continue;
+            }
+            if c == '\n' {
+                self.line += 1;
+            }
+            lit.push(c);
+            self.i += 1;
+        }
+        let mut parts = vec![StrPart::Lit(lit)];
         if triple {
             dedent_triple(&mut parts);
         }
