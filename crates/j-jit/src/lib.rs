@@ -1,11 +1,16 @@
 //! T1: Cranelift JIT for type-inferred specialisations (PLAN.md, Phase 2).
 //!
-//! `Jit` implements `j_vm::tier::JitBackend`. For a method and concrete argument kinds it infers
-//! kinds for every slot (`infer.rs`), including all user functions it calls (recursively, with a
-//! fixpoint for recursion), and compiles the whole group with Cranelift (`codegen.rs`). If anything
-//! in the group is outside the supported subset, the root stays in the interpreter.
+//! Pipeline: lowered `Node` tree → SSA IR (`build.rs`, once per method; `ir.rs`) → types per
+//! specialisation (`infer.rs`) → Cranelift (`codegen.rs`).
+//!
+//! `Jit` implements `j_vm::tier::JitBackend`. For a method and concrete argument kinds it infers a
+//! type for every SSA value, including all user functions it calls (recursively, with a fixpoint
+//! for recursion), and compiles the whole group with Cranelift. If anything in the group is outside
+//! the supported subset, the root stays in the interpreter.
+pub mod build;
 mod codegen;
 pub mod infer;
+pub mod ir;
 mod rt;
 
 use cranelift_codegen::ir::Function;
@@ -13,7 +18,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Module, default_libcall_names};
-use infer::{Bail, IResult, Ty};
+use infer::{Bail, IResult, Ty, Typed};
 use j_vm::interp::Interp;
 use j_vm::lower::Lambda;
 use j_vm::tier::{EntryFn, JitBackend, Kind, NativeEntry};
@@ -35,20 +40,23 @@ pub struct Spec {
     pub params: Vec<Kind>,
     pub lam: Rc<Lambda>,
     pub name: Sym,
-    pub slots: Vec<Ty>,
-    pub ret: Ty,
+    /// The method's SSA IR (shared by its specialisations); `None` if it could not be built.
+    pub ir: Option<Rc<ir::Func>>,
+    pub t: Typed,
     pub mutated: Vec<bool>,
     pub state: SpecState,
     pub func: Option<FuncId>,
     pub entry: Option<Rc<NativeEntry>>,
-    /// CLIF text, kept for `@code_ir`.
-    pub ir: String,
+    /// CLIF text, kept for `@code_native`.
+    pub clif: String,
 }
 
 pub struct Jit {
     module: JITModule,
     pub specs: Vec<Spec>,
     map: HashMap<(u32, u32, Vec<Kind>), usize>,
+    /// SSA IR per method (keyed by its lambda), or why it cannot be built.
+    irs: HashMap<*const Lambda, Result<Rc<ir::Func>, String>>,
     epoch: u32,
     helpers: HashMap<&'static str, FuncId>,
     fctx: FunctionBuilderContext,
@@ -68,10 +76,7 @@ impl Jit {
         flags.set("opt_level", "speed").unwrap();
         flags.set("use_colocated_libcalls", "false").unwrap();
         flags.set("is_pic", "false").unwrap();
-        let isa = cranelift_native::builder()
-            .expect("host machine is not supported by Cranelift")
-            .finish(settings::Flags::new(flags))
-            .expect("Cranelift ISA");
+        let isa = cranelift_native::builder().expect("host machine is not supported by Cranelift").finish(settings::Flags::new(flags)).expect("Cranelift ISA");
         let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
         let hs = rt::helpers();
         for (name, ptr, _, _) in &hs {
@@ -94,6 +99,7 @@ impl Jit {
             module,
             specs: Vec::new(),
             map: HashMap::new(),
+            irs: HashMap::new(),
             epoch: u32::MAX,
             helpers,
             fctx: FunctionBuilderContext::new(),
@@ -109,7 +115,12 @@ impl Jit {
         }
         let method = &it.fns[fid as usize].methods[m as usize];
         let lam = method.lambda.clone();
-        let mutated = infer::mutated_params(&lam);
+        let built = self.irs.entry(Rc::as_ptr(&lam)).or_insert_with(|| build::build(it, &lam).map(Rc::new).map_err(|Bail(why)| why)).clone();
+        let (ir, state) = match built {
+            Ok(ir) => (Some(ir), SpecState::Pending),
+            Err(why) => (None, SpecState::Failed(why)),
+        };
+        let mutated = ir.as_ref().map_or_else(|| vec![false; lam.nparams], |f| f.mutated.clone());
         let sid = self.specs.len();
         self.specs.push(Spec {
             fid,
@@ -117,16 +128,27 @@ impl Jit {
             params: params.clone(),
             name: lam.name.clone(),
             lam,
-            slots: Vec::new(),
-            ret: Ty::Bottom,
+            ir,
+            t: Typed { tys: Vec::new(), ret: Ty::Bottom, targets: Vec::new() },
             mutated,
-            state: SpecState::Pending,
+            state,
             func: None,
             entry: None,
-            ir: String::new(),
+            clif: String::new(),
         });
         self.map.insert((fid, m, params), sid);
         Ok(sid)
+    }
+
+    /// The typed SSA listing of a specialisation.
+    pub fn typed_ir(&self, sid: usize) -> String {
+        let s = &self.specs[sid];
+        let Some(f) = &s.ir else { return String::new() };
+        let ty = |v: ir::V| match s.t.tys.get(v as usize) {
+            Some(Ty::K(k)) => Some(k.name().to_string()),
+            _ => None,
+        };
+        format!("{} -> {}\n{}", self.sig_desc(sid), ty_name(s.t.ret), f.display(&ty))
     }
 
     fn sig_desc(&self, sid: usize) -> String {
@@ -136,10 +158,16 @@ impl Jit {
 
     /// Infer and compile the root specialisation and everything it calls.
     fn ensure(&mut self, it: &mut Interp, fid: u32, m: u32, params: Vec<Kind>) -> IResult<usize> {
+        let new = !self.map.contains_key(&(fid, m, params.clone()));
         let root = self.spec(it, fid, m, params)?;
         match &self.specs[root].state {
             SpecState::Compiled => return Ok(root),
-            SpecState::Failed(why) => return Err(Bail(why.clone())),
+            SpecState::Failed(why) => {
+                if new && self.log {
+                    eprintln!("[jit] stays in T0: {}: {why}", self.sig_desc(root));
+                }
+                return Err(Bail(why.clone()));
+            }
             SpecState::Pending => {}
         }
         let first = root;
@@ -159,14 +187,13 @@ impl Jit {
             let mut i = first;
             while i < self.specs.len() {
                 if self.specs[i].state == SpecState::Pending {
-                    let lam = self.specs[i].lam.clone();
+                    let ir = self.specs[i].ir.clone().expect("pending specialisation without IR");
                     let params = self.specs[i].params.clone();
-                    match infer::infer(it, self, &lam, &params) {
-                        Ok((slots, ret)) => {
+                    match infer::infer(it, self, &ir, &params) {
+                        Ok(t) => {
                             let s = &mut self.specs[i];
-                            if s.ret != ret || s.slots != slots {
-                                s.ret = ret;
-                                s.slots = slots;
+                            if s.t != t {
+                                s.t = t;
                                 changed = true;
                             }
                         }
@@ -181,7 +208,7 @@ impl Jit {
             if !changed {
                 // a function that never returns normally stays in T0
                 for s in &mut self.specs[first..] {
-                    if s.state == SpecState::Pending && s.ret == Ty::Bottom {
+                    if s.state == SpecState::Pending && s.t.ret == Ty::Bottom {
                         s.state = SpecState::Failed("never returns".into());
                         changed = true;
                     }
@@ -195,8 +222,10 @@ impl Jit {
         if self.log {
             for i in first..self.specs.len() {
                 match &self.specs[i].state {
-                    SpecState::Failed(why) => eprintln!("[jit] stays in T0: {}: {why}", self.sig_desc(i)),
-                    _ => eprintln!("[jit] compiling {} -> {:?}", self.sig_desc(i), self.specs[i].ret),
+                    SpecState::Failed(why) => {
+                        eprintln!("[jit] stays in T0: {}: {why}", self.sig_desc(i))
+                    }
+                    _ => eprintln!("[jit] compiling {} -> {:?}", self.sig_desc(i), self.specs[i].t.ret),
                 }
             }
         }
@@ -236,9 +265,9 @@ impl Jit {
         }
         for (k, (id, f)) in funcs.into_iter().enumerate() {
             if k % 2 == 0 {
-                self.specs[group[k / 2]].ir = f.display().to_string();
+                self.specs[group[k / 2]].clif = f.display().to_string();
                 if self.dump {
-                    eprintln!("{}", f.display());
+                    eprintln!("{}\n{}", self.typed_ir(group[k / 2]), f.display());
                 }
             }
             let mut ctx = self.module.make_context();
@@ -251,7 +280,7 @@ impl Jit {
             // SAFETY: `p` is the entry wrapper generated with `entry_sig`, matching `EntryFn`.
             let entry: EntryFn = unsafe { std::mem::transmute::<*const u8, EntryFn>(p) };
             let s = &mut self.specs[sid];
-            let ret = match s.ret {
+            let ret = match s.t.ret {
                 Ty::K(k) => k,
                 Ty::Bottom => Kind::Nothing,
             };
@@ -268,6 +297,7 @@ impl JitBackend for Jit {
             // methods were (re)defined: start over (old code stays allocated)
             self.specs.clear();
             self.map.clear();
+            self.irs.clear();
             self.epoch = it.epoch;
         }
         let kinds = args.iter().map(Kind::of).collect::<Option<Vec<_>>>()?;
@@ -277,26 +307,20 @@ impl JitBackend for Jit {
         }
     }
 
-    fn describe(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value], _native: bool) -> String {
+    fn describe(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value], native: bool) -> String {
         let Some(kinds) = args.iter().map(Kind::of).collect::<Option<Vec<_>>>() else {
             return "not compiled: argument types are not supported by the JIT".into();
         };
         if it.epoch != self.epoch {
             self.specs.clear();
             self.map.clear();
+            self.irs.clear();
             self.epoch = it.epoch;
         }
         match self.ensure(it, fid, m, kinds) {
             Ok(sid) => {
                 let s = &self.specs[sid];
-                let mut out = String::new();
-                for (i, t) in s.slots.iter().enumerate() {
-                    if let Ty::K(k) = t {
-                        out.push_str(&format!("  {}::{}\n", s.lam.slot_names[i], k.name()));
-                    }
-                }
-                out.push_str(&s.ir);
-                out
+                if native { s.clif.clone() } else { self.typed_ir(sid) }
             }
             Err(Bail(why)) => format!("not compiled (runs in the interpreter): {why}"),
         }
@@ -321,5 +345,12 @@ pub fn install(it: &mut Interp) {
     it.jit_mode = j_vm::tier::JitMode::from_env();
     if it.jit_mode != j_vm::tier::JitMode::Off {
         it.jit = Some(Box::new(LazyJit::default()));
+    }
+}
+
+fn ty_name(t: Ty) -> &'static str {
+    match t {
+        Ty::K(k) => k.name(),
+        Ty::Bottom => "Union{}",
     }
 }

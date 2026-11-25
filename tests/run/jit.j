@@ -149,3 +149,28 @@ catch
     "divide"
 end
 println(r)
+
+# A variable may change type between assignments (typed SSA: one type per value, not per variable).
+function retype(n)
+    x = n
+    y = x * 2
+    x = 1.5
+    x + y
+end
+println(retype(3))
+
+# In-place updates of a parameter through another variable, and through a loop-carried value.
+function prefix_sums!(v)
+    w = v
+    for i in 2:length(w)
+        w[i] = w[i] + w[i - 1]
+    end
+    w
+end
+println(prefix_sums!([1.0, 2.0, 3.0, 4.0]), " ", prefix_sums!([1, 2, 3]))
+function pick_second(c, x, y)
+    z = c ? x : y
+    z[1] = 0.0
+    z[2]
+end
+println(pick_second(true, [1.0, 2.0], [3.0, 4.0]), " ", pick_second(false, [1.0, 2.0], [3.0, 4.0]))
