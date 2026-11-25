@@ -770,12 +770,44 @@ fn unary_float(it: &mut Interp, name: &str, a: &mut Vec<Value>, f: fn(f64) -> f6
     Ok(Value::Float(y))
 }
 
+/// One-argument Float64 math functions: (name, f, registered as a builtin here). A NaN result
+/// for a non-NaN argument is a DomainError. Shared with the JIT so both tiers compute identically.
+pub const MATH1: &[(&str, fn(f64) -> f64, bool)] = &[
+    ("sqrt", |x| if x < 0.0 { f64::NAN } else { x.sqrt() }, true),
+    ("√", |x| if x < 0.0 { f64::NAN } else { x.sqrt() }, true),
+    ("cbrt", f64::cbrt, true),
+    ("exp", f64::exp, true),
+    ("exp2", f64::exp2, true),
+    ("exp10", |x| 10f64.powf(x), true),
+    ("expm1", f64::exp_m1, true),
+    ("log2", |x| if x < 0.0 { f64::NAN } else { x.log2() }, true),
+    ("log10", |x| if x < 0.0 { f64::NAN } else { x.log10() }, true),
+    ("log1p", |x| if x < -1.0 { f64::NAN } else { x.ln_1p() }, true),
+    ("sin", libm::sin, true),
+    ("cos", libm::cos, true),
+    ("tan", libm::tan, true),
+    ("asin", libm::asin, true),
+    ("acos", libm::acos, true),
+    ("sinh", f64::sinh, true),
+    ("cosh", f64::cosh, true),
+    ("tanh", f64::tanh, true),
+    ("asinh", f64::asinh, true),
+    ("acosh", f64::acosh, true),
+    ("atanh", f64::atanh, true),
+    ("sinpi", |x| (std::f64::consts::PI * x).sin(), true),
+    ("cospi", |x| (std::f64::consts::PI * x).cos(), true),
+    ("deg2rad", f64::to_radians, true),
+    ("rad2deg", f64::to_degrees, true),
+    ("log", |x| if x < 0.0 { f64::NAN } else { x.ln() }, false),
+    ("atan", libm::atan, false),
+];
+
 macro_rules! math1 {
-    ($it:expr, $name:expr, $f:expr) => {{
+    ($it:expr, $i:expr) => {{
         fn b(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-            unary_float(it, $name, a, $f)
+            unary_float(it, MATH1[$i].0, a, MATH1[$i].1)
         }
-        $it.def_builtin($name, b);
+        $it.def_builtin(MATH1[$i].0, b);
     }};
 }
 
@@ -971,7 +1003,7 @@ fn b_atan(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         let x = to_f64(it, &a[1])?;
         return Ok(Value::Float(y.atan2(x)));
     }
-    unary_float(it, "atan", a, f64::atan)
+    unary_float(it, "atan", a, libm::atan)
 }
 
 fn b_log(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -984,7 +1016,7 @@ fn b_log(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         }
         return Ok(Value::Float(x.ln() / b.ln()));
     }
-    unary_float(it, "log", a, |x| if x < 0.0 { f64::NAN } else { x.ln() })
+    unary_float(it, "log", a, MATH1.iter().find(|m| m.0 == "log").unwrap().1)
 }
 
 fn b_hypot(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -3275,31 +3307,31 @@ pub fn register(it: &mut Interp) {
         it.def_builtin(name, *f);
     }
 
-    math1!(it, "sqrt", |x| if x < 0.0 { f64::NAN } else { x.sqrt() });
-    math1!(it, "√", |x| if x < 0.0 { f64::NAN } else { x.sqrt() });
-    math1!(it, "cbrt", f64::cbrt);
-    math1!(it, "exp", f64::exp);
-    math1!(it, "exp2", f64::exp2);
-    math1!(it, "exp10", |x| 10f64.powf(x));
-    math1!(it, "expm1", f64::exp_m1);
-    math1!(it, "log2", |x| if x < 0.0 { f64::NAN } else { x.log2() });
-    math1!(it, "log10", |x| if x < 0.0 { f64::NAN } else { x.log10() });
-    math1!(it, "log1p", |x| if x < -1.0 { f64::NAN } else { x.ln_1p() });
-    math1!(it, "sin", f64::sin);
-    math1!(it, "cos", f64::cos);
-    math1!(it, "tan", f64::tan);
-    math1!(it, "asin", f64::asin);
-    math1!(it, "acos", f64::acos);
-    math1!(it, "sinh", f64::sinh);
-    math1!(it, "cosh", f64::cosh);
-    math1!(it, "tanh", f64::tanh);
-    math1!(it, "asinh", f64::asinh);
-    math1!(it, "acosh", f64::acosh);
-    math1!(it, "atanh", f64::atanh);
-    math1!(it, "sinpi", |x| (std::f64::consts::PI * x).sin());
-    math1!(it, "cospi", |x| (std::f64::consts::PI * x).cos());
-    math1!(it, "deg2rad", f64::to_radians);
-    math1!(it, "rad2deg", f64::to_degrees);
+    math1!(it, 0);
+    math1!(it, 1);
+    math1!(it, 2);
+    math1!(it, 3);
+    math1!(it, 4);
+    math1!(it, 5);
+    math1!(it, 6);
+    math1!(it, 7);
+    math1!(it, 8);
+    math1!(it, 9);
+    math1!(it, 10);
+    math1!(it, 11);
+    math1!(it, 12);
+    math1!(it, 13);
+    math1!(it, 14);
+    math1!(it, 15);
+    math1!(it, 16);
+    math1!(it, 17);
+    math1!(it, 18);
+    math1!(it, 19);
+    math1!(it, 20);
+    math1!(it, 21);
+    math1!(it, 22);
+    math1!(it, 23);
+    math1!(it, 24);
     it.def_builtin("-", neg);
     // `-` must handle both unary and binary; neg dispatches on arity
     crate::stats::register(it);

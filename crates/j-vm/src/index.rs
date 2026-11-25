@@ -22,7 +22,7 @@ fn arr_desc(a: &Array) -> String {
     }
 }
 
-fn bounds_err(a: &Array, idx: &[Value]) -> String {
+pub fn bounds_err(a: &Array, idx: &[Value]) -> String {
     let reg = TypeRegistry::default();
     let s = idx.iter().map(|v| reg.show(v)).collect::<Vec<_>>().join(", ");
     format!("BoundsError: attempt to access {} at index [{s}]", arr_desc(a))

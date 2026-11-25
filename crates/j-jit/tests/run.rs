@@ -1,0 +1,92 @@
+//! The interpreter is the oracle: every program in tests/run must print the same with the JIT
+//! forced on, and errors raised in compiled code must match T0's message and stack trace.
+use j_vm::Interp;
+use j_vm::tier::JitMode;
+
+fn run(src: &str, mode: JitMode) -> String {
+    let src = src.to_string();
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let mut it = Interp::new();
+            it.capture = true;
+            it.jit_mode = mode;
+            if mode != JitMode::Off {
+                it.jit = Some(Box::new(j_jit::Jit::new()));
+            }
+            let r = it.run_source(&src);
+            let mut out = String::from_utf8_lossy(&it.out).to_string();
+            if let Err(e) = r {
+                out.push_str(&format!("\n<J ERROR> {}", it.format_error(&e)));
+            }
+            out
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn check_dir(dir: &str, mode: JitMode) {
+    let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "j")).collect();
+    names.sort();
+    let mut failed = Vec::new();
+    for path in names {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_default().replace("\r\n", "\n");
+        let got = run(&src, mode).replace("\r\n", "\n");
+        if got != expected {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            eprintln!("=== {name} ({mode:?}): output differs");
+            for (i, (a, b)) in expected.lines().zip(got.lines()).enumerate() {
+                if a != b {
+                    eprintln!("  line {}:\n    expected: {a}\n    got:      {b}", i + 1);
+                }
+            }
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty(), "programs differing with JIT {mode:?}: {failed:?}");
+}
+
+const RUN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/run");
+const J_ONLY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/run/j_only");
+
+#[test]
+fn programs_jit_always() {
+    check_dir(RUN, JitMode::Always);
+    check_dir(J_ONLY, JitMode::Always);
+}
+
+#[test]
+fn programs_jit_auto() {
+    check_dir(RUN, JitMode::Auto);
+    check_dir(J_ONLY, JitMode::Auto);
+}
+
+/// Uncaught errors from compiled code: same message and stack trace as the interpreter.
+#[test]
+fn errors_match_interpreter() {
+    let cases = [
+        "g(v, i) = v[i]\nf(v, n) = g(v, n) + 1.0\nf([1.0, 2.0], 3)",
+        "function f(A)\n    s = 0.0\n    for i in 1:3\n        s += A[i, 2]\n    end\n    s\nend\nf([1.0 2.0; 3.0 4.0])",
+        "h(x) = sqrt(x)\nk(x) = h(x - 10.0)\nk(2.0)",
+        "f(x) = log(x)\nf(-1.0)",
+        "f(a, b) = a % b\nf(1, 0)",
+        "f(a, b) = a ÷ b\nf(1, 0)",
+        "f(a, b) = a ^ b\nf(2, -1)",
+        "f(a, b) = a ^ b\nf(-2.0, 0.5)",
+        "function f(v, n)\n    s = 0.0\n    for i in 1:2:n\n        s += v[i]\n    end\n    s\nend\nf([1.0, 2.0], 9)",
+        "function f(a, s, b)\n    t = 0\n    for i in a:s:b\n        t += i\n    end\n    t\nend\nf(1, 0, 3)",
+        "f(v) = size(v, 0)\nf([1, 2])",
+        "f(n) = n == 0 ? 0 : 1 + f(n - 1)\nf(10_000_000)",
+        "function f(v)\n    v[length(v) + 1] = 1\n    v\nend\nf([1, 2])",
+    ];
+    for src in cases {
+        // recursion depth limits differ between the tiers (frames vs native stack)
+        let norm = |s: String| s.split(" (repeats ").next().unwrap().to_string();
+        let t0 = norm(run(src, JitMode::Off));
+        let t1 = norm(run(src, JitMode::Always));
+        assert_eq!(t0, t1, "T0 and JIT disagree on:\n{src}");
+        assert!(t0.contains("<J ERROR>"), "expected an error from:\n{src}");
+    }
+}

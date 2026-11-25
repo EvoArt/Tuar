@@ -1,0 +1,408 @@
+//! Tiering between the T0 interpreter and native code (PLAN.md decision 5).
+//!
+//! The JIT itself lives in the `j-jit` crate and plugs in through [`JitBackend`]. This module owns
+//! the interpreter side: per-(method, argument types) call counters, the policy for when to compile,
+//! and the trampoline that passes unboxed arguments to native code.
+//!
+//! Native ABI: every argument is flattened into 64-bit words (see [`Kind::words`]). Arrays are
+//! passed as `(Rc pointer, data pointer, dims...)`. Native code never calls back into the
+//! interpreter; errors are reported through [`JitCtx`].
+use crate::interp::{Ctrl, Interp, JError, R};
+use crate::lower::{Lambda, Node};
+use crate::value::*;
+use std::rc::Rc;
+
+/// The value kinds native code works with unboxed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Nothing,
+    Bool,
+    Int,
+    Float,
+    /// `Vector{Float64}`
+    VecF,
+    /// `Vector{Int64}`
+    VecI,
+    /// `Matrix{Float64}`
+    MatF,
+}
+
+impl Kind {
+    pub fn of(v: &Value) -> Option<Kind> {
+        Some(match v {
+            Value::Nothing => Kind::Nothing,
+            Value::Bool(_) => Kind::Bool,
+            Value::Int(_) => Kind::Int,
+            Value::Float(_) => Kind::Float,
+            Value::Arr(a) => match (&a.data, a.dims.len()) {
+                (ArrData::F64(_), 1) => Kind::VecF,
+                (ArrData::I64(_), 1) => Kind::VecI,
+                (ArrData::F64(_), 2) => Kind::MatF,
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+    /// Number of 64-bit words in the flattened representation.
+    pub fn words(self) -> usize {
+        match self {
+            Kind::Nothing => 0,
+            Kind::Bool | Kind::Int | Kind::Float => 1,
+            Kind::VecF | Kind::VecI => 3,
+            Kind::MatF => 4,
+        }
+    }
+    pub fn is_array(self) -> bool {
+        matches!(self, Kind::VecF | Kind::VecI | Kind::MatF)
+    }
+    /// The J type, for dispatch.
+    pub fn jtype(self) -> Type {
+        match self {
+            Kind::Nothing => Type::Nothing,
+            Kind::Bool => Type::Bool,
+            Kind::Int => Type::Int64,
+            Kind::Float => Type::Float64,
+            Kind::VecF => Type::Array(Some(Box::new(Type::Float64)), Some(1)),
+            Kind::VecI => Type::Array(Some(Box::new(Type::Int64)), Some(1)),
+            Kind::MatF => Type::Array(Some(Box::new(Type::Float64)), Some(2)),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Nothing => "Nothing",
+            Kind::Bool => "Bool",
+            Kind::Int => "Int64",
+            Kind::Float => "Float64",
+            Kind::VecF => "Vector{Float64}",
+            Kind::VecI => "Vector{Int64}",
+            Kind::MatF => "Matrix{Float64}",
+        }
+    }
+}
+
+/// Entry point: `entry(ctx, args, ret)`; `args` holds the flattened arguments, `ret` one word.
+pub type EntryFn = unsafe extern "C" fn(*mut JitCtx, *const u64, *mut u64);
+
+/// A compiled specialisation of a method, callable from the interpreter.
+pub struct NativeEntry {
+    pub entry: EntryFn,
+    pub params: Vec<Kind>,
+    /// Parameters written in place (`x[i] = v`): made unique (copy-on-write) before the call.
+    pub mutated: Vec<bool>,
+    pub ret: Kind,
+    /// `!` function: hand the (in-place updated) first argument back to the caller.
+    pub inout: bool,
+}
+
+/// Shared state between the interpreter and native code. `err` must stay the first field: native
+/// code tests it after calls.
+#[repr(C)]
+pub struct JitCtx {
+    pub err: u64,
+    /// Native code reports a stack overflow below this stack address.
+    pub stack_limit: u64,
+    pub error: Option<JError>,
+    /// Error sites (function name, line), indexed by the site ids baked into native code.
+    pub sites: Vec<(Sym, u32)>,
+}
+
+impl JitCtx {
+    pub fn new() -> JitCtx {
+        JitCtx { err: 0, stack_limit: 0, error: None, sites: Vec::new() }
+    }
+    /// Record an error raised at `site` (sets the flag native code tests).
+    pub fn raise(&mut self, site: u32, msg: String) {
+        let (name, line) = self.sites[site as usize].clone();
+        let mut e = JError::new(msg, line);
+        e.trace.push((name, line));
+        self.error = Some(e);
+        self.err = 1;
+    }
+    /// An error passed through the native frame `site` on its way out.
+    pub fn trace(&mut self, site: u32) {
+        let s = self.sites[site as usize].clone();
+        if let Some(e) = &mut self.error {
+            e.trace.push(s);
+        }
+    }
+    pub fn site(&mut self, name: Sym, line: u32) -> u32 {
+        self.sites.push((name, line));
+        (self.sites.len() - 1) as u32
+    }
+}
+
+impl Default for JitCtx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JitMode {
+    /// T0 only.
+    Off,
+    /// Compile functions with loops or recursion on their first call, others after a few calls.
+    Auto,
+    /// Compile everything compilable on its first call (testing).
+    Always,
+}
+
+impl JitMode {
+    /// From the `J_JIT` environment variable (`off`, `auto`, `always`); default `auto`.
+    pub fn from_env() -> JitMode {
+        match std::env::var("J_JIT").as_deref() {
+            Ok("off") | Ok("0") => JitMode::Off,
+            Ok("always") => JitMode::Always,
+            _ => JitMode::Auto,
+        }
+    }
+}
+
+/// Calls of a non-looping, non-recursive specialisation before it is compiled (`JitMode::Auto`).
+pub const CALLS_BEFORE_COMPILE: u32 = 16;
+
+pub trait JitBackend {
+    /// Compile method `m` of function `fid` for the argument types of `args`.
+    fn compile(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value]) -> Option<Rc<NativeEntry>>;
+    /// Human-readable listing of the compiled code for `@code_ir` / `@code_native`.
+    fn describe(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value], native: bool) -> String;
+}
+
+#[derive(Clone)]
+pub enum TierState {
+    Interp { calls: u32, hot: bool },
+    Failed,
+    Native(Rc<NativeEntry>),
+}
+
+/// Per-(method, argument-type key) tier state, stored in the method.
+#[derive(Clone)]
+pub struct TierSlot {
+    pub key: u64,
+    pub epoch: u32,
+    pub state: TierState,
+}
+
+/// Does the body loop or call function `fid` directly (recursion)? Such functions are compiled on
+/// their first call.
+pub fn is_hot(lam: &Lambda, fid: u32, it: &Interp) -> bool {
+    fn walk(n: &Node, fid: u32, it: &Interp) -> bool {
+        use Node::*;
+        match n {
+            While(..) | ForRange { .. } | ForIter { .. } | Comprehension { .. } => true,
+            Call { f, args, .. } => {
+                let direct = match &**f {
+                    Const(Value::Func(g)) => *g == fid,
+                    Global(g) => matches!(it.globals[*g as usize], Value::Func(h) if h == fid),
+                    _ => false,
+                };
+                direct || walk(f, fid, it) || args.iter().any(|a| walk(&a.node, fid, it))
+            }
+            _ => {
+                let mut hot = false;
+                n.for_each_child(&mut |c| hot = hot || walk(c, fid, it));
+                hot
+            }
+        }
+    }
+    walk(&lam.body, fid, it)
+}
+
+impl Interp {
+    /// Tier-up hook, called by `call_fid` once method `m` has been selected. `None`: run in T0.
+    pub(crate) fn tier_call(&mut self, fid: u32, m: u32, key: u64, args: &mut Vec<Value>) -> Option<R> {
+        let epoch = self.epoch;
+        let state = {
+            let method = &self.fns[fid as usize].methods[m as usize];
+            let mut tier = method.tier.borrow_mut();
+            let pos = match tier.iter().position(|s| s.key == key) {
+                Some(p) => p,
+                None => {
+                    tier.push(TierSlot { key, epoch, state: TierState::Interp { calls: 0, hot: is_hot(&method.lambda, fid, self) } });
+                    tier.len() - 1
+                }
+            };
+            let slot = &mut tier[pos];
+            if slot.epoch != epoch {
+                slot.epoch = epoch;
+                slot.state = TierState::Interp { calls: 0, hot: is_hot(&method.lambda, fid, self) };
+            }
+            match &mut slot.state {
+                TierState::Interp { calls, hot } => {
+                    *calls += 1;
+                    let ready = self.jit_mode == JitMode::Always || *hot || *calls >= CALLS_BEFORE_COMPILE;
+                    if !ready {
+                        return None;
+                    }
+                    None
+                }
+                s => Some(s.clone()),
+            }
+        };
+        let ne = match state {
+            Some(TierState::Native(ne)) => ne,
+            Some(_) => return None,
+            None => {
+                let mut jit = self.jit.take()?;
+                let r = jit.compile(self, fid, m, args);
+                self.jit = Some(jit);
+                let method = &self.fns[fid as usize].methods[m as usize];
+                let mut tier = method.tier.borrow_mut();
+                if let Some(slot) = tier.iter_mut().find(|s| s.key == key) {
+                    slot.state = match &r {
+                        Some(ne) => TierState::Native(ne.clone()),
+                        None => TierState::Failed,
+                    };
+                }
+                r?
+            }
+        };
+        Some(self.call_native(&ne, args))
+    }
+
+    /// Call native code with interpreter values.
+    pub fn call_native(&mut self, ne: &NativeEntry, args: &mut Vec<Value>) -> R {
+        let mut words: Vec<u64> = Vec::with_capacity(16);
+        for (i, a) in args.iter_mut().enumerate() {
+            let k = ne.params[i];
+            match (k, a) {
+                (Kind::Int, Value::Int(x)) => words.push(*x as u64),
+                (Kind::Float, Value::Float(x)) => words.push(x.to_bits()),
+                (Kind::Bool, Value::Bool(b)) => words.push(*b as u64),
+                (Kind::Nothing, Value::Nothing) => {}
+                (_, Value::Arr(rc)) if k.is_array() => {
+                    let data = if ne.mutated[i] {
+                        match &mut Rc::make_mut(rc).data {
+                            ArrData::F64(v) => v.as_mut_ptr() as u64,
+                            ArrData::I64(v) => v.as_mut_ptr() as u64,
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        match &rc.data {
+                            ArrData::F64(v) => v.as_ptr() as u64,
+                            ArrData::I64(v) => v.as_ptr() as u64,
+                            _ => unreachable!(),
+                        }
+                    };
+                    words.push(Rc::as_ptr(rc) as u64);
+                    words.push(data);
+                    for d in &rc.dims {
+                        words.push(*d as u64);
+                    }
+                }
+                _ => unreachable!("native argument kind mismatch"),
+            }
+        }
+        let mut ret = 0u64;
+        let ctx: *mut JitCtx = &mut *self.jit_ctx;
+        let marker = 0u8;
+        let sp = &marker as *const u8 as u64;
+        self.jit_ctx.stack_limit = sp.saturating_sub(self.native_stack_budget as u64);
+        self.jit_ctx.err = 0;
+        // SAFETY: `ne.entry` was compiled for exactly these argument kinds; arrays stay alive (owned
+        // by `args`) for the duration of the call, and mutated ones are uniquely owned.
+        unsafe { (ne.entry)(ctx, words.as_ptr(), &mut ret) };
+        if self.jit_ctx.err != 0 {
+            self.jit_ctx.err = 0;
+            let e = self.jit_ctx.error.take().unwrap_or_else(|| JError::new("native code failed", self.line));
+            return Err(Ctrl::Err(Box::new(e)));
+        }
+        let v = match ne.ret {
+            Kind::Nothing => Value::Nothing,
+            Kind::Bool => Value::Bool(ret != 0),
+            Kind::Int => Value::Int(ret as i64),
+            Kind::Float => Value::Float(f64::from_bits(ret)),
+            Kind::VecF | Kind::VecI | Kind::MatF => {
+                // native code only returns arrays it was given
+                let p = ret as *const Array;
+                // SAFETY: `p` came from `Rc::as_ptr` of an array in `args`, which is still alive.
+                unsafe {
+                    Rc::increment_strong_count(p);
+                    Value::Arr(Rc::from_raw(p))
+                }
+            }
+        };
+        if ne.inout {
+            args.truncate(1);
+        }
+        Ok(v)
+    }
+}
+
+impl Node {
+    /// Visit the direct children of a node.
+    pub fn for_each_child(&self, f: &mut dyn FnMut(&Node)) {
+        use Node::*;
+        match self {
+            Const(_) | Local(_) | Global(_) | Line(_) | Break | Continue | NewStruct(..) | TypeVal(_) => {}
+            SetLocal(_, v) | SetGlobal(_, v) | Not(v) | Return(v) | Neg(_, v) | GetField(v, _) | TypeAssert(v, _) | Time(v) | Elapsed(v) | Assert(v, _) | Show(_, v) => f(v),
+            BroadcastAssign { val, .. } | Destructure { val, .. } => f(val),
+            Block(ns) | HCat(ns) | StrCat(ns) => ns.iter().for_each(|n| f(n)),
+            If(a, b, c) => {
+                f(a);
+                f(b);
+                f(c)
+            }
+            And(a, b) | Or(a, b) | While(a, b) | Bin(_, _, a, b) => {
+                f(a);
+                f(b)
+            }
+            ForRange { start, step, stop, body, .. } => {
+                f(start);
+                if let Some(s) = step {
+                    f(s);
+                }
+                f(stop);
+                f(body)
+            }
+            ForIter { iter, body, .. } => {
+                f(iter);
+                f(body)
+            }
+            Call { f: g, args, kw, .. } | CallInout { f: g, args, kw, .. } => {
+                f(g);
+                args.iter().for_each(|a| f(&a.node));
+                kw.iter().for_each(|(_, n)| f(n));
+            }
+            Tuple(args) | Vect(args) => args.iter().for_each(|a| f(&a.node)),
+            NamedTuple(_, vs) => vs.iter().for_each(|n| f(n)),
+            VCat(rows) => rows.iter().flatten().for_each(|n| f(n)),
+            TypedVect(t, es) => {
+                f(t);
+                es.iter().for_each(|n| f(n))
+            }
+            Comprehension { specs, filter, body, .. } => {
+                specs.iter().for_each(|(_, n)| f(n));
+                if let Some(x) = filter {
+                    f(x);
+                }
+                f(body)
+            }
+            Index(b, idx) => {
+                f(b);
+                idx.iter().for_each(|n| f(n))
+            }
+            SetIndex { idx, val, .. } => {
+                idx.iter().for_each(|n| f(n));
+                f(val)
+            }
+            SetField { obj, val, .. } => {
+                f(obj);
+                f(val)
+            }
+            MakeClosure { captures, .. } => captures.iter().for_each(|n| f(n)),
+            Broadcast { f: g, args, kw, .. } => {
+                f(g);
+                args.iter().for_each(|n| f(n));
+                kw.iter().for_each(|(_, n)| f(n));
+            }
+            Try { body, catch, finally, .. } => {
+                f(body);
+                f(catch);
+                if let Some(x) = finally {
+                    f(x);
+                }
+            }
+        }
+    }
+}

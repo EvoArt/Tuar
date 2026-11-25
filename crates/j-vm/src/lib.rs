@@ -7,6 +7,7 @@ pub mod linalg;
 pub mod lower;
 pub mod rng;
 pub mod stats;
+pub mod tier;
 pub mod value;
 
 pub use interp::{Interp, JError};

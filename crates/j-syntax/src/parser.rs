@@ -307,11 +307,12 @@ impl Parser {
         }
         self.next();
         self.skip_newlines();
+        let rhs_line = self.line();
         let rhs = self.parse_assignment(comma)?;
         Ok(match op.as_str() {
             "=" => {
                 if is_short_function_lhs(&lhs) {
-                    let rhs = if rhs.is_head("block") { rhs } else { wrap_block(rhs, 0) };
+                    let rhs = if rhs.is_head("block") { rhs } else { wrap_block(rhs, rhs_line) };
                     Expr::node("=", vec![lhs, rhs])
                 } else {
                     Expr::node("=", vec![lhs, rhs])

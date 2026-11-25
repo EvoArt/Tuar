@@ -44,6 +44,14 @@ pub struct Method {
     pub sig: Vec<Type>,
     pub vararg: bool,
     pub lambda: Rc<Lambda>,
+    /// Tier state per argument-type key (see `tier.rs`).
+    pub tier: std::cell::RefCell<Vec<crate::tier::TierSlot>>,
+}
+
+impl Method {
+    pub fn new(sig: Vec<Type>, vararg: bool, lambda: Rc<Lambda>) -> Method {
+        Method { sig, vararg, lambda, tier: Default::default() }
+    }
 }
 
 pub struct Function {
@@ -77,6 +85,12 @@ pub struct Interp {
     pub file: String,
     /// Loading the standard library: may extend base functions, and new functions are base.
     pub base_mode: bool,
+    /// T1 backend (installed by the embedder, e.g. the CLI) and when to use it.
+    pub jit: Option<Box<dyn crate::tier::JitBackend>>,
+    pub jit_mode: crate::tier::JitMode,
+    pub jit_ctx: Box<crate::tier::JitCtx>,
+    /// Native stack native code may use per entry from the interpreter.
+    pub native_stack_budget: usize,
 }
 
 impl Default for Interp {
@@ -106,6 +120,10 @@ impl Interp {
             start: Instant::now(),
             file: "none".into(),
             base_mode: false,
+            jit: None,
+            jit_mode: crate::tier::JitMode::Off,
+            jit_ctx: Box::new(crate::tier::JitCtx::new()),
+            native_stack_budget: 16 << 20,
         };
         crate::builtins::register(&mut it);
         it.base_mode = true;
@@ -354,7 +372,7 @@ impl Interp {
                 let mut lw = Lowerer::new(self);
                 lw.lower_lambda(&sig.name, &params, &sig.kwparams, &body_e, line)?
             };
-            let m = Method { sig: types[..k].to_vec(), vararg: params.last().is_some_and(|p| p.vararg), lambda: Rc::new(lam) };
+            let m = Method::new(types[..k].to_vec(), params.last().is_some_and(|p| p.vararg), Rc::new(lam));
             let f = &mut self.fns[fid as usize];
             if let Some(existing) = f.methods.iter_mut().find(|x| x.sig == m.sig && x.vararg == m.vararg) {
                 *existing = m;
@@ -443,7 +461,7 @@ impl Interp {
             slot_names: fields.clone(),
             line,
         };
-        self.fns[ctor as usize].methods.push(Method { sig: vec![Type::Any; n], vararg: false, lambda: Rc::new(lam) });
+        self.fns[ctor as usize].methods.push(Method::new(vec![Type::Any; n], false, Rc::new(lam)));
         self.types.structs.push(StructDef { name: Rc::from(name.as_str()), fields, types: ftypes, mutable, supertype, ctor });
         self.set_global(&name, Value::Type(Rc::new(Type::Struct(sid))));
         self.epoch += 1;
@@ -612,6 +630,11 @@ impl Interp {
             }
             return Err(self.method_error(fid, args));
         }
+        if self.jit_mode != crate::tier::JitMode::Off && key != 0 && kw.is_empty() {
+            if let Some(r) = self.tier_call(fid, m, key, args) {
+                return r;
+            }
+        }
         let lam = self.fns[fid as usize].methods[m as usize].lambda.clone();
         self.invoke(&lam, args, kw, &[])
     }
@@ -661,6 +684,28 @@ impl Interp {
         best.map(|b| b as u32).unwrap_or(NO_METHOD)
     }
 
+    /// `dispatch` on argument types instead of values (types must be concrete).
+    pub fn dispatch_types(&self, fid: u32, tys: &[Type]) -> Option<u32> {
+        let f = &self.fns[fid as usize];
+        let mut best: Option<usize> = None;
+        for (i, m) in f.methods.iter().enumerate() {
+            let n = m.sig.len();
+            let arity_ok = if m.vararg { tys.len() + 1 >= n } else { tys.len() == n };
+            if !arity_ok {
+                continue;
+            }
+            let ok = tys.iter().enumerate().all(|(k, t)| self.types.subtype(t, if k < n { &m.sig[k] } else { &m.sig[n - 1] }));
+            if !ok {
+                continue;
+            }
+            best = match best {
+                Some(b) if !self.more_specific(&m.sig, &f.methods[b].sig) => Some(b),
+                _ => Some(i),
+            };
+        }
+        best.map(|b| b as u32)
+    }
+
     fn more_specific(&self, a: &[Type], b: &[Type]) -> bool {
         a.len() >= b.len() && a.iter().zip(b).all(|(x, y)| self.types.subtype(x, y)) && a != b
     }
@@ -691,6 +736,7 @@ impl Interp {
         let saved_base = self.base;
         let saved_line = self.line;
         self.base = base;
+        self.line = lam.line;
         self.depth += 1;
         let mut r: R = Ok(Value::Nothing);
         // keyword arguments
@@ -775,6 +821,12 @@ impl Interp {
             if self.global_const[g as usize] && !matches!(self.globals[g as usize], Value::Undef) {
                 let name = self.global_names[g as usize].clone();
                 return Err(self.err(format!("invalid assignment to constant `{name}`")));
+            }
+        }
+        if let LValue::Global(g) = lv {
+            // compiled code treats function and type bindings as constants
+            if matches!(self.globals[g as usize], Value::Func(_) | Value::Type(_)) {
+                self.epoch += 1;
             }
         }
         *self.lv_slot(lv) = v;
@@ -1457,8 +1509,19 @@ impl Interp {
             frames.push((Rc::from("top-level scope"), e.line));
         }
         s.push_str("\nStacktrace:");
-        for (i, (name, line)) in frames.iter().enumerate() {
-            s.push_str(&format!("\n [{}] {name}\n   @ {}:{line}", i + 1, self.file));
+        // consecutive identical frames (deep recursion) are shown once, as Julia does
+        let mut i = 0;
+        let mut k = 0;
+        while i < frames.len() {
+            let mut n = 1;
+            while i + n < frames.len() && frames[i + n] == frames[i] {
+                n += 1;
+            }
+            let (name, line) = &frames[i];
+            k += 1;
+            let rep = if n > 1 { format!(" (repeats {n} times)") } else { String::new() };
+            s.push_str(&format!("\n [{k}] {name}{rep}\n   @ {}:{line}", self.file));
+            i += n;
         }
         s
     }

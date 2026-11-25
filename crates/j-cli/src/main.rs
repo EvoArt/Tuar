@@ -76,6 +76,7 @@ fn real_main(args: Vec<String>) -> i32 {
 
 fn run(src: &str, file: &str, show_last: bool) -> i32 {
     let mut it = Interp::new();
+    j_jit::install(&mut it);
     it.file = file.to_string();
     let r = it.run_source(src);
     let code = match r {
@@ -100,6 +101,7 @@ fn run(src: &str, file: &str, show_last: bool) -> i32 {
 
 fn repl() -> i32 {
     let mut it = Interp::new();
+    j_jit::install(&mut it);
     it.file = "REPL".into();
     println!("J {} (Julia syntax, stats built in). Ctrl-D to exit.", env!("CARGO_PKG_VERSION"));
     let stdin = std::io::stdin();
