@@ -17,3 +17,7 @@ println(Float64(3), " ", Int(3.0), " ", float(2), " ", Bool(1))
 println(true + true, " ", 3 * true, " ", -true)
 println(1:5, " ", 1:2:9, " ", 10:-3:1, " ", collect(1:2:9), " ", length(1:0))
 println(0.0:0.25:1.0, " ", collect(0.0:0.25:1.0))
+# exp/log are ports of Julia's own implementations: bit-identical on every platform
+println(log(0.5), " ", log(1.01), " ", log(3.0e-310), " ", log(1.7e308), " ", log2(10.0), " ", log10(2.0e-5))
+println(exp(-0.3), " ", exp(700.0), " ", exp(-740.0), " ", exp2(0.37), " ", exp10(-3.7), " ", exp(1.0e-9))
+println(sin(1.0e6), " ", cos(-2.5), " ", tan(1.2), " ", atan(0.7), " ", asin(0.3), " ", acos(-0.9))

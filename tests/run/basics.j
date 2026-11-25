@@ -45,3 +45,4 @@ try
 catch e
     println("caught: ", e)
 end
+println('b' - 'a', " ", 'z' - 'a')

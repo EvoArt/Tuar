@@ -20,3 +20,4 @@ Float64 Vector{Int64} Matrix{Float64}
 [3, 2, 1] cba
 1 + 2 = 3
 caught: ErrorException("boom")
+1 25

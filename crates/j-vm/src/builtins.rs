@@ -591,6 +591,7 @@ fn arith(it: &mut Interp, op: BinOp, a: &mut Vec<Value>) -> R {
             BinOp::Eq => Ok(Value::Bool(p == q)),
             _ => Err(no_method(it, op.name(), &[x, y])),
         },
+        (Value::Char(c), Value::Char(d)) if op == BinOp::Sub => Ok(Value::Int(*c as i64 - *d as i64)),
         (Value::Char(p), Value::Char(q)) => match op {
             BinOp::Lt => Ok(Value::Bool(p < q)),
             BinOp::Le => Ok(Value::Bool(p <= q)),
@@ -601,7 +602,6 @@ fn arith(it: &mut Interp, op: BinOp, a: &mut Vec<Value>) -> R {
         },
         (Value::Char(c), Value::Int(i)) if op == BinOp::Add => Ok(Value::Char(char::from_u32((*c as i64 + i) as u32).unwrap_or('?'))),
         (Value::Char(c), Value::Int(i)) if op == BinOp::Sub => Ok(Value::Char(char::from_u32((*c as i64 - i) as u32).unwrap_or('?'))),
-        (Value::Char(c), Value::Char(d)) if op == BinOp::Sub => Ok(Value::Int(*c as i64 - *d as i64)),
         _ => match op {
             BinOp::Eq => Ok(Value::Bool(values_equal(it, &x, &y)?)),
             BinOp::Lt => Ok(Value::Bool(isless(it, &x, &y)?)),
@@ -776,12 +776,12 @@ pub const MATH1: &[(&str, fn(f64) -> f64, bool)] = &[
     ("sqrt", |x| if x < 0.0 { f64::NAN } else { x.sqrt() }, true),
     ("√", |x| if x < 0.0 { f64::NAN } else { x.sqrt() }, true),
     ("cbrt", f64::cbrt, true),
-    ("exp", f64::exp, true),
-    ("exp2", f64::exp2, true),
-    ("exp10", |x| 10f64.powf(x), true),
+    ("exp", crate::jmath::exp, true),
+    ("exp2", crate::jmath::exp2, true),
+    ("exp10", crate::jmath::exp10, true),
     ("expm1", f64::exp_m1, true),
-    ("log2", |x| if x < 0.0 { f64::NAN } else { x.log2() }, true),
-    ("log10", |x| if x < 0.0 { f64::NAN } else { x.log10() }, true),
+    ("log2", crate::jmath::log2, true),
+    ("log10", crate::jmath::log10, true),
     ("log1p", |x| if x < -1.0 { f64::NAN } else { x.ln_1p() }, true),
     ("sin", libm::sin, true),
     ("cos", libm::cos, true),
@@ -798,7 +798,7 @@ pub const MATH1: &[(&str, fn(f64) -> f64, bool)] = &[
     ("cospi", |x| (std::f64::consts::PI * x).cos(), true),
     ("deg2rad", f64::to_radians, true),
     ("rad2deg", f64::to_degrees, true),
-    ("log", |x| if x < 0.0 { f64::NAN } else { x.ln() }, false),
+    ("log", crate::jmath::log, false),
     ("atan", libm::atan, false),
 ];
 

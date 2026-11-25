@@ -3,6 +3,7 @@ pub mod broadcast;
 pub mod builtins;
 pub mod index;
 pub mod interp;
+pub mod jmath;
 pub mod linalg;
 pub mod lower;
 pub mod rng;
