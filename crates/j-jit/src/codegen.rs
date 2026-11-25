@@ -11,7 +11,7 @@
 //! Native functions return their result flattened (arrays: all words, with a reference for the
 //! caller), followed for in-out functions by the final value of the in-out argument.
 use crate::infer::{Bail, IResult, Intr, Target, Ty, bin_kind};
-use crate::ir::{Check, Func, Lit, Op, Term, Unwind, V};
+use crate::ir::{Check, Func, Lit, Op, Term, Unrolled, Unwind, V};
 use crate::rt::{RtDesc, RtFn};
 use crate::{Jit, Spec};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -27,6 +27,8 @@ use j_vm::lower::BinOp;
 use j_vm::tier::Kind;
 use j_vm::value::Sym;
 use std::collections::HashMap;
+
+mod simd;
 
 pub fn abi_param(c: char) -> AbiParam {
     match c {
@@ -156,6 +158,8 @@ struct Gen<'a, 'b> {
     site_ids: HashMap<u32, u32>,
     /// Field names of every struct type.
     fields: Vec<Vec<Sym>>,
+    /// Block parameters replaced by the value whose buffer they always hold.
+    alias: HashMap<V, V>,
 }
 
 pub fn gen_native(jit: &mut Jit, it: &mut Interp, sid: usize) -> IResult<Function> {
@@ -197,6 +201,7 @@ pub fn gen_native(jit: &mut Jit, it: &mut Interp, sid: usize) -> IResult<Functio
             site_base,
             site_ids: HashMap::new(),
             fields: it.types.structs.iter().map(|d| d.fields.clone()).collect(),
+            alias: HashMap::new(),
         };
         let r = g.body();
         let Gen { b, sites, .. } = g;
@@ -230,8 +235,75 @@ impl<'a, 'b> Gen<'a, 'b> {
         self.vals[v as usize][0]
     }
 
+    /// Array block parameters that always hold the same buffer as one value (e.g. an array a
+    /// loop updates in place: each `x[i] = v` is a new SSA value of the same buffer). They get
+    /// that value's words instead of block parameters, so loops do not shuffle them around.
+    fn same_buffer_params(&self) -> HashMap<V, V> {
+        let f = self.f;
+        // results that are their operand's buffer
+        let mut ident: HashMap<V, V> = HashMap::new();
+        for &b in &f.rpo {
+            for inst in &f.blocks[b as usize].insts {
+                if let Op::SetElt(a, ..) | Op::SetIndex(a, ..) | Op::TypeAssert(a, _) = &inst.op {
+                    if self.kind(inst.dst).is_array() {
+                        ident.insert(inst.dst, *a);
+                    }
+                }
+            }
+        }
+        let mut alias: HashMap<V, V> = HashMap::new();
+        let root = |alias: &HashMap<V, V>, mut v: V| loop {
+            match ident.get(&v).or_else(|| alias.get(&v)) {
+                Some(w) => v = *w,
+                None => return v,
+            }
+        };
+        // incoming arguments of each block parameter
+        let mut incoming: HashMap<V, Vec<V>> = HashMap::new();
+        for &b in &f.rpo {
+            for e in f.term(b).edges() {
+                for (p, a) in f.blocks[e.to as usize].params.iter().zip(&e.args) {
+                    incoming.entry(*p).or_default().push(*a);
+                }
+            }
+        }
+        loop {
+            let mut changed = false;
+            for &b in &f.rpo[1..] {
+                for &p in &f.blocks[b as usize].params {
+                    if alias.contains_key(&p) || !self.kind(p).is_array() {
+                        continue;
+                    }
+                    let mut same: Option<V> = None;
+                    let mut ok = true;
+                    for a in incoming.get(&p).map(|v| v.as_slice()).unwrap_or(&[]) {
+                        let r = root(&alias, *a);
+                        if r == p || Some(r) == same || self.ty(*a) != self.ty(p) {
+                            ok &= self.ty(*a) == self.ty(p);
+                            continue;
+                        }
+                        if same.is_some() {
+                            ok = false;
+                            break;
+                        }
+                        same = Some(r);
+                    }
+                    if let (true, Some(w)) = (ok, same) {
+                        alias.insert(p, w);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        alias.keys().map(|p| (*p, root(&alias, *p))).collect()
+    }
+
     fn body(&mut self) -> IResult<()> {
         let f = self.f;
+        self.alias = self.same_buffer_params();
         // blocks and their parameters first: edges may point forward
         for &bb in &f.rpo {
             let blk = self.b.create_block();
@@ -248,6 +320,9 @@ impl<'a, 'b> Gen<'a, 'b> {
                 }
             } else {
                 for &p in &f.blocks[bb as usize].params {
+                    if self.alias.contains_key(&p) {
+                        continue;
+                    }
                     let vs = ty_types(self.ty(p)).into_iter().map(|t| self.b.append_block_param(blk, t)).collect();
                     self.vals[p as usize] = vs;
                 }
@@ -255,6 +330,12 @@ impl<'a, 'b> Gen<'a, 'b> {
         }
         for &bb in &f.rpo {
             self.b.switch_to_block(self.blocks[bb as usize].unwrap());
+            for &p in &f.blocks[bb as usize].params {
+                if let Some(w) = self.alias.get(&p) {
+                    // `w` dominates the block, so its words are emitted already
+                    self.vals[p as usize] = self.vals[*w as usize].clone();
+                }
+            }
             if bb == 0 && f.calls_user {
                 // stack check (only functions that call others can recurse)
                 let sp = self.b.ins().get_stack_pointer(types::I64);
@@ -278,11 +359,14 @@ impl<'a, 'b> Gen<'a, 'b> {
                 self.unwind = u;
                 self.raise_if(bad, "jit_raise_stack", &[]);
             }
-            for inst in &f.blocks[bb as usize].insts {
-                self.line = inst.line;
-                self.unwind = inst.unwind.clone();
-                let out = self.emit(&inst.op, inst.dst)?;
-                self.vals[inst.dst as usize] = out;
+            let simd = f.unrolled.iter().find(|u| u.block == bb).is_some_and(|u| self.emit_simd(u));
+            if !simd {
+                for inst in &f.blocks[bb as usize].insts {
+                    self.line = inst.line;
+                    self.unwind = inst.unwind.clone();
+                    let out = self.emit(&inst.op, inst.dst)?;
+                    self.vals[inst.dst as usize] = out;
+                }
             }
             match f.term(bb) {
                 Term::Unreachable => self.return_dummy(),
@@ -332,6 +416,9 @@ impl<'a, 'b> Gen<'a, 'b> {
         let params = &self.f.blocks[to as usize].params;
         let mut out = Vec::new();
         for (p, a) in params.iter().zip(args) {
+            if self.alias.contains_key(p) {
+                continue;
+            }
             let t = self.ty(*p);
             out.extend(self.coerce(*a, t));
         }

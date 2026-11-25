@@ -342,6 +342,16 @@ impl Jit {
             let mut ctx = self.module.make_context();
             ctx.func = f;
             self.module.define_function(id, &mut ctx).map_err(|e| Bail(format!("{e:?}")))?;
+            // `J_JIT_DUMP=dir`: machine code of each native function, for `objdump -D -b binary
+            // -m i386:x86-64 dir/<n>-<name>.bin`
+            if let (Ok(dir), true) = (std::env::var("J_JIT_DUMP"), k % 2 == 0) {
+                if let Some(code) = ctx.compiled_code() {
+                    let s = &self.specs[group[k / 2]];
+                    let n = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+                    let name: String = s.name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+                    let _ = std::fs::write(format!("{dir}/{n:03}-{name}.bin"), code.code_buffer());
+                }
+            }
         }
         self.module.finalize_definitions().map_err(|e| Bail(e.to_string()))?;
         self.times[4] += t_cl.elapsed().as_secs_f64();

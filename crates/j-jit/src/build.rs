@@ -720,7 +720,7 @@ impl<'a> Builder<'a> {
         let exit = self.new_block();
         let mut start = a;
         let plan = match (step, node) {
-            (Step::Const(1), Some(n)) => plan_loop(n, bind),
+            (Step::Const(1), Some(n)) => plan_loop(self.it, n, bind),
             _ => None,
         };
         if let Some(plan) = plan {
@@ -846,19 +846,17 @@ impl<'a> Builder<'a> {
             let g = self.push(Op::InBounds(arr, ranges));
             ok = self.push(Op::And(ok, g));
         }
-        let fh = self.new_block();
+        // rotated: tested before the first trip and after each, one branch per trip
+        let first = self.push(Op::Bin(BinOp::Le, a, lim));
+        let ok = self.push(Op::And(ok, first));
+        let fb = self.new_block();
         let fi = self.new_val(None);
-        self.blocks[fh as usize].params.push(fi);
+        self.blocks[fb as usize].params.push(fi);
         let fexit = self.new_block();
         let fo = self.new_val(None);
         self.blocks[fexit as usize].params.push(fo);
-        self.br(ok, fh, vec![a], fexit, vec![a]);
-        self.cur = fh;
-        let go = self.push(Op::Bin(BinOp::Le, fi, lim));
-        let fb = self.new_block();
         let flatch = self.new_block();
-        self.br(go, fb, vec![], fexit, vec![fi]);
-        self.seal(fb);
+        self.br(ok, fb, vec![a], fexit, vec![a]);
         self.cur = fb;
         self.loops.push((flatch, exit));
         for (p, ..) in &plan.proven {
@@ -868,7 +866,8 @@ impl<'a> Builder<'a> {
         let mut bounds = vec![self.var.len() as V];
         let mut r = Ok(Some(fi));
         for k in 0..u {
-            let ik = if k == 0 {
+            // `fi + 0` too when unrolled: the copies stay instruction for instruction alike (SIMD)
+            let ik = if u == 1 {
                 fi
             } else {
                 let kv = self.lit(Lit::Int(k as i64));
@@ -898,8 +897,9 @@ impl<'a> Builder<'a> {
         self.cur = flatch;
         let uv = self.lit(Lit::Int(u as i64));
         let next = self.push(Op::Bin(BinOp::Add, fi, uv));
-        self.jump(fh, vec![next]);
-        self.seal(fh);
+        let go = self.push(Op::Bin(BinOp::Le, next, lim));
+        self.br(go, fb, vec![next], fexit, vec![next]);
+        self.seal(fb);
         self.seal(fexit);
         self.cur = fexit;
         Ok(Some(fo))
@@ -1077,13 +1077,20 @@ struct Plan {
     unroll: usize,
 }
 
-/// Bodies up to this many syntax nodes are unrolled.
-const UNROLL_MAX_NODES: usize = 80;
-const UNROLL: usize = 4;
+/// Syntax nodes an unrolled body may have in all its copies (bounds compile time): the factor
+/// is the largest of 8, 4, 2 within it. Small bodies get 8 copies: per-trip overhead matters
+/// most for them, and SIMD code pairs copies.
+const UNROLL_BUDGET: usize = 96;
+
+/// Builtins compiled inline (`infer::intrinsic`): calls of them do not stop unrolling.
+const CHEAP_CALLS: &[&str] = &["sqrt", "abs", "abs2", "length", "lastindex", "size", "float", "Float64", "iseven", "isodd"];
 
 /// What a loop body does, from its syntax.
 #[derive(Default)]
 struct Scan<'n> {
+    /// Calls of user functions or builtins other than the few compiled inline (`CHEAP_CALLS`):
+    /// they dominate the body's time, so unrolling it only costs compile time.
+    calls: bool,
     /// Variables assigned (an indexed assignment `x[i] = v` does not count: it keeps the length).
     assigned: HashSet<u32>,
     /// Nested loops, closures, `try`, ...: no plan.
@@ -1092,6 +1099,8 @@ struct Scan<'n> {
     nodes: usize,
     /// (node, array variable, index nodes) of `x[...]` and `x[...] = v` with `x` a variable.
     accesses: Vec<(&'n Node, u32, Vec<&'n Node>)>,
+    /// Is the callee node one of `CHEAP_CALLS`?
+    cheap: Option<&'n dyn Fn(&Node) -> bool>,
 }
 
 fn scan_lvalue(l: &LValue, s: &mut Scan<'_>) {
@@ -1128,11 +1137,15 @@ fn scan<'n>(n: &'n Node, s: &mut Scan<'n>) {
         }
         Break | Continue => s.jumps = true,
         Call { f, args: xs, kw, .. } => {
+            if s.cheap.is_none_or(|c| !c(f)) {
+                s.calls = true;
+            }
             scan(f, s);
             args(xs, s);
             kw.iter().for_each(|(_, x)| scan(x, s));
         }
         CallInout { f, args: xs, kw, target } => {
+            s.calls = true;
             scan_lvalue(target, s);
             scan(f, s);
             args(xs, s);
@@ -1168,6 +1181,7 @@ fn scan<'n>(n: &'n Node, s: &mut Scan<'n>) {
             scan(val, s);
         }
         Broadcast { f, args: xs, kw, .. } => {
+            s.calls = true;
             scan(f, s);
             xs.iter().for_each(|x| scan(x, s));
             kw.iter().for_each(|(_, x)| scan(x, s));
@@ -1206,8 +1220,16 @@ fn index_form(n: &Node, var: Option<u32>, s: &Scan<'_>) -> Option<Form> {
 
 /// Plan the fast copy of a counted loop with step 1 over `body`, if it is worth one: the body
 /// has array accesses the guard can prove, or is small enough to unroll.
-fn plan_loop(body: &Node, bind: Bind) -> Option<Plan> {
-    let mut s = Scan::default();
+fn plan_loop(it: &Interp, body: &Node, bind: Bind) -> Option<Plan> {
+    let cheap = |f: &Node| match callee_value(it, f) {
+        Some(Value::Func(fid)) => {
+            let func = &it.fns[fid as usize];
+            func.methods.is_empty() && CHEAP_CALLS.contains(&&*func.name)
+        }
+        Some(Value::Type(t)) => matches!(*t, Type::Float64),
+        _ => false,
+    };
+    let mut s = Scan { cheap: Some(&cheap), ..Scan::default() };
     scan(body, &mut s);
     if s.complex {
         return None;
@@ -1231,7 +1253,10 @@ fn plan_loop(body: &Node, bind: Bind) -> Option<Plan> {
             proven.push((*node as *const Node, *arr, forms));
         }
     }
-    let unroll = if !s.jumps && s.nodes <= UNROLL_MAX_NODES { UNROLL } else { 1 };
+    let unroll = match [8, 4, 2].into_iter().find(|u| u * s.nodes <= UNROLL_BUDGET) {
+        Some(u) if !s.jumps && !s.calls => u,
+        _ => 1,
+    };
     if proven.is_empty() && unroll == 1 {
         return None;
     }
