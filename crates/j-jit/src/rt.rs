@@ -237,6 +237,11 @@ pub extern "C" fn jit_call_rt(c: *mut JitCtx, site: u64, d: *const RtDesc, words
             Kind::Float => Value::Float(f64::from_bits(word(0))),
             Kind::Func(fid) => Value::Func(*fid),
             Kind::Const(id) => j_vm::tier::const_value(*id),
+            Kind::Struct(def) => {
+                // SAFETY: native code stored one word per field
+                let ws: Vec<u64> = (0..k.words()).map(word).collect();
+                j_vm::tier::struct_from_words(*def, &ws)
+            }
             Kind::VecF | Kind::VecI | Kind::MatF => {
                 let p = word(0) as *const Array;
                 // SAFETY: a live array; borrowed arguments get a reference of their own, the in-out

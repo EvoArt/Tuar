@@ -34,6 +34,61 @@ pub enum Kind {
     /// Another compile-time constant (e.g. a string), by index into the constant pool
     /// ([`const_value`]); only passed to builtins. Only inside compiled code.
     Const(u32),
+    /// An immutable struct whose fields are all declared `Float64`, `Int64` or `Bool`
+    /// ([`struct_layout`]): one word per field, in order.
+    Struct(u32),
+}
+
+thread_local! {
+    static LAYOUTS: std::cell::RefCell<Vec<Option<Rc<[Kind]>>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Field kinds of struct `def` if compiled code can hold it unboxed.
+pub fn struct_layout(def: u32) -> Option<Rc<[Kind]>> {
+    LAYOUTS.with(|l| l.borrow().get(def as usize).cloned().flatten())
+}
+
+/// Record the layout of a newly defined struct (`None`: not unboxable).
+pub fn set_struct_layout(def: u32, fields: Option<Vec<Kind>>) {
+    LAYOUTS.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.len() <= def as usize {
+            l.resize(def as usize + 1, None);
+        }
+        l[def as usize] = fields.map(Rc::from);
+    })
+}
+
+/// Forget all layouts (a new interpreter numbers its structs from 0).
+pub fn clear_struct_layouts() {
+    LAYOUTS.with(|l| l.borrow_mut().clear())
+}
+
+/// One word per field of an unboxable struct.
+pub fn struct_words(s: &StructVal, out: &mut Vec<u64>) {
+    for f in &s.fields {
+        out.push(match f {
+            Value::Int(i) => *i as u64,
+            Value::Float(x) => x.to_bits(),
+            Value::Bool(b) => *b as u64,
+            _ => unreachable!("unboxable struct with a non-scalar field"),
+        });
+    }
+}
+
+/// The struct `def` from one word per field.
+pub fn struct_from_words(def: u32, words: &[u64]) -> Value {
+    let layout = struct_layout(def).expect("struct layout");
+    let fields = layout
+        .iter()
+        .zip(words)
+        .map(|(k, w)| match k {
+            Kind::Int => Value::Int(*w as i64),
+            Kind::Float => Value::Float(f64::from_bits(*w)),
+            _ => Value::Bool(*w & 0xff != 0),
+        })
+        .collect();
+    Value::Struct(Rc::new(StructVal { def, fields }))
 }
 
 thread_local! {
@@ -70,6 +125,7 @@ impl Kind {
                 (ArrData::F64(_), 2) => Kind::MatF,
                 _ => return None,
             },
+            Value::Struct(st) if struct_layout(st.def).is_some() => Kind::Struct(st.def),
             _ => return None,
         })
     }
@@ -80,6 +136,7 @@ impl Kind {
             Kind::Bool | Kind::Int | Kind::Float => 1,
             Kind::VecF | Kind::VecI => 3,
             Kind::MatF => 4,
+            Kind::Struct(def) => struct_layout(def).map_or(0, |l| l.len()),
         }
     }
     pub fn is_array(self) -> bool {
@@ -97,6 +154,7 @@ impl Kind {
             Kind::MatF => Type::Array(Some(Box::new(Type::Float64)), Some(2)),
             Kind::Func(_) => Type::Function,
             Kind::Const(_) => Type::Any,
+            Kind::Struct(def) => Type::Struct(def),
         }
     }
     pub fn name(self) -> &'static str {
@@ -110,6 +168,7 @@ impl Kind {
             Kind::MatF => "Matrix{Float64}",
             Kind::Func(_) => "Function",
             Kind::Const(_) => "constant",
+            Kind::Struct(_) => "struct",
         }
     }
 }
@@ -353,6 +412,7 @@ impl Interp {
                 (Kind::Float, Value::Float(x)) => words.push(x.to_bits()),
                 (Kind::Bool, Value::Bool(b)) => words.push(*b as u64),
                 (Kind::Nothing, Value::Nothing) => {}
+                (Kind::Struct(_), Value::Struct(st)) => struct_words(st, &mut words),
                 (_, a @ Value::Arr(_)) if k.is_array() => {
                     if ne.owned[i] {
                         // hand over a unique reference (T0 copies on write the same way)
@@ -373,7 +433,15 @@ impl Interp {
                 _ => unreachable!("native argument kind mismatch"),
             }
         }
-        let mut ret = [0u64; 8];
+        let nret = ne.ret.words() + if ne.inout { ne.params[0].words() } else { 0 };
+        let mut small = [0u64; 16];
+        let mut big = Vec::new();
+        let ret: &mut [u64] = if nret <= small.len() {
+            &mut small
+        } else {
+            big.resize(nret, 0);
+            &mut big
+        };
         let marker = 0u8;
         let sp = &marker as *const u8 as u64;
         // native code may call builtins that run J code that enters native code again
@@ -406,6 +474,7 @@ impl Interp {
             Kind::Int => Value::Int(ret[0] as i64),
             Kind::Float => Value::Float(f64::from_bits(ret[0])),
             Kind::VecF | Kind::VecI | Kind::MatF => take_arr(ret[0]),
+            Kind::Struct(def) => struct_from_words(def, &ret[..ne.ret.words()]),
             Kind::Func(_) | Kind::Const(_) => unreachable!("native functions do not return constants"),
         };
         if ne.inout {

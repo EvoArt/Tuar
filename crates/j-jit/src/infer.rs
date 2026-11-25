@@ -87,6 +87,7 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
         Value::Type(t) => {
             return match (&**t, args) {
                 (Type::Float64, [Kind::Int | Kind::Float]) => Ok(Target::Intr(Intr::ToFloat)),
+                (Type::Struct(id), _) if j_vm::tier::struct_layout(*id).is_some() => Ok(Target::User { fid: it.types.structs[*id as usize].ctor, m: 0 }),
                 _ => bail(format!("constructor call {}", it.types.type_name(t))),
             };
         }
@@ -498,6 +499,30 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             }
             Ty::K(if all_int { Kind::VecI } else { Kind::VecF })
         }
+        Op::NewStruct(def, xs) => {
+            let Some(layout) = j_vm::tier::struct_layout(*def) else {
+                return bail(format!("struct {} (fields must be declared Float64, Int64 or Bool, and immutable)", it.types.structs[*def as usize].name));
+            };
+            for (x, fk) in xs.iter().zip(layout.iter()) {
+                match (ty(x), fk) {
+                    (Ty::Bottom, _) => return Ok(Ty::Bottom),
+                    (Ty::K(Kind::Int | Kind::Float), Kind::Float) | (Ty::K(Kind::Int), Kind::Int) | (Ty::K(Kind::Bool), Kind::Bool) => {}
+                    (Ty::K(k), _) => return bail(format!("struct field of type {} from {}", fk.name(), k.name())),
+                }
+            }
+            Ty::K(Kind::Struct(*def))
+        }
+        Op::GetField(o, field) => match ty(o) {
+            Ty::Bottom => Ty::Bottom,
+            Ty::K(Kind::Struct(def)) => {
+                let d = &it.types.structs[def as usize];
+                let Some(i) = d.fields.iter().position(|f| f == field) else {
+                    return bail(format!("type {} has no field {field}", d.name));
+                };
+                Ty::K(j_vm::tier::struct_layout(def).expect("layout")[i])
+            }
+            Ty::K(k) => return bail(format!("field access on {}", k.name())),
+        },
         Op::Bcast { f, op, args } => {
             let Some(ks) = kinds(t, args) else {
                 return Ok(Ty::Bottom);

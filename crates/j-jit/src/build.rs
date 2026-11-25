@@ -24,9 +24,6 @@ pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
     if !lam.kwparams.is_empty() || !lam.capture_slots.is_empty() || lam.vararg {
         return bail("keyword parameters, varargs or captures");
     }
-    if matches!(lam.body, Node::NewStruct(..)) {
-        return bail("struct constructor");
-    }
     let mut b = Builder {
         it,
         lam,
@@ -440,6 +437,15 @@ impl<'a> Builder<'a> {
             TypeAssert(v, t) => {
                 let Some(x) = self.emit(v, want)? else { return Ok(None) };
                 self.push(Op::TypeAssert(x, t.clone()))
+            }
+            NewStruct(def, n) => {
+                // the constructor's body: its parameters are the fields
+                let xs = (0..*n as u32).map(|i| self.read(i, self.cur)).collect();
+                self.push(Op::NewStruct(*def, xs))
+            }
+            GetField(obj, field, _) => {
+                let Some(o) = self.emit(obj, true)? else { return Ok(None) };
+                self.push(Op::GetField(o, field.clone()))
             }
             Broadcast { f, op, args, kw } => {
                 if !kw.is_empty() {

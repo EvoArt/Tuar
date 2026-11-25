@@ -35,31 +35,30 @@ pub fn abi_param(c: char) -> AbiParam {
 }
 
 /// Cranelift types of a kind's flattened representation.
-fn kind_types(k: Kind) -> &'static [Type] {
-    const I3: [Type; 3] = [types::I64; 3];
-    const I4: [Type; 4] = [types::I64; 4];
+fn kind_types(k: Kind) -> Vec<Type> {
     match k {
-        Kind::Nothing | Kind::Func(_) | Kind::Const(_) => &[],
-        Kind::Bool => &[types::I8],
-        Kind::Int => &[types::I64],
-        Kind::Float => &[types::F64],
-        Kind::VecF | Kind::VecI => &I3,
-        Kind::MatF => &I4,
+        Kind::Nothing | Kind::Func(_) | Kind::Const(_) => vec![],
+        Kind::Bool => vec![types::I8],
+        Kind::Int => vec![types::I64],
+        Kind::Float => vec![types::F64],
+        Kind::VecF | Kind::VecI => vec![types::I64; 3],
+        Kind::MatF => vec![types::I64; 4],
+        Kind::Struct(def) => j_vm::tier::struct_layout(def).expect("struct layout").iter().flat_map(|f| kind_types(*f)).collect(),
     }
 }
 
-fn ty_types(t: Ty) -> &'static [Type] {
+fn ty_types(t: Ty) -> Vec<Type> {
     match t {
         Ty::K(k) => kind_types(k),
-        Ty::Bottom => &[],
+        Ty::Bottom => vec![],
     }
 }
 
 /// Types a native function returns: the result, then (in-out) the final in-out argument.
 pub fn ret_sig(s: &Spec) -> Vec<Type> {
-    let mut v = ty_types(s.t.ret).to_vec();
+    let mut v = ty_types(s.t.ret);
     if s.lam.inout {
-        v.extend_from_slice(kind_types(s.params[0]));
+        v.extend(kind_types(s.params[0]));
     }
     v
 }
@@ -69,7 +68,7 @@ pub fn native_sig(_m: &JITModule, s: &Spec) -> Signature {
     sig.params.push(AbiParam::new(types::I64));
     for k in &s.params {
         for t in kind_types(*k) {
-            sig.params.push(AbiParam::new(*t));
+            sig.params.push(AbiParam::new(t));
         }
     }
     for t in ret_sig(s) {
@@ -107,11 +106,11 @@ pub fn gen_entry(jit: &mut Jit, sid: usize, id: FuncId) -> IResult<Function> {
     let fl = MemFlagsData::trusted();
     for k in &spec.params {
         for t in kind_types(*k) {
-            let v = if *t == types::I8 {
+            let v = if t == types::I8 {
                 let w = b.ins().load(types::I64, fl, argp, off);
                 b.ins().ireduce(types::I8, w)
             } else {
-                b.ins().load(*t, fl, argp, off)
+                b.ins().load(t, fl, argp, off)
             };
             args.push(v);
             off += 8;
@@ -153,6 +152,8 @@ struct Gen<'a, 'b> {
     sites: Vec<(Sym, u32)>,
     site_base: u32,
     site_ids: HashMap<u32, u32>,
+    /// Field names of every struct type.
+    fields: Vec<Vec<Sym>>,
 }
 
 pub fn gen_native(jit: &mut Jit, it: &mut Interp, sid: usize) -> IResult<Function> {
@@ -193,6 +194,7 @@ pub fn gen_native(jit: &mut Jit, it: &mut Interp, sid: usize) -> IResult<Functio
             sites: Vec::new(),
             site_base,
             site_ids: HashMap::new(),
+            fields: it.types.structs.iter().map(|d| d.fields.clone()).collect(),
         };
         let r = g.body();
         let Gen { b, sites, .. } = g;
@@ -218,6 +220,10 @@ impl<'a, 'b> Gen<'a, 'b> {
         }
     }
 
+    fn it_fields(&self, def: u32) -> Vec<Sym> {
+        self.fields[def as usize].clone()
+    }
+
     fn val(&self, v: V) -> Cv {
         self.vals[v as usize][0]
     }
@@ -240,7 +246,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 }
             } else {
                 for &p in &f.blocks[bb as usize].params {
-                    let vs = ty_types(self.ty(p)).iter().map(|t| self.b.append_block_param(blk, *t)).collect();
+                    let vs = ty_types(self.ty(p)).into_iter().map(|t| self.b.append_block_param(blk, t)).collect();
                     self.vals[p as usize] = vs;
                 }
             }
@@ -312,8 +318,8 @@ impl<'a, 'b> Gen<'a, 'b> {
 
     fn zeros(&mut self, t: Ty) -> Vec<Cv> {
         ty_types(t)
-            .iter()
-            .map(|ty| match *ty {
+            .into_iter()
+            .map(|ty| match ty {
                 types::F64 => self.b.ins().f64const(0.0),
                 ty => self.b.ins().iconst(ty, 0),
             })
@@ -477,6 +483,21 @@ impl<'a, 'b> Gen<'a, 'b> {
                 vec![self.b.ins().bor(x, y)]
             }
             Op::Bcast { f, op, args } => self.emit_rt(RtFn::Broadcast(f.clone(), *op), args, dst, false),
+            Op::NewStruct(def, xs) => {
+                let layout = j_vm::tier::struct_layout(*def).ok_or_else(|| Bail("struct layout".into()))?;
+                let mut out = Vec::with_capacity(xs.len());
+                for (x, fk) in xs.iter().zip(layout.iter()) {
+                    let v = self.val(*x);
+                    out.push(if *fk == Kind::Float { self.to_f64(self.kind(*x), v) } else { v });
+                }
+                out
+            }
+            Op::GetField(o, field) => {
+                let Kind::Struct(def) = self.kind(*o) else { return Err(Bail("field access".into())) };
+                let i = self.it_fields(def).iter().position(|f| f == field).ok_or_else(|| Bail("field".into()))?;
+                // one word per field
+                vec![self.vals[*o as usize][i]]
+            }
             Op::Call { args, site, inout, .. } => {
                 let kinds: Vec<Kind> = args.iter().map(|a| self.kind(*a)).collect();
                 let flat: Vec<Cv> = args.iter().flat_map(|a| self.vals[*a as usize].clone()).collect();
@@ -651,11 +672,11 @@ impl<'a, 'b> Gen<'a, 'b> {
         let mut load = |g: &mut Self, k: Kind| -> Vec<Cv> {
             let mut out = Vec::new();
             for t in kind_types(k) {
-                out.push(if *t == types::I8 {
+                out.push(if t == types::I8 {
                     let w = g.b.ins().stack_load(types::I64, types::I64, ss, off);
                     g.b.ins().ireduce(types::I8, w)
                 } else {
-                    g.b.ins().stack_load(types::I64, *t, ss, off)
+                    g.b.ins().stack_load(types::I64, t, ss, off)
                 });
                 off += 8;
             }

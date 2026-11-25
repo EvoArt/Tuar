@@ -138,6 +138,7 @@ impl Interp {
             argpool: Vec::new(),
             tier_failed: false,
         };
+        crate::tier::clear_struct_layouts();
         crate::builtins::register(&mut it);
         it.base_mode = true;
         if let Err(e) = it.run_source(include_str!("prelude.j")) {
@@ -475,6 +476,21 @@ impl Interp {
             line,
         };
         self.fns[ctor as usize].methods.push(Method::new(vec![Type::Any; n], false, Rc::new(lam)));
+        // compiled code holds immutable structs of Float64 / Int64 / Bool fields unboxed
+        let layout: Option<Vec<crate::tier::Kind>> = if mutable {
+            None
+        } else {
+            ftypes
+                .iter()
+                .map(|t| match t {
+                    Type::Float64 => Some(crate::tier::Kind::Float),
+                    Type::Int64 => Some(crate::tier::Kind::Int),
+                    Type::Bool => Some(crate::tier::Kind::Bool),
+                    _ => None,
+                })
+                .collect()
+        };
+        crate::tier::set_struct_layout(sid, layout);
         self.types.structs.push(StructDef { name: Rc::from(name.as_str()), fields, types: ftypes, mutable, supertype, ctor });
         self.set_global(&name, Value::Type(Rc::new(Type::Struct(sid))));
         self.epoch += 1;
