@@ -986,9 +986,10 @@ impl<'a, 'b> Gen<'a, 'b> {
                     self.b.ins().fdiv(one, x)
                 }
                 Some(-2) => {
+                    // Julia: inv(x) * inv(x)
                     let one = self.b.ins().f64const(1.0);
-                    let x2 = self.b.ins().fmul(x, x);
-                    self.b.ins().fdiv(one, x2)
+                    let r = self.b.ins().fdiv(one, x);
+                    self.b.ins().fmul(r, r)
                 }
                 Some(n) => {
                     let nv = self.iconst(n);

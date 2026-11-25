@@ -1701,11 +1701,7 @@ impl Interp {
                         j_syntax::fmt::fmt_float(a)
                     )));
                 }
-                if b.fract() == 0.0 && b.abs() < 1024.0 {
-                    Value::Float(pow_int(a, b as i64))
-                } else {
-                    Value::Float(a.powf(b))
-                }
+                Value::Float(crate::jmath::pow(a, b))
             }
             Rem => Value::Float(a % b),
             IntDiv => Value::Float((a / b).trunc()),
@@ -1802,17 +1798,9 @@ fn float_fast(op: BinOp, a: f64, b: f64) -> Option<Value> {
     })
 }
 
-/// Julia-compatible `x^n` for integer n (power by squaring; exact for small n).
+/// Julia's `x^n` for integer n (compensated power by squaring).
 pub fn pow_int(x: f64, n: i64) -> f64 {
-    match n {
-        0 => 1.0,
-        1 => x,
-        2 => x * x,
-        3 => x * x * x,
-        -1 => 1.0 / x,
-        -2 => 1.0 / (x * x),
-        _ => x.powi(n as i32),
-    }
+    crate::jmath::pow_int(x, n)
 }
 
 fn is_method_def(lhs: &Expr) -> bool {

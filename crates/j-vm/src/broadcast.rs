@@ -130,7 +130,7 @@ fn fast_f64(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
         BinOp::Sub => |x, y| x - y,
         BinOp::Mul => |x, y| x * y,
         BinOp::Div => |x, y| x / y,
-        BinOp::Pow => |x, y| if y == 2.0 { x * x } else { x.powf(y) },
+        BinOp::Pow => crate::jmath::pow,
         _ => return None,
     };
     let dims_of = |v: &Value| if let Value::Arr(a) = v { a.dims.clone() } else { vec![] };

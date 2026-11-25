@@ -63,6 +63,64 @@ fn b_beta_inc_inv(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(pair((x, 1.0 - x)))
 }
 
+fn b_copysign(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "copysign", a, 2, 2)?;
+    let neg = match &a[1] {
+        Value::Float(y) => y.is_sign_negative(),
+        v => to_i64(it, v)? < 0,
+    };
+    match &a[0] {
+        Value::Int(x) => Ok(Value::Int(if neg { -x.abs() } else { x.abs() })),
+        v => {
+            let x = to_f64(it, v)?;
+            Ok(Value::Float(if neg { -x.abs() } else { x.abs() }))
+        }
+    }
+}
+
+fn b_signbit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "signbit", a, 1, 1)?;
+    Ok(Value::Bool(match &a[0] {
+        Value::Float(y) => y.is_sign_negative(),
+        v => to_i64(it, v)? < 0,
+    }))
+}
+
+fn b_ifelse(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "ifelse", a, 3, 3)?;
+    match a[0] {
+        Value::Bool(c) => Ok(if c { a[1].clone() } else { a[2].clone() }),
+        _ => Err(no_method(it, "ifelse", a)),
+    }
+}
+
+fn b_nextfloat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "nextfloat", a, 1, 1)?;
+    let x = to_f64(it, &a[0])?;
+    Ok(Value::Float(if x.is_nan() || x == f64::INFINITY { x } else if x == 0.0 { f64::from_bits(1) } else if x > 0.0 { f64::from_bits(x.to_bits() + 1) } else { f64::from_bits(x.to_bits() - 1) }))
+}
+
+fn b_prevfloat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "prevfloat", a, 1, 1)?;
+    let x = to_f64(it, &a[0])?;
+    Ok(Value::Float(if x.is_nan() || x == f64::NEG_INFINITY { x } else if x == 0.0 { -f64::from_bits(1) } else if x > 0.0 { f64::from_bits(x.to_bits() - 1) } else { f64::from_bits(x.to_bits() + 1) }))
+}
+
+fn b_floatmin(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::Float(f64::MIN_POSITIVE))
+}
+
+fn b_floatmax(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::Float(f64::MAX))
+}
+
+/// `oftype(x, y)`: y converted to the type of x
+fn b_oftype(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "oftype", a, 2, 2)?;
+    let t = type_of_simple(&a[0]);
+    crate::builtins::convert_to(it, &t, a[1].clone())
+}
+
 fn b_logabsgamma(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "logabsgamma", a, 1, 1)?;
     let (y, s) = sf::logabsgamma(to_f64(it, &a[0])?);
@@ -667,6 +725,14 @@ pub fn register(it: &mut Interp) {
         ("beta_inc", b_beta_inc),
         ("beta_inc_inv", b_beta_inc_inv),
         ("logabsgamma", b_logabsgamma),
+        ("copysign", b_copysign),
+        ("signbit", b_signbit),
+        ("ifelse", b_ifelse),
+        ("nextfloat", b_nextfloat),
+        ("prevfloat", b_prevfloat),
+        ("floatmin", b_floatmin),
+        ("floatmax", b_floatmax),
+        ("oftype", b_oftype),
         ("logsumexp", b_logsumexp),
         ("softmax", b_softmax),
         ("mean", b_mean),

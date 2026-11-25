@@ -66,7 +66,7 @@ pub extern "C" fn jit_powf(c: *mut JitCtx, site: u64, a: f64, b: f64) -> f64 {
         ctx(c).raise(site as u32, format!("DomainError with {}:\nExponentiation yielding a complex result requires a complex argument.", fmt_float(a)));
         return 0.0;
     }
-    if b.fract() == 0.0 && b.abs() < 1024.0 { pow_int(a, b as i64) } else { a.powf(b) }
+    j_vm::jmath::pow(a, b)
 }
 
 pub extern "C" fn jit_pow_fi(x: f64, n: i64) -> f64 {

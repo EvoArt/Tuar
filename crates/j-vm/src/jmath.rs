@@ -561,3 +561,200 @@ pub fn fma(a: f64, b: f64, c: f64) -> f64 {
     }
     SoftFma::fma(a, b, c)
 }
+
+// ------------------------------------------------------------------------------------------ pow
+// Julia `base/math.jl` (Julia 1.11): compensated power by squaring for integer exponents, and
+// `_log_ext` (an extended-precision log) + `exp_impl` with a low part for real exponents.
+
+#[inline(always)]
+fn two_mul<F: Fma>(x: f64, y: f64) -> (f64, f64) {
+    let xy = x * y;
+    (xy, F::fma(x, y, -xy))
+}
+
+#[inline(always)]
+fn pow_int_impl<F: Fma>(x: f64, n: i64) -> f64 {
+    if n == 0 {
+        return 1.0;
+    }
+    let mut x = x;
+    let mut n = n;
+    let mut y = 1.0;
+    let (mut xnlo, mut ynlo) = (0.0, 0.0);
+    if n == 3 {
+        return x * x * x;
+    }
+    if n < 0 {
+        let rx = 1.0 / x;
+        if n == -2 {
+            return rx * rx;
+        }
+        if x.is_finite() {
+            xnlo = -F::fma(x, rx, -1.0) * rx;
+        }
+        x = rx;
+        n = n.wrapping_neg();
+    }
+    let mut n = n as u64;
+    while n > 1 {
+        if n & 1 > 0 {
+            let err = F::fma(y, xnlo, x * ynlo);
+            let (a, b) = two_mul::<F>(x, y);
+            y = a;
+            ynlo = b + err;
+        }
+        let err = x * 2.0 * xnlo;
+        let (a, b) = two_mul::<F>(x, x);
+        x = a;
+        xnlo = b + err;
+        n >>= 1;
+    }
+    let err = F::fma(y, xnlo, x * ynlo);
+    if x.is_finite() && err.is_finite() { F::fma(x, y, err) } else { x * y }
+}
+
+static T_LOG_COMPACT: [(u64, u64); 128] = crate::log_ext_table::T_LOG_COMPACT;
+
+#[inline(always)]
+fn log_ext<F: Fma>(xu: u64) -> (f64, f64) {
+    let tmp = xu.wrapping_sub(0x3fe6955500000000) as i64;
+    let z = f64::from_bits(xu.wrapping_sub((tmp as u64) & 0xfff0000000000000));
+    let k = (tmp >> 52) as f64;
+    let idx = ((tmp >> 45) & 127) as usize;
+    let (t, logctail) = T_LOG_COMPACT[idx];
+    let logctail = f64::from_bits(logctail);
+    let invc = f64::from_bits(((t & 0xff) | 0x1ff00) << 45);
+    let logc = f64::from_bits(t & !0xff);
+    let r = F::fma(z, invc, -1.0);
+    let t1 = F::fma(k, 0.6931471805598903, logc);
+    let t2 = t1 + r;
+    let lo1 = F::fma(k, 5.497923018708371e-14, logctail);
+    let lo2 = t1 - t2 + r;
+    let ar = -0.5 * r;
+    let (ar2, lo3) = two_mul::<F>(r, ar);
+    let hi = t2 + ar2;
+    let lo4 = t2 - hi + ar2;
+    // evalpoly(r, (-0x1.555555555556p-1, 0x1.0000000000006p-1, -0x1.999999959554ep-2,
+    //              0x1.555555529a47ap-2, -0x1.2495b9b4845e9p-2, 0x1.0002b8b263fc3p-2))
+    let c = [-0.6666666666666679, 0.5000000000000007, -0.3999999997661988, 0.33333333317438696, -0.28572740711487526, 0.25001038159188854];
+    let mut p = c[5];
+    for k in (0..5).rev() {
+        p = F::fma(r, p, c[k]);
+    }
+    let lo = lo1 + lo2 + lo3 + F::fma(r * ar2, p, lo4);
+    (hi, lo)
+}
+
+/// Julia's `exp_impl(x, xlo, Val(:ℯ))`
+#[inline(always)]
+fn exp_lo<F: Fma>(x: f64, xlo: f64) -> f64 {
+    let n_float = F::fma(x, 369.3299304675746, MAGIC_ROUND);
+    let n = n_float.to_bits() as u32 as i32;
+    let n_float = n_float - MAGIC_ROUND;
+    let r = F::fma(n_float, -0.002707606173999011, x);
+    let r = F::fma(n_float, -6.327543041662719e-14, r);
+    let k = n >> 8;
+    let j = J_TABLE[(n & 255) as usize];
+    let ju = f64::from_bits(0x3FF0000000000000 | (j & (u64::MAX >> 12)));
+    let jl = f64::from_bits(0x3C00000000000000 | (j >> 8));
+    let kern = r * F::fma(r, F::fma(r, F::fma(r, 0.04166666857598777, 0.1666666857598779), 0.4999999999999997), 0.9999999999999912);
+    let very_small = F::fma(kern, ju * xlo, jl);
+    let hi = 1.0 + kern;
+    let lo = (1.0 - hi) + kern;
+    let small_part = F::fma(ju, hi, F::fma(ju, lo + xlo, very_small));
+    if !(x.abs() <= 708.3964185322641) {
+        if x.is_nan() {
+            return x;
+        }
+        if x >= 709.7827128933841 {
+            return f64::INFINITY;
+        }
+        if x <= -745.1332191019412 {
+            return 0.0;
+        }
+        if k <= -53 {
+            let twopk = (k as i64 as u64).wrapping_add(53) << 52;
+            return f64::from_bits(twopk.wrapping_add(small_part.to_bits())) * f64::from_bits(0x3CA0000000000000);
+        }
+    }
+    let twopk = (k as i64) << 52;
+    f64::from_bits(twopk.wrapping_add(small_part.to_bits() as i64) as u64)
+}
+
+#[inline(always)]
+fn pow_impl<F: Fma>(x: f64, y: f64) -> f64 {
+    let mut xu = x.to_bits();
+    if xu == 1.0f64.to_bits() {
+        return 1.0;
+    }
+    let mut y = y;
+    if !(y.abs() < 6.917529027641082e18) {
+        if y.is_nan() {
+            return y;
+        }
+        y = y.signum() * 6.917529027641082e18;
+    }
+    let yint = y as i64;
+    if y == yint as f64 {
+        return pow_int_impl::<F>(x, yint);
+    }
+    if 2u64.wrapping_mul(xu) == 0 {
+        return y.abs() * f64::INFINITY * (!(y > 0.0) as i64 as f64);
+    }
+    if x < 0.0 {
+        return f64::NAN; // DomainError (raised by the caller)
+    }
+    if !x.is_finite() {
+        return x * ((y > 0.0 || x.is_nan()) as i64 as f64);
+    }
+    if xu < (1u64 << 52) {
+        xu = (x * 4503599627370496.0).to_bits();
+        xu &= !(1u64 << 63);
+        xu = xu.wrapping_sub(52u64 << 52);
+    }
+    let (logxhi, logxlo) = log_ext::<F>(xu);
+    let (xyhi, xylo) = two_mul::<F>(logxhi, y);
+    let xylo = F::fma(logxlo, y, xylo);
+    let hi = xyhi + xylo;
+    exp_lo::<F>(hi, xylo - (hi - xyhi))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn pow_hard(x: f64, y: f64) -> f64 {
+    pow_impl::<HardFma>(x, y)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn pow_int_hard(x: f64, n: i64) -> f64 {
+    pow_int_impl::<HardFma>(x, n)
+}
+
+/// `x^y` for Float64 y (NaN for negative x and non-integer y: callers raise the DomainError).
+pub fn pow(x: f64, y: f64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if has_fma() {
+        // SAFETY: the CPU supports FMA (checked at run time).
+        return unsafe { pow_hard(x, y) };
+    }
+    pow_impl::<SoftFma>(x, y)
+}
+
+/// `x^n` for integer n. `x^-1` is `inv(x)`, as Julia's `literal_pow` (the usual way to write it).
+pub fn pow_int(x: f64, n: i64) -> f64 {
+    match n {
+        0 => 1.0,
+        1 => x,
+        2 => x * x,
+        -1 => 1.0 / x,
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            if has_fma() {
+                // SAFETY: the CPU supports FMA (checked at run time).
+                return unsafe { pow_int_hard(x, n) };
+            }
+            pow_int_impl::<SoftFma>(x, n)
+        }
+    }
+}

@@ -15,6 +15,7 @@ pub mod stats;
 pub mod tier;
 pub mod value;
 mod ziggurat;
+mod log_ext_table;
 
 pub use interp::{Interp, JError};
 pub use value::Value;
