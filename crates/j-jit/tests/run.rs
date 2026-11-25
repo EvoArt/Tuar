@@ -84,6 +84,11 @@ fn errors_match_interpreter() {
         "function f(k)\n    t = zeros(3)\n    u = [i * 1.0 for i in 1:k]\n    t[k] + u[1]\nend\nf(5)",
         "function g!(v, k)\n    v[k] = 1.0\n    v\nend\nfunction h!(v, k)\n    w = zeros(2)\n    g!(w, 1)\n    g!(v, k)\n    v\nend\nh!(zeros(2), 7)",
         "function g!(v, k)\n    v[k] = 1.0\n    v\nend\nfunction h(k)\n    w = zeros(2)\n    g!(w, k)\n    w[1]\nend\nh(3)",
+        // errors inside builtins called from compiled code, and in J code they call back
+        "f(v) = maximum(v) + 1.0\nf(Float64[])",
+        "g(x) = sqrt(x)\nf(v) = sum(g.(v))\nf([1.0, -1.0])",
+        "g(x) = sqrt(x)\nf(v) = sum(g, v)\nf([1.0, -1.0])",
+        "function f(v, n)\n    w = zeros(2)\n    for i in 1:n\n        push!(v, i)\n    end\n    v[n + 2] + w[1]\nend\nf([0.5], 3)",
     ];
     for src in cases {
         // recursion depth limits differ between the tiers (frames vs native stack)

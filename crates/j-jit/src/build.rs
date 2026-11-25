@@ -278,6 +278,8 @@ impl<'a> Builder<'a> {
                 Value::Float(x) => self.lit(Lit::Float(*x)),
                 Value::Bool(x) => self.lit(Lit::Bool(*x)),
                 Value::Nothing => self.nothing(),
+                Value::Func(fid) => self.lit(Lit::Func(*fid)),
+                Value::Str(_) | Value::Char(_) | Value::Sym(_) => self.lit(Lit::Const(j_vm::tier::const_id(v))),
                 _ => return bail("constant of unsupported type"),
             },
             Local(s) => self.read(*s, self.cur),
@@ -292,6 +294,8 @@ impl<'a> Builder<'a> {
                     (Value::Int(i), true) => self.lit(Lit::Int(*i)),
                     (Value::Float(x), true) => self.lit(Lit::Float(*x)),
                     (Value::Bool(x), true) => self.lit(Lit::Bool(*x)),
+                    // function bindings are constants for compiled code (rebinding one recompiles)
+                    (Value::Func(fid), _) => self.lit(Lit::Func(*fid)),
                     _ => return bail(format!("global `{}`", self.it.global_names[g])),
                 }
             }
@@ -386,6 +390,9 @@ impl<'a> Builder<'a> {
                 if let Some(r) = self.emit_constructor(&fv, args)? {
                     return Ok(r);
                 }
+                if let Some(r) = self.emit_mapreduce(&fv, args)? {
+                    return Ok(r);
+                }
                 let Some(xs) = self.emit_args(args)? else { return Ok(None) };
                 self.call(fv, xs, false)?
             }
@@ -433,6 +440,25 @@ impl<'a> Builder<'a> {
             TypeAssert(v, t) => {
                 let Some(x) = self.emit(v, want)? else { return Ok(None) };
                 self.push(Op::TypeAssert(x, t.clone()))
+            }
+            Broadcast { f, op, args, kw } => {
+                if !kw.is_empty() {
+                    return bail("broadcast with keyword arguments");
+                }
+                let Some(fv) = callee_value(self.it, f) else { return bail("broadcast of a non-constant function") };
+                let Some(xs) = self.emit_all(&args.iter().collect::<Vec<_>>())? else { return Ok(None) };
+                self.push(Op::Bcast { f: fv, op: *op, args: xs })
+            }
+            TypedVect(t, elts) if elts.is_empty() => {
+                // `Float64[]` / `Int[]`: an empty vector
+                let lit = match const_type(self.it, t) {
+                    Some(Type::Float64) => Lit::Float(0.0),
+                    Some(Type::Int64) => Lit::Int(0),
+                    _ => return bail("typed array literal of an unsupported element type"),
+                };
+                let x = self.lit(lit);
+                let n = self.lit(Lit::Int(0));
+                self.push(Op::Fill(x, vec![n]))
             }
             other => return bail(format!("unsupported construct {}", node_name(other))),
         }))
@@ -502,6 +528,26 @@ impl<'a> Builder<'a> {
         Ok(Some(Some(self.push(Op::Fill(val, ds)))))
     }
 
+    /// `sum(f, x)` (also `prod`, `maximum`, `minimum`) with a constant `f`: `[f(e) for e in x]`
+    /// in a native loop, then the reduction of that vector through the runtime. T0 reduces the
+    /// mapped values the same way, so results agree. `Ok(None)`: not such a call.
+    fn emit_mapreduce(&mut self, fv: &Value, args: &[Arg]) -> IResult<Option<Option<V>>> {
+        let Value::Func(fid) = fv else { return Ok(None) };
+        let func = &self.it.fns[*fid as usize];
+        if !func.methods.is_empty() || func.builtin.is_none() || args.len() != 2 || args.iter().any(|a| a.splat) {
+            return Ok(None);
+        }
+        if !matches!(&*func.name, "sum" | "prod" | "maximum" | "minimum") {
+            return Ok(None);
+        }
+        let Some(g @ Value::Func(_)) = callee_value(self.it, &args[0].node) else { return Ok(None) };
+        let slot = self.nslots;
+        self.nslots += 1;
+        let body = Node::Call { f: Box::new(Node::Const(g)), args: vec![Arg { node: Node::Local(slot), splat: false }], kw: vec![], cache: Default::default() };
+        let Some(v) = self.emit_map(slot, &args[1].node, &body, false)? else { return Ok(Some(None)) };
+        Ok(Some(Some(self.call(fv.clone(), vec![v], false)?)))
+    }
+
     /// How a `for` loop or comprehension iterates `iter`: (number of iterations, binding).
     fn iteration(&mut self, slot: u32, iter: &Node) -> IResult<Option<(V, Bind)>> {
         if let Some(x) = eachindex_arg(self.it, iter) {
@@ -528,8 +574,14 @@ impl<'a> Builder<'a> {
 
     /// `[body for x in iter]`: a new vector filled in a counted loop.
     fn emit_comprehension(&mut self, slot: u32, iter: &Node, body: &Node) -> IResult<Option<V>> {
+        self.emit_map(slot, iter, body, true)
+    }
+
+    /// A new vector of `body` evaluated for each element of `iter` (bound to `slot`). Empty:
+    /// `Vector{Any}` if `any` (T0's comprehensions), else of the element type.
+    fn emit_map(&mut self, slot: u32, iter: &Node, body: &Node, any: bool) -> IResult<Option<V>> {
         let Some((n, bind)) = self.iteration(slot, iter)? else { return Ok(None) };
-        let arr = self.push(Op::NewVec { len: n, like: n });
+        let arr = self.push(Op::NewVec { len: n, like: n, any });
         let (nb, ni) = (self.cur as usize, self.blocks[self.cur as usize].insts.len() - 1);
         // the vector being filled is a hidden variable, so the loop carries it like any other
         let hidden = self.nslots;

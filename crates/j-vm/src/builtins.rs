@@ -2470,15 +2470,7 @@ fn sort_values(it: &mut Interp, mut vals: Vec<Value>, kw: Kw) -> Result<Vec<Valu
         if vals.iter().all(|v| matches!(v, Value::Int(_))) {
             vals.sort_by_key(|v| v.as_i64().unwrap());
         } else {
-            vals.sort_by(|x, y| {
-                let (p, q) = (x.as_f64().unwrap(), y.as_f64().unwrap());
-                match (p.is_nan(), q.is_nan()) {
-                    (true, true) => std::cmp::Ordering::Equal,
-                    (true, false) => std::cmp::Ordering::Greater,
-                    (false, true) => std::cmp::Ordering::Less,
-                    _ => p.partial_cmp(&q).unwrap(),
-                }
-            });
+            vals.sort_by(|x, y| isless_f64(&x.as_f64().unwrap(), &y.as_f64().unwrap()));
         }
         if rev {
             vals.reverse();
@@ -2556,8 +2548,67 @@ fn merge_sort(v: &mut [usize], buf: &mut [usize], less: &mut dyn FnMut(usize, us
     v.copy_from_slice(&buf[..n]);
 }
 
+/// Julia's `isless` on Float64: -0.0 before 0.0, NaN last. A total order on non-NaN values, so
+/// an unstable sort gives the same result as a stable one.
+pub fn isless_f64(x: &f64, y: &f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (x.is_nan(), y.is_nan()) {
+        (true, true) => Equal,
+        (true, false) => Greater,
+        (false, true) => Less,
+        _ => x.partial_cmp(y).unwrap().then_with(|| y.is_sign_negative().cmp(&x.is_sign_negative())),
+    }
+}
+
+/// Sort Float64 values in Julia's `isless` order, via integer keys that preserve it (much faster
+/// than a comparison closure). NaNs come out last, as the canonical NaN.
+pub fn sort_f64(v: &mut [f64]) {
+    const S: u64 = 1 << 63;
+    let mut keys: Vec<u64> = v
+        .iter()
+        .map(|x| {
+            let b = x.to_bits();
+            if x.is_nan() {
+                u64::MAX
+            } else if b & S != 0 {
+                !b
+            } else {
+                b | S
+            }
+        })
+        .collect();
+    keys.sort_unstable();
+    for (x, k) in v.iter_mut().zip(keys) {
+        *x = if k == u64::MAX {
+            f64::NAN
+        } else if k & S != 0 {
+            f64::from_bits(k & !S)
+        } else {
+            f64::from_bits(!k)
+        };
+    }
+}
+
 fn b_sort(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "sort", a, 1, 1)?;
+    // fast path: a Float64 / Int64 vector, default order
+    if let (Value::Arr(x), true) = (&a[0], kw.is_empty()) {
+        if x.dims.len() == 1 {
+            match &x.data {
+                ArrData::F64(d) => {
+                    let mut v = d.clone();
+                    sort_f64(&mut v);
+                    return Ok(Value::arr(Array::vec_f64(v)));
+                }
+                ArrData::I64(d) => {
+                    let mut v = d.clone();
+                    v.sort_unstable();
+                    return Ok(Value::arr(Array::vec_i64(v)));
+                }
+                _ => {}
+            }
+        }
+    }
     let vals = values_of(it, &a[0])?;
     let sorted = sort_values(it, vals, kw)?;
     let n = sorted.len();

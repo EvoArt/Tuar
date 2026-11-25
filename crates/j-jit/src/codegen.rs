@@ -12,9 +12,10 @@
 //! caller), followed for in-out functions by the final value of the in-out argument.
 use crate::infer::{Bail, IResult, Intr, Target, Ty, bin_kind};
 use crate::ir::{Check, Func, Lit, Op, Term, Unwind, V};
+use crate::rt::{RtDesc, RtFn};
 use crate::{Jit, Spec};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{AbiParam, Block, BlockArg, FuncRef, Function, InstBuilder, MemFlagsData, Signature, Type, UserFuncName, Value as Cv, types};
+use cranelift_codegen::ir::{AbiParam, Block, BlockArg, FuncRef, Function, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind, Type, UserFuncName, Value as Cv, types};
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::FunctionBuilder;
 use cranelift_jit::JITModule;
@@ -38,7 +39,7 @@ fn kind_types(k: Kind) -> &'static [Type] {
     const I3: [Type; 3] = [types::I64; 3];
     const I4: [Type; 4] = [types::I64; 4];
     match k {
-        Kind::Nothing => &[],
+        Kind::Nothing | Kind::Func(_) | Kind::Const(_) => &[],
         Kind::Bool => &[types::I8],
         Kind::Int => &[types::I64],
         Kind::Float => &[types::F64],
@@ -452,6 +453,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 Lit::Int(i) => vec![self.iconst(*i)],
                 Lit::Float(x) => vec![self.b.ins().f64const(*x)],
                 Lit::Bool(x) => vec![self.b.ins().iconst(types::I8, *x as i64)],
+                Lit::Func(_) | Lit::Const(_) => vec![],
             },
             Op::Bin(op, a, b) => {
                 let x = (self.kind(*a), self.val(*a));
@@ -474,11 +476,13 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let (x, y) = (self.val(*a), self.val(*b));
                 vec![self.b.ins().bor(x, y)]
             }
-            Op::Call { args, site, .. } => {
+            Op::Bcast { f, op, args } => self.emit_rt(RtFn::Broadcast(f.clone(), *op), args, dst, false),
+            Op::Call { args, site, inout, .. } => {
                 let kinds: Vec<Kind> = args.iter().map(|a| self.kind(*a)).collect();
                 let flat: Vec<Cv> = args.iter().flat_map(|a| self.vals[*a as usize].clone()).collect();
                 match self.spec.t.targets[*site as usize].ok_or_else(|| Bail("unresolved call".into()))? {
                     Target::Intr(i) => self.emit_intr(i, &kinds, &flat)?,
+                    Target::Rt(fid) => self.emit_rt(RtFn::Builtin(fid), args, dst, *inout),
                     Target::User { fid, m } => {
                         let sid = *self.map.get(&(fid, m, kinds)).ok_or_else(|| Bail("callee not inferred".into()))?;
                         let callee = &self.specs[sid];
@@ -573,10 +577,10 @@ impl<'a, 'b> Gen<'a, 'b> {
                 };
                 self.new_array(rc, &ds)
             }
-            Op::NewVec { len, .. } => {
+            Op::NewVec { len, any, .. } => {
                 let float = self.iconst((self.kind(dst) == Kind::VecF) as i64);
                 let n = self.val(*len);
-                let any = self.iconst(1);
+                let any = self.iconst(*any as i64);
                 let rc = self.call_helper("jit_newvec", &[float, n, any])[0];
                 self.new_array(rc, &[n])
             }
@@ -619,6 +623,50 @@ impl<'a, 'b> Gen<'a, 'b> {
                 vec![]
             }
         })
+    }
+
+    /// Call a builtin through the runtime (`rt::jit_call_rt`): flattened arguments and the
+    /// result go through a stack slot.
+    fn emit_rt(&mut self, f: RtFn, args: &[V], dst: V, inout: bool) -> Vec<Cv> {
+        let kinds: Vec<Kind> = args.iter().map(|a| self.kind(*a)).collect();
+        let ret = self.kind(dst);
+        let flat: Vec<Cv> = args.iter().flat_map(|a| self.vals[*a as usize].clone()).collect();
+        let nin = flat.len().max(1);
+        let nout = (ret.words() + if inout { kinds[0].words() } else { 0 }).max(1);
+        // the descriptor lives as long as the code (compiled code is never freed)
+        let desc = Box::into_raw(Box::new(RtDesc { f, args: kinds.clone(), ret, inout })) as i64;
+        let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (8 * (nin + nout)) as u32, 3));
+        for (i, v) in flat.iter().enumerate() {
+            let v = if self.b.func.dfg.value_type(*v) == types::I8 { self.b.ins().uextend(types::I64, *v) } else { *v };
+            self.b.ins().stack_store(types::I64, v, ss, 8 * i as i32);
+        }
+        let argp = self.b.ins().stack_addr(types::I64, ss, 0);
+        let retp = self.b.ins().stack_addr(types::I64, ss, 8 * nin as i32);
+        let site = self.site();
+        let dv = self.iconst(desc);
+        let ctx = self.ctx;
+        self.call_helper("jit_call_rt", &[ctx, site, dv, argp, retp]);
+        self.check_err(false);
+        let mut off = 8 * nin as i32;
+        let mut load = |g: &mut Self, k: Kind| -> Vec<Cv> {
+            let mut out = Vec::new();
+            for t in kind_types(k) {
+                out.push(if *t == types::I8 {
+                    let w = g.b.ins().stack_load(types::I64, types::I64, ss, off);
+                    g.b.ins().ireduce(types::I8, w)
+                } else {
+                    g.b.ins().stack_load(types::I64, *t, ss, off)
+                });
+                off += 8;
+            }
+            out
+        };
+        let res = load(self, ret);
+        if inout {
+            let fin = load(self, kinds[0]);
+            self.finals.insert(dst, fin);
+        }
+        res
     }
 
     /// Words of a new array: (Rc pointer, data pointer, dims clamped at 0 as the helpers do).
@@ -689,6 +737,10 @@ impl<'a, 'b> Gen<'a, 'b> {
             Intr::Abs => match k0 {
                 Kind::Int => self.b.ins().iabs(args[0]),
                 _ => self.b.ins().fabs(args[0]),
+            },
+            Intr::Abs2 => match k0 {
+                Kind::Int => self.b.ins().imul(args[0], args[0]),
+                _ => self.b.ins().fmul(args[0], args[0]),
             },
             Intr::Length => self.arr_len(k0, args),
             Intr::Size => {

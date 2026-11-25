@@ -3,7 +3,9 @@
 use j_syntax::fmt::fmt_float;
 use j_vm::builtins::MATH1;
 use j_vm::interp::pow_int;
-use j_vm::tier::{JitCtx, arr_data_ptr};
+use j_vm::interp::Ctrl;
+use j_vm::lower::BinOp;
+use j_vm::tier::{JitCtx, Kind, arr_data_ptr};
 use j_vm::value::{ArrData, Array, Value};
 use std::rc::Rc;
 
@@ -166,6 +168,129 @@ pub extern "C" fn jit_drop_final(c: *mut JitCtx) {
     }
 }
 
+// ----------------------------------------------------------------------------- runtime calls
+
+/// What a runtime call computes.
+pub enum RtFn {
+    /// A builtin (generic function id).
+    Builtin(u32),
+    /// T0's broadcast of a function / operator.
+    Broadcast(Value, Option<BinOp>),
+}
+
+/// A call site of a builtin from native code (leaked: lives as long as the code).
+pub struct RtDesc {
+    pub f: RtFn,
+    pub args: Vec<Kind>,
+    pub ret: Kind,
+    /// `f!(x, ...)`: the first argument is owned (handed over); its final value comes back after
+    /// the result.
+    pub inout: bool,
+}
+
+/// Write `v` (of kind `k`) as flattened words at `out`. Arrays come with a reference.
+fn unbox(v: Value, k: Kind, out: *mut u64) -> Result<(), Value> {
+    // SAFETY: native code reserved `k.words()` words at `out`.
+    let put = |i: usize, w: u64| unsafe { *out.add(i) = w };
+    match (k, v) {
+        (Kind::Nothing, Value::Nothing) => {}
+        (Kind::Bool, Value::Bool(b)) => put(0, b as u64),
+        (Kind::Int, Value::Int(i)) => put(0, i as u64),
+        (Kind::Float, Value::Float(x)) => put(0, x.to_bits()),
+        (Kind::VecF | Kind::VecI | Kind::MatF, Value::Arr(mut a)) => {
+            // T0 makes some empty results `Vector{Any}`; compiled code has a concrete type
+            if a.len() == 0 && matches!(a.data, ArrData::Any(_)) {
+                let data = if k == Kind::VecI { ArrData::I64(Vec::new()) } else { ArrData::F64(Vec::new()) };
+                a = Rc::new(Array { dims: a.dims.clone(), data });
+            }
+            if Kind::of(&Value::Arr(a.clone())) != Some(k) {
+                return Err(Value::Arr(a));
+            }
+            put(1, arr_data_ptr(&a));
+            for (i, d) in a.dims.iter().enumerate() {
+                put(2 + i, *d as u64);
+            }
+            put(0, Rc::into_raw(a) as u64);
+        }
+        (_, v) => return Err(v),
+    }
+    Ok(())
+}
+
+/// Call a builtin (or broadcast) from native code: box the flattened arguments at `words`, call
+/// through the interpreter, unbox the result (and, in-out, the final first argument) to `ret`.
+/// Errors are recorded in the context with this function's frame (the caller checks the flag).
+pub extern "C" fn jit_call_rt(c: *mut JitCtx, site: u64, d: *const RtDesc, words: *const u64, ret: *mut u64) {
+    // SAFETY: `d` is the descriptor compiled into the call site; `c` is the live context, whose
+    // `interp` is the interpreter that entered native code (and is not otherwise in use while
+    // native code runs).
+    let (d, it) = unsafe { (&*d, &mut *(*c).interp) };
+    let mut args: Vec<Value> = Vec::with_capacity(d.args.len());
+    let mut w = 0usize;
+    for (i, k) in d.args.iter().enumerate() {
+        // SAFETY: native code stored `k.words()` words per argument.
+        let word = |j: usize| unsafe { *words.add(w + j) };
+        args.push(match k {
+            Kind::Nothing => Value::Nothing,
+            Kind::Bool => Value::Bool(word(0) & 0xff != 0),
+            Kind::Int => Value::Int(word(0) as i64),
+            Kind::Float => Value::Float(f64::from_bits(word(0))),
+            Kind::Func(fid) => Value::Func(*fid),
+            Kind::Const(id) => j_vm::tier::const_value(*id),
+            Kind::VecF | Kind::VecI | Kind::MatF => {
+                let p = word(0) as *const Array;
+                // SAFETY: a live array; borrowed arguments get a reference of their own, the in-out
+                // argument's reference is handed over
+                unsafe {
+                    if !(d.inout && i == 0) {
+                        Rc::increment_strong_count(p);
+                    }
+                    Value::Arr(Rc::from_raw(p))
+                }
+            }
+        });
+        w += k.words();
+    }
+    let r = match &d.f {
+        RtFn::Builtin(fid) => it.call_fid(*fid, &mut args, &[], None),
+        RtFn::Broadcast(f, op) => j_vm::broadcast::broadcast(it, f, *op, std::mem::take(&mut args)),
+    };
+    let fin = if d.inout && !args.is_empty() { Some(args.swap_remove(0)) } else { None };
+    let err = match r {
+        Ok(v) => match unbox(v, d.ret, ret) {
+            Ok(()) => match fin {
+                Some(x) => {
+                    // SAFETY: native code reserved room for the final value after the result
+                    let out = unsafe { ret.add(d.ret.words()) };
+                    match unbox(x, d.args[0], out) {
+                        Ok(()) => return,
+                        Err(x) => format!("internal JIT error: in-out argument became {}, expected {}", it.type_name_of(&x), d.args[0].name()),
+                    }
+                }
+                None => return,
+            },
+            Err(v) => format!("internal JIT error: builtin returned {}, expected {}", it.type_name_of(&v), d.ret.name()),
+        },
+        Err(Ctrl::Err(mut e)) => {
+            // in-out: the caller keeps the partial update, as in T0
+            if let Some(Value::Arr(a)) = fin {
+                it.jit_ctx.final_ = Rc::into_raw(a) as u64;
+            }
+            let cx = &mut *it.jit_ctx;
+            let (_, line) = cx.sites[site as usize].clone();
+            if e.trace.is_empty() {
+                e.line = line;
+            }
+            cx.error = Some(*e);
+            cx.err = 1;
+            cx.trace(site as u32);
+            return;
+        }
+        Err(_) => "break/continue outside a loop".to_string(),
+    };
+    it.jit_ctx.raise(site as u32, err);
+}
+
 /// (symbol, address, params, returns) of every helper; `f` = F64, `i` = I64.
 pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
     vec![
@@ -192,5 +317,6 @@ pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
         ("jit_newvec", jit_newvec as *const u8, "iii", "i"),
         ("jit_set_final", jit_set_final as *const u8, "ii", ""),
         ("jit_drop_final", jit_drop_final as *const u8, "i", ""),
+        ("jit_call_rt", jit_call_rt as *const u8, "iiiii", ""),
     ]
 }

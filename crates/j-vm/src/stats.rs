@@ -141,11 +141,23 @@ fn b_mean(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         let d = to_i64(it, d)? as usize;
         return by_dims(it, &a[0].clone(), d, |x| pairwise_sum(x) / x.len() as f64);
     }
-    let x = f64s(it, &a[0])?;
-    if x.is_empty() {
-        return Ok(Value::Float(f64::NAN));
+    let mean = |x: &[f64]| if x.is_empty() { f64::NAN } else { pairwise_sum(x) / x.len() as f64 };
+    if let Some(x) = f64_slice(&a[0]) {
+        return Ok(Value::Float(mean(x)));
     }
-    Ok(Value::Float(pairwise_sum(&x) / x.len() as f64))
+    let x = f64s(it, &a[0])?;
+    Ok(Value::Float(mean(&x)))
+}
+
+/// The elements of a Float64 array, borrowed (no copy).
+fn f64_slice(v: &Value) -> Option<&[f64]> {
+    match v {
+        Value::Arr(a) => match &a.data {
+            ArrData::F64(d) => Some(d),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn by_dims(it: &mut Interp, v: &Value, dim: usize, f: fn(&[f64]) -> f64) -> R {
@@ -181,6 +193,9 @@ fn b_var(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         let d = to_i64(it, d)? as usize;
         return by_dims(it, &a[0].clone(), d, |x| variance(x, true));
     }
+    if let Some(x) = f64_slice(&a[0]) {
+        return Ok(Value::Float(variance(x, corrected(kw))));
+    }
     let x = f64s(it, &a[0])?;
     Ok(Value::Float(variance(&x, corrected(kw))))
 }
@@ -190,6 +205,9 @@ fn b_std(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     if let Some(d) = kwarg(kw, "dims") {
         let d = to_i64(it, d)? as usize;
         return by_dims(it, &a[0].clone(), d, |x| variance(x, true).sqrt());
+    }
+    if let Some(x) = f64_slice(&a[0]) {
+        return Ok(Value::Float(variance(x, corrected(kw)).sqrt()));
     }
     let x = f64s(it, &a[0])?;
     Ok(Value::Float(variance(&x, corrected(kw)).sqrt()))
@@ -214,14 +232,20 @@ pub fn quantile_sorted(x: &[f64], p: f64) -> f64 {
 
 fn b_median(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "median", a, 1, 1)?;
-    let x = sorted_f64(f64s(it, &a[0])?);
+    let mut x = f64s(it, &a[0])?;
     if x.is_empty() {
         return Err(it.err("ArgumentError: median of an empty array is undefined"));
     }
     if x.iter().any(|v| v.is_nan()) {
         return Ok(Value::Float(f64::NAN));
     }
-    Ok(Value::Float(quantile_sorted(&x, 0.5)))
+    // the two middle order statistics by selection (O(n)), then `quantile_sorted`'s formula
+    let n = x.len();
+    let h = (n - 1) as f64 * 0.5;
+    let lo = h.floor() as usize;
+    let (_, &mut xlo, right) = x.select_nth_unstable_by(lo, crate::builtins::isless_f64);
+    let xhi = right.iter().copied().min_by(crate::builtins::isless_f64).unwrap_or(xlo);
+    Ok(Value::Float(xlo + (h - lo as f64) * (xhi - xlo)))
 }
 
 fn b_quantile(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {

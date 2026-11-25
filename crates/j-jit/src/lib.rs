@@ -286,7 +286,11 @@ impl Jit {
             let mut owned_at: HashMap<u32, Vec<bool>> = HashMap::new();
             for &b in &f.rpo {
                 for inst in &f.blocks[b as usize].insts {
-                    if let ir::Op::Call { args, site, .. } = &inst.op {
+                    if let ir::Op::Call { args, site, inout, .. } = &inst.op {
+                        if let (Some(infer::Target::Rt(_)), true) = (s.t.targets[*site as usize], *inout) {
+                            // `push!(x, ...)` and friends update `x` in place: handed over unique
+                            owned_at.insert(*site, vec![true]);
+                        }
                         if let Some(infer::Target::User { fid, m }) = s.t.targets[*site as usize] {
                             let kinds: Option<Vec<Kind>> = args
                                 .iter()

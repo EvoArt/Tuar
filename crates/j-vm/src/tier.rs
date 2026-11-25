@@ -28,6 +28,33 @@ pub enum Kind {
     VecI,
     /// `Matrix{Float64}`
     MatF,
+    /// A known function (a compile-time constant, no run-time representation). Only inside
+    /// compiled code: arguments from the interpreter never have this kind.
+    Func(u32),
+    /// Another compile-time constant (e.g. a string), by index into the constant pool
+    /// ([`const_value`]); only passed to builtins. Only inside compiled code.
+    Const(u32),
+}
+
+thread_local! {
+    static CONSTS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Add a constant to the pool of compiled code (never freed, like compiled code).
+pub fn const_id(v: &Value) -> u32 {
+    CONSTS.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(i) = c.iter().position(|x| crate::builtins::egal(x, v)) {
+            return i as u32;
+        }
+        c.push(v.clone());
+        (c.len() - 1) as u32
+    })
+}
+
+/// A pooled constant.
+pub fn const_value(id: u32) -> Value {
+    CONSTS.with(|c| c.borrow()[id as usize].clone())
 }
 
 impl Kind {
@@ -49,7 +76,7 @@ impl Kind {
     /// Number of 64-bit words in the flattened representation.
     pub fn words(self) -> usize {
         match self {
-            Kind::Nothing => 0,
+            Kind::Nothing | Kind::Func(_) | Kind::Const(_) => 0,
             Kind::Bool | Kind::Int | Kind::Float => 1,
             Kind::VecF | Kind::VecI => 3,
             Kind::MatF => 4,
@@ -68,6 +95,8 @@ impl Kind {
             Kind::VecF => Type::Array(Some(Box::new(Type::Float64)), Some(1)),
             Kind::VecI => Type::Array(Some(Box::new(Type::Int64)), Some(1)),
             Kind::MatF => Type::Array(Some(Box::new(Type::Float64)), Some(2)),
+            Kind::Func(_) => Type::Function,
+            Kind::Const(_) => Type::Any,
         }
     }
     pub fn name(self) -> &'static str {
@@ -79,6 +108,8 @@ impl Kind {
             Kind::VecF => "Vector{Float64}",
             Kind::VecI => "Vector{Int64}",
             Kind::MatF => "Matrix{Float64}",
+            Kind::Func(_) => "Function",
+            Kind::Const(_) => "constant",
         }
     }
 }
@@ -115,11 +146,14 @@ pub struct JitCtx {
     pub error: Option<JError>,
     /// Error sites (function name, line), indexed by the site ids baked into native code.
     pub sites: Vec<(Sym, u32)>,
+    /// The interpreter running the native code (set on every entry), for runtime calls of
+    /// builtins from native code.
+    pub interp: *mut Interp,
 }
 
 impl JitCtx {
     pub fn new() -> JitCtx {
-        JitCtx { err: 0, stack_limit: 0, final_: 0, error: None, sites: Vec::new() }
+        JitCtx { err: 0, stack_limit: 0, final_: 0, error: None, sites: Vec::new(), interp: std::ptr::null_mut() }
     }
     /// Record an error raised at `site` (sets the flag native code tests).
     pub fn raise(&mut self, site: u32, msg: String) {
@@ -340,15 +374,19 @@ impl Interp {
             }
         }
         let mut ret = [0u64; 8];
-        let ctx: *mut JitCtx = &mut *self.jit_ctx;
         let marker = 0u8;
         let sp = &marker as *const u8 as u64;
+        // native code may call builtins that run J code that enters native code again
+        let saved_limit = self.jit_ctx.stack_limit;
+        self.jit_ctx.interp = self as *mut Interp;
         self.jit_ctx.stack_limit = sp.saturating_sub(self.native_stack_budget as u64);
         self.jit_ctx.err = 0;
         self.jit_ctx.final_ = 0;
+        let ctx: *mut JitCtx = &mut *self.jit_ctx;
         // SAFETY: `ne.entry` was compiled for exactly these argument kinds; borrowed arrays stay
         // alive (owned by `args`) for the duration of the call, owned ones were handed over.
         unsafe { (ne.entry)(ctx, words.as_ptr(), ret.as_mut_ptr()) };
+        self.jit_ctx.stack_limit = saved_limit;
         if self.jit_ctx.err != 0 {
             self.jit_ctx.err = 0;
             if ne.inout {
@@ -368,6 +406,7 @@ impl Interp {
             Kind::Int => Value::Int(ret[0] as i64),
             Kind::Float => Value::Float(f64::from_bits(ret[0])),
             Kind::VecF | Kind::VecI | Kind::MatF => take_arr(ret[0]),
+            Kind::Func(_) | Kind::Const(_) => unreachable!("native functions do not return constants"),
         };
         if ne.inout {
             *args = vec![take_arr(ret[ne.ret.words()])];

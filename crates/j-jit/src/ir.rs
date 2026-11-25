@@ -25,6 +25,10 @@ pub enum Lit {
     Bool(bool),
     Int(i64),
     Float(f64),
+    /// A function constant (generic function id), e.g. the `abs2` in `sum(abs2, x)`.
+    Func(u32),
+    /// Another constant (a string, ...), by index into `j_vm::tier`'s constant pool.
+    Const(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,9 +81,17 @@ pub enum Op {
     NewVec {
         len: V,
         like: V,
+        /// Empty: `Vector{Any}` (as T0's comprehensions) rather than of the element type.
+        any: bool,
     },
     /// Vector literal `[a, b, ...]`.
     VecLit(Vec<V>),
+    /// `f.(args...)` / `a .op b` (not fused): computed by the runtime's broadcast.
+    Bcast {
+        f: Value,
+        op: Option<BinOp>,
+        args: Vec<V>,
+    },
     /// `v::T`; the result is `v`.
     TypeAssert(V, Type),
     /// Raise an error if the check fails; the result is `nothing`.
@@ -100,7 +112,7 @@ impl Op {
             Op::Neg(a) | Op::Not(a) | Op::Len(a) | Op::TypeAssert(a, _) | Op::Check(_, a) | Op::Final(a) | Op::Inc(a) | Op::Dec(a) | Op::Unique(a) => vec![*a],
             Op::NewVec { len, .. } => vec![*len],
             Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) | Op::Elt(a, b) => vec![*a, *b],
-            Op::Call { args, .. } | Op::VecLit(args) => args.clone(),
+            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } => args.clone(),
             Op::Index(a, idx) | Op::Fill(a, idx) => std::iter::once(*a).chain(idx.iter().copied()).collect(),
             Op::SetIndex(a, idx, v) => std::iter::once(*a).chain(idx.iter().copied()).chain(std::iter::once(*v)).collect(),
             Op::SetElt(a, i, v) | Op::Select(a, i, v) => vec![*a, *i, *v],
@@ -116,7 +128,7 @@ impl Op {
                 *a = f(*a);
                 *b = f(*b);
             }
-            Op::Call { args, .. } | Op::VecLit(args) => args.iter_mut().for_each(|a| *a = f(*a)),
+            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } => args.iter_mut().for_each(|a| *a = f(*a)),
             Op::Index(a, idx) | Op::Fill(a, idx) => {
                 *a = f(*a);
                 idx.iter_mut().for_each(|x| *x = f(*x));
@@ -325,6 +337,13 @@ impl Func {
                         Lit::Bool(x) => x.to_string(),
                         Lit::Int(x) => x.to_string(),
                         Lit::Float(x) => j_syntax::fmt::fmt_float(*x),
+                        Lit::Func(fid) => format!("function#{fid}"),
+                        Lit::Const(id) => match j_vm::tier::const_value(*id) {
+                            Value::Str(t) => format!("{:?}", &*t),
+                            Value::Char(ch) => format!("{ch:?}"),
+                            Value::Sym(t) => format!(":{t}"),
+                            _ => format!("constant#{id}"),
+                        },
                     },
                     Op::Bin(op, a, b) => format!("{} {} {}", name(*a), op.name(), name(*b)),
                     Op::Neg(a) => format!("-{}", name(*a)),
@@ -340,8 +359,10 @@ impl Func {
                     Op::SetIndex(a, idx, v) => format!("setindex {}[{}] = {}", name(*a), list(idx), name(*v)),
                     Op::SetElt(a, i, v) => format!("setelt {}[{}] = {}", name(*a), name(*i), name(*v)),
                     Op::Fill(v, dims) => format!("fill({}, {})", name(*v), list(dims)),
-                    Op::NewVec { len, like } => format!("newvec({}) like {}", name(*len), name(*like)),
+                    Op::NewVec { len, like, .. } => format!("newvec({}) like {}", name(*len), name(*like)),
                     Op::VecLit(xs) => format!("[{}]", list(xs)),
+                    Op::Bcast { op: Some(op), args, .. } => format!("broadcast {}({})", op.name(), list(args)),
+                    Op::Bcast { args, .. } => format!("broadcast f.({})", list(args)),
                     Op::TypeAssert(a, t) => format!("{}::{t:?}", name(*a)),
                     Op::Check(c, a) => format!("check {c:?}({})", name(*a)),
                     Op::Inc(a) => format!("inc {}", name(*a)),
@@ -353,7 +374,7 @@ impl Func {
                     _ => format!("    {} = {rhs}", decl(inst.dst)),
                 };
                 let u = &inst.unwind;
-                let may_raise = matches!(inst.op, Op::Call { .. } | Op::Index(..) | Op::SetIndex(..) | Op::Check(..) | Op::Bin(BinOp::Pow | BinOp::Rem | BinOp::IntDiv, ..));
+                let may_raise = matches!(inst.op, Op::Call { .. } | Op::Bcast { .. } | Op::Index(..) | Op::SetIndex(..) | Op::Check(..) | Op::Bin(BinOp::Pow | BinOp::Rem | BinOp::IntDiv, ..));
                 if may_raise && (!u.dec.is_empty() || u.drop_callee_final || u.set_final.is_some()) {
                     let mut parts = Vec::new();
                     if !u.dec.is_empty() {
