@@ -303,10 +303,23 @@ impl JitBackend for Jit {
     }
 }
 
+/// Creates the Cranelift module on first use, so scripts that compile nothing pay no start-up cost.
+#[derive(Default)]
+pub struct LazyJit(Option<Jit>);
+
+impl JitBackend for LazyJit {
+    fn compile(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value]) -> Option<Rc<NativeEntry>> {
+        self.0.get_or_insert_with(Jit::new).compile(it, fid, m, args)
+    }
+    fn describe(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value], native: bool) -> String {
+        self.0.get_or_insert_with(Jit::new).describe(it, fid, m, args, native)
+    }
+}
+
 /// Install the JIT into an interpreter, with the mode taken from `J_JIT`.
 pub fn install(it: &mut Interp) {
     it.jit_mode = j_vm::tier::JitMode::from_env();
     if it.jit_mode != j_vm::tier::JitMode::Off {
-        it.jit = Some(Box::new(Jit::new()));
+        it.jit = Some(Box::new(LazyJit::default()));
     }
 }
