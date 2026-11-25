@@ -65,14 +65,19 @@ pub enum Op {
     Final(V),
     /// Number of elements of an array.
     Len(V),
-    /// `v[i]` (linear) where `1 <= i <= length(v)` is known: no bounds check.
-    Elt(V, V),
+    /// `a[i]` (linear) / `a[i, j]` where the indices are known to be in bounds: no check.
+    Elt(V, Vec<V>),
     /// Bounds-checked `a[i]` / `a[i, j]`.
     Index(V, Vec<V>),
     /// `a[idx...] = v`; the result is the updated array.
     SetIndex(V, Vec<V>, V),
-    /// `a[i] = v` for `1 <= i <= length(a)` known (filling a new vector); the result is the array.
-    SetElt(V, V, V),
+    /// `a[idx...] = v` with the indices known to be in bounds (filling a new vector, or a loop
+    /// whose guard proved them); the result is the array.
+    SetElt(V, Vec<V>, V),
+    /// Are the arrays' indices in bounds over a whole loop? Per dimension `(lo, hi)`: the least
+    /// and greatest index used (one pair: linear indexing). Bool; computed once before a loop to
+    /// pick its unchecked copy.
+    InBounds(V, Vec<(V, V)>),
     /// A new array of the given dimensions (1 or 2) filled with the value (`zeros`, `ones`, `fill`).
     Fill(V, Vec<V>),
     /// A new vector of the given length, to be filled with `SetElt`. Its element type is the type
@@ -116,37 +121,47 @@ impl Op {
             Op::Undef | Op::Const(_) => vec![],
             Op::Neg(a) | Op::Not(a) | Op::Len(a) | Op::TypeAssert(a, _) | Op::Check(_, a) | Op::Final(a) | Op::Inc(a) | Op::Dec(a) | Op::Unique(a) | Op::GetField(a, _) => vec![*a],
             Op::NewVec { len, .. } => vec![*len],
-            Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) | Op::Elt(a, b) => vec![*a, *b],
+            Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) => vec![*a, *b],
             Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) => args.clone(),
-            Op::Index(a, idx) | Op::Fill(a, idx) => std::iter::once(*a).chain(idx.iter().copied()).collect(),
-            Op::SetIndex(a, idx, v) => std::iter::once(*a).chain(idx.iter().copied()).chain(std::iter::once(*v)).collect(),
-            Op::SetElt(a, i, v) | Op::Select(a, i, v) => vec![*a, *i, *v],
+            Op::Index(a, idx) | Op::Elt(a, idx) | Op::Fill(a, idx) => std::iter::once(*a).chain(idx.iter().copied()).collect(),
+            Op::SetIndex(a, idx, v) | Op::SetElt(a, idx, v) => std::iter::once(*a).chain(idx.iter().copied()).chain(std::iter::once(*v)).collect(),
+            Op::Select(a, i, v) => vec![*a, *i, *v],
+            Op::InBounds(a, rs) => std::iter::once(*a).chain(rs.iter().flat_map(|(l, h)| [*l, *h])).collect(),
         }
     }
 
     pub fn map_operands(&mut self, f: &mut dyn FnMut(V) -> V) {
         match self {
             Op::Undef | Op::Const(_) => {}
-            Op::Neg(a) | Op::Not(a) | Op::Len(a) | Op::TypeAssert(a, _) | Op::Check(_, a) | Op::Final(a) | Op::Inc(a) | Op::Dec(a) | Op::Unique(a) | Op::GetField(a, _) => *a = f(*a),
+            Op::Neg(a) | Op::Not(a) | Op::Len(a) | Op::TypeAssert(a, _) | Op::Check(_, a) | Op::Final(a) | Op::Inc(a) | Op::Dec(a) | Op::Unique(a) | Op::GetField(a, _) => {
+                *a = f(*a)
+            }
             Op::NewVec { len, .. } => *len = f(*len),
-            Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) | Op::Elt(a, b) => {
+            Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) => {
                 *a = f(*a);
                 *b = f(*b);
             }
             Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) => args.iter_mut().for_each(|a| *a = f(*a)),
-            Op::Index(a, idx) | Op::Fill(a, idx) => {
+            Op::Index(a, idx) | Op::Elt(a, idx) | Op::Fill(a, idx) => {
                 *a = f(*a);
                 idx.iter_mut().for_each(|x| *x = f(*x));
             }
-            Op::SetIndex(a, idx, v) => {
+            Op::SetIndex(a, idx, v) | Op::SetElt(a, idx, v) => {
                 *a = f(*a);
                 idx.iter_mut().for_each(|x| *x = f(*x));
                 *v = f(*v);
             }
-            Op::SetElt(a, i, v) | Op::Select(a, i, v) => {
+            Op::Select(a, i, v) => {
                 *a = f(*a);
                 *i = f(*i);
                 *v = f(*v);
+            }
+            Op::InBounds(a, rs) => {
+                *a = f(*a);
+                for (l, h) in rs.iter_mut() {
+                    *l = f(*l);
+                    *h = f(*h);
+                }
             }
         }
     }
@@ -272,6 +287,17 @@ pub struct Func {
     pub calls_user: bool,
     /// `!` function: the caller takes back the final value of the first parameter.
     pub inout: bool,
+    /// Unrolled loop bodies (candidates for SIMD code).
+    pub unrolled: Vec<Unrolled>,
+}
+
+/// A loop body that is one block holding several copies of the same code, one per iteration
+/// (`build::emit_counted`). Copy `k` defines the values in `bounds[k]..bounds[k + 1]`; later
+/// passes may add instructions outside these ranges (then the block is left as it is).
+#[derive(Clone, Debug)]
+pub struct Unrolled {
+    pub block: B,
+    pub bounds: Vec<V>,
 }
 
 impl Func {
@@ -359,10 +385,11 @@ impl Func {
                     Op::Call { name: f, args, inout, .. } => format!("call{} {f}({})", if *inout { " inout" } else { "" }, list(args)),
                     Op::Final(c) => format!("final {}", name(*c)),
                     Op::Len(a) => format!("length({})", name(*a)),
-                    Op::Elt(a, i) => format!("elt {}[{}]", name(*a), name(*i)),
+                    Op::Elt(a, idx) => format!("elt {}[{}]", name(*a), list(idx)),
                     Op::Index(a, idx) => format!("{}[{}]", name(*a), list(idx)),
                     Op::SetIndex(a, idx, v) => format!("setindex {}[{}] = {}", name(*a), list(idx), name(*v)),
-                    Op::SetElt(a, i, v) => format!("setelt {}[{}] = {}", name(*a), name(*i), name(*v)),
+                    Op::SetElt(a, idx, v) => format!("setelt {}[{}] = {}", name(*a), list(idx), name(*v)),
+                    Op::InBounds(a, rs) => format!("inbounds {}[{}]", name(*a), rs.iter().map(|(l, h)| format!("{}:{}", name(*l), name(*h))).collect::<Vec<_>>().join(", ")),
                     Op::Fill(v, dims) => format!("fill({}, {})", name(*v), list(dims)),
                     Op::NewVec { len, like, .. } => format!("newvec({}) like {}", name(*len), name(*like)),
                     Op::VecLit(xs) => format!("[{}]", list(xs)),
@@ -381,7 +408,8 @@ impl Func {
                     _ => format!("    {} = {rhs}", decl(inst.dst)),
                 };
                 let u = &inst.unwind;
-                let may_raise = matches!(inst.op, Op::Call { .. } | Op::Bcast { .. } | Op::Index(..) | Op::SetIndex(..) | Op::Check(..) | Op::Bin(BinOp::Pow | BinOp::Rem | BinOp::IntDiv, ..));
+                let may_raise =
+                    matches!(inst.op, Op::Call { .. } | Op::Bcast { .. } | Op::Index(..) | Op::SetIndex(..) | Op::Check(..) | Op::Bin(BinOp::Pow | BinOp::Rem | BinOp::IntDiv, ..));
                 if may_raise && (!u.dec.is_empty() || u.drop_callee_final || u.set_final.is_some()) {
                     let mut parts = Vec::new();
                     if !u.dec.is_empty() {

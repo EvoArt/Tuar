@@ -15,7 +15,9 @@ use crate::ir::{Check, Func, Lit, Op, Term, Unwind, V};
 use crate::rt::{RtDesc, RtFn};
 use crate::{Jit, Spec};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{AbiParam, Block, BlockArg, FuncRef, Function, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind, Type, UserFuncName, Value as Cv, types};
+use cranelift_codegen::ir::{
+    AbiParam, Block, BlockArg, FuncRef, Function, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind, Type, UserFuncName, Value as Cv, types,
+};
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::FunctionBuilder;
 use cranelift_jit::JITModule;
@@ -537,15 +539,29 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let arr = self.vals[*a as usize].clone();
                 vec![self.arr_len(k, &arr)]
             }
-            Op::Elt(a, i) => {
-                let data = self.vals[*a as usize][1];
-                let i = self.val(*i);
+            Op::Elt(a, idx) => {
+                let arr = self.vals[*a as usize].clone();
+                let iv: Vec<Cv> = idx.iter().map(|x| self.val(*x)).collect();
+                let addr = self.elt_addr_unchecked(&arr, &iv);
                 let ty = if self.kind(*a) == Kind::VecI { types::I64 } else { types::F64 };
-                // same address arithmetic as `elt_addr`, so both can share it
-                let lin = self.b.ins().iadd_imm_s(i, -1);
-                let off = self.b.ins().ishl_imm_u(lin, 3);
-                let addr = self.b.ins().iadd(data, off);
                 vec![self.b.ins().load(ty, MemFlagsData::trusted(), addr, 0)]
+            }
+            Op::InBounds(a, rs) => {
+                let k = self.kind(*a);
+                let arr = self.vals[*a as usize].clone();
+                let dims: Vec<Cv> = if rs.len() == 1 { vec![self.arr_len(k, &arr)] } else { arr[2..2 + rs.len()].to_vec() };
+                let mut ok = self.b.ins().iconst(types::I8, 1);
+                for ((l, h), d) in rs.iter().zip(dims) {
+                    // 1 <= lo <= hi <= d
+                    let (l, h) = (self.val(*l), self.val(*h));
+                    let c1 = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, l, 1);
+                    let c2 = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, l, h);
+                    let c3 = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, h, d);
+                    let c = self.b.ins().band(c1, c2);
+                    let c = self.b.ins().band(c, c3);
+                    ok = self.b.ins().band(ok, c);
+                }
+                vec![ok]
             }
             Op::Index(a, idx) => {
                 let k = self.kind(*a);
@@ -573,15 +589,13 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let (x, y) = (self.val(*a), self.val(*b));
                 vec![self.b.ins().select(c, x, y)]
             }
-            Op::SetElt(a, i, v) => {
+            Op::SetElt(a, idx, v) => {
                 let k = self.kind(*a);
                 let arr = self.vals[*a as usize].clone();
                 let x = self.val(*v);
                 let stored = if k == Kind::VecI { x } else { self.to_f64(self.kind(*v), x) };
-                let i = self.val(*i);
-                let lin = self.b.ins().iadd_imm_s(i, -1);
-                let off = self.b.ins().ishl_imm_u(lin, 3);
-                let addr = self.b.ins().iadd(arr[1], off);
+                let iv: Vec<Cv> = idx.iter().map(|x| self.val(*x)).collect();
+                let addr = self.elt_addr_unchecked(&arr, &iv);
                 self.b.ins().store(MemFlagsData::trusted(), stored, addr, 0);
                 arr
             }
@@ -706,6 +720,19 @@ impl<'a, 'b> Gen<'a, 'b> {
             Kind::MatF => self.b.ins().imul(arr[2], arr[3]),
             _ => arr[2],
         }
+    }
+
+    /// Address of `arr[idx...]` (1-based) for indices known to be in bounds. Same arithmetic as
+    /// `elt_addr`, so the two can share it.
+    fn elt_addr_unchecked(&mut self, arr: &[Cv], idx: &[Cv]) -> Cv {
+        let mut lin = self.b.ins().iadd_imm_s(idx[0], -1);
+        if idx.len() > 1 {
+            let j0 = self.b.ins().iadd_imm_s(idx[1], -1);
+            let col = self.b.ins().imul(j0, arr[2]);
+            lin = self.b.ins().iadd(lin, col);
+        }
+        let off = self.b.ins().ishl_imm_u(lin, 3);
+        self.b.ins().iadd(arr[1], off)
     }
 
     /// Bounds-checked address of `arr[idx...]` (1-based).

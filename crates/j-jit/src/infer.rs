@@ -53,7 +53,10 @@ pub enum Intr {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
-    User { fid: u32, m: u32 },
+    User {
+        fid: u32,
+        m: u32,
+    },
     Intr(Intr),
     /// A builtin called through the runtime (arguments boxed, result unboxed); the result kind
     /// comes from `rt_kind`.
@@ -62,9 +65,8 @@ pub enum Target {
 
 /// Builtins compiled code may call through the runtime (see `rt_kind` for their signatures).
 const RT_NAMES: &[&str] = &[
-    "sum", "prod", "maximum", "minimum", "mean", "var", "std", "median", "dot", "norm", "map", "count", "any", "all", "sort", "reverse", "copy", "cumsum",
-    "cumprod", "sort!", "reverse!", "push!", "append!", "fill!", "rand", "randn", "min", "max", "round", "floor", "ceil", "trunc", "isnan", "isinf",
-    "isfinite", "hypot", "atan", "print", "println",
+    "sum", "prod", "maximum", "minimum", "mean", "var", "std", "median", "dot", "norm", "map", "count", "any", "all", "sort", "reverse", "copy", "cumsum", "cumprod", "sort!",
+    "reverse!", "push!", "append!", "fill!", "rand", "randn", "min", "max", "round", "floor", "ceil", "trunc", "isnan", "isinf", "isfinite", "hypot", "atan", "print", "println",
 ];
 
 /// Function or type a callee node refers to, if it is a compile-time constant.
@@ -391,6 +393,12 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
         Ty::Bottom | Ty::K(Kind::Bool) => Ok(()),
         Ty::K(k) => bail(format!("non-boolean ({}) condition", k.name())),
     };
+    let ints = |xs: &[V]| -> IResult<()> {
+        match xs.iter().all(|x| matches!(ty(x), Ty::K(Kind::Int) | Ty::Bottom)) {
+            true => Ok(()),
+            false => bail("non-integer index"),
+        }
+    };
     Ok(match op {
         Op::Undef => Ty::Bottom,
         Op::Const(l) => Ty::K(match l {
@@ -461,11 +469,26 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
                 None => return bail("select of different types"),
             }
         }
-        Op::SetElt(a, i, v) => match (ty(a), ty(i), ty(v)) {
-            (Ty::Bottom, ..) | (_, _, Ty::Bottom) => ty(a),
-            (Ty::K(Kind::VecF), Ty::K(Kind::Int), Ty::K(Kind::Float | Kind::Int)) | (Ty::K(Kind::VecI), Ty::K(Kind::Int), Ty::K(Kind::Int)) => ty(a),
-            _ => return bail("unsupported element store"),
-        },
+        Op::SetElt(a, idx, v) => {
+            ints(idx)?;
+            match (ty(a), idx.len(), ty(v)) {
+                (Ty::Bottom, ..) | (_, _, Ty::Bottom) => ty(a),
+                (Ty::K(Kind::VecF), 1, Ty::K(Kind::Float | Kind::Int)) | (Ty::K(Kind::MatF), 1 | 2, Ty::K(Kind::Float | Kind::Int)) | (Ty::K(Kind::VecI), 1, Ty::K(Kind::Int)) => {
+                    ty(a)
+                }
+                _ => return bail("unsupported indexed assignment"),
+            }
+        }
+        Op::InBounds(a, rs) => {
+            for (l, h) in rs {
+                ints(&[*l, *h])?;
+            }
+            match (ty(a), rs.len()) {
+                (Ty::Bottom, _) => Ty::Bottom,
+                (Ty::K(Kind::VecF | Kind::VecI), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Bool),
+                _ => return bail("unsupported indexing"),
+            }
+        }
         Op::Fill(v, dims) => {
             for d in dims {
                 match ty(d) {
@@ -536,19 +559,8 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             Ty::Bottom => Ty::Bottom,
             Ty::K(k) => return bail(format!("loop over {}", k.name())),
         },
-        Op::Elt(a, _) => match ty(a) {
-            Ty::K(Kind::VecF | Kind::MatF) => Ty::K(Kind::Float),
-            Ty::K(Kind::VecI) => Ty::K(Kind::Int),
-            Ty::Bottom => Ty::Bottom,
-            Ty::K(k) => return bail(format!("loop over {}", k.name())),
-        },
-        Op::Index(a, idx) => {
-            for x in idx {
-                match ty(x) {
-                    Ty::K(Kind::Int) | Ty::Bottom => {}
-                    _ => return bail("non-integer index"),
-                }
-            }
+        Op::Index(a, idx) | Op::Elt(a, idx) => {
+            ints(idx)?;
             match (ty(a), idx.len()) {
                 (Ty::K(Kind::VecF), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Float),
                 (Ty::K(Kind::VecI), 1) => Ty::K(Kind::Int),
@@ -557,12 +569,7 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             }
         }
         Op::SetIndex(a, idx, v) => {
-            for x in idx {
-                match ty(x) {
-                    Ty::K(Kind::Int) | Ty::Bottom => {}
-                    _ => return bail("non-integer index"),
-                }
-            }
+            ints(idx)?;
             let ok = match (ty(a), idx.len(), ty(v)) {
                 (Ty::Bottom, ..) | (_, _, Ty::Bottom) => true,
                 (Ty::K(Kind::VecF), 1, Ty::K(Kind::Float | Kind::Int)) => true,

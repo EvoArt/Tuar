@@ -17,7 +17,7 @@ use crate::ir::*;
 use j_vm::interp::Interp;
 use j_vm::lower::{Arg, BinOp, LValue, Lambda, Node, Pattern};
 use j_vm::value::{Sym, Type, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
@@ -42,6 +42,8 @@ pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
         calls_user: false,
         counter: None,
         in_bounds: Vec::new(),
+        unchecked: HashSet::new(),
+        unrolled: Vec::new(),
     };
     let entry = b.new_block();
     b.seal(entry);
@@ -99,6 +101,10 @@ struct Builder<'a> {
     counter: Option<V>,
     /// (loop counter, length): counters running over `1:length` of an array.
     in_bounds: Vec<(V, V)>,
+    /// `Index`/`SetIndex` nodes whose indices the guard of the loop being emitted proved in
+    /// bounds (by address: the nodes of the loop body).
+    unchecked: HashSet<*const Node>,
+    unrolled: Vec<Unrolled>,
 }
 
 impl<'a> Builder<'a> {
@@ -326,7 +332,7 @@ impl<'a> Builder<'a> {
                 let Some(arr) = self.emit(arr, true)? else { return Ok(None) };
                 let n = self.push(Op::Len(arr));
                 let one = self.lit(Lit::Int(1));
-                return self.emit_counted(one, Step::Const(1), n, Bind::Counter(*slot), &mut |s| s.emit(body, false));
+                return self.emit_counted(one, Step::Const(1), n, Bind::Counter(*slot), Some(body), &mut |s| s.emit(body, false));
             }
             ForRange { slot, start, step, stop, body } => {
                 let Some(a) = self.emit(start, true)? else { return Ok(None) };
@@ -344,13 +350,13 @@ impl<'a> Builder<'a> {
                 // T0 runs non-integer ranges generically
                 let a = self.push(Op::TypeAssert(a, Type::Int64));
                 let b = self.push(Op::TypeAssert(b, Type::Int64));
-                return self.emit_counted(a, st, b, Bind::Counter(*slot), &mut |s| s.emit(body, false));
+                return self.emit_counted(a, st, b, Bind::Counter(*slot), Some(body), &mut |s| s.emit(body, false));
             }
             ForIter { pat, iter, body } => {
                 let Pattern::Slot(slot) = pat else { return bail("destructuring loop") };
                 let Some((n, bind)) = self.iteration(*slot, iter)? else { return Ok(None) };
                 let one = self.lit(Lit::Int(1));
-                return self.emit_counted(one, Step::Const(1), n, bind, &mut |s| s.emit(body, false));
+                return self.emit_counted(one, Step::Const(1), n, bind, Some(body), &mut |s| s.emit(body, false));
             }
             Comprehension { specs, filter, body, flatten } => {
                 if filter.is_some() || *flatten || specs.len() != 1 {
@@ -419,7 +425,7 @@ impl<'a> Builder<'a> {
             Index(base, idx) => {
                 let Some(a) = self.emit(base, true)? else { return Ok(None) };
                 let Some(iv) = self.emit_all(&idx.iter().collect::<Vec<_>>())? else { return Ok(None) };
-                self.push(Op::Index(a, iv))
+                if self.unchecked.contains(&(n as *const Node)) { self.push(Op::Elt(a, iv)) } else { self.push(Op::Index(a, iv)) }
             }
             SetIndex { target, idx, val, broadcast } => {
                 let LValue::Local(s) = target else { return bail("indexed assignment to a global") };
@@ -430,7 +436,7 @@ impl<'a> Builder<'a> {
                 let Some(v) = self.emit(val, true)? else { return Ok(None) };
                 let Some(iv) = self.emit_all(&idx.iter().collect::<Vec<_>>())? else { return Ok(None) };
                 let a = self.read(*s, self.cur);
-                let a2 = self.push(Op::SetIndex(a, iv, v));
+                let a2 = if self.unchecked.contains(&(n as *const Node)) { self.push(Op::SetElt(a, iv, v)) } else { self.push(Op::SetIndex(a, iv, v)) };
                 self.write(*s, self.cur, a2);
                 v
             }
@@ -595,12 +601,12 @@ impl<'a> Builder<'a> {
         self.write(hidden, self.cur, arr);
         let one = self.lit(Lit::Int(1));
         let mut like = None;
-        let r = self.emit_counted(one, Step::Const(1), n, bind, &mut |s| {
+        let r = self.emit_counted(one, Step::Const(1), n, bind, Some(body), &mut |s| {
             let Some(v) = s.emit(body, true)? else { return Ok(None) };
             like = Some(v);
             let a = s.read(hidden, s.cur);
             let i = s.counter.expect("comprehension counter");
-            let a2 = s.push(Op::SetElt(a, i, v));
+            let a2 = s.push(Op::SetElt(a, vec![i], v));
             s.write(hidden, s.cur, a2);
             Ok(Some(v))
         })?;
@@ -689,8 +695,15 @@ impl<'a> Builder<'a> {
     }
 
     /// Counted loop `i = a, a+step, ...` while `i <= b` (`>=` for negative steps), as T0's
-    /// `for_range`. `body` emits the loop body (`self.counter` is the counter meanwhile).
-    fn emit_counted(&mut self, a: V, step: Step, b: V, bind: Bind, body: &mut dyn FnMut(&mut Self) -> IResult<Option<V>>) -> IResult<Option<V>> {
+    /// `for_range`. `body` emits the loop body (`self.counter` is the counter meanwhile); `node`
+    /// is its syntax, if any, for `plan_loop`.
+    ///
+    /// An innermost loop with step 1 may get a fast copy first (`plan_loop`): a guard computed
+    /// once proves the array accesses of the body in bounds over the whole loop, and the copy,
+    /// unrolled when the body is small, runs without bounds checks while at least `unroll`
+    /// iterations remain. The ordinary loop then runs the rest (all of it if the guard fails),
+    /// so errors are raised by the same iteration, with the same earlier effects, as in T0.
+    fn emit_counted(&mut self, a: V, step: Step, b: V, bind: Bind, node: Option<&Node>, body: &mut dyn FnMut(&mut Self) -> IResult<Option<V>>) -> IResult<Option<V>> {
         // loop-invariant parts of the condition
         let dir = match step {
             Step::Const(_) => None,
@@ -703,13 +716,26 @@ impl<'a> Builder<'a> {
                 Some((s, pos, neg))
             }
         };
+        let over_len = matches!(step, Step::Const(1)) && self.is_op(a, |op| matches!(op, Op::Const(Lit::Int(1)))) && self.is_op(b, |op| matches!(op, Op::Len(_)));
+        let exit = self.new_block();
+        let mut start = a;
+        let plan = match (step, node) {
+            (Step::Const(1), Some(n)) => plan_loop(n, bind),
+            _ => None,
+        };
+        if let Some(plan) = plan {
+            match self.emit_fast_loop(a, b, bind, &plan, exit, body)? {
+                Some(s) => start = s,
+                None => return self.finish_loop(exit),
+            }
+        }
         let header = self.new_block();
         let i = self.new_val(None);
         self.blocks[header as usize].params.push(i);
-        if matches!(step, Step::Const(1)) && self.is_op(a, |op| matches!(op, Op::Const(Lit::Int(1)))) && self.is_op(b, |op| matches!(op, Op::Len(_))) {
+        if over_len {
             self.in_bounds.push((i, b));
         }
-        self.jump(header, vec![a]);
+        self.jump(header, vec![start]);
         self.cur = header;
         let go = match (step, dir) {
             (Step::Const(k), _) if k > 0 => self.push(Op::Bin(BinOp::Le, i, b)),
@@ -725,23 +751,10 @@ impl<'a> Builder<'a> {
         };
         let bodyb = self.new_block();
         let latch = self.new_block();
-        let exit = self.new_block();
         self.br(go, bodyb, vec![], exit, vec![]);
         self.seal(bodyb);
         self.cur = bodyb;
-        match bind {
-            Bind::Counter(slot) => self.write(slot, bodyb, i),
-            Bind::Offset(slot, start) => {
-                let one = self.lit(Lit::Int(1));
-                let k = self.push(Op::Bin(BinOp::Sub, i, one));
-                let x = self.push(Op::Bin(BinOp::Add, start, k));
-                self.write(slot, bodyb, x);
-            }
-            Bind::Elt(slot, arr) => {
-                let x = self.push(Op::Elt(arr, i));
-                self.write(slot, bodyb, x);
-            }
-        }
+        self.bind_var(bind, i);
         self.loops.push((latch, exit));
         let saved = self.counter.replace(i);
         let r = body(self);
@@ -763,6 +776,135 @@ impl<'a> Builder<'a> {
         self.finish_loop(exit)
     }
 
+    /// Bind the loop variable for the iteration whose counter is `i`.
+    fn bind_var(&mut self, bind: Bind, i: V) {
+        match bind {
+            Bind::Counter(slot) => self.write(slot, self.cur, i),
+            Bind::Offset(slot, start) => {
+                let one = self.lit(Lit::Int(1));
+                let k = self.push(Op::Bin(BinOp::Sub, i, one));
+                let x = self.push(Op::Bin(BinOp::Add, start, k));
+                self.write(slot, self.cur, x);
+            }
+            Bind::Elt(slot, arr) => {
+                let x = self.push(Op::Elt(arr, vec![i]));
+                self.write(slot, self.cur, x);
+            }
+        }
+    }
+
+    /// The fast copy of a counted loop `a:b` (see `emit_counted`). Returns the counter at which
+    /// the ordinary loop continues (`None`: control does not continue).
+    fn emit_fast_loop(&mut self, a: V, b: V, bind: Bind, plan: &Plan, exit: B, body: &mut dyn FnMut(&mut Self) -> IResult<Option<V>>) -> IResult<Option<V>> {
+        let u = plan.unroll;
+        // range of the loop variable over the loop (an empty loop may fail the guard: harmless)
+        let (vlo, vhi) = match bind {
+            Bind::Counter(_) => (a, b),
+            Bind::Offset(_, s) => {
+                let one = self.lit(Lit::Int(1));
+                let lo = self.push(Op::Bin(BinOp::Sub, a, one));
+                let lo = self.push(Op::Bin(BinOp::Add, s, lo));
+                let hi = self.push(Op::Bin(BinOp::Sub, b, one));
+                let hi = self.push(Op::Bin(BinOp::Add, s, hi));
+                (lo, hi)
+            }
+            Bind::Elt(..) => (a, b),
+        };
+        // the fast copy runs while i <= lim, so its last iteration's i + u - 1 <= b
+        let lim = if u > 1 {
+            let k = self.lit(Lit::Int(u as i64 - 1));
+            self.push(Op::Bin(BinOp::Sub, b, k))
+        } else {
+            b
+        };
+        let mut ok = self.push(Op::Bin(BinOp::Le, lim, b));
+        let mut seen: Vec<(u32, &Vec<Form>)> = Vec::new();
+        for (_, slot, forms) in &plan.proven {
+            if seen.contains(&(*slot, forms)) {
+                continue;
+            }
+            seen.push((*slot, forms));
+            let arr = self.read(*slot, self.cur);
+            let mut ranges = Vec::new();
+            for f in forms.iter() {
+                ranges.push(match *f {
+                    Form::Var(c) if c == 0 => (vlo, vhi),
+                    Form::Var(c) => {
+                        let k = self.lit(Lit::Int(c));
+                        (self.push(Op::Bin(BinOp::Add, vlo, k)), self.push(Op::Bin(BinOp::Add, vhi, k)))
+                    }
+                    Form::Inv(t) => {
+                        let x = self.read(t, self.cur);
+                        (x, x)
+                    }
+                    Form::Const(c) => {
+                        let x = self.lit(Lit::Int(c));
+                        (x, x)
+                    }
+                });
+            }
+            let g = self.push(Op::InBounds(arr, ranges));
+            ok = self.push(Op::And(ok, g));
+        }
+        let fh = self.new_block();
+        let fi = self.new_val(None);
+        self.blocks[fh as usize].params.push(fi);
+        let fexit = self.new_block();
+        let fo = self.new_val(None);
+        self.blocks[fexit as usize].params.push(fo);
+        self.br(ok, fh, vec![a], fexit, vec![a]);
+        self.cur = fh;
+        let go = self.push(Op::Bin(BinOp::Le, fi, lim));
+        let fb = self.new_block();
+        let flatch = self.new_block();
+        self.br(go, fb, vec![], fexit, vec![fi]);
+        self.seal(fb);
+        self.cur = fb;
+        self.loops.push((flatch, exit));
+        for (p, ..) in &plan.proven {
+            self.unchecked.insert(*p);
+        }
+        let saved = self.counter;
+        let mut bounds = vec![self.var.len() as V];
+        let mut r = Ok(Some(fi));
+        for k in 0..u {
+            let ik = if k == 0 {
+                fi
+            } else {
+                let kv = self.lit(Lit::Int(k as i64));
+                self.push(Op::Bin(BinOp::Add, fi, kv))
+            };
+            self.bind_var(bind, ik);
+            self.counter = Some(ik);
+            r = body(self);
+            bounds.push(self.var.len() as V);
+            if !matches!(r, Ok(Some(_))) {
+                break;
+            }
+        }
+        self.counter = saved;
+        for (p, ..) in &plan.proven {
+            self.unchecked.remove(p);
+        }
+        self.loops.pop();
+        let straight = self.cur == fb;
+        if r?.is_some() {
+            self.jump(flatch, vec![]);
+            if u > 1 && straight {
+                self.unrolled.push(Unrolled { block: fb, bounds });
+            }
+        }
+        self.seal(flatch);
+        self.cur = flatch;
+        let uv = self.lit(Lit::Int(u as i64));
+        let next = self.push(Op::Bin(BinOp::Add, fi, uv));
+        self.jump(fh, vec![next]);
+        self.seal(fh);
+        self.seal(fexit);
+        self.cur = fexit;
+        Ok(Some(fo))
+    }
+
     fn finish_loop(&mut self, exit: B) -> IResult<Option<V>> {
         self.seal(exit);
         self.cur = exit;
@@ -776,7 +918,7 @@ impl<'a> Builder<'a> {
     // ------------------------------------------------------------------------- finishing
 
     fn finish(self) -> IResult<Func> {
-        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, .. } = self;
+        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, .. } = self;
         let nvals = var.len();
         let mut f = Func {
             name: lam.name.clone(),
@@ -789,6 +931,7 @@ impl<'a> Builder<'a> {
             updated: vec![false; lam.nparams],
             calls_user,
             inout: lam.inout,
+            unrolled,
         };
         std::mem::swap(&mut f.blocks, &mut blocks);
         f.compute_rpo();
@@ -904,7 +1047,7 @@ impl<'a> Builder<'a> {
             for inst in &mut blk.insts {
                 if let Op::Index(a, idx) = &inst.op {
                     if idx.len() == 1 && safe.contains(&(idx[0], *a)) {
-                        inst.op = Op::Elt(*a, idx[0]);
+                        inst.op = Op::Elt(*a, vec![idx[0]]);
                     }
                 }
             }
@@ -912,6 +1055,187 @@ impl<'a> Builder<'a> {
         f.updated = updated_params(&f);
         Ok(f)
     }
+}
+
+// ----------------------------------------------------------------------------- loop planning
+
+/// An index expression whose range over a loop is known before the loop runs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Form {
+    /// The loop variable plus a constant.
+    Var(i64),
+    /// A variable the loop does not assign.
+    Inv(u32),
+    Const(i64),
+}
+
+/// The fast copy of an innermost counted loop (`Builder::emit_fast_loop`).
+struct Plan {
+    /// `Index`/`SetIndex` nodes the guard proves in bounds: (node, array variable, index forms).
+    proven: Vec<(*const Node, u32, Vec<Form>)>,
+    /// Iterations per trip through the copy.
+    unroll: usize,
+}
+
+/// Bodies up to this many syntax nodes are unrolled.
+const UNROLL_MAX_NODES: usize = 80;
+const UNROLL: usize = 4;
+
+/// What a loop body does, from its syntax.
+#[derive(Default)]
+struct Scan<'n> {
+    /// Variables assigned (an indexed assignment `x[i] = v` does not count: it keeps the length).
+    assigned: HashSet<u32>,
+    /// Nested loops, closures, `try`, ...: no plan.
+    complex: bool,
+    jumps: bool,
+    nodes: usize,
+    /// (node, array variable, index nodes) of `x[...]` and `x[...] = v` with `x` a variable.
+    accesses: Vec<(&'n Node, u32, Vec<&'n Node>)>,
+}
+
+fn scan_lvalue(l: &LValue, s: &mut Scan<'_>) {
+    match l {
+        LValue::Local(v) => {
+            s.assigned.insert(*v);
+        }
+        LValue::Global(_) => {}
+    }
+}
+
+fn scan<'n>(n: &'n Node, s: &mut Scan<'n>) {
+    use Node::*;
+    fn args<'n>(xs: &'n [Arg], s: &mut Scan<'n>) {
+        xs.iter().for_each(|a| scan(&a.node, s));
+    }
+    s.nodes += 1;
+    match n {
+        Const(_) | Local(_) | Global(_) | Line(_) | NewStruct(..) | TypeVal(_) => {}
+        SetLocal(v, x) => {
+            s.assigned.insert(*v);
+            scan(x, s);
+        }
+        SetGlobal(_, x) | Not(x) | Return(x) | Neg(_, x) | GetField(x, ..) | TypeAssert(x, _) | Assert(x, _) | Show(_, x) => scan(x, s),
+        Block(xs) | HCat(xs) | StrCat(xs) => xs.iter().for_each(|x| scan(x, s)),
+        If(a, b, c) => {
+            scan(a, s);
+            scan(b, s);
+            scan(c, s);
+        }
+        And(a, b) | Or(a, b) | Bin(_, _, a, b) => {
+            scan(a, s);
+            scan(b, s);
+        }
+        Break | Continue => s.jumps = true,
+        Call { f, args: xs, kw, .. } => {
+            scan(f, s);
+            args(xs, s);
+            kw.iter().for_each(|(_, x)| scan(x, s));
+        }
+        CallInout { f, args: xs, kw, target } => {
+            scan_lvalue(target, s);
+            scan(f, s);
+            args(xs, s);
+            kw.iter().for_each(|(_, x)| scan(x, s));
+        }
+        Tuple(xs) | Vect(xs) => args(xs, s),
+        NamedTuple(_, xs) => xs.iter().for_each(|x| scan(x, s)),
+        VCat(rows) => rows.iter().flatten().for_each(|x| scan(x, s)),
+        TypedVect(t, xs) => {
+            scan(t, s);
+            xs.iter().for_each(|x| scan(x, s));
+        }
+        Index(base, idx) => {
+            scan(base, s);
+            idx.iter().for_each(|x| scan(x, s));
+            if let Local(v) = **base {
+                s.accesses.push((n, v, idx.iter().collect()));
+            }
+        }
+        SetIndex { target, idx, val, broadcast } => {
+            scan(val, s);
+            idx.iter().for_each(|x| scan(x, s));
+            match target {
+                LValue::Local(v) if !*broadcast => s.accesses.push((n, *v, idx.iter().collect())),
+                LValue::Local(v) => {
+                    s.assigned.insert(*v);
+                }
+                LValue::Global(_) => {}
+            }
+        }
+        SetField { obj, val, .. } => {
+            scan(obj, s);
+            scan(val, s);
+        }
+        Broadcast { f, args: xs, kw, .. } => {
+            scan(f, s);
+            xs.iter().for_each(|x| scan(x, s));
+            kw.iter().for_each(|(_, x)| scan(x, s));
+        }
+        BroadcastAssign { target, val } => {
+            scan_lvalue(target, s);
+            scan(val, s);
+        }
+        Destructure { targets, val } => {
+            targets.iter().for_each(|t| scan_lvalue(t, s));
+            scan(val, s);
+        }
+        While(..) | ForRange { .. } | ForIter { .. } | Comprehension { .. } | MakeClosure { .. } | Try { .. } | Measure(..) | Bench { .. } | CodeIr { .. } => s.complex = true,
+    }
+}
+
+/// The index node's range over the loop, if known (`var`: the loop variable, when it counts).
+fn index_form(n: &Node, var: Option<u32>, s: &Scan<'_>) -> Option<Form> {
+    use Node::*;
+    let is_var = |n: &Node| matches!(n, Local(v) if Some(*v) == var);
+    match n {
+        Local(v) if Some(*v) == var => Some(Form::Var(0)),
+        Local(v) if !s.assigned.contains(v) => Some(Form::Inv(*v)),
+        Const(Value::Int(c)) => Some(Form::Const(*c)),
+        Bin(BinOp::Add, _, a, b) => match (&**a, &**b) {
+            (x, Const(Value::Int(c))) | (Const(Value::Int(c)), x) if is_var(x) => Some(Form::Var(*c)),
+            _ => None,
+        },
+        Bin(BinOp::Sub, _, a, b) => match (&**a, &**b) {
+            (x, Const(Value::Int(c))) if is_var(x) && *c != i64::MIN => Some(Form::Var(-*c)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Plan the fast copy of a counted loop with step 1 over `body`, if it is worth one: the body
+/// has array accesses the guard can prove, or is small enough to unroll.
+fn plan_loop(body: &Node, bind: Bind) -> Option<Plan> {
+    let mut s = Scan::default();
+    scan(body, &mut s);
+    if s.complex {
+        return None;
+    }
+    let var = match bind {
+        Bind::Counter(v) | Bind::Offset(v, _) if !s.assigned.contains(&v) => Some(v),
+        Bind::Counter(v) | Bind::Offset(v, _) | Bind::Elt(v, _) => {
+            // the loop variable takes a new value each iteration: not invariant
+            s.assigned.insert(v);
+            None
+        }
+    };
+    let mut proven = Vec::new();
+    for (node, arr, idx) in &s.accesses {
+        // only indexed assignment may change the array, and it keeps its length
+        if s.assigned.contains(arr) || idx.is_empty() || idx.len() > 2 {
+            continue;
+        }
+        let forms: Option<Vec<Form>> = idx.iter().map(|x| index_form(x, var, &s)).collect();
+        if let Some(forms) = forms {
+            proven.push((*node as *const Node, *arr, forms));
+        }
+    }
+    let unroll = if !s.jumps && s.nodes <= UNROLL_MAX_NODES { UNROLL } else { 1 };
+    if proven.is_empty() && unroll == 1 {
+        return None;
+    }
+    Some(Plan { proven, unroll })
 }
 
 /// The node is a constant type (`Int`, `Float64`, ...)?
