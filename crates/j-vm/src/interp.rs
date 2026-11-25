@@ -2,6 +2,7 @@
 use crate::lower::{Arg, BinOp, CallCache, LValue, Lambda, Lowerer, Node, Pattern};
 use crate::value::*;
 use j_syntax::Expr;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::rc::Rc;
@@ -95,6 +96,10 @@ pub struct Interp {
     pub prof: Option<Box<crate::prof::Profiler>>,
     /// Total time spent compiling (JIT), in nanoseconds (`@time`).
     pub compile_ns: u64,
+    /// Recycled argument vectors for calls from T0.
+    argpool: Vec<Vec<Value>>,
+    /// Set by `tier_call` when the specialisation stays in T0 for good.
+    pub(crate) tier_failed: bool,
 }
 
 impl Default for Interp {
@@ -130,6 +135,8 @@ impl Interp {
             native_stack_budget: 16 << 20,
             prof: None,
             compile_ns: 0,
+            argpool: Vec::new(),
+            tier_failed: false,
         };
         crate::builtins::register(&mut it);
         it.base_mode = true;
@@ -587,6 +594,25 @@ impl Interp {
         self.call_value_cached(f, args, kw, None)
     }
 
+    /// `f(x)` from a builtin (map, sum, sort by, ...) without allocating an argument vector.
+    pub fn call1(&mut self, f: &Value, x: Value) -> R {
+        let mut a = self.argpool.pop().unwrap_or_default();
+        a.push(x);
+        let r = self.call_value_cached(f, &mut a, &[], None);
+        self.recycle_args(a);
+        r
+    }
+
+    /// `f(x, y)` from a builtin, without allocating an argument vector.
+    pub fn call2(&mut self, f: &Value, x: Value, y: Value) -> R {
+        let mut a = self.argpool.pop().unwrap_or_default();
+        a.push(x);
+        a.push(y);
+        let r = self.call_value_cached(f, &mut a, &[], None);
+        self.recycle_args(a);
+        r
+    }
+
     fn call_value_cached(&mut self, f: &Value, args: &mut Vec<Value>, kw: &[(Sym, Value)], cache: Option<&CallCache>) -> R {
         match f {
             Value::Func(fid) => self.call_fid(*fid, args, kw, cache),
@@ -595,6 +621,10 @@ impl Interp {
                 self.invoke(&c.lambda, args, kw, &c.captures)
             }
             Value::Type(t) => {
+                if let Type::Struct(id) = **t {
+                    let ctor = self.types.structs[id as usize].ctor;
+                    return self.call_fid(ctor, args, kw, cache);
+                }
                 let t = t.clone();
                 crate::builtins::construct(self, &t, args, kw)
             }
@@ -618,8 +648,12 @@ impl Interp {
             return Err(self.err(format!("UndefVarError: function `{name}` has no methods")));
         }
         let key = arg_key(args);
+        let mut t0_only = false;
         let m = match cache {
-            Some(c) if key != 0 && c.key.get() == key && c.fid.get() == fid && c.epoch.get() == self.epoch => c.method.get(),
+            Some(c) if key != 0 && c.key.get() == key && c.fid.get() == fid && c.epoch.get() == self.epoch => {
+                t0_only = c.t0.get();
+                c.method.get()
+            }
             _ => {
                 let m = self.dispatch(fid, args);
                 if let Some(c) = cache {
@@ -628,6 +662,7 @@ impl Interp {
                         c.fid.set(fid);
                         c.epoch.set(self.epoch);
                         c.method.set(m);
+                        c.t0.set(false);
                     }
                 }
                 m
@@ -642,9 +677,15 @@ impl Interp {
             }
             return Err(self.method_error(fid, args));
         }
-        if self.jit_mode != crate::tier::JitMode::Off && key != 0 && kw.is_empty() {
+        if !t0_only && self.jit_mode != crate::tier::JitMode::Off && key != 0 && kw.is_empty() {
+            self.tier_failed = false;
             if let Some(r) = self.tier_call(fid, m, key, args) {
                 return r;
+            }
+            if self.tier_failed {
+                if let Some(c) = cache {
+                    c.t0.set(true);
+                }
             }
         }
         let lam = self.fns[fid as usize].methods[m as usize].lambda.clone();
@@ -867,19 +908,21 @@ impl Interp {
 
     // ------------------------------------------------------------------------------ eval
 
+    /// Evaluate a node. The common node kinds are handled here with a small stack frame (this
+    /// function recurses for every node); everything else is in `eval_cold`.
     pub fn eval(&mut self, n: &Node) -> R {
         match n {
             Node::Const(v) => Ok(v.clone()),
             Node::Local(s) => {
                 let v = &self.stack[self.base + *s as usize];
                 if let Value::Undef = v {
-                    return Err(self.err("UndefVarError: local variable used before assignment"));
+                    return Err(self.undef_local());
                 }
                 Ok(v.clone())
             }
             Node::SetLocal(s, v) => {
                 let x = self.eval(v)?;
-                self.stack[self.base + *s as usize] = x.clone();
+                set_scalar(&mut self.stack[self.base + *s as usize], x.clone());
                 Ok(x)
             }
             Node::Global(g) => {
@@ -889,21 +932,18 @@ impl Interp {
                 }
                 Ok(v.clone())
             }
-            Node::SetGlobal(g, v) => {
-                let x = self.eval(v)?;
-                self.assign(LValue::Global(*g), x.clone())?;
-                Ok(x)
-            }
             Node::Line(l) => {
                 self.line = *l;
                 Ok(Value::Nothing)
             }
             Node::Block(ns) => {
-                let mut last = Value::Nothing;
-                for x in ns {
-                    last = self.eval(x)?;
+                // each statement value is dropped before the next statement runs (so an array
+                // assigned by one statement is still uniquely referenced in the next)
+                let Some((last, init)) = ns.split_last() else { return Ok(Value::Nothing) };
+                for x in init {
+                    self.eval(x)?;
                 }
-                Ok(last)
+                self.eval(last)
             }
             Node::If(c, t, e) => {
                 if self.cond(c)? {
@@ -924,6 +964,154 @@ impl Interp {
                 }
                 self.eval(b)
             }
+            Node::Bin(op, fid, a, b) => {
+                let x = self.eval(a)?;
+                let y = self.eval(b)?;
+                if let Some(v) = bin_fast(*op, &x, &y) {
+                    return Ok(v);
+                }
+                self.binop(*op, *fid, x, y)
+            }
+            Node::Return(v) => {
+                let x = self.eval(v)?;
+                Err(Ctrl::Return(x))
+            }
+            Node::ForRange { slot, start, step, stop, body } => self.for_range(*slot, start, step.as_deref(), stop, body),
+            Node::While(c, body) => self.eval_while(c, body),
+            Node::Call { f, args, kw, cache } => self.eval_call(f, args, kw, cache),
+            Node::Index(base, idx) => self.eval_index(base, idx),
+            Node::SetIndex { target, idx, val, broadcast } => self.eval_setindex(*target, idx, val, *broadcast),
+            Node::GetField(obj, field, cache) => self.eval_getfield(obj, field, cache),
+            _ => self.eval_cold(n),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn undef_local(&self) -> Ctrl {
+        self.err("UndefVarError: local variable used before assignment")
+    }
+
+    #[inline(never)]
+    fn eval_while(&mut self, c: &Node, body: &Node) -> R {
+        while self.cond(c)? {
+            match self.eval(body) {
+                Ok(_) | Err(Ctrl::Continue) => {}
+                Err(Ctrl::Break) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Value::Nothing)
+    }
+
+    /// A call site: arguments are evaluated into a recycled vector (no allocation per call).
+    #[inline(never)]
+    fn eval_call(&mut self, f: &Node, args: &[Arg], kw: &[(Sym, Node)], cache: &CallCache) -> R {
+        let fv = self.eval(f)?;
+        let mut argv = self.argpool.pop().unwrap_or_default();
+        for a in args {
+            match self.eval(&a.node) {
+                Ok(v) if !a.splat => argv.push(v),
+                Ok(v) => self.splat_into(v, &mut argv)?,
+                Err(e) => {
+                    self.recycle_args(argv);
+                    return Err(e);
+                }
+            }
+        }
+        let kwv = if kw.is_empty() { Vec::new() } else { self.eval_kw(kw)? };
+        let r = self.call_value_cached(&fv, &mut argv, &kwv, Some(cache));
+        self.recycle_args(argv);
+        r
+    }
+
+    #[inline]
+    fn recycle_args(&mut self, mut v: Vec<Value>) {
+        if v.capacity() > 0 && v.capacity() <= 64 && self.argpool.len() < 64 {
+            v.clear();
+            self.argpool.push(v);
+        }
+    }
+
+    #[inline(never)]
+    fn eval_index(&mut self, base: &Node, idx: &[Node]) -> R {
+        if let Node::Local(s) = *base {
+            if let [i] = idx {
+                let i = self.eval(i)?;
+                let b = &self.stack[self.base + s as usize];
+                if let (Value::Arr(a), Value::Int(k)) = (b, &i) {
+                    if *k >= 1 && (*k as usize) <= a.len() {
+                        return Ok(a.get(*k as usize - 1));
+                    }
+                }
+                return crate::index::getindex(b, std::slice::from_ref(&i)).map_err(|m| self.err(m));
+            }
+            let mut iv = Vec::with_capacity(idx.len());
+            for x in idx {
+                iv.push(self.eval(x)?);
+            }
+            let b = &self.stack[self.base + s as usize];
+            return crate::index::getindex(b, &iv).map_err(|m| self.err(m));
+        }
+        let b = self.eval(base)?;
+        let mut iv = Vec::with_capacity(idx.len());
+        for x in idx {
+            iv.push(self.eval(x)?);
+        }
+        if let Value::Struct(_) | Value::MStruct(_) = b {
+            let fid = self.builtin_fid("getindex");
+            let mut args = vec![b];
+            args.extend(iv);
+            return self.call_fid(fid, &mut args, &[], None);
+        }
+        crate::index::getindex(&b, &iv).map_err(|m| self.err(m))
+    }
+
+    #[inline(never)]
+    fn eval_setindex(&mut self, target: LValue, idx: &[Node], val: &Node, broadcast: bool) -> R {
+        let v = self.eval(val)?;
+        if let [i] = idx {
+            let i = self.eval(i)?;
+            let line = self.line;
+            let slot = self.lv_slot(target);
+            crate::index::setindex(slot, std::slice::from_ref(&i), v.clone(), broadcast).map_err(|m| Ctrl::Err(Box::new(JError::new(m, line))))?;
+            return Ok(v);
+        }
+        let mut iv = Vec::with_capacity(idx.len());
+        for x in idx {
+            iv.push(self.eval(x)?);
+        }
+        let line = self.line;
+        let slot = self.lv_slot(target);
+        crate::index::setindex(slot, &iv, v.clone(), broadcast).map_err(|m| Ctrl::Err(Box::new(JError::new(m, line))))?;
+        Ok(v)
+    }
+
+    /// `x.f`, with an inline cache of the field position for structs.
+    #[inline(never)]
+    fn eval_getfield(&mut self, obj: &Node, field: &Sym, cache: &Cell<u64>) -> R {
+        let o = self.eval(obj)?;
+        if let Value::Struct(s) = &o {
+            let c = cache.get();
+            if c >> 32 == s.def as u64 + 1 {
+                return Ok(s.fields[(c & 0xffff_ffff) as usize].clone());
+            }
+            if let Some(i) = self.types.structs[s.def as usize].fields.iter().position(|f| f == field) {
+                cache.set(((s.def as u64 + 1) << 32) | i as u64);
+                return Ok(s.fields[i].clone());
+            }
+        }
+        self.getfield(&o, field)
+    }
+
+    #[inline(never)]
+    fn eval_cold(&mut self, n: &Node) -> R {
+        match n {
+            Node::SetGlobal(g, v) => {
+                let x = self.eval(v)?;
+                self.assign(LValue::Global(*g), x.clone())?;
+                Ok(x)
+            }
             Node::Not(a) => {
                 let v = self.eval(a)?;
                 match v {
@@ -934,17 +1122,6 @@ impl Interp {
                     }
                 }
             }
-            Node::While(c, body) => {
-                while self.cond(c)? {
-                    match self.eval(body) {
-                        Ok(_) | Err(Ctrl::Continue) => {}
-                        Err(Ctrl::Break) => break,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok(Value::Nothing)
-            }
-            Node::ForRange { slot, start, step, stop, body } => self.for_range(*slot, start, step.as_deref(), stop, body),
             Node::ForIter { pat, iter, body } => {
                 let it = self.eval(iter)?;
                 let items = self.iter_source(it)?;
@@ -960,28 +1137,13 @@ impl Interp {
                 }
                 Ok(Value::Nothing)
             }
-            Node::Return(v) => {
-                let x = self.eval(v)?;
-                Err(Ctrl::Return(x))
-            }
             Node::Break => Err(Ctrl::Break),
             Node::Continue => Err(Ctrl::Continue),
-            Node::Bin(op, fid, a, b) => {
-                let x = self.eval(a)?;
-                let y = self.eval(b)?;
-                self.binop(*op, *fid, x, y)
-            }
             Node::Neg(fid, a) => match self.eval(a)? {
                 Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
                 Value::Float(x) => Ok(Value::Float(-x)),
                 other => self.call_fid(*fid, &mut vec![other], &[], None),
             },
-            Node::Call { f, args, kw, cache } => {
-                let fv = self.eval(f)?;
-                let mut argv = self.eval_args(args)?;
-                let kwv = if kw.is_empty() { Vec::new() } else { self.eval_kw(kw)? };
-                self.call_value_cached(&fv, &mut argv, &kwv, Some(cache))
-            }
             Node::CallInout { f, args, kw, target } => {
                 let fv = self.eval(f)?;
                 let mut argv = Vec::with_capacity(args.len());
@@ -1051,43 +1213,6 @@ impl Interp {
                 }
             }
             Node::Comprehension { specs, filter, body, flatten } => self.comprehension(specs, filter.as_deref(), body, *flatten),
-            Node::Index(base, idx) => {
-                let mut iv = Vec::with_capacity(idx.len());
-                if let Node::Local(s) = **base {
-                    for x in idx {
-                        iv.push(self.eval(x)?);
-                    }
-                    let b = &self.stack[self.base + s as usize];
-                    return crate::index::getindex(b, &iv).map_err(|m| self.err(m));
-                }
-                let b = self.eval(base)?;
-                for x in idx {
-                    iv.push(self.eval(x)?);
-                }
-                if let Value::Struct(_) | Value::MStruct(_) = b {
-                    let fid = self.builtin_fid("getindex");
-                    let mut args = vec![b];
-                    args.extend(iv);
-                    return self.call_fid(fid, &mut args, &[], None);
-                }
-                crate::index::getindex(&b, &iv).map_err(|m| self.err(m))
-            }
-            Node::SetIndex { target, idx, val, broadcast } => {
-                let v = self.eval(val)?;
-                let mut iv = Vec::with_capacity(idx.len());
-                for x in idx {
-                    iv.push(self.eval(x)?);
-                }
-                let lv = *target;
-                let line = self.line;
-                let slot = self.lv_slot(lv);
-                crate::index::setindex(slot, &iv, v.clone(), *broadcast).map_err(|m| Ctrl::Err(Box::new(JError::new(m, line))))?;
-                Ok(v)
-            }
-            Node::GetField(obj, field) => {
-                let o = self.eval(obj)?;
-                self.getfield(&o, field)
-            }
             Node::SetField { obj, field, val } => {
                 let o = self.eval(obj)?;
                 let v = self.eval(val)?;
@@ -1209,14 +1334,35 @@ impl Interp {
                 self.write_out(&format!("{text} = {s}\n"));
                 Ok(x)
             }
+            Node::Const(_)
+            | Node::Local(_)
+            | Node::SetLocal(..)
+            | Node::Global(_)
+            | Node::Line(_)
+            | Node::Block(_)
+            | Node::If(..)
+            | Node::And(..)
+            | Node::Or(..)
+            | Node::While(..)
+            | Node::ForRange { .. }
+            | Node::Return(_)
+            | Node::Bin(..)
+            | Node::Call { .. }
+            | Node::Index(..)
+            | Node::SetIndex { .. }
+            | Node::GetField(..) => unreachable!("handled in eval"),
             Node::NewStruct(def, n) => {
-                let d = &self.types.structs[*def as usize];
-                let types = d.types.clone();
-                let mutable = d.mutable;
+                let mutable = self.types.structs[*def as usize].mutable;
                 let mut fields = Vec::with_capacity(*n);
-                for (i, t) in types.iter().enumerate().take(*n) {
+                for i in 0..*n {
                     let v = std::mem::replace(&mut self.stack[self.base + i], Value::Nothing);
-                    fields.push(if *t == Type::Any { v } else { crate::builtins::convert_to(self, t, v)? });
+                    let t = &self.types.structs[*def as usize].types[i];
+                    if *t == Type::Any || self.types.isa(&v, t) {
+                        fields.push(v);
+                    } else {
+                        let t = t.clone();
+                        fields.push(crate::builtins::convert_to(self, &t, v)?);
+                    }
                 }
                 let sv = StructVal { def: *def, fields };
                 Ok(if mutable { Value::MStruct(Rc::new(std::cell::RefCell::new(sv))) } else { Value::Struct(Rc::new(sv)) })
@@ -1233,16 +1379,25 @@ impl Interp {
         Ok(out)
     }
 
+    #[inline]
     fn cond(&mut self, c: &Node) -> Result<bool, Ctrl> {
-        match self.eval(c)? {
-            Value::Bool(b) => Ok(b),
-            other => {
-                let t = self.type_name_of(&other);
-                Err(self.err(format!("TypeError: non-boolean ({t}) used in boolean context")))
-            }
+        let v = self.eval(c)?;
+        if let Value::Bool(b) = v {
+            // nothing to drop
+            std::mem::forget(v);
+            return Ok(b);
         }
+        Err(self.non_boolean(&v))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn non_boolean(&self, v: &Value) -> Ctrl {
+        let t = self.type_name_of(v);
+        self.err(format!("TypeError: non-boolean ({t}) used in boolean context"))
+    }
+
+    #[inline(never)]
     fn for_range(&mut self, slot: u32, start: &Node, step: Option<&Node>, stop: &Node, body: &Node) -> R {
         let a = self.eval(start)?;
         let s = match step {
@@ -1263,7 +1418,7 @@ impl Interp {
             let (a, b) = (*a, *b);
             let mut i = a;
             while (step > 0 && i <= b) || (step < 0 && i >= b) {
-                self.stack[self.base + slot] = Value::Int(i);
+                set_scalar(&mut self.stack[self.base + slot], Value::Int(i));
                 match self.eval(body) {
                     Ok(_) | Err(Ctrl::Continue) => {}
                     Err(Ctrl::Break) => break,
@@ -1419,6 +1574,7 @@ impl Interp {
         }
     }
 
+    #[inline(never)]
     pub fn binop(&mut self, op: BinOp, fid: u32, x: Value, y: Value) -> R {
         use BinOp::*;
         match (&x, &y) {
@@ -1552,6 +1708,62 @@ impl Interp {
         }
         s
     }
+}
+
+/// Store a value into a slot, skipping the (out-of-line) drop of the old value when it owns
+/// nothing.
+#[inline(always)]
+fn set_scalar(slot: &mut Value, v: Value) {
+    let old = std::mem::replace(slot, v);
+    if matches!(old, Value::Undef | Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Char(_) | Value::Func(_)) {
+        std::mem::forget(old);
+    }
+}
+
+/// The common cases of `binop` (same results), small enough to inline into `eval`.
+#[inline(always)]
+fn bin_fast(op: BinOp, x: &Value, y: &Value) -> Option<Value> {
+    use BinOp::*;
+    match (x, y) {
+        (Value::Int(a), Value::Int(b)) => {
+            let (a, b) = (*a, *b);
+            Some(match op {
+                Add => Value::Int(a.wrapping_add(b)),
+                Sub => Value::Int(a.wrapping_sub(b)),
+                Mul => Value::Int(a.wrapping_mul(b)),
+                Lt => Value::Bool(a < b),
+                Le => Value::Bool(a <= b),
+                Gt => Value::Bool(a > b),
+                Ge => Value::Bool(a >= b),
+                Eq | Egal => Value::Bool(a == b),
+                Ne | NotEgal => Value::Bool(a != b),
+                Rem if b != 0 => Value::Int(a.wrapping_rem(b)),
+                _ => return None,
+            })
+        }
+        (Value::Float(a), Value::Float(b)) => float_fast(op, *a, *b),
+        (Value::Int(a), Value::Float(b)) => float_fast(op, *a as f64, *b),
+        (Value::Float(a), Value::Int(b)) if op != Pow => float_fast(op, *a, *b as f64),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn float_fast(op: BinOp, a: f64, b: f64) -> Option<Value> {
+    use BinOp::*;
+    Some(match op {
+        Add => Value::Float(a + b),
+        Sub => Value::Float(a - b),
+        Mul => Value::Float(a * b),
+        Div => Value::Float(a / b),
+        Lt => Value::Bool(a < b),
+        Le => Value::Bool(a <= b),
+        Gt => Value::Bool(a > b),
+        Ge => Value::Bool(a >= b),
+        Eq => Value::Bool(a == b),
+        Ne => Value::Bool(a != b),
+        _ => return None,
+    })
 }
 
 /// Julia-compatible `x^n` for integer n (power by squaring; exact for small n).

@@ -81,8 +81,9 @@ pub fn broadcast_kw(it: &mut Interp, f: &Value, op: Option<BinOp>, args: Vec<Val
     let fid = op.map(|op| it.builtin_fid(op.name()));
     let mut out = Vec::with_capacity(total);
     let mut ctr = vec![0usize; nd];
+    let mut xs = Vec::with_capacity(args.len());
     for lin in 0..total {
-        let mut xs = Vec::with_capacity(args.len());
+        xs.clear();
         for (a, st) in args.iter().zip(&strides) {
             match st {
                 None => xs.push(a.clone()),

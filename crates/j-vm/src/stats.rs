@@ -132,7 +132,7 @@ fn b_mean(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         let vals = crate::builtins::values_of(it, &a[1])?;
         let mut s = Vec::with_capacity(vals.len());
         for v in vals {
-            let y = it.call_value(&f, &mut vec![v], &[])?;
+            let y = it.call1(&f, v)?;
             s.push(to_f64(it, &y)?);
         }
         return Ok(Value::Float(pairwise_sum(&s) / s.len() as f64));

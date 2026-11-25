@@ -1994,7 +1994,7 @@ fn mapped(it: &mut Interp, a: &mut Vec<Value>, name: &str) -> Result<(Vec<Value>
         let vals = values_of(it, &a[1])?;
         let mut out = Vec::with_capacity(vals.len());
         for v in vals {
-            out.push(it.call_value(&f, &mut vec![v], &[])?);
+            out.push(it.call1(&f, v)?);
         }
         return Ok((out, None));
     }
@@ -2256,7 +2256,7 @@ fn b_filter(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let vals = values_of(it, &a[1])?;
     let mut out = Vec::new();
     for v in vals {
-        match it.call_value(&f, &mut vec![v.clone()], &[])? {
+        match it.call1(&f, v.clone())? {
             Value::Bool(true) => out.push(v),
             Value::Bool(false) => {}
             _ => return Err(it.err("TypeError: filter predicate must return a Bool")),
@@ -2291,7 +2291,7 @@ fn b_reduce(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     for v in vals {
         acc = Some(match acc {
             None => v,
-            Some(s) => it.call_value(&f, &mut vec![s, v], &[])?,
+            Some(s) => it.call2(&f, s, v)?,
         });
     }
     acc.ok_or_else(|| it.err("ArgumentError: reducing over an empty collection is not allowed; consider supplying `init` to the reducer"))
@@ -2303,10 +2303,10 @@ fn b_mapreduce(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     let vals = values_of(it, &a[2])?;
     let mut acc = kwarg(kw, "init").cloned();
     for v in vals {
-        let y = it.call_value(&f, &mut vec![v], &[])?;
+        let y = it.call1(&f, v)?;
         acc = Some(match acc {
             None => y,
-            Some(s) => it.call_value(&op, &mut vec![s, y], &[])?,
+            Some(s) => it.call2(&op, s, y)?,
         });
     }
     acc.ok_or_else(|| it.err("ArgumentError: reducing over an empty collection is not allowed"))
@@ -2345,7 +2345,7 @@ fn find_pred(it: &mut Interp, a: &mut Vec<Value>, name: &str) -> Result<Vec<bool
     let mut out = Vec::with_capacity(vals.len());
     for v in vals {
         let r = match &f {
-            Some(f) => it.call_value(f, &mut vec![v], &[])?,
+            Some(f) => it.call1(f, v)?,
             None => v,
         };
         out.push(matches!(r, Value::Bool(true)));
@@ -2486,7 +2486,7 @@ fn sort_values(it: &mut Interp, mut vals: Vec<Value>, kw: Kw) -> Result<Vec<Valu
         return Ok(vals);
     }
     let keys: Vec<Value> = match &by {
-        Some(f) => vals.iter().map(|v| it.call_value(f, &mut vec![v.clone()], &[])).collect::<Result<_, _>>()?,
+        Some(f) => vals.iter().map(|v| it.call1(f, v.clone())).collect::<Result<_, _>>()?,
         None => vals.clone(),
     };
     let mut idx: Vec<usize> = (0..vals.len()).collect();
@@ -2497,7 +2497,7 @@ fn sort_values(it: &mut Interp, mut vals: Vec<Value>, kw: Kw) -> Result<Vec<Valu
             return false;
         }
         let r = match &lt {
-            Some(f) => it.call_value(f, &mut vec![keys[i].clone(), keys[j].clone()], &[]).map(|v| matches!(v, Value::Bool(true))),
+            Some(f) => it.call2(f, keys[i].clone(), keys[j].clone()).map(|v| matches!(v, Value::Bool(true))),
             None => isless(it, &keys[i], &keys[j]),
         };
         match r {
@@ -2595,8 +2595,8 @@ fn b_sortperm(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         let (f, g) = (fs[0].clone(), fs[1].clone());
         let mut keys = Vec::with_capacity(pairs.len());
         for p in &pairs {
-            let k = it.call_value(&g, &mut vec![p.clone()], &[])?;
-            keys.push(it.call_value(&f, &mut vec![k], &[])?);
+            let k = it.call1(&g, p.clone())?;
+            keys.push(it.call1(&f, k)?);
         }
         let mut idx: Vec<usize> = (0..pairs.len()).collect();
         let mut buf = idx.clone();
@@ -2788,7 +2788,7 @@ fn b_ntuple(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let n = to_i64(it, &a[1])?;
     let mut out = Vec::new();
     for i in 1..=n {
-        out.push(it.call_value(&f, &mut vec![Value::Int(i)], &[])?);
+        out.push(it.call1(&f, Value::Int(i))?);
     }
     Ok(Value::tuple(out))
 }

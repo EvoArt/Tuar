@@ -94,6 +94,8 @@ pub struct CallCache {
     pub fid: Cell<u32>,
     pub key: Cell<u64>,
     pub method: Cell<u32>,
+    /// The JIT declined this method for these argument types: skip the tier-up check.
+    pub t0: Cell<bool>,
 }
 
 pub enum Node {
@@ -130,7 +132,8 @@ pub enum Node {
     Comprehension { specs: Vec<(Pattern, Node)>, filter: Option<Box<Node>>, body: Box<Node>, flatten: bool },
     Index(Box<Node>, Vec<Node>),
     SetIndex { target: LValue, idx: Vec<Node>, val: Box<Node>, broadcast: bool },
-    GetField(Box<Node>, Sym),
+    /// `x.f`; the cell caches (struct def + 1) << 32 | field index.
+    GetField(Box<Node>, Sym, Cell<u64>),
     SetField { obj: Box<Node>, field: Sym, val: Box<Node> },
     MakeClosure { lam: Rc<Lambda>, captures: Vec<Node> },
     StrCat(Vec<Node>),
@@ -820,7 +823,7 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 let obj = self.lower(&a[0])?;
-                Ok(Node::GetField(Box::new(obj), Rc::from(field)))
+                Ok(Node::GetField(Box::new(obj), Rc::from(field), Cell::new(0)))
             }
             Expr::Node(h, args) if h == "tuple" => {
                 // f.(args)

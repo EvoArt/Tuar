@@ -252,6 +252,10 @@ impl Interp {
                     }
                     None
                 }
+                TierState::Failed => {
+                    self.tier_failed = true;
+                    return None;
+                }
                 s => Some(s.clone()),
             }
         };
@@ -274,6 +278,9 @@ impl Interp {
                         self.prof.as_mut().unwrap().bail(sig, why.clone());
                     }
                     self.prof.as_mut().unwrap().exit();
+                }
+                if r.is_err() {
+                    self.tier_failed = true;
                 }
                 let r = r.ok();
                 let method = &self.fns[fid as usize].methods[m as usize];
@@ -386,7 +393,7 @@ impl Node {
         use Node::*;
         match self {
             Const(_) | Local(_) | Global(_) | Line(_) | Break | Continue | NewStruct(..) | TypeVal(_) => {}
-            SetLocal(_, v) | SetGlobal(_, v) | Not(v) | Return(v) | Neg(_, v) | GetField(v, _) | TypeAssert(v, _) | Measure(_, v) | Assert(v, _) | Show(_, v) => f(v),
+            SetLocal(_, v) | SetGlobal(_, v) | Not(v) | Return(v) | Neg(_, v) | GetField(v, _, _) | TypeAssert(v, _) | Measure(_, v) | Assert(v, _) | Show(_, v) => f(v),
             BroadcastAssign { val, .. } | Destructure { val, .. } => f(val),
             Block(ns) | HCat(ns) | StrCat(ns) => ns.iter().for_each(|n| f(n)),
             If(a, b, c) => {
