@@ -2,11 +2,16 @@
 //!
 //! Values are flattened into Cranelift values per `Kind` (Bool → i8, Int → i64, Float → f64,
 //! arrays → (Rc pointer, data pointer, dims...) as i64). SSA blocks map one-to-one to Cranelift
-//! blocks, block parameters to block parameters. Errors call a runtime helper that records the
-//! error in the `JitCtx`; the function then returns a dummy value and every caller checks the
-//! context's error flag after a call and unwinds the same way, adding its stack-trace frame.
+//! blocks, block parameters to block parameters. Reference counting is explicit in the IR
+//! (`rc.rs`). Errors call a runtime helper that records the error in the `JitCtx`; the function
+//! then releases what the instruction's `Unwind` lists and returns dummy values, and every caller
+//! checks the context's error flag after a call and unwinds the same way, adding its stack-trace
+//! frame.
+//!
+//! Native functions return their result flattened (arrays: all words, with a reference for the
+//! caller), followed for in-out functions by the final value of the in-out argument.
 use crate::infer::{Bail, IResult, Intr, Target, Ty, bin_kind};
-use crate::ir::{Check, Func, Lit, Op, Term, V};
+use crate::ir::{Check, Func, Lit, Op, Term, Unwind, V};
 use crate::{Jit, Spec};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, Block, BlockArg, FuncRef, Function, InstBuilder, MemFlagsData, Signature, Type, UserFuncName, Value as Cv, types};
@@ -49,12 +54,13 @@ fn ty_types(t: Ty) -> &'static [Type] {
     }
 }
 
-/// Types returned by a native function: arrays come back as their `Rc` pointer only.
-fn ret_types(t: Ty) -> &'static [Type] {
-    match t {
-        Ty::K(k) if k.is_array() => &[types::I64],
-        t => ty_types(t),
+/// Types a native function returns: the result, then (in-out) the final in-out argument.
+pub fn ret_sig(s: &Spec) -> Vec<Type> {
+    let mut v = ty_types(s.t.ret).to_vec();
+    if s.lam.inout {
+        v.extend_from_slice(kind_types(s.params[0]));
     }
+    v
 }
 
 pub fn native_sig(_m: &JITModule, s: &Spec) -> Signature {
@@ -65,8 +71,8 @@ pub fn native_sig(_m: &JITModule, s: &Spec) -> Signature {
             sig.params.push(AbiParam::new(*t));
         }
     }
-    for t in ret_types(s.t.ret) {
-        sig.returns.push(AbiParam::new(*t));
+    for t in ret_sig(s) {
+        sig.returns.push(AbiParam::new(t));
     }
     sig
 }
@@ -112,9 +118,9 @@ pub fn gen_entry(jit: &mut Jit, sid: usize, id: FuncId) -> IResult<Function> {
     }
     let call = b.ins().call(callee, &args);
     let res = b.inst_results(call).to_vec();
-    if let Some(r) = res.first() {
+    for (i, r) in res.iter().enumerate() {
         let r = if b.func.dfg.value_type(*r) == types::I8 { b.ins().uextend(types::I64, *r) } else { *r };
-        b.ins().store(fl, r, retp, 0);
+        b.ins().store(fl, r, retp, 8 * i as i32);
     }
     b.ins().return_(&[]);
     b.seal_all_blocks();
@@ -135,6 +141,10 @@ struct Gen<'a, 'b> {
     blocks: Vec<Option<Block>>,
     /// Constant operands (for strength reduction of `^`, `%`, `÷`).
     consts: Vec<Option<Lit>>,
+    /// Final in-out argument returned by each in-out call (read by `Final`).
+    finals: HashMap<V, Vec<Cv>>,
+    /// What to release if the instruction being emitted raises.
+    unwind: Unwind,
     ctx: Cv,
     line: u32,
     hrefs: HashMap<&'static str, FuncRef>,
@@ -151,7 +161,7 @@ pub fn gen_native(jit: &mut Jit, it: &mut Interp, sid: usize) -> IResult<Functio
     let mut func = Function::with_name_signature(UserFuncName::user(0, spec.func.unwrap().as_u32()), sig);
     let site_base = it.jit_ctx.sites.len() as u32;
     let tc = module.target_config();
-    let f = spec.ir.as_deref().ok_or_else(|| Bail("no IR".into()))?;
+    let f = spec.code.as_ref().ok_or_else(|| Bail("no IR".into()))?;
     let mut consts = vec![None; f.nvals as usize];
     for &b in &f.rpo {
         for inst in &f.blocks[b as usize].insts {
@@ -173,6 +183,8 @@ pub fn gen_native(jit: &mut Jit, it: &mut Interp, sid: usize) -> IResult<Functio
             vals: vec![Vec::new(); f.nvals as usize],
             blocks: vec![None; f.blocks.len()],
             consts,
+            finals: HashMap::new(),
+            unwind: Unwind::default(),
             ctx: Cv::from_u32(0),
             line: spec.lam.line,
             hrefs: HashMap::new(),
@@ -195,7 +207,7 @@ pub fn gen_native(jit: &mut Jit, it: &mut Interp, sid: usize) -> IResult<Functio
 
 impl<'a, 'b> Gen<'a, 'b> {
     fn ty(&self, v: V) -> Ty {
-        self.spec.t.tys[v as usize]
+        self.spec.ctys[v as usize]
     }
 
     fn kind(&self, v: V) -> Kind {
@@ -240,10 +252,26 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let lim = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx, 8);
                 let bad = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, lim);
                 self.line = self.spec.lam.line;
+                // owned parameters are ours to release; an in-out argument goes back
+                let mut u = Unwind::default();
+                for (i, p) in f.blocks[0].params.iter().enumerate() {
+                    if self.spec.owned[i] {
+                        if f.inout && i == 0 {
+                            u.set_final = Some(*p);
+                        } else {
+                            u.dec.push(*p);
+                        }
+                    } else if f.inout && i == 0 {
+                        u.set_final = Some(*p);
+                        u.final_inc = true;
+                    }
+                }
+                self.unwind = u;
                 self.raise_if(bad, "jit_raise_stack", &[]);
             }
             for inst in &f.blocks[bb as usize].insts {
                 self.line = inst.line;
+                self.unwind = inst.unwind.clone();
                 let out = self.emit(&inst.op, inst.dst)?;
                 self.vals[inst.dst as usize] = out;
             }
@@ -260,12 +288,11 @@ impl<'a, 'b> Gen<'a, 'b> {
                     let c = self.val(*c);
                     self.b.ins().brif(c, xb, &bargs(&xa), yb, &bargs(&ya));
                 }
-                Term::Ret(v) => {
-                    let vals = self.coerce(*v, self.spec.t.ret);
-                    let vals = match self.spec.t.ret {
-                        Ty::K(k) if k.is_array() => vec![vals[0]],
-                        _ => vals,
-                    };
+                Term::Ret(v, x) => {
+                    let mut vals = self.coerce(*v, self.spec.t.ret);
+                    if let Some(x) = x {
+                        vals.extend(self.vals[*x as usize].clone());
+                    }
                     self.b.ins().return_(&vals);
                 }
             }
@@ -337,8 +364,8 @@ impl<'a, 'b> Gen<'a, 'b> {
     /// Return from the function with dummy values (the error is already recorded).
     fn return_dummy(&mut self) {
         let mut vals = Vec::new();
-        for t in ret_types(self.spec.t.ret) {
-            vals.push(match *t {
+        for t in ret_sig(self.spec) {
+            vals.push(match t {
                 types::F64 => self.b.ins().f64const(0.0),
                 t => self.b.ins().iconst(t, 0),
             });
@@ -357,8 +384,30 @@ impl<'a, 'b> Gen<'a, 'b> {
         let mut args = vec![self.ctx, site];
         args.extend_from_slice(extra);
         self.call_helper(name, &args);
+        self.release();
         self.return_dummy();
         self.b.switch_to_block(cont);
+    }
+
+    /// Error path: release what the current instruction's `Unwind` lists.
+    fn release(&mut self) {
+        let u = self.unwind.clone();
+        for v in &u.dec {
+            let rc = self.vals[*v as usize][0];
+            self.call_helper("jit_dec", &[rc]);
+        }
+        if u.drop_callee_final {
+            let ctx = self.ctx;
+            self.call_helper("jit_drop_final", &[ctx]);
+        }
+        if let Some(x) = u.set_final {
+            let rc = self.vals[x as usize][0];
+            if u.final_inc {
+                self.call_helper("jit_inc", &[rc]);
+            }
+            let ctx = self.ctx;
+            self.call_helper("jit_set_final", &[ctx, rc]);
+        }
     }
 
     /// After a call that may have raised: unwind if the context's error flag is set.
@@ -374,6 +423,7 @@ impl<'a, 'b> Gen<'a, 'b> {
             let ctx = self.ctx;
             self.call_helper("jit_trace", &[ctx, site]);
         }
+        self.release();
         self.return_dummy();
         self.b.switch_to_block(cont);
     }
@@ -443,11 +493,16 @@ impl<'a, 'b> Gen<'a, 'b> {
                                 r
                             }
                         };
+                        let nret = ty_types(callee.t.ret).len();
                         let mut cargs = vec![self.ctx];
                         cargs.extend(flat);
                         let c = self.b.ins().call(fr, &cargs);
-                        let res = self.b.inst_results(c).to_vec();
+                        let mut res = self.b.inst_results(c).to_vec();
                         self.check_err(true);
+                        let fin = res.split_off(nret);
+                        if !fin.is_empty() {
+                            self.finals.insert(dst, fin);
+                        }
                         res
                     }
                 }
@@ -485,6 +540,75 @@ impl<'a, 'b> Gen<'a, 'b> {
                 arr
             }
             Op::TypeAssert(a, _) => self.vals[*a as usize].clone(),
+            Op::Final(c) => self.finals.get(c).cloned().ok_or_else(|| Bail("final value of a call without one".into()))?,
+            Op::Select(c, a, b) => {
+                let c = self.val(*c);
+                let (x, y) = (self.val(*a), self.val(*b));
+                vec![self.b.ins().select(c, x, y)]
+            }
+            Op::SetElt(a, i, v) => {
+                let k = self.kind(*a);
+                let arr = self.vals[*a as usize].clone();
+                let x = self.val(*v);
+                let stored = if k == Kind::VecI { x } else { self.to_f64(self.kind(*v), x) };
+                let i = self.val(*i);
+                let off = self.b.ins().ishl_imm_u(i, 3);
+                let addr = self.b.ins().iadd(arr[1], off);
+                self.b.ins().store(MemFlagsData::trusted(), stored, addr, -8);
+                arr
+            }
+            Op::Fill(v, dims) => {
+                let k = self.kind(*v);
+                let x = self.val(*v);
+                let ds: Vec<Cv> = dims.iter().map(|d| self.val(*d)).collect();
+                let rc = if k == Kind::Float {
+                    let nd = self.iconst(ds.len() as i64);
+                    let d2 = if ds.len() > 1 { ds[1] } else { self.iconst(0) };
+                    self.call_helper("jit_fill_f", &[nd, ds[0], d2, x])[0]
+                } else {
+                    self.call_helper("jit_fill_i", &[ds[0], x])[0]
+                };
+                self.new_array(rc, &ds)
+            }
+            Op::NewVec { len, .. } => {
+                let float = self.iconst((self.kind(dst) == Kind::VecF) as i64);
+                let n = self.val(*len);
+                let any = self.iconst(1);
+                let rc = self.call_helper("jit_newvec", &[float, n, any])[0];
+                self.new_array(rc, &[n])
+            }
+            Op::VecLit(xs) => {
+                let k = self.kind(dst);
+                let float = self.iconst((k == Kind::VecF) as i64);
+                let n = self.iconst(xs.len() as i64);
+                let no = self.iconst(0);
+                let rc = self.call_helper("jit_newvec", &[float, n, no])[0];
+                let arr = self.new_array(rc, &[n]);
+                for (i, x) in xs.iter().enumerate() {
+                    let v = self.val(*x);
+                    let stored = if k == Kind::VecI { v } else { self.to_f64(self.kind(*x), v) };
+                    self.b.ins().store(MemFlagsData::trusted(), stored, arr[1], 8 * i as i32);
+                }
+                arr
+            }
+            Op::Inc(a) => {
+                let rc = self.vals[*a as usize][0];
+                self.call_helper("jit_inc", &[rc]);
+                vec![]
+            }
+            Op::Dec(a) => {
+                let rc = self.vals[*a as usize][0];
+                self.call_helper("jit_dec", &[rc]);
+                vec![]
+            }
+            Op::Unique(a) => {
+                let mut arr = self.vals[*a as usize].clone();
+                let rc = self.call_helper("jit_unique", &[arr[0]])[0];
+                let data = self.call_helper("jit_data", &[rc])[0];
+                arr[0] = rc;
+                arr[1] = data;
+                arr
+            }
             Op::Check(Check::StepNonzero, s) => {
                 let s = self.val(*s);
                 let z = self.b.ins().icmp_imm_s(IntCC::Equal, s, 0);
@@ -492,6 +616,17 @@ impl<'a, 'b> Gen<'a, 'b> {
                 vec![]
             }
         })
+    }
+
+    /// Words of a new array: (Rc pointer, data pointer, dims clamped at 0 as the helpers do).
+    fn new_array(&mut self, rc: Cv, dims: &[Cv]) -> Vec<Cv> {
+        let data = self.call_helper("jit_data", &[rc])[0];
+        let mut out = vec![rc, data];
+        let zero = self.iconst(0);
+        for d in dims {
+            out.push(self.b.ins().smax(*d, zero));
+        }
+        out
     }
 
     fn arr_len(&mut self, k: Kind, arr: &[Cv]) -> Cv {

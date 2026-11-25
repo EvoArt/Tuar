@@ -3,8 +3,9 @@
 use j_syntax::fmt::fmt_float;
 use j_vm::builtins::MATH1;
 use j_vm::interp::pow_int;
-use j_vm::tier::JitCtx;
-use j_vm::value::{Array, Value};
+use j_vm::tier::{JitCtx, arr_data_ptr};
+use j_vm::value::{ArrData, Array, Value};
+use std::rc::Rc;
 
 fn ctx<'a>(c: *mut JitCtx) -> &'a mut JitCtx {
     // SAFETY: native code passes the context pointer it received from `Interp::call_native`.
@@ -94,6 +95,77 @@ pub extern "C" fn jit_math1(f: i64, x: f64) -> f64 {
     (MATH1[f as usize].1)(x)
 }
 
+// ----------------------------------------------------------------------------- arrays
+// Arrays are `Rc<Array>`; native code holds the pointer `Rc::into_raw`/`Rc::as_ptr` returns.
+
+/// Take a reference.
+pub extern "C" fn jit_inc(a: *const Array) {
+    // SAFETY: `a` is a live array pointer owned by native code or the interpreter.
+    unsafe { Rc::increment_strong_count(a) }
+}
+
+/// Release a reference (frees the array when it was the last one).
+pub extern "C" fn jit_dec(a: *const Array) {
+    // SAFETY: native code owns one reference to `a`.
+    unsafe { Rc::decrement_strong_count(a) }
+}
+
+/// Copy on write: `a` itself if unique, else a copy (and `a`'s reference is released).
+pub extern "C" fn jit_unique(a: *const Array) -> *const Array {
+    // SAFETY: native code owns one reference to `a`, which it hands over.
+    let mut rc = unsafe { Rc::from_raw(a) };
+    Rc::make_mut(&mut rc);
+    Rc::into_raw(rc)
+}
+
+/// Address of the first element.
+pub extern "C" fn jit_data(a: *const Array) -> u64 {
+    // SAFETY: `a` is a live array pointer.
+    arr_data_ptr(unsafe { &*a })
+}
+
+fn new_array(a: Array) -> *const Array {
+    Rc::into_raw(Rc::new(a))
+}
+
+/// `fill(x, d1[, d2])` / `zeros` / `ones` of Float64 (negative dimensions count as 0, as T0's).
+pub extern "C" fn jit_fill_f(ndims: i64, d1: i64, d2: i64, x: f64) -> *const Array {
+    let dims: Vec<usize> = [d1, d2][..ndims as usize].iter().map(|d| (*d).max(0) as usize).collect();
+    let n = dims.iter().product();
+    new_array(Array { dims, data: ArrData::F64(vec![x; n]) })
+}
+
+/// `fill(x, n)` / `zeros(Int, n)` / `ones(Int, n)`.
+pub extern "C" fn jit_fill_i(n: i64, x: i64) -> *const Array {
+    let n = n.max(0) as usize;
+    new_array(Array { dims: vec![n], data: ArrData::I64(vec![x; n]) })
+}
+
+/// A vector of `n` zeros to be filled (`float`: Float64, else Int64). T0 makes empty
+/// comprehensions `Vector{Any}`, so `n <= 0` with `any_if_empty` gives `Any[]`.
+pub extern "C" fn jit_newvec(float: i64, n: i64, any_if_empty: i64) -> *const Array {
+    let n = n.max(0) as usize;
+    let data = match (n, any_if_empty != 0, float != 0) {
+        (0, true, _) => ArrData::Any(Vec::new()),
+        (_, _, true) => ArrData::F64(vec![0.0; n]),
+        (_, _, false) => ArrData::I64(vec![0; n]),
+    };
+    new_array(Array { dims: vec![n], data })
+}
+
+/// An in-out function raised: hand back its argument's final value (a reference).
+pub extern "C" fn jit_set_final(c: *mut JitCtx, a: *const Array) {
+    ctx(c).final_ = a as u64;
+}
+
+/// A callee in-out function raised, but its argument is a local of the caller: release it.
+pub extern "C" fn jit_drop_final(c: *mut JitCtx) {
+    let p = std::mem::replace(&mut ctx(c).final_, 0);
+    if p != 0 {
+        jit_dec(p as *const Array);
+    }
+}
+
 /// (symbol, address, params, returns) of every helper; `f` = F64, `i` = I64.
 pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
     vec![
@@ -111,5 +183,14 @@ pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
         ("jit_rem", jit_rem as *const u8, "iiii", "i"),
         ("jit_div", jit_div as *const u8, "iiii", "i"),
         ("jit_math1", jit_math1 as *const u8, "if", "f"),
+        ("jit_inc", jit_inc as *const u8, "i", ""),
+        ("jit_dec", jit_dec as *const u8, "i", ""),
+        ("jit_unique", jit_unique as *const u8, "i", "i"),
+        ("jit_data", jit_data as *const u8, "i", "i"),
+        ("jit_fill_f", jit_fill_f as *const u8, "iiif", "i"),
+        ("jit_fill_i", jit_fill_i as *const u8, "ii", "i"),
+        ("jit_newvec", jit_newvec as *const u8, "iii", "i"),
+        ("jit_set_final", jit_set_final as *const u8, "ii", ""),
+        ("jit_drop_final", jit_drop_final as *const u8, "i", ""),
     ]
 }

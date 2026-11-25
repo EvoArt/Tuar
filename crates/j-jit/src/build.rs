@@ -5,17 +5,16 @@
 //! created on demand when a variable is read, loop headers stay unsealed until their back edges
 //! are known. Trivial block parameters are removed afterwards.
 //!
-//! The IR is built once per method and does not depend on argument types, so the checks that need
-//! no types run here:
+//! The IR is built once per method and does not depend on argument types, so the checks and
+//! analyses that need no types run here:
 //! - definite assignment: no instruction may use a variable that is unassigned on some path
 //!   (T0 would raise `UndefVarError`; compiled code does not track definedness);
-//! - in-place updates: values connected by `setindex`, block arguments and type assertions share
-//!   one buffer. `setindex` writes that buffer in place, which is only correct if no other version
-//!   of it is live afterwards (otherwise T0's copy-on-write would have copied). Liveness decides.
+//! - updated parameters: values connected by in-place updates, in-out calls and block arguments
+//!   share one buffer ("class"). A parameter whose class is updated is owned by the callee.
 use crate::infer::{IResult, bail, callee_value, eachindex_arg, node_name};
 use crate::ir::*;
 use j_vm::interp::Interp;
-use j_vm::lower::{BinOp, LValue, Lambda, Node, Pattern};
+use j_vm::lower::{Arg, BinOp, LValue, Lambda, Node, Pattern};
 use j_vm::value::{Sym, Type, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -37,11 +36,13 @@ pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
         defs: HashMap::new(),
         var: Vec::new(),
         undefs: HashMap::new(),
+        nslots: lam.nslots.max(lam.nparams) as u32,
         cur: 0,
         line: lam.line,
         loops: Vec::new(),
         ncalls: 0,
         calls_user: false,
+        counter: None,
     };
     let entry = b.new_block();
     b.seal(entry);
@@ -51,7 +52,7 @@ pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
         b.write(i as u32, entry, p);
     }
     if let Some(v) = b.emit(&lam.body, true)? {
-        b.terminate(Term::Ret(v));
+        b.ret(v);
     }
     b.finish()
 }
@@ -63,9 +64,12 @@ enum Step {
 }
 
 /// What a counted loop binds each iteration.
+#[derive(Clone, Copy)]
 enum Bind {
     /// The loop variable is the counter.
     Counter(u32),
+    /// The loop variable is `start + counter - 1`.
+    Offset(u32, V),
     /// The loop variable is the counter-th element of the array.
     Elt(u32, V),
 }
@@ -84,12 +88,16 @@ struct Builder<'a> {
     var: Vec<Option<Sym>>,
     /// One `undef` per slot (so messages can name the variable).
     undefs: HashMap<u32, V>,
+    /// Slots, including hidden ones the builder adds (comprehension results).
+    nslots: u32,
     cur: B,
     line: u32,
     /// (continue target, break target)
     loops: Vec<(B, B)>,
     ncalls: u32,
     calls_user: bool,
+    /// Counter of the innermost counted loop being emitted.
+    counter: Option<V>,
 }
 
 impl<'a> Builder<'a> {
@@ -98,6 +106,13 @@ impl<'a> Builder<'a> {
     fn new_val(&mut self, name: Option<Sym>) -> V {
         self.var.push(name);
         (self.var.len() - 1) as V
+    }
+
+    fn slot_name(&self, slot: u32) -> Sym {
+        match self.lam.slot_names.get(slot as usize) {
+            Some(s) => s.clone(),
+            None => Rc::from("#comprehension"),
+        }
     }
 
     fn new_block(&mut self) -> B {
@@ -110,8 +125,11 @@ impl<'a> Builder<'a> {
 
     fn push(&mut self, op: Op) -> V {
         let dst = self.new_val(None);
-        let line = self.line;
-        self.blocks[self.cur as usize].insts.push(Inst { dst, op, line });
+        let mut inst = Inst::new(dst, op, self.line);
+        if self.lam.inout {
+            inst.x0 = Some(self.read(0, self.cur));
+        }
+        self.blocks[self.cur as usize].insts.push(inst);
         dst
     }
 
@@ -142,6 +160,11 @@ impl<'a> Builder<'a> {
         self.blocks[cur as usize].term = Some(t);
     }
 
+    fn ret(&mut self, v: V) {
+        let x = if self.lam.inout { Some(self.read(0, self.cur)) } else { None };
+        self.terminate(Term::Ret(v, x));
+    }
+
     fn jump(&mut self, to: B, args: Vec<V>) {
         self.terminate(Term::Jump(Edge { to, args }));
     }
@@ -160,7 +183,7 @@ impl<'a> Builder<'a> {
     fn write(&mut self, slot: u32, b: B, v: V) {
         self.defs.insert((slot, b), v);
         if self.var[v as usize].is_none() {
-            self.var[v as usize] = Some(self.lam.slot_names[slot as usize].clone());
+            self.var[v as usize] = Some(self.slot_name(slot));
         }
     }
 
@@ -168,8 +191,8 @@ impl<'a> Builder<'a> {
         if let Some(v) = self.undefs.get(&slot) {
             return *v;
         }
-        let v = self.new_val(Some(self.lam.slot_names[slot as usize].clone()));
-        self.blocks[0].insts.insert(0, Inst { dst: v, op: Op::Undef, line: self.lam.line });
+        let v = self.new_val(Some(self.slot_name(slot)));
+        self.blocks[0].insts.insert(0, Inst::new(v, Op::Undef, self.lam.line));
         self.undefs.insert(slot, v);
         v
     }
@@ -180,7 +203,7 @@ impl<'a> Builder<'a> {
         }
         let bi = b as usize;
         let v = if !self.sealed[bi] {
-            let p = self.new_val(Some(self.lam.slot_names[slot as usize].clone()));
+            let p = self.new_val(Some(self.slot_name(slot)));
             self.blocks[bi].params.push(p);
             self.incomplete[bi].push((slot, p));
             p
@@ -190,7 +213,7 @@ impl<'a> Builder<'a> {
         } else if self.preds[bi].is_empty() {
             self.undef(slot)
         } else {
-            let p = self.new_val(Some(self.lam.slot_names[slot as usize].clone()));
+            let p = self.new_val(Some(self.slot_name(slot)));
             self.blocks[bi].params.push(p);
             // break cycles: the parameter is the variable's value in this block
             self.defs.insert((slot, b), p);
@@ -220,6 +243,22 @@ impl<'a> Builder<'a> {
 
     // ------------------------------------------------------------------------- expressions
 
+    fn emit_all(&mut self, ns: &[&Node]) -> IResult<Option<Vec<V>>> {
+        let mut out = Vec::with_capacity(ns.len());
+        for n in ns {
+            let Some(x) = self.emit(n, true)? else { return Ok(None) };
+            out.push(x);
+        }
+        Ok(Some(out))
+    }
+
+    fn emit_args(&mut self, args: &[Arg]) -> IResult<Option<Vec<V>>> {
+        if args.iter().any(|a| a.splat) {
+            return bail("splatted arguments");
+        }
+        self.emit_all(&args.iter().map(|a| &a.node).collect::<Vec<_>>())
+    }
+
     /// Emit `n` into the current block. `None`: control does not continue (the current block has
     /// been terminated); nothing more may be emitted into it.
     fn emit(&mut self, n: &Node, want: bool) -> IResult<Option<V>> {
@@ -234,12 +273,7 @@ impl<'a> Builder<'a> {
             },
             Local(s) => self.read(*s, self.cur),
             SetLocal(s, v) => {
-                if self.lam.inout && *s == 0 {
-                    return bail("in-out function rebinds its first argument");
-                }
-                let Some(x) = self.emit(v, true)? else {
-                    return Ok(None);
-                };
+                let Some(x) = self.emit(v, true)? else { return Ok(None) };
                 self.write(*s, self.cur, x);
                 x
             }
@@ -273,16 +307,12 @@ impl<'a> Builder<'a> {
             And(a, b) => return self.emit_andor(a, b, true),
             Or(a, b) => return self.emit_andor(a, b, false),
             Not(a) => {
-                let Some(x) = self.emit(a, true)? else {
-                    return Ok(None);
-                };
+                let Some(x) = self.emit(a, true)? else { return Ok(None) };
                 self.push(Op::Not(x))
             }
             While(c, body) => return self.emit_while(c, body),
             ForRange { slot, start, step, stop, body } => {
-                let Some(a) = self.emit(start, true)? else {
-                    return Ok(None);
-                };
+                let Some(a) = self.emit(start, true)? else { return Ok(None) };
                 let st = match step {
                     None => Step::Const(1),
                     Some(s) => match &**s {
@@ -293,141 +323,225 @@ impl<'a> Builder<'a> {
                         },
                     },
                 };
-                let Some(b) = self.emit(stop, true)? else {
-                    return Ok(None);
-                };
+                let Some(b) = self.emit(stop, true)? else { return Ok(None) };
                 // T0 runs non-integer ranges generically
                 let a = self.push(Op::TypeAssert(a, Type::Int64));
                 let b = self.push(Op::TypeAssert(b, Type::Int64));
-                return self.emit_counted(a, st, b, Bind::Counter(*slot), body);
+                return self.emit_counted(a, st, b, Bind::Counter(*slot), &mut |s| s.emit(body, false));
             }
             ForIter { pat, iter, body } => {
-                let Pattern::Slot(slot) = pat else {
-                    return bail("destructuring loop");
-                };
-                if let Some(x) = eachindex_arg(self.it, iter) {
-                    let Some(arr) = self.emit(x, true)? else {
-                        return Ok(None);
-                    };
-                    let n = self.push(Op::Len(arr));
-                    let one = self.lit(Lit::Int(1));
-                    return self.emit_counted(one, Step::Const(1), n, Bind::Counter(*slot), body);
-                }
-                let Some(arr) = self.emit(iter, true)? else {
-                    return Ok(None);
-                };
-                let n = self.push(Op::Len(arr));
+                let Pattern::Slot(slot) = pat else { return bail("destructuring loop") };
+                let Some((n, bind)) = self.iteration(*slot, iter)? else { return Ok(None) };
                 let one = self.lit(Lit::Int(1));
-                return self.emit_counted(one, Step::Const(1), n, Bind::Elt(*slot, arr), body);
+                return self.emit_counted(one, Step::Const(1), n, bind, &mut |s| s.emit(body, false));
+            }
+            Comprehension { specs, filter, body, flatten } => {
+                if filter.is_some() || *flatten || specs.len() != 1 {
+                    return bail("comprehension with a filter or several iterators");
+                }
+                let (pat, iter) = &specs[0];
+                let Pattern::Slot(slot) = pat else { return bail("destructuring comprehension") };
+                return self.emit_comprehension(*slot, iter, body);
             }
             Return(v) => {
-                let Some(x) = self.emit(v, true)? else {
-                    return Ok(None);
-                };
-                self.terminate(Term::Ret(x));
+                let Some(x) = self.emit(v, true)? else { return Ok(None) };
+                self.ret(x);
                 return Ok(None);
             }
             Break | Continue => {
-                let Some(&(cont, exit)) = self.loops.last() else {
-                    return bail("break/continue outside a loop");
-                };
+                let Some(&(cont, exit)) = self.loops.last() else { return bail("break/continue outside a loop") };
                 self.jump(if matches!(n, Break) { exit } else { cont }, vec![]);
                 return Ok(None);
             }
             Bin(op, _, a, b) => {
-                let Some(x) = self.emit(a, true)? else {
-                    return Ok(None);
-                };
-                let Some(y) = self.emit(b, true)? else {
-                    return Ok(None);
-                };
+                let Some(x) = self.emit(a, true)? else { return Ok(None) };
+                let Some(y) = self.emit(b, true)? else { return Ok(None) };
                 self.push(Op::Bin(*op, x, y))
             }
             Neg(_, a) => {
-                let Some(x) = self.emit(a, true)? else {
-                    return Ok(None);
-                };
+                let Some(x) = self.emit(a, true)? else { return Ok(None) };
                 self.push(Op::Neg(x))
             }
             Call { f, args, kw, .. } => {
-                if !kw.is_empty() || args.iter().any(|a| a.splat) {
-                    return bail("keyword or splatted arguments");
+                if !kw.is_empty() {
+                    return bail("keyword arguments");
                 }
-                let Some(fv) = callee_value(self.it, f) else {
-                    return bail("call of a non-constant function");
-                };
-                let name: Sym = match &fv {
-                    Value::Func(fid) => {
-                        let func = &self.it.fns[*fid as usize];
-                        if !func.methods.is_empty() {
-                            self.calls_user = true;
-                        }
-                        func.name.clone()
-                    }
-                    Value::Type(t) => Rc::from(self.it.types.type_name(t)),
-                    _ => unreachable!(),
-                };
-                let mut xs = Vec::with_capacity(args.len());
-                for a in args {
-                    let Some(x) = self.emit(&a.node, true)? else {
-                        return Ok(None);
-                    };
-                    xs.push(x);
+                let Some(fv) = callee_value(self.it, f) else { return bail("call of a non-constant function") };
+                if let Some(r) = self.emit_constructor(&fv, args)? {
+                    return Ok(r);
                 }
-                let site = self.ncalls;
-                self.ncalls += 1;
-                self.push(Op::Call { f: fv, name, args: xs, site })
+                let Some(xs) = self.emit_args(args)? else { return Ok(None) };
+                self.call(fv, xs, false)?
+            }
+            CallInout { f, args, kw, target } => {
+                if !kw.is_empty() {
+                    return bail("keyword arguments");
+                }
+                let LValue::Local(s) = target else { return bail("in-out call on a global") };
+                let Some(fv) = callee_value(self.it, f) else { return bail("call of a non-constant function") };
+                // T0's order: the other arguments, then the in-out variable
+                let Some(rest) = self.emit_args(&args[1..])? else { return Ok(None) };
+                let x = self.read(*s, self.cur);
+                let mut xs = vec![x];
+                xs.extend(rest);
+                let r = self.call(fv, xs, true)?;
+                let fin = self.push(Op::Final(r));
+                self.write(*s, self.cur, fin);
+                r
+            }
+            Vect(args) => {
+                let Some(xs) = self.emit_args(args)? else { return Ok(None) };
+                if xs.is_empty() {
+                    return bail("empty vector literal");
+                }
+                self.push(Op::VecLit(xs))
             }
             Index(base, idx) => {
-                let Some(a) = self.emit(base, true)? else {
-                    return Ok(None);
-                };
-                let mut iv = Vec::with_capacity(idx.len());
-                for x in idx {
-                    let Some(i) = self.emit(x, true)? else {
-                        return Ok(None);
-                    };
-                    iv.push(i);
-                }
+                let Some(a) = self.emit(base, true)? else { return Ok(None) };
+                let Some(iv) = self.emit_all(&idx.iter().collect::<Vec<_>>())? else { return Ok(None) };
                 self.push(Op::Index(a, iv))
             }
             SetIndex { target, idx, val, broadcast } => {
-                let LValue::Local(s) = target else {
-                    return bail("indexed assignment to a global");
-                };
+                let LValue::Local(s) = target else { return bail("indexed assignment to a global") };
                 if *broadcast {
                     return bail("broadcasting indexed assignment");
                 }
                 // T0's order: value, indices, then the target variable
-                let Some(v) = self.emit(val, true)? else {
-                    return Ok(None);
-                };
-                let mut iv = Vec::with_capacity(idx.len());
-                for x in idx {
-                    let Some(i) = self.emit(x, true)? else {
-                        return Ok(None);
-                    };
-                    iv.push(i);
-                }
+                let Some(v) = self.emit(val, true)? else { return Ok(None) };
+                let Some(iv) = self.emit_all(&idx.iter().collect::<Vec<_>>())? else { return Ok(None) };
                 let a = self.read(*s, self.cur);
                 let a2 = self.push(Op::SetIndex(a, iv, v));
                 self.write(*s, self.cur, a2);
                 v
             }
             TypeAssert(v, t) => {
-                let Some(x) = self.emit(v, want)? else {
-                    return Ok(None);
-                };
+                let Some(x) = self.emit(v, want)? else { return Ok(None) };
                 self.push(Op::TypeAssert(x, t.clone()))
             }
             other => return bail(format!("unsupported construct {}", node_name(other))),
         }))
     }
 
-    fn emit_if(&mut self, c: &Node, a: &Node, b: &Node, want: bool) -> IResult<Option<V>> {
-        let Some(cv) = self.emit(c, true)? else {
-            return Ok(None);
+    fn call(&mut self, fv: Value, args: Vec<V>, inout: bool) -> IResult<V> {
+        let name: Sym = match &fv {
+            Value::Func(fid) => {
+                let func = &self.it.fns[*fid as usize];
+                if !func.methods.is_empty() {
+                    self.calls_user = true;
+                }
+                func.name.clone()
+            }
+            Value::Type(t) => Rc::from(self.it.types.type_name(t)),
+            _ => unreachable!(),
         };
+        let site = self.ncalls;
+        self.ncalls += 1;
+        Ok(self.push(Op::Call { f: fv, name, args, site, inout }))
+    }
+
+    /// `zeros`/`ones`/`fill` (built-in, not extended): a `Fill`. `Ok(None)` if `fv` is not one
+    /// of them; `Ok(Some(None))` if control does not continue.
+    fn emit_constructor(&mut self, fv: &Value, args: &[Arg]) -> IResult<Option<Option<V>>> {
+        let Value::Func(fid) = fv else { return Ok(None) };
+        let func = &self.it.fns[*fid as usize];
+        if !func.methods.is_empty() || func.builtin.is_none() || args.iter().any(|a| a.splat) {
+            return Ok(None);
+        }
+        let name = &*func.name;
+        let (val, dims) = match name {
+            "zeros" | "ones" => {
+                let one = name == "ones";
+                let (int, dims) = match args.first().and_then(|a| const_type(self.it, &a.node)) {
+                    Some(Type::Int64) => (true, &args[1..]),
+                    Some(Type::Float64) => (false, &args[1..]),
+                    Some(_) => return bail(format!("{name} of an unsupported element type")),
+                    None => (false, args),
+                };
+                let lit = match (int, one) {
+                    (true, o) => Lit::Int(o as i64),
+                    (false, o) => Lit::Float(o as i64 as f64),
+                };
+                let v = self.lit(lit);
+                (Some(v), dims)
+            }
+            "fill" if !args.is_empty() => (None, args),
+            _ => return Ok(None),
+        };
+        let mut nodes: Vec<&Node> = dims.iter().map(|a| &a.node).collect();
+        if val.is_none() {
+            nodes.remove(0);
+        }
+        if nodes.is_empty() || nodes.len() > 2 {
+            return bail(format!("{name} with {} dimensions", nodes.len()));
+        }
+        let val = match val {
+            Some(v) => v,
+            None => match self.emit(&args[0].node, true)? {
+                Some(v) => v,
+                None => return Ok(Some(None)),
+            },
+        };
+        let Some(ds) = self.emit_all(&nodes)? else { return Ok(Some(None)) };
+        let ds = ds.into_iter().map(|d| self.push(Op::TypeAssert(d, Type::Int64))).collect();
+        Ok(Some(Some(self.push(Op::Fill(val, ds)))))
+    }
+
+    /// How a `for` loop or comprehension iterates `iter`: (number of iterations, binding).
+    fn iteration(&mut self, slot: u32, iter: &Node) -> IResult<Option<(V, Bind)>> {
+        if let Some(x) = eachindex_arg(self.it, iter) {
+            let Some(arr) = self.emit(x, true)? else { return Ok(None) };
+            return Ok(Some((self.push(Op::Len(arr)), Bind::Counter(slot))));
+        }
+        if let Some([a, b]) = colon_args(self.it, iter) {
+            // `a:b` (a `ForRange` in loops; comprehensions get the call)
+            let Some(a) = self.emit(a, true)? else { return Ok(None) };
+            let Some(b) = self.emit(b, true)? else { return Ok(None) };
+            let a = self.push(Op::TypeAssert(a, Type::Int64));
+            let b = self.push(Op::TypeAssert(b, Type::Int64));
+            let d = self.push(Op::Bin(BinOp::Sub, b, a));
+            let one = self.lit(Lit::Int(1));
+            let n = self.push(Op::Bin(BinOp::Add, d, one));
+            let zero = self.lit(Lit::Int(0));
+            let empty = self.push(Op::Bin(BinOp::Lt, b, a));
+            let n = self.push(Op::Select(empty, zero, n));
+            return Ok(Some((n, Bind::Offset(slot, a))));
+        }
+        let Some(arr) = self.emit(iter, true)? else { return Ok(None) };
+        Ok(Some((self.push(Op::Len(arr)), Bind::Elt(slot, arr))))
+    }
+
+    /// `[body for x in iter]`: a new vector filled in a counted loop.
+    fn emit_comprehension(&mut self, slot: u32, iter: &Node, body: &Node) -> IResult<Option<V>> {
+        let Some((n, bind)) = self.iteration(slot, iter)? else { return Ok(None) };
+        let arr = self.push(Op::NewVec { len: n, like: n });
+        let (nb, ni) = (self.cur as usize, self.blocks[self.cur as usize].insts.len() - 1);
+        // the vector being filled is a hidden variable, so the loop carries it like any other
+        let hidden = self.nslots;
+        self.nslots += 1;
+        self.write(hidden, self.cur, arr);
+        let one = self.lit(Lit::Int(1));
+        let mut like = None;
+        let r = self.emit_counted(one, Step::Const(1), n, bind, &mut |s| {
+            let Some(v) = s.emit(body, true)? else { return Ok(None) };
+            like = Some(v);
+            let a = s.read(hidden, s.cur);
+            let i = s.counter.expect("comprehension counter");
+            let a2 = s.push(Op::SetElt(a, i, v));
+            s.write(hidden, s.cur, a2);
+            Ok(Some(v))
+        })?;
+        let Some(like) = like else { return bail("comprehension body does not return") };
+        if let Op::NewVec { like: l, .. } = &mut self.blocks[nb].insts[ni].op {
+            *l = like;
+        }
+        if r.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(self.read(hidden, self.cur)))
+    }
+
+    fn emit_if(&mut self, c: &Node, a: &Node, b: &Node, want: bool) -> IResult<Option<V>> {
+        let Some(cv) = self.emit(c, true)? else { return Ok(None) };
         let tb = self.new_block();
         let eb = self.new_block();
         let merge = self.new_block();
@@ -456,9 +570,7 @@ impl<'a> Builder<'a> {
     }
 
     fn emit_andor(&mut self, a: &Node, b: &Node, is_and: bool) -> IResult<Option<V>> {
-        let Some(av) = self.emit(a, true)? else {
-            return Ok(None);
-        };
+        let Some(av) = self.emit(a, true)? else { return Ok(None) };
         let rhs = self.new_block();
         let merge = self.new_block();
         let p = self.new_val(None);
@@ -503,8 +615,8 @@ impl<'a> Builder<'a> {
     }
 
     /// Counted loop `i = a, a+step, ...` while `i <= b` (`>=` for negative steps), as T0's
-    /// `for_range`.
-    fn emit_counted(&mut self, a: V, step: Step, b: V, bind: Bind, body: &Node) -> IResult<Option<V>> {
+    /// `for_range`. `body` emits the loop body (`self.counter` is the counter meanwhile).
+    fn emit_counted(&mut self, a: V, step: Step, b: V, bind: Bind, body: &mut dyn FnMut(&mut Self) -> IResult<Option<V>>) -> IResult<Option<V>> {
         // loop-invariant parts of the condition
         let dir = match step {
             Step::Const(_) => None,
@@ -542,15 +654,23 @@ impl<'a> Builder<'a> {
         self.cur = bodyb;
         match bind {
             Bind::Counter(slot) => self.write(slot, bodyb, i),
+            Bind::Offset(slot, start) => {
+                let one = self.lit(Lit::Int(1));
+                let k = self.push(Op::Bin(BinOp::Sub, i, one));
+                let x = self.push(Op::Bin(BinOp::Add, start, k));
+                self.write(slot, bodyb, x);
+            }
             Bind::Elt(slot, arr) => {
                 let x = self.push(Op::Elt(arr, i));
                 self.write(slot, bodyb, x);
             }
         }
         self.loops.push((latch, exit));
-        let r = self.emit(body, false)?;
+        let saved = self.counter.replace(i);
+        let r = body(self);
+        self.counter = saved;
         self.loops.pop();
-        if r.is_some() {
+        if r?.is_some() {
             self.jump(latch, vec![]);
         }
         self.seal(latch);
@@ -581,7 +701,22 @@ impl<'a> Builder<'a> {
     fn finish(self) -> IResult<Func> {
         let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, .. } = self;
         let nvals = var.len();
-        let rpo = reverse_postorder(&blocks);
+        let mut f = Func {
+            name: lam.name.clone(),
+            blocks: Vec::new(),
+            nvals: nvals as u32,
+            nparams: lam.nparams,
+            rpo: Vec::new(),
+            var,
+            ncalls,
+            updated: vec![false; lam.nparams],
+            calls_user,
+            inout: lam.inout,
+        };
+        std::mem::swap(&mut f.blocks, &mut blocks);
+        f.compute_rpo();
+        let rpo = f.rpo.clone();
+        let blocks = &mut f.blocks;
         let reach = {
             let mut r = vec![false; blocks.len()];
             for &b in &rpo {
@@ -621,7 +756,7 @@ impl<'a> Builder<'a> {
         loop {
             let mut changed = false;
             for &b in &rpo[1..] {
-                let inc = incoming(&blocks, b);
+                let inc = incoming(blocks, b);
                 for (pi, &p) in blocks[b as usize].params.iter().enumerate() {
                     if removed[p as usize] {
                         continue;
@@ -639,13 +774,11 @@ impl<'a> Builder<'a> {
                         }
                         same = Some(a);
                     }
-                    if trivial {
-                        // a parameter with no other input is never defined: keep it, as undef
-                        if let Some(w) = same {
-                            alias[p as usize] = w;
-                            removed[p as usize] = true;
-                            changed = true;
-                        }
+                    // a parameter with no other input is never defined: keep it, as undef
+                    if let (true, Some(w)) = (trivial, same) {
+                        alias[p as usize] = w;
+                        removed[p as usize] = true;
+                        changed = true;
                     }
                 }
             }
@@ -659,13 +792,13 @@ impl<'a> Builder<'a> {
             blk.params.retain(|p| !removed[*p as usize]);
             for inst in &mut blk.insts {
                 inst.op.map_operands(&mut |v| res(&alias, v));
+                if let Op::NewVec { like, .. } = &mut inst.op {
+                    *like = res(&alias, *like);
+                }
+                inst.x0 = inst.x0.map(|v| res(&alias, v));
             }
             if let Some(t) = &mut blk.term {
-                match t {
-                    Term::Br(c, ..) => *c = res(&alias, *c),
-                    Term::Ret(v) => *v = res(&alias, *v),
-                    _ => {}
-                }
+                t.map_uses(&mut |v| res(&alias, v));
                 for e in t.edges_mut() {
                     let k = &keep[e.to as usize];
                     let mut i = 0;
@@ -679,37 +812,31 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-
-        let f =
-            Func { name: lam.name.clone(), blocks, nvals: nvals as u32, nparams: lam.nparams, rpo, var, ncalls, mutated: vec![false; lam.nparams], calls_user, inout: lam.inout };
         check_defined(&f, &undefs)?;
-        let mutated = check_inplace(&f)?;
-        Ok(Func { mutated, ..f })
+        f.updated = updated_params(&f);
+        Ok(f)
     }
 }
 
-fn reverse_postorder(blocks: &[Block]) -> Vec<B> {
-    let mut seen = vec![false; blocks.len()];
-    let mut post = Vec::new();
-    // iterative DFS: (block, next edge index)
-    let mut stack: Vec<(B, usize)> = vec![(0, 0)];
-    seen[0] = true;
-    while let Some(&mut (b, ref mut i)) = stack.last_mut() {
-        let succs: Vec<B> = blocks[b as usize].term.as_ref().map(|t| t.edges().iter().map(|e| e.to).collect()).unwrap_or_default();
-        if *i < succs.len() {
-            let s = succs[*i];
-            *i += 1;
-            if !seen[s as usize] {
-                seen[s as usize] = true;
-                stack.push((s, 0));
+/// The node is a constant type (`Int`, `Float64`, ...)?
+fn const_type(it: &Interp, n: &Node) -> Option<Type> {
+    match callee_value(it, n)? {
+        Value::Type(t) => Some((*t).clone()),
+        _ => None,
+    }
+}
+
+/// `a:b` with the built-in `:`: its two operands.
+fn colon_args<'n>(it: &Interp, n: &'n Node) -> Option<[&'n Node; 2]> {
+    if let Node::Call { f, args, kw, .. } = n {
+        if let (Some(Value::Func(fid)), [a, b], true) = (callee_value(it, f), &args[..], kw.is_empty()) {
+            let func = &it.fns[fid as usize];
+            if &*func.name == ":" && func.methods.is_empty() && !a.splat && !b.splat {
+                return Some([&a.node, &b.node]);
             }
-        } else {
-            post.push(b);
-            stack.pop();
         }
     }
-    post.reverse();
-    post
+    None
 }
 
 /// No instruction or terminator may use a value that is undefined on some path.
@@ -747,144 +874,77 @@ fn check_defined(f: &Func, undefs: &HashMap<u32, V>) -> IResult<()> {
             for v in inst.op.operands() {
                 used(v)?;
             }
+            if let Some(x) = inst.x0 {
+                used(x)?;
+            }
         }
-        if let Some(v) = f.term(b).uses() {
+        for v in f.term(b).uses() {
             used(v)?;
         }
     }
     Ok(())
 }
 
-/// Bitset over values.
-#[derive(Clone, PartialEq)]
-struct Set(Vec<u64>);
+/// Union-find over values.
+pub struct Classes(Vec<V>);
 
-impl Set {
-    fn new(n: u32) -> Set {
-        Set(vec![0; (n as usize).div_ceil(64)])
-    }
-    fn add(&mut self, v: V) {
-        self.0[v as usize / 64] |= 1 << (v % 64);
-    }
-    fn del(&mut self, v: V) {
-        self.0[v as usize / 64] &= !(1 << (v % 64));
-    }
-    fn union(&mut self, o: &Set) {
-        for (a, b) in self.0.iter_mut().zip(&o.0) {
-            *a |= b;
-        }
-    }
-    fn iter(&self) -> impl Iterator<Item = V> + '_ {
-        self.0.iter().enumerate().flat_map(|(w, bits)| (0..64).filter(move |i| bits & (1 << i) != 0).map(move |i| (w * 64 + i) as V))
-    }
-}
-
-/// Live values at the end of each block (including arguments passed along its edges).
-fn live_out(f: &Func) -> Vec<Set> {
-    let n = f.blocks.len();
-    let mut live_in = vec![Set::new(f.nvals); n];
-    let mut out = vec![Set::new(f.nvals); n];
-    loop {
-        let mut changed = false;
-        for &b in f.rpo.iter().rev() {
-            let mut lo = Set::new(f.nvals);
+impl Classes {
+    /// Buffer classes: values connected by in-place updates, in-out calls (argument and final
+    /// value), copy-on-write checks, type assertions and block arguments.
+    pub fn of(f: &Func) -> Classes {
+        let mut c = Classes((0..f.nvals).collect());
+        let mut first_arg: HashMap<V, V> = HashMap::new();
+        for &b in &f.rpo {
+            for inst in &f.blocks[b as usize].insts {
+                match &inst.op {
+                    Op::SetIndex(a, ..) | Op::SetElt(a, ..) | Op::TypeAssert(a, _) | Op::Unique(a) => c.union(*a, inst.dst),
+                    Op::Call { args, inout: true, .. } => {
+                        first_arg.insert(inst.dst, args[0]);
+                    }
+                    Op::Final(call) => {
+                        if let Some(a) = first_arg.get(call) {
+                            c.union(*a, inst.dst);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             for e in f.term(b).edges() {
-                lo.union(&live_in[e.to as usize]);
-                for a in &e.args {
-                    lo.add(*a);
+                for (p, a) in f.blocks[e.to as usize].params.iter().zip(&e.args) {
+                    c.union(*p, *a);
                 }
             }
-            let mut live = lo.clone();
-            if let Some(v) = f.term(b).uses() {
-                live.add(v);
-            }
-            let blk = &f.blocks[b as usize];
-            for inst in blk.insts.iter().rev() {
-                live.del(inst.dst);
-                for v in inst.op.operands() {
-                    live.add(v);
-                }
-            }
-            for p in &blk.params {
-                live.del(*p);
-            }
-            if live != live_in[b as usize] {
-                live_in[b as usize] = live;
-                changed = true;
-            }
-            out[b as usize] = lo;
         }
-        if !changed {
-            return out;
-        }
+        c
     }
-}
-
-/// Check that every `setindex` can update its buffer in place, and return the parameters whose
-/// buffer is updated (the caller makes those unique before the call).
-fn check_inplace(f: &Func) -> IResult<Vec<bool>> {
-    // buffer classes
-    let mut uf: Vec<V> = (0..f.nvals).collect();
-    fn find(uf: &mut [V], mut v: V) -> V {
-        while uf[v as usize] != v {
-            uf[v as usize] = uf[uf[v as usize] as usize];
-            v = uf[v as usize];
+    pub fn find(&mut self, mut v: V) -> V {
+        while self.0[v as usize] != v {
+            self.0[v as usize] = self.0[self.0[v as usize] as usize];
+            v = self.0[v as usize];
         }
         v
     }
-    fn union(uf: &mut [V], a: V, b: V) {
-        let (a, b) = (find(uf, a), find(uf, b));
-        uf[a as usize] = b;
+    fn union(&mut self, a: V, b: V) {
+        let (a, b) = (self.find(a), self.find(b));
+        self.0[a as usize] = b;
     }
-    let mut any = false;
+}
+
+/// Parameters whose buffer class is updated in place or passed to an in-out call.
+fn updated_params(f: &Func) -> Vec<bool> {
+    let mut c = Classes::of(f);
+    let mut upd = std::collections::HashSet::new();
     for &b in &f.rpo {
         for inst in &f.blocks[b as usize].insts {
-            match &inst.op {
-                Op::SetIndex(a, ..) | Op::TypeAssert(a, _) => {
-                    any |= matches!(inst.op, Op::SetIndex(..));
-                    union(&mut uf, *a, inst.dst);
-                }
-                _ => {}
-            }
-        }
-        for e in f.term(b).edges() {
-            for (p, a) in f.blocks[e.to as usize].params.iter().zip(&e.args) {
-                union(&mut uf, *p, *a);
+            let a = match &inst.op {
+                Op::Call { args, inout: true, .. } => Some(args[0]),
+                op => op.updates(),
+            };
+            if let Some(a) = a {
+                upd.insert(c.find(a));
             }
         }
     }
-    let mut mutated = vec![false; f.nparams];
-    if !any {
-        return Ok(mutated);
-    }
-    let out = live_out(f);
-    let mut updated = Set::new(f.nvals);
-    for &b in &f.rpo {
-        let blk = &f.blocks[b as usize];
-        let mut live = out[b as usize].clone();
-        if let Some(v) = f.term(b).uses() {
-            live.add(v);
-        }
-        for inst in blk.insts.iter().rev() {
-            live.del(inst.dst);
-            if let Op::SetIndex(a, ..) = inst.op {
-                let class = find(&mut uf, a);
-                updated.add(class);
-                for v in live.iter().collect::<Vec<_>>() {
-                    if find(&mut uf, v) == class {
-                        let name = f.var[v as usize].as_deref().or(f.var[a as usize].as_deref()).unwrap_or("?");
-                        return bail(format!("array `{name}` is used after an in-place update (needs a copy)"));
-                    }
-                }
-            }
-            for v in inst.op.operands() {
-                live.add(v);
-            }
-        }
-    }
-    for (i, &p) in f.blocks[0].params.iter().enumerate() {
-        let c = find(&mut uf, p);
-        mutated[i] = updated.iter().any(|u| u == c);
-    }
-    Ok(mutated)
+    let params = f.blocks[0].params.clone();
+    params.iter().map(|p| upd.contains(&c.find(*p))).collect()
 }

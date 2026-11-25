@@ -63,3 +63,42 @@ catch
     "bounds"
 end
 println(r, " ", b)            # bounds [1.0, 1.0, 1.0]
+# Compiled code with owned arrays: updates never leak into other variables.
+function sq!(v)
+    for i in eachindex(v)
+        v[i] = v[i] * v[i]
+    end
+    v
+end
+function sq_twice!(v)
+    sq!(v)
+    sq!(v)
+    v
+end
+x = [1.0, 2.0, 3.0]
+y = x
+sq_twice!(x)
+println(x, " ", y)             # [1.0, 16.0, 81.0] [1.0, 2.0, 3.0]
+function keep_old(n)
+    a = zeros(n)
+    b = a
+    a[1] = 5.0
+    sq!(a)
+    a[1] + b[1]
+end
+println(keep_old(3))           # 25.0
+same(v) = v
+function write_returned(v)
+    w = same(v)
+    w[1] = -1.0
+    v[1] + w[1]
+end
+println(write_returned([7.0, 8.0])) # 6.0
+# T0 makes an empty comprehension a Vector{Any} (Julia infers Int64[]); compiled code agrees with T0
+function doubled_loop(n)
+    c = [i * 2 for i in 1:n]
+    for i in 1:0
+    end
+    c
+end
+println(doubled_loop(0), " ", doubled_loop(3))

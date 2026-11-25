@@ -80,6 +80,10 @@ fn errors_match_interpreter() {
         "f(v) = size(v, 0)\nf([1, 2])",
         "f(n) = n == 0 ? 0 : 1 + f(n - 1)\nf(10_000_000)",
         "function f(v)\n    v[length(v) + 1] = 1\n    v\nend\nf([1, 2])",
+        // arrays owned by compiled code when the error happens
+        "function f(k)\n    t = zeros(3)\n    u = [i * 1.0 for i in 1:k]\n    t[k] + u[1]\nend\nf(5)",
+        "function g!(v, k)\n    v[k] = 1.0\n    v\nend\nfunction h!(v, k)\n    w = zeros(2)\n    g!(w, 1)\n    g!(v, k)\n    v\nend\nh!(zeros(2), 7)",
+        "function g!(v, k)\n    v[k] = 1.0\n    v\nend\nfunction h(k)\n    w = zeros(2)\n    g!(w, k)\n    w[1]\nend\nh(3)",
     ];
     for src in cases {
         // recursion depth limits differ between the tiers (frames vs native stack)

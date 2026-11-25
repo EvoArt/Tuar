@@ -1,10 +1,15 @@
 //! Typed SSA: the JIT's central IR, independent of Cranelift.
 //!
 //! A function is a list of basic blocks with block parameters (instead of phi nodes). Every
-//! instruction defines exactly one value. Arrays are values: `x[i] = v` is `x2 = setindex(x1, i, v)`,
-//! and the code generator updates in place only because `build.rs` proved that no other version of
-//! the buffer is live afterwards. Types are not stored here: one `Func` is built per method and
-//! shared by all its specialisations, each of which infers its own type per value (`infer.rs`).
+//! instruction defines exactly one value. Types are not stored here: one `Func` is built per method
+//! (`build.rs`) and shared by all its specialisations, each of which infers its own type per value
+//! (`infer.rs`) and then gets its own copy with reference counting made explicit (`rc.rs`).
+//!
+//! Arrays are values with value semantics: `x[i] = v` is `x2 = setindex(x1, i, v)`. Physically,
+//! array values are reference-counted buffers. After `rc.rs`, every array value is either borrowed
+//! (a parameter only read) or owned (holds one reference), `inc`/`dec` are explicit, and every
+//! in-place update operates on a buffer known to be unique (statically, or by a `unique`
+//! copy-on-write check just before it).
 use j_vm::lower::BinOp;
 use j_vm::value::{Sym, Type, Value};
 use std::fmt::Write;
@@ -28,6 +33,7 @@ pub enum Check {
     StepNonzero,
 }
 
+#[derive(Clone)]
 pub enum Op {
     /// A variable read before any assignment on some path. Never used by an instruction (the
     /// builder rejects that), only passed along to block parameters on paths that do not use it.
@@ -39,14 +45,20 @@ pub enum Op {
     /// Non-short-circuit boolean and/or.
     And(V, V),
     Or(V, V),
+    /// `c ? a : b` without branching (both evaluated).
+    Select(V, V, V),
     /// Call of a constant function or type; `site` numbers the calls of a function so that each
-    /// specialisation can record its own resolution.
+    /// specialisation can record its own resolution. `inout`: `f!(x, ...)` with `x` = `args[0]`;
+    /// the callee's final `x` is the value of the `Final` instruction that follows.
     Call {
         f: Value,
         name: Sym,
         args: Vec<V>,
         site: u32,
+        inout: bool,
     },
+    /// The final value of the in-out argument of the call that defines the operand.
+    Final(V),
     /// Number of elements of an array.
     Len(V),
     /// `v[i]` for a vector being iterated (`1 <= i <= length(v)` is known; no bounds check).
@@ -55,36 +67,57 @@ pub enum Op {
     Index(V, Vec<V>),
     /// `a[idx...] = v`; the result is the updated array.
     SetIndex(V, Vec<V>, V),
+    /// `a[i] = v` for `1 <= i <= length(a)` known (filling a new vector); the result is the array.
+    SetElt(V, V, V),
+    /// A new array of the given dimensions (1 or 2) filled with the value (`zeros`, `ones`, `fill`).
+    Fill(V, Vec<V>),
+    /// A new vector of the given length, to be filled with `SetElt`. Its element type is the type
+    /// of `like` (a value computed later; a type witness only, not a use). T0 makes an empty
+    /// comprehension a `Vector{Any}`, and so does this.
+    NewVec {
+        len: V,
+        like: V,
+    },
+    /// Vector literal `[a, b, ...]`.
+    VecLit(Vec<V>),
     /// `v::T`; the result is `v`.
     TypeAssert(V, Type),
     /// Raise an error if the check fails; the result is `nothing`.
     Check(Check, V),
+    /// Reference counting, inserted by `rc.rs`. `Inc`/`Dec`: the result is `nothing`.
+    Inc(V),
+    Dec(V),
+    /// Copy-on-write: the result is the operand if its buffer is unique, else a copy (and the
+    /// operand's reference is released). Consumes the operand.
+    Unique(V),
 }
 
 impl Op {
+    /// Values the operation reads (`NewVec`'s type witness is not one).
     pub fn operands(&self) -> Vec<V> {
         match self {
             Op::Undef | Op::Const(_) => vec![],
-            Op::Neg(a) | Op::Not(a) | Op::Len(a) | Op::TypeAssert(a, _) | Op::Check(_, a) => {
-                vec![*a]
-            }
+            Op::Neg(a) | Op::Not(a) | Op::Len(a) | Op::TypeAssert(a, _) | Op::Check(_, a) | Op::Final(a) | Op::Inc(a) | Op::Dec(a) | Op::Unique(a) => vec![*a],
+            Op::NewVec { len, .. } => vec![*len],
             Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) | Op::Elt(a, b) => vec![*a, *b],
-            Op::Call { args, .. } => args.clone(),
-            Op::Index(a, idx) => std::iter::once(*a).chain(idx.iter().copied()).collect(),
+            Op::Call { args, .. } | Op::VecLit(args) => args.clone(),
+            Op::Index(a, idx) | Op::Fill(a, idx) => std::iter::once(*a).chain(idx.iter().copied()).collect(),
             Op::SetIndex(a, idx, v) => std::iter::once(*a).chain(idx.iter().copied()).chain(std::iter::once(*v)).collect(),
+            Op::SetElt(a, i, v) | Op::Select(a, i, v) => vec![*a, *i, *v],
         }
     }
 
     pub fn map_operands(&mut self, f: &mut dyn FnMut(V) -> V) {
         match self {
             Op::Undef | Op::Const(_) => {}
-            Op::Neg(a) | Op::Not(a) | Op::Len(a) | Op::TypeAssert(a, _) | Op::Check(_, a) => *a = f(*a),
+            Op::Neg(a) | Op::Not(a) | Op::Len(a) | Op::TypeAssert(a, _) | Op::Check(_, a) | Op::Final(a) | Op::Inc(a) | Op::Dec(a) | Op::Unique(a) => *a = f(*a),
+            Op::NewVec { len, .. } => *len = f(*len),
             Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) | Op::Elt(a, b) => {
                 *a = f(*a);
                 *b = f(*b);
             }
-            Op::Call { args, .. } => args.iter_mut().for_each(|a| *a = f(*a)),
-            Op::Index(a, idx) => {
+            Op::Call { args, .. } | Op::VecLit(args) => args.iter_mut().for_each(|a| *a = f(*a)),
+            Op::Index(a, idx) | Op::Fill(a, idx) => {
                 *a = f(*a);
                 idx.iter_mut().for_each(|x| *x = f(*x));
             }
@@ -93,15 +126,54 @@ impl Op {
                 idx.iter_mut().for_each(|x| *x = f(*x));
                 *v = f(*v);
             }
+            Op::SetElt(a, i, v) | Op::Select(a, i, v) => {
+                *a = f(*a);
+                *i = f(*i);
+                *v = f(*v);
+            }
+        }
+    }
+
+    /// The array operand whose buffer the operation updates in place (the result is the
+    /// updated array).
+    pub fn updates(&self) -> Option<V> {
+        match self {
+            Op::SetIndex(a, ..) | Op::SetElt(a, ..) => Some(*a),
+            _ => None,
         }
     }
 }
 
+/// What compiled code releases when an instruction raises an error (filled in by `rc.rs`).
+#[derive(Clone, Default, Debug)]
+pub struct Unwind {
+    /// Owned values to release.
+    pub dec: Vec<V>,
+    /// The instruction is a call of an in-out function that is not this function's own in-out
+    /// argument: release the final value the callee handed back.
+    pub drop_callee_final: bool,
+    /// In-out function: hand this value (the current value of the in-out argument) back to the
+    /// caller, which writes it back as T0 does.
+    pub set_final: Option<V>,
+    /// `set_final` is borrowed: take a reference for the caller first.
+    pub final_inc: bool,
+}
+
+#[derive(Clone)]
 pub struct Inst {
     pub dst: V,
     pub op: Op,
     /// Source line, for error messages and stack traces.
     pub line: u32,
+    /// In-out functions: the value of the in-out argument (slot 0) at this instruction.
+    pub x0: Option<V>,
+    pub unwind: Unwind,
+}
+
+impl Inst {
+    pub fn new(dst: V, op: Op, line: u32) -> Inst {
+        Inst { dst, op, line, x0: None, unwind: Unwind::default() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -117,7 +189,8 @@ pub enum Term {
     Jump(Edge),
     /// Branch on a Bool.
     Br(V, Edge, Edge),
-    Ret(V),
+    /// Return a value; in-out functions also hand back the final value of their in-out argument.
+    Ret(V, Option<V>),
 }
 
 impl Term {
@@ -136,22 +209,35 @@ impl Term {
         }
     }
     /// Values the terminator itself uses (not edge arguments).
-    pub fn uses(&self) -> Option<V> {
+    pub fn uses(&self) -> Vec<V> {
         match self {
-            Term::Br(c, ..) => Some(*c),
-            Term::Ret(v) => Some(*v),
-            _ => None,
+            Term::Br(c, ..) => vec![*c],
+            Term::Ret(v, x) => std::iter::once(*v).chain(*x).collect(),
+            _ => vec![],
+        }
+    }
+    pub fn map_uses(&mut self, f: &mut dyn FnMut(V) -> V) {
+        match self {
+            Term::Br(c, ..) => *c = f(*c),
+            Term::Ret(v, x) => {
+                *v = f(*v);
+                if let Some(x) = x {
+                    *x = f(*x);
+                }
+            }
+            _ => {}
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Block {
     pub params: Vec<V>,
     pub insts: Vec<Inst>,
     pub term: Option<Term>,
 }
 
+#[derive(Clone)]
 pub struct Func {
     pub name: Sym,
     pub blocks: Vec<Block>,
@@ -162,8 +248,9 @@ pub struct Func {
     /// The variable each value was assigned to, if any (for printing and messages).
     pub var: Vec<Option<Sym>>,
     pub ncalls: u32,
-    /// Parameters whose buffer is updated in place (`x[i] = v`): the caller makes them unique.
-    pub mutated: Vec<bool>,
+    /// Parameters whose buffer is updated (in place, or by passing it to an in-out call): such an
+    /// array parameter is owned (the caller passes a unique reference), others are borrowed.
+    pub updated: Vec<bool>,
     /// Does the function call other functions (needs a stack-overflow check)?
     pub calls_user: bool,
     /// `!` function: the caller takes back the final value of the first parameter.
@@ -173,6 +260,38 @@ pub struct Func {
 impl Func {
     pub fn term(&self, b: B) -> &Term {
         self.blocks[b as usize].term.as_ref().unwrap_or(&Term::Unreachable)
+    }
+
+    pub fn new_val(&mut self, name: Option<Sym>) -> V {
+        self.var.push(name);
+        self.nvals += 1;
+        self.nvals - 1
+    }
+
+    /// Recompute `rpo` (after adding blocks).
+    pub fn compute_rpo(&mut self) {
+        let blocks = &self.blocks;
+        let mut seen = vec![false; blocks.len()];
+        let mut post = Vec::new();
+        // iterative DFS: (block, next edge index)
+        let mut stack: Vec<(B, usize)> = vec![(0, 0)];
+        seen[0] = true;
+        while let Some(&mut (b, ref mut i)) = stack.last_mut() {
+            let succs: Vec<B> = blocks[b as usize].term.as_ref().map(|t| t.edges().iter().map(|e| e.to).collect()).unwrap_or_default();
+            if *i < succs.len() {
+                let s = succs[*i];
+                *i += 1;
+                if !seen[s as usize] {
+                    seen[s as usize] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                post.push(b);
+                stack.pop();
+            }
+        }
+        post.reverse();
+        self.rpo = post;
     }
 
     /// Text listing; `ty` gives an optional type annotation per value.
@@ -212,23 +331,50 @@ impl Func {
                     Op::Not(a) => format!("!{}", name(*a)),
                     Op::And(a, b) => format!("{} & {}", name(*a), name(*b)),
                     Op::Or(a, b) => format!("{} | {}", name(*a), name(*b)),
-                    Op::Call { name: f, args, .. } => format!("call {f}({})", list(args)),
+                    Op::Select(c, a, b) => format!("{} ? {} : {}", name(*c), name(*a), name(*b)),
+                    Op::Call { name: f, args, inout, .. } => format!("call{} {f}({})", if *inout { " inout" } else { "" }, list(args)),
+                    Op::Final(c) => format!("final {}", name(*c)),
                     Op::Len(a) => format!("length({})", name(*a)),
                     Op::Elt(a, i) => format!("elt {}[{}]", name(*a), name(*i)),
                     Op::Index(a, idx) => format!("{}[{}]", name(*a), list(idx)),
-                    Op::SetIndex(a, idx, v) => {
-                        format!("setindex {}[{}] = {}", name(*a), list(idx), name(*v))
-                    }
+                    Op::SetIndex(a, idx, v) => format!("setindex {}[{}] = {}", name(*a), list(idx), name(*v)),
+                    Op::SetElt(a, i, v) => format!("setelt {}[{}] = {}", name(*a), name(*i), name(*v)),
+                    Op::Fill(v, dims) => format!("fill({}, {})", name(*v), list(dims)),
+                    Op::NewVec { len, like } => format!("newvec({}) like {}", name(*len), name(*like)),
+                    Op::VecLit(xs) => format!("[{}]", list(xs)),
                     Op::TypeAssert(a, t) => format!("{}::{t:?}", name(*a)),
                     Op::Check(c, a) => format!("check {c:?}({})", name(*a)),
+                    Op::Inc(a) => format!("inc {}", name(*a)),
+                    Op::Dec(a) => format!("dec {}", name(*a)),
+                    Op::Unique(a) => format!("unique {}", name(*a)),
                 };
-                let _ = writeln!(out, "    {} = {rhs}", decl(inst.dst));
+                let mut line = match &inst.op {
+                    Op::Inc(_) | Op::Dec(_) => format!("    {rhs}"),
+                    _ => format!("    {} = {rhs}", decl(inst.dst)),
+                };
+                let u = &inst.unwind;
+                let may_raise = matches!(inst.op, Op::Call { .. } | Op::Index(..) | Op::SetIndex(..) | Op::Check(..) | Op::Bin(BinOp::Pow | BinOp::Rem | BinOp::IntDiv, ..));
+                if may_raise && (!u.dec.is_empty() || u.drop_callee_final || u.set_final.is_some()) {
+                    let mut parts = Vec::new();
+                    if !u.dec.is_empty() {
+                        parts.push(format!("dec {}", list(&u.dec)));
+                    }
+                    if u.drop_callee_final {
+                        parts.push("drop callee final".into());
+                    }
+                    if let Some(x) = u.set_final {
+                        parts.push(format!("final {}", name(x)));
+                    }
+                    let _ = write!(line, "    ; on error: {}", parts.join(", "));
+                }
+                let _ = writeln!(out, "{line}");
             }
             let t = match self.term(b) {
                 Term::Unreachable => "unreachable".to_string(),
                 Term::Jump(e) => format!("jump {}", edge(e)),
                 Term::Br(c, a, e) => format!("br {}, {}, {}", name(*c), edge(a), edge(e)),
-                Term::Ret(v) => format!("return {}", name(*v)),
+                Term::Ret(v, None) => format!("return {}", name(*v)),
+                Term::Ret(v, Some(x)) => format!("return {} (final {})", name(*v), name(*x)),
             };
             let _ = writeln!(out, "    {t}");
         }

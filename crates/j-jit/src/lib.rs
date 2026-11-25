@@ -1,7 +1,8 @@
 //! T1: Cranelift JIT for type-inferred specialisations (PLAN.md, Phase 2).
 //!
 //! Pipeline: lowered `Node` tree → SSA IR (`build.rs`, once per method; `ir.rs`) → types per
-//! specialisation (`infer.rs`) → Cranelift (`codegen.rs`).
+//! specialisation (`infer.rs`) → ownership and reference counting (`rc.rs`) → Cranelift
+//! (`codegen.rs`).
 //!
 //! `Jit` implements `j_vm::tier::JitBackend`. For a method and concrete argument kinds it infers a
 //! type for every SSA value, including all user functions it calls (recursively, with a fixpoint
@@ -11,6 +12,7 @@ pub mod build;
 mod codegen;
 pub mod infer;
 pub mod ir;
+pub mod rc;
 mod rt;
 
 use cranelift_codegen::ir::Function;
@@ -43,7 +45,11 @@ pub struct Spec {
     /// The method's SSA IR (shared by its specialisations); `None` if it could not be built.
     pub ir: Option<Rc<ir::Func>>,
     pub t: Typed,
-    pub mutated: Vec<bool>,
+    /// Owned array parameters (the function updates them); others are borrowed.
+    pub owned: Vec<bool>,
+    /// The IR with reference counting made explicit, and its value types (after `rc.rs`).
+    pub code: Option<ir::Func>,
+    pub ctys: Vec<Ty>,
     pub state: SpecState,
     pub func: Option<FuncId>,
     pub entry: Option<Rc<NativeEntry>>,
@@ -120,7 +126,10 @@ impl Jit {
             Ok(ir) => (Some(ir), SpecState::Pending),
             Err(why) => (None, SpecState::Failed(why)),
         };
-        let mutated = ir.as_ref().map_or_else(|| vec![false; lam.nparams], |f| f.mutated.clone());
+        let owned = match &ir {
+            Some(f) => params.iter().zip(&f.updated).map(|(k, u)| k.is_array() && *u).collect(),
+            None => vec![false; params.len()],
+        };
         let sid = self.specs.len();
         self.specs.push(Spec {
             fid,
@@ -130,7 +139,9 @@ impl Jit {
             lam,
             ir,
             t: Typed { tys: Vec::new(), ret: Ty::Bottom, targets: Vec::new() },
-            mutated,
+            owned,
+            code: None,
+            ctys: Vec::new(),
             state,
             func: None,
             entry: None,
@@ -143,8 +154,12 @@ impl Jit {
     /// The typed SSA listing of a specialisation.
     pub fn typed_ir(&self, sid: usize) -> String {
         let s = &self.specs[sid];
-        let Some(f) = &s.ir else { return String::new() };
-        let ty = |v: ir::V| match s.t.tys.get(v as usize) {
+        let (f, tys) = match (&s.code, &s.ir) {
+            (Some(f), _) => (f, &s.ctys),
+            (None, Some(f)) => (&**f, &s.t.tys),
+            (None, None) => return String::new(),
+        };
+        let ty = |v: ir::V| match tys.get(v as usize) {
             Some(Ty::K(k)) => Some(k.name().to_string()),
             _ => None,
         };
@@ -247,6 +262,36 @@ impl Jit {
     }
 
     fn compile_group(&mut self, it: &mut Interp, group: &[usize]) -> IResult<()> {
+        // ownership and reference counting
+        for &sid in group {
+            let s = &self.specs[sid];
+            let f = s.ir.clone().expect("compiling a specialisation without IR");
+            // owned-parameter mask of each call site's callee
+            let mut owned_at: HashMap<u32, Vec<bool>> = HashMap::new();
+            for &b in &f.rpo {
+                for inst in &f.blocks[b as usize].insts {
+                    if let ir::Op::Call { args, site, .. } = &inst.op {
+                        if let Some(infer::Target::User { fid, m }) = s.t.targets[*site as usize] {
+                            let kinds: Option<Vec<Kind>> = args
+                                .iter()
+                                .map(|a| match s.t.tys[*a as usize] {
+                                    Ty::K(k) => Some(k),
+                                    Ty::Bottom => None,
+                                })
+                                .collect();
+                            if let Some(callee) = kinds.and_then(|ks| self.map.get(&(fid, m, ks))) {
+                                owned_at.insert(*site, self.specs[*callee].owned.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let callee_owned = |site: u32| owned_at.get(&site).cloned().unwrap_or_default();
+            let (code, ctys) = rc::insert_rc(&f, &s.t.tys, &s.params, &callee_owned);
+            let s = &mut self.specs[sid];
+            s.code = Some(code);
+            s.ctys = ctys;
+        }
         // declare everything first so the group can call itself
         let mut entries = Vec::new();
         for &sid in group {
@@ -284,7 +329,7 @@ impl Jit {
                 Ty::K(k) => k,
                 Ty::Bottom => Kind::Nothing,
             };
-            s.entry = Some(Rc::new(NativeEntry { entry, params: s.params.clone(), mutated: s.mutated.clone(), ret, inout: s.lam.inout }));
+            s.entry = Some(Rc::new(NativeEntry { entry, params: s.params.clone(), owned: s.owned.clone(), ret, inout: s.lam.inout }));
             s.state = SpecState::Compiled;
         }
         Ok(())

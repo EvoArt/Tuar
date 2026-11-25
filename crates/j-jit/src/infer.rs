@@ -9,6 +9,7 @@ use j_vm::interp::Interp;
 use j_vm::lower::{BinOp, Node};
 use j_vm::tier::Kind;
 use j_vm::value::{Type, Value};
+use std::collections::HashMap;
 
 /// Lattice: `Bottom` (no value yet / never returns) below the concrete kinds. Conflicts bail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,12 +186,21 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
     for (p, k) in f.blocks[0].params.iter().zip(params) {
         t.tys[*p as usize] = Ty::K(*k);
     }
+    // in-out calls: call value -> its in-out argument
+    let mut finals = HashMap::new();
+    for &b in &f.rpo {
+        for inst in &f.blocks[b as usize].insts {
+            if let Op::Call { args, inout: true, .. } = &inst.op {
+                finals.insert(inst.dst, args[0]);
+            }
+        }
+    }
     for _ in 0..100 {
         let mut changed = false;
         for &b in &f.rpo {
             let blk = &f.blocks[b as usize];
             for inst in &blk.insts {
-                let ty = op_ty(it, jit, &inst.op, &mut t)?;
+                let ty = op_ty(it, jit, &inst.op, &mut t, &finals)?;
                 let d = inst.dst as usize;
                 if ty != t.tys[d] {
                     t.tys[d] = join(t.tys[d], ty).ok_or_else(|| Bail("expression changes type".into()))?;
@@ -202,7 +212,7 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
                     Ty::Bottom | Ty::K(Kind::Bool) => {}
                     Ty::K(k) => return bail(format!("non-boolean ({}) condition", k.name())),
                 },
-                Term::Ret(v) => t.ret = join(t.ret, t.tys[*v as usize]).ok_or_else(|| Bail("returns values of different types".into()))?,
+                Term::Ret(v, _) => t.ret = join(t.ret, t.tys[*v as usize]).ok_or_else(|| Bail("returns values of different types".into()))?,
                 _ => {}
             }
             for e in f.term(b).edges() {
@@ -242,7 +252,7 @@ fn kinds(t: &Typed, vs: &[V]) -> Option<Vec<Kind>> {
         .collect()
 }
 
-fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed) -> IResult<Ty> {
+fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V, V>) -> IResult<Ty> {
     let tys = &t.tys;
     let ty = |v: &V| tys[*v as usize];
     let need_bool = |x: Ty| match x {
@@ -280,11 +290,14 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed) -> IResult<Ty> {
             need_bool(ty(b))?;
             Ty::K(Kind::Bool)
         }
-        Op::Call { f, args, site, .. } => {
+        Op::Call { f, args, site, inout, .. } => {
             let Some(ks) = kinds(t, args) else {
                 return Ok(Ty::Bottom);
             };
             let target = resolve(it, f, &ks)?;
+            if *inout && !matches!(target, Target::User { .. }) {
+                return bail("in-out call of a built-in function");
+            }
             t.targets[*site as usize] = Some(target);
             match target {
                 Target::Intr(i) => Ty::K(intr_kind(i, &ks)),
@@ -294,16 +307,62 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed) -> IResult<Ty> {
                     if let SpecState::Failed(why) = &sp.state {
                         return bail(format!("callee {}: {why}", sp.name));
                     }
-                    if sp.mutated.iter().any(|m| *m) {
-                        return bail(format!("callee {} modifies an array argument", sp.name));
-                    }
-                    if matches!(sp.t.ret, Ty::K(k) if k.is_array()) {
-                        return bail(format!("callee {} returns an array", sp.name));
-                    }
                     sp.t.ret
                 }
             }
         }
+        Op::Final(c) => match (finals.get(c), ty(c)) {
+            (_, Ty::Bottom) => Ty::Bottom,
+            (Some(a), _) => ty(a),
+            (None, _) => return bail("final value of a non-in-out call"),
+        },
+        Op::Select(c, a, b) => {
+            need_bool(ty(c))?;
+            match join(ty(a), ty(b)) {
+                Some(x) => x,
+                None => return bail("select of different types"),
+            }
+        }
+        Op::SetElt(a, i, v) => match (ty(a), ty(i), ty(v)) {
+            (Ty::Bottom, ..) | (_, _, Ty::Bottom) => ty(a),
+            (Ty::K(Kind::VecF), Ty::K(Kind::Int), Ty::K(Kind::Float | Kind::Int)) | (Ty::K(Kind::VecI), Ty::K(Kind::Int), Ty::K(Kind::Int)) => ty(a),
+            _ => return bail("unsupported element store"),
+        },
+        Op::Fill(v, dims) => {
+            for d in dims {
+                match ty(d) {
+                    Ty::K(Kind::Int) | Ty::Bottom => {}
+                    _ => return bail("non-integer array dimension"),
+                }
+            }
+            match (ty(v), dims.len()) {
+                (Ty::Bottom, _) => Ty::Bottom,
+                (Ty::K(Kind::Float), 1) => Ty::K(Kind::VecF),
+                (Ty::K(Kind::Int), 1) => Ty::K(Kind::VecI),
+                (Ty::K(Kind::Float), 2) => Ty::K(Kind::MatF),
+                (Ty::K(k), n) => return bail(format!("{n}-d array of {}", k.name())),
+            }
+        }
+        Op::NewVec { like, .. } => match ty(like) {
+            Ty::Bottom => Ty::Bottom,
+            Ty::K(Kind::Float) => Ty::K(Kind::VecF),
+            Ty::K(Kind::Int) => Ty::K(Kind::VecI),
+            Ty::K(k) => return bail(format!("comprehension of {}", k.name())),
+        },
+        Op::VecLit(xs) => {
+            let mut all_int = true;
+            for x in xs {
+                match ty(x) {
+                    Ty::Bottom => return Ok(Ty::Bottom),
+                    Ty::K(Kind::Int) => {}
+                    Ty::K(Kind::Float) => all_int = false,
+                    Ty::K(k) => return bail(format!("vector literal of {}", k.name())),
+                }
+            }
+            Ty::K(if all_int { Kind::VecI } else { Kind::VecF })
+        }
+        Op::Inc(_) | Op::Dec(_) => Ty::K(Kind::Nothing),
+        Op::Unique(a) => ty(a),
         Op::Len(a) => match ty(a) {
             Ty::K(k) if k.is_array() => Ty::K(Kind::Int),
             Ty::Bottom => Ty::Bottom,

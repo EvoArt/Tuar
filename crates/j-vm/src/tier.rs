@@ -5,8 +5,11 @@
 //! and the trampoline that passes unboxed arguments to native code.
 //!
 //! Native ABI: every argument is flattened into 64-bit words (see [`Kind::words`]). Arrays are
-//! passed as `(Rc pointer, data pointer, dims...)`. Native code never calls back into the
-//! interpreter; errors are reported through [`JitCtx`].
+//! passed as `(Rc pointer, data pointer, dims...)`. An array parameter is either borrowed (the
+//! caller keeps it alive) or owned (the caller hands over a unique reference). Arrays returned by
+//! native code, including the final value of an in-out argument, come with a reference for the
+//! caller. Native code never calls back into the interpreter; errors are reported through
+//! [`JitCtx`].
 use crate::interp::{Ctrl, Interp, JError, R};
 use crate::lower::{Lambda, Node};
 use crate::value::*;
@@ -80,17 +83,20 @@ impl Kind {
     }
 }
 
-/// Entry point: `entry(ctx, args, ret)`; `args` holds the flattened arguments, `ret` one word.
+/// Entry point: `entry(ctx, args, ret)`; `args` holds the flattened arguments, `ret` receives the
+/// flattened result followed (in-out functions) by the final value of the first argument.
 pub type EntryFn = unsafe extern "C" fn(*mut JitCtx, *const u64, *mut u64);
 
 /// A compiled specialisation of a method, callable from the interpreter.
 pub struct NativeEntry {
     pub entry: EntryFn,
     pub params: Vec<Kind>,
-    /// Parameters written in place (`x[i] = v`): made unique (copy-on-write) before the call.
-    pub mutated: Vec<bool>,
+    /// Owned array parameters (the function updates them): the caller passes a unique reference
+    /// (copy-on-write, as T0 would before writing) and gives it up.
+    pub owned: Vec<bool>,
     pub ret: Kind,
-    /// `!` function: hand the (in-place updated) first argument back to the caller.
+    /// `!` function: native code hands back the final value of the first argument (also when it
+    /// raises), which the caller writes back to its variable.
     pub inout: bool,
 }
 
@@ -101,6 +107,9 @@ pub struct JitCtx {
     pub err: u64,
     /// Native code reports a stack overflow below this stack address.
     pub stack_limit: u64,
+    /// After an error in an in-out function: the `Rc` pointer of the final value of its in-out
+    /// argument (a reference owned by whoever reads it).
+    pub final_: u64,
     pub error: Option<JError>,
     /// Error sites (function name, line), indexed by the site ids baked into native code.
     pub sites: Vec<(Sym, u32)>,
@@ -108,7 +117,7 @@ pub struct JitCtx {
 
 impl JitCtx {
     pub fn new() -> JitCtx {
-        JitCtx { err: 0, stack_limit: 0, error: None, sites: Vec::new() }
+        JitCtx { err: 0, stack_limit: 0, final_: 0, error: None, sites: Vec::new() }
     }
     /// Record an error raised at `site` (sets the flag native code tests).
     pub fn raise(&mut self, site: u32, msg: String) {
@@ -270,62 +279,71 @@ impl Interp {
                 (Kind::Float, Value::Float(x)) => words.push(x.to_bits()),
                 (Kind::Bool, Value::Bool(b)) => words.push(*b as u64),
                 (Kind::Nothing, Value::Nothing) => {}
-                (_, Value::Arr(rc)) if k.is_array() => {
-                    let data = if ne.mutated[i] {
-                        match &mut Rc::make_mut(rc).data {
-                            ArrData::F64(v) => v.as_mut_ptr() as u64,
-                            ArrData::I64(v) => v.as_mut_ptr() as u64,
-                            _ => unreachable!(),
-                        }
+                (_, a @ Value::Arr(_)) if k.is_array() => {
+                    if ne.owned[i] {
+                        // hand over a unique reference (T0 copies on write the same way)
+                        let Value::Arr(mut rc) = std::mem::replace(a, Value::Nothing) else { unreachable!() };
+                        Rc::make_mut(&mut rc);
+                        let data = arr_data_ptr(&rc);
+                        let dims = rc.dims.clone();
+                        words.push(Rc::into_raw(rc) as u64);
+                        words.push(data);
+                        words.extend(dims.iter().map(|d| *d as u64));
                     } else {
-                        match &rc.data {
-                            ArrData::F64(v) => v.as_ptr() as u64,
-                            ArrData::I64(v) => v.as_ptr() as u64,
-                            _ => unreachable!(),
-                        }
-                    };
-                    words.push(Rc::as_ptr(rc) as u64);
-                    words.push(data);
-                    for d in &rc.dims {
-                        words.push(*d as u64);
+                        let Value::Arr(rc) = a else { unreachable!() };
+                        words.push(Rc::as_ptr(rc) as u64);
+                        words.push(arr_data_ptr(rc));
+                        words.extend(rc.dims.iter().map(|d| *d as u64));
                     }
                 }
                 _ => unreachable!("native argument kind mismatch"),
             }
         }
-        let mut ret = 0u64;
+        let mut ret = [0u64; 8];
         let ctx: *mut JitCtx = &mut *self.jit_ctx;
         let marker = 0u8;
         let sp = &marker as *const u8 as u64;
         self.jit_ctx.stack_limit = sp.saturating_sub(self.native_stack_budget as u64);
         self.jit_ctx.err = 0;
-        // SAFETY: `ne.entry` was compiled for exactly these argument kinds; arrays stay alive (owned
-        // by `args`) for the duration of the call, and mutated ones are uniquely owned.
-        unsafe { (ne.entry)(ctx, words.as_ptr(), &mut ret) };
+        self.jit_ctx.final_ = 0;
+        // SAFETY: `ne.entry` was compiled for exactly these argument kinds; borrowed arrays stay
+        // alive (owned by `args`) for the duration of the call, owned ones were handed over.
+        unsafe { (ne.entry)(ctx, words.as_ptr(), ret.as_mut_ptr()) };
         if self.jit_ctx.err != 0 {
             self.jit_ctx.err = 0;
+            if ne.inout {
+                let p = std::mem::replace(&mut self.jit_ctx.final_, 0) as *const Array;
+                assert!(!p.is_null(), "in-out native function raised without handing back its argument");
+                // SAFETY: native code handed over a reference to a live array.
+                *args = vec![Value::Arr(unsafe { Rc::from_raw(p) })];
+            }
             let e = self.jit_ctx.error.take().unwrap_or_else(|| JError::new("native code failed", self.line));
             return Err(Ctrl::Err(Box::new(e)));
         }
+        // SAFETY: native code returns arrays with a reference for the caller.
+        let take_arr = |p: u64| Value::Arr(unsafe { Rc::from_raw(p as *const Array) });
         let v = match ne.ret {
             Kind::Nothing => Value::Nothing,
-            Kind::Bool => Value::Bool(ret != 0),
-            Kind::Int => Value::Int(ret as i64),
-            Kind::Float => Value::Float(f64::from_bits(ret)),
-            Kind::VecF | Kind::VecI | Kind::MatF => {
-                // native code only returns arrays it was given
-                let p = ret as *const Array;
-                // SAFETY: `p` came from `Rc::as_ptr` of an array in `args`, which is still alive.
-                unsafe {
-                    Rc::increment_strong_count(p);
-                    Value::Arr(Rc::from_raw(p))
-                }
-            }
+            Kind::Bool => Value::Bool(ret[0] != 0),
+            Kind::Int => Value::Int(ret[0] as i64),
+            Kind::Float => Value::Float(f64::from_bits(ret[0])),
+            Kind::VecF | Kind::VecI | Kind::MatF => take_arr(ret[0]),
         };
         if ne.inout {
-            args.truncate(1);
+            *args = vec![take_arr(ret[ne.ret.words()])];
         }
         Ok(v)
+    }
+}
+
+/// Address of an array's first element (dangling but non-null for empty or untyped arrays,
+/// which native code never dereferences).
+pub fn arr_data_ptr(a: &Array) -> u64 {
+    match &a.data {
+        ArrData::F64(v) => v.as_ptr() as u64,
+        ArrData::I64(v) => v.as_ptr() as u64,
+        ArrData::Bool(v) => v.as_ptr() as u64,
+        ArrData::Any(v) => v.as_ptr() as u64,
     }
 }
 

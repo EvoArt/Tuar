@@ -174,3 +174,95 @@ function pick_second(c, x, y)
     z[2]
 end
 println(pick_second(true, [1.0, 2.0], [3.0, 4.0]), " ", pick_second(false, [1.0, 2.0], [3.0, 4.0]))
+
+# Arrays created, returned, passed and updated in compiled code (reference counted).
+make(n) = [i * 1.5 for i in 1:n]
+function twice(n)
+    a = make(n)
+    b = make(n)
+    a[1] = 100.0
+    a[1] + b[1] + length(a)
+end
+println(twice(3))
+function lits(a)
+    v = [a, 2, 3]
+    w = [1, 2, 3]
+    v[2] + w[3] + length(v)
+end
+println(lits(1.5), " ", lits(1))
+function ctors(n)
+    z = zeros(Int, n)
+    o = ones(n)
+    f = fill(7, n)
+    m = zeros(2, n)
+    m[2, n] = 3.0
+    z[1] + o[2] + f[n] + m[2, n] + length(m)
+end
+println(ctors(3), " ", [x * x for x in [1, 2, 3]], " ", [k + 0.5 for k in eachindex([5, 6])])
+function scale_into!(y, x, a)
+    for i in eachindex(x)
+        y[i] = a * x[i] + 1.0
+    end
+    y
+end
+function driver(n, reps)
+    x = [i / n for i in 1:n]
+    y = zeros(n)
+    s = 0.0
+    for r in 1:reps
+        y = scale_into!(y, x, r * 0.5)
+        s += mydot(x, y)
+    end
+    s
+end
+println(driver(10, 3))
+function churn(n)
+    acc = 0.0
+    for r in 1:n
+        tmp = [Float64(r), 2.0 * r]
+        acc += tmp[1] + tmp[2]
+    end
+    acc
+end
+println(churn(1000))
+function rotate3(x, y)
+    for k in 1:3
+        t = x
+        x = y
+        y = t
+        x[1] = x[1] + 1.0
+    end
+    x[1] * 10 + y[1]
+end
+println(rotate3([1.0], [5.0]))
+# errors with arrays in flight; an in-out argument keeps what was written before the error
+function fill_upto!(v, k)
+    for i in 1:k
+        v[i] = 9.0
+    end
+    v
+end
+function wrap_fill!(v, k)
+    tmp = zeros(4)
+    tmp[1] = 1.0
+    fill_upto!(v, k)
+    v
+end
+a = zeros(3)
+r = try
+    wrap_fill!(a, 5)
+catch
+    "caught"
+end
+println(r, " ", a)
+function local_fill(k)
+    t = zeros(2)
+    fill_upto!(t, k)
+    t[1]
+end
+r = try
+    local_fill(4)
+catch
+    "caught"
+end
+println(r)
