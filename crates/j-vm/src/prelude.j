@@ -20,3 +20,13 @@ in(xs) = y -> y in xs
 # random number generators (state lives in Rust; see stats.rs)
 copy(r::Xoshiro) = _copy_rng(r)
 copy(r::TaskLocalRNG) = _copy_rng(r)
+
+# exceptions
+struct DomainError
+    val
+    msg
+end
+DomainError(val) = DomainError(val, "")
+struct ArgumentError
+    msg::String
+end

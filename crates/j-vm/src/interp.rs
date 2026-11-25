@@ -434,6 +434,7 @@ impl Interp {
         let name = name_e.as_sym().ok_or_else(|| JError::new("invalid struct name", line))?.to_string();
         let mut fields = Vec::new();
         let mut ftypes = Vec::new();
+        let mut inner: Vec<Expr> = Vec::new();
         for f in a[2].args() {
             match f {
                 Expr::Line(_) => {}
@@ -446,7 +447,12 @@ impl Interp {
                     ftypes.push(self.resolve_type(&b[1], &params, line)?);
                 }
                 Expr::Str(_) => {}
-                _ => return Err(JError::new("inner constructors are not supported yet; define an outer constructor `Name(args) = Name(...)`", line)),
+                Expr::Node(h, b) if (h == "function" || h == "=") && b.len() == 2 && is_method_def(&b[0]) => inner.push(f.clone()),
+                Expr::Node(h, b) if h == "macrocall" && b[0].as_sym() == Some("Core.@doc") && b.len() > 2 => match &b[2] {
+                    e @ Expr::Node(h, c) if (h == "function" || h == "=") && c.len() == 2 && is_method_def(&c[0]) => inner.push(e.clone()),
+                    _ => {}
+                },
+                _ => return Err(JError::new("unsupported statement in a struct definition", line)),
             }
         }
         // identical redefinition (e.g. re-running a file in the REPL) is a no-op
@@ -475,7 +481,16 @@ impl Interp {
             slot_names: fields.clone(),
             line,
         };
-        self.fns[ctor as usize].methods.push(Method::new(vec![Type::Any; n], false, Rc::new(lam)));
+        // With inner constructors there is no default constructor: `new(...)` in their bodies
+        // calls a hidden field-wise constructor instead.
+        let new_name = format!("#new#{name}");
+        if inner.is_empty() {
+            self.fns[ctor as usize].methods.push(Method::new(vec![Type::Any; n], false, Rc::new(lam)));
+        } else {
+            let nf = self.fns.len() as u32;
+            self.fns.push(Function { name: Rc::from(name.as_str()), methods: vec![Method::new(vec![Type::Any; n], false, Rc::new(lam))], builtin: None, base: false });
+            self.set_global(&new_name, Value::Func(nf));
+        }
         // compiled code holds immutable structs of Float64 / Int64 / Bool fields unboxed
         let layout: Option<Vec<crate::tier::Kind>> = if mutable {
             None
@@ -494,6 +509,11 @@ impl Interp {
         self.types.structs.push(StructDef { name: Rc::from(name.as_str()), fields, types: ftypes, mutable, supertype, ctor });
         self.set_global(&name, Value::Type(Rc::new(Type::Struct(sid))));
         self.epoch += 1;
+        for f in &inner {
+            let f = rename_new(f, &new_name);
+            let (sig, body) = (&f.args()[0], &f.args()[1]);
+            self.define_method(sig, body, line)?;
+        }
         Ok(Value::Nothing)
     }
 
@@ -1801,6 +1821,19 @@ fn is_method_def(lhs: &Expr) -> bool {
         Expr::Node(h, a) if h == "where" => is_method_def(&a[0]),
         Expr::Node(h, a) if h == "::" && a.len() == 2 => a[0].is_head("call"),
         _ => false,
+    }
+}
+
+/// Replace calls to `new(...)` with calls to `new_name(...)` (inner constructors).
+fn rename_new(e: &Expr, new_name: &str) -> Expr {
+    match e {
+        Expr::Node(h, a) if h == "call" && a.first().and_then(|x| x.as_sym()) == Some("new") => {
+            let mut a: Vec<Expr> = a.iter().map(|x| rename_new(x, new_name)).collect();
+            a[0] = Expr::Sym(new_name.to_string());
+            Expr::Node(h.clone(), a)
+        }
+        Expr::Node(h, a) => Expr::Node(h.clone(), a.iter().map(|x| rename_new(x, new_name)).collect()),
+        _ => e.clone(),
     }
 }
 

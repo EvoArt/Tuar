@@ -424,3 +424,140 @@ pub fn exp2(x: f64) -> f64 {
 pub fn exp10(x: f64) -> f64 {
     exp_base(x, LogBase::Ten)
 }
+
+// ------------------------------------------------------------------------------- log1p, expm1
+// Julia `base/special/log.jl` (log1p) and `base/special/exp.jl` (expm1), Julia 1.11.
+
+#[inline(always)]
+fn log1p_impl<F: Fma>(x: f64) -> f64 {
+    if x > -1.0 {
+        if x == f64::INFINITY {
+            return x;
+        }
+        if -1.1102230246251565e-16 < x && x < 1.1102230246251565e-16 {
+            return x;
+        }
+        if -0.06058693718652422 < x && x < 0.06449445891785943 {
+            return log_proc2::<F>(x, LogBase::E);
+        }
+        let z = 1.0 + x;
+        let zu = z.to_bits();
+        let s = f64::from_bits(0x7fe0_0000_0000_0000 - (zu & 0xfff0_0000_0000_0000));
+        let m = ((zu >> 52) & 0x07ff) as i64 - 1023;
+        let c = if m > 0 { 1.0 - (z - x) } else { x - (z - 1.0) };
+        let y = f64::from_bits((zu & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+        let mf = m as f64;
+        let big_f = (y + 3.5184372088832e13) - 3.5184372088832e13;
+        let f = (y - big_f) + c * s;
+        log_proc1::<F>(y, mf, big_f, f, LogBase::E)
+    } else if x == -1.0 {
+        f64::NEG_INFINITY
+    } else {
+        f64::NAN
+    }
+}
+
+#[inline(always)]
+fn expm1_impl<F: Fma>(x: f64) -> f64 {
+    if (-0.2876820724517809..=0.22314355131420976).contains(&x) {
+        // expm1_small: evalpoly, then an extended-precision Horner step (exthorner)
+        const P: [f64; 9] = [
+            0.16666666666666632, 0.04166666666666556, 0.008333333333401227, 0.001388888889068783, 0.00019841269447671544, 2.480157691845342e-5, 2.7558212415361945e-6,
+            2.758218402815439e-7, 2.4360682937111612e-8,
+        ];
+        let mut p = P[8];
+        for c in P[..8].iter().rev() {
+            p = F::fma(x, p, *c);
+        }
+        let (mut hi, mut lo) = (p, 0.0);
+        for pi in [0.5, 1.0] {
+            let prod = hi * x;
+            let err = F::fma(hi, x, -prod);
+            hi = pi + prod;
+            lo = F::fma(lo, x, prod - (hi - pi) + err);
+        }
+        return F::fma(x, hi, x * lo);
+    }
+    if !(x.abs() <= 37.42994775023705) {
+        if x.is_nan() {
+            return x;
+        }
+        if x > 709.7827128933841 {
+            return f64::INFINITY;
+        }
+        if x < -37.42994775023705 {
+            return -1.0;
+        }
+    }
+    let n_float = F::fma(x, 369.3299304675746, MAGIC_ROUND);
+    let n = n_float.to_bits() as u32 as i32;
+    let n_float = n_float - MAGIC_ROUND;
+    let r = F::fma(n_float, -0.002707606173999011, x);
+    let r = F::fma(n_float, -6.327543041662719e-14, r);
+    let k = (n >> 8) as i64;
+    let j = J_TABLE[(n & 255) as usize];
+    let ju = f64::from_bits(0x3FF0000000000000 | (j & (u64::MAX >> 12)));
+    let jl = f64::from_bits(0x3C00000000000000 | (j >> 8));
+    let p = r * F::fma(r, F::fma(r, F::fma(r, 0.04166666857598777, 0.1666666857598779), 0.4999999999999997), 0.9999999999999912);
+    let twopk = f64::from_bits(((1023 + k) << 52) as u64);
+    let twopnk = f64::from_bits(((1023 - k) << 52) as u64);
+    if k >= 106 {
+        return f64::from_bits(((1022 + k) << 52) as u64) * (ju + F::fma(ju, p, jl)) * 2.0;
+    }
+    if k >= 53 {
+        return twopk * (ju + F::fma(ju, p, jl - twopnk));
+    }
+    if k <= -2 {
+        return twopk * (ju + F::fma(ju, p, jl)) - 1.0;
+    }
+    twopk * ((ju - twopnk) + F::fma(ju, p, jl))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn log1p_hard(x: f64) -> f64 {
+    log1p_impl::<HardFma>(x)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn expm1_hard(x: f64) -> f64 {
+    expm1_impl::<HardFma>(x)
+}
+
+/// `log1p(x)`; NaN for x < -1 (callers raise the DomainError).
+pub fn log1p(x: f64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if has_fma() {
+        // SAFETY: the CPU supports FMA (checked at run time).
+        return unsafe { log1p_hard(x) };
+    }
+    log1p_impl::<SoftFma>(x)
+}
+
+pub fn expm1(x: f64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if has_fma() {
+        // SAFETY: the CPU supports FMA (checked at run time).
+        return unsafe { expm1_hard(x) };
+    }
+    expm1_impl::<SoftFma>(x)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+fn fma_hard(a: f64, b: f64, c: f64) -> f64 {
+    HardFma::fma(a, b, c)
+}
+
+/// Correctly rounded `a * b + c` (hardware FMA when available). Don't use `f64::mul_add`: on
+/// the windows-gnu target without the `fma` feature it calls a C library `fma` that is not fused.
+#[inline]
+pub fn fma(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if has_fma() {
+        // SAFETY: the CPU supports FMA (checked at run time).
+        return unsafe { fma_hard(a, b, c) };
+    }
+    SoftFma::fma(a, b, c)
+}

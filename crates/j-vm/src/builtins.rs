@@ -790,10 +790,10 @@ pub const MATH1: &[(&str, fn(f64) -> f64, bool)] = &[
     ("exp", crate::jmath::exp, true),
     ("exp2", crate::jmath::exp2, true),
     ("exp10", crate::jmath::exp10, true),
-    ("expm1", f64::exp_m1, true),
+    ("expm1", crate::jmath::expm1, true),
     ("log2", crate::jmath::log2, true),
     ("log10", crate::jmath::log10, true),
-    ("log1p", |x| if x < -1.0 { f64::NAN } else { x.ln_1p() }, true),
+    ("log1p", crate::jmath::log1p, true),
     ("sin", libm::sin, true),
     ("cos", libm::cos, true),
     ("tan", libm::tan, true),
@@ -809,18 +809,47 @@ pub const MATH1: &[(&str, fn(f64) -> f64, bool)] = &[
     ("cospi", |x| (std::f64::consts::PI * x).cos(), true),
     ("deg2rad", f64::to_radians, true),
     ("rad2deg", f64::to_degrees, true),
+    ("loggamma", |x| match crate::specfun::logabsgamma(x) {
+        (y, 1) => y,
+        _ => f64::NAN,
+    }, true),
+    ("lgamma", |x| crate::specfun::logabsgamma(x).0, true),
+    ("gamma", libm::tgamma, true),
+    ("digamma", crate::specfun::digamma, true),
+    ("trigamma", crate::specfun::trigamma, true),
+    ("erf", libm::erf, true),
+    ("erfc", libm::erfc, true),
+    ("erfinv", |x| if x.abs() > 1.0 { f64::NAN } else { crate::specfun::erfinv(x) }, true),
+    ("erfcinv", crate::specfun::erfcinv, true),
+    ("erfcx", crate::specfun::erfcx, true),
+    ("log1pmx", crate::specfun::log1pmx, true),
+    ("logmxp1", crate::specfun::logmxp1, true),
+    ("log1mexp", crate::specfun::log1mexp, true),
+    ("log1pexp", crate::specfun::log1pexp, true),
+    ("logistic", crate::specfun::logistic, true),
+    ("logit", |x| crate::jmath::log(x / (1.0 - x)), true),
+    ("lstirling_asym", crate::specfun::lstirling_asym, true),
     ("log", crate::jmath::log, false),
     ("atan", libm::atan, false),
 ];
 
-macro_rules! math1 {
-    ($it:expr, $i:expr) => {{
-        fn b(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-            unary_float(it, MATH1[$i].0, a, MATH1[$i].1)
-        }
-        $it.def_builtin(MATH1[$i].0, b);
-    }};
+fn math1_builtin<const I: usize>(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    unary_float(it, MATH1[I].0, a, MATH1[I].1)
 }
+
+/// Register every `MATH1` entry flagged as a builtin.
+fn register_math1(it: &mut Interp) {
+    macro_rules! reg {
+        ($($i:literal)*) => {
+            $(if $i < MATH1.len() && MATH1[$i].2 {
+                it.def_builtin(MATH1[$i].0, math1_builtin::<$i>);
+            })*
+            assert!(MATH1.len() <= 64, "extend register_math1");
+        };
+    }
+    reg!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63);
+}
+
 
 fn b_abs(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "abs", a, 1, 1)?;
@@ -1050,7 +1079,7 @@ fn b_fma(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let x = to_f64(it, &a[0])?;
     let y = to_f64(it, &a[1])?;
     let z = to_f64(it, &a[2])?;
-    Ok(Value::Float(x.mul_add(y, z)))
+    Ok(Value::Float(crate::jmath::fma(x, y, z)))
 }
 
 fn pred(it: &mut Interp, name: &str, a: &[Value], fi: fn(i64) -> bool, ff: fn(f64) -> bool) -> R {
@@ -3369,31 +3398,7 @@ pub fn register(it: &mut Interp) {
         it.def_builtin(name, *f);
     }
 
-    math1!(it, 0);
-    math1!(it, 1);
-    math1!(it, 2);
-    math1!(it, 3);
-    math1!(it, 4);
-    math1!(it, 5);
-    math1!(it, 6);
-    math1!(it, 7);
-    math1!(it, 8);
-    math1!(it, 9);
-    math1!(it, 10);
-    math1!(it, 11);
-    math1!(it, 12);
-    math1!(it, 13);
-    math1!(it, 14);
-    math1!(it, 15);
-    math1!(it, 16);
-    math1!(it, 17);
-    math1!(it, 18);
-    math1!(it, 19);
-    math1!(it, 20);
-    math1!(it, 21);
-    math1!(it, 22);
-    math1!(it, 23);
-    math1!(it, 24);
+    register_math1(it);
     it.def_builtin("-", neg);
     // `-` must handle both unary and binary; neg dispatches on arity
     crate::stats::register(it);

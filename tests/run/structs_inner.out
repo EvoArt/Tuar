@@ -1,0 +1,9 @@
+12.566370614359172
+Circle(1.0)
+[1.0, 3.0]
+Interval[[0.0, 1.0], [2.0, 5.0]]
+DomainError(-1, "radius must be non-negative")
+-1
+ArgumentError("bad")
+bad
+1048.7688711221667

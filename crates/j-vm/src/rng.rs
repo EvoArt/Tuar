@@ -83,8 +83,8 @@ impl Xoshiro {
         let inv_r = f64::from_bits(zig::NOR_INV_R);
         if idx == 0 {
             loop {
-                let xx = -inv_r * libm::log1p(-self.next_f64());
-                let yy = -libm::log1p(-self.next_f64());
+                let xx = -inv_r * crate::jmath::log1p(-self.next_f64());
+                let yy = -crate::jmath::log1p(-self.next_f64());
                 if yy + yy > xx * xx {
                     return if (rabs >> 8) & 1 == 1 { -r - xx } else { r + xx };
                 }
@@ -119,7 +119,7 @@ impl Xoshiro {
     #[cold]
     fn exp_unlikely(&mut self, idx: usize, x: f64) -> f64 {
         if idx == 0 {
-            return f64::from_bits(zig::EXP_R) - libm::log1p(-self.next_f64());
+            return f64::from_bits(zig::EXP_R) - crate::jmath::log1p(-self.next_f64());
         }
         let (f0, f1) = (f64::from_bits(zig::FE[idx - 1]), f64::from_bits(zig::FE[idx]));
         if (f0 - f1) * self.next_f64() + f1 < crate::jmath::exp(-x) {

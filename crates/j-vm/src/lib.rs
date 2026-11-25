@@ -10,6 +10,7 @@ mod measure;
 pub mod lower;
 pub mod prof;
 pub mod rng;
+pub mod specfun;
 pub mod stats;
 pub mod tier;
 pub mod value;

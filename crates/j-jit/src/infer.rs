@@ -67,6 +67,7 @@ pub enum Target {
 const RT_NAMES: &[&str] = &[
     "sum", "prod", "maximum", "minimum", "mean", "var", "std", "median", "dot", "norm", "map", "count", "any", "all", "sort", "reverse", "copy", "cumsum", "cumprod", "sort!",
     "reverse!", "push!", "append!", "fill!", "rand", "randn", "min", "max", "round", "floor", "ceil", "trunc", "isnan", "isinf", "isfinite", "hypot", "atan", "print", "println",
+    "xlogy", "xlog1py", "logbeta", "beta",
 ];
 
 /// Function or type a callee node refers to, if it is a compile-time constant.
@@ -224,7 +225,7 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("min" | "max", [x, y]) if num(*x) && num(*y) => Float,
         ("round" | "floor" | "ceil" | "trunc", [Float]) => Float,
         ("isnan" | "isinf" | "isfinite", [Float]) => Bool,
-        ("hypot" | "atan", [x, y]) if num(*x) && num(*y) => Float,
+        ("hypot" | "atan" | "xlogy" | "xlog1py" | "logbeta" | "beta", [x, y]) if num(*x) && num(*y) => Float,
         ("print" | "println", _) => Nothing,
         _ => return bail(format!("builtin {name}({})", ks.iter().map(|k| k.name()).collect::<Vec<_>>().join(", "))),
     };
