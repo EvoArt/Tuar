@@ -515,10 +515,12 @@ impl<'a, 'b> Gen<'a, 'b> {
             Op::Elt(a, i) => {
                 let data = self.vals[*a as usize][1];
                 let i = self.val(*i);
-                let ty = if self.kind(*a) == Kind::VecF { types::F64 } else { types::I64 };
-                let off = self.b.ins().ishl_imm_u(i, 3);
+                let ty = if self.kind(*a) == Kind::VecI { types::I64 } else { types::F64 };
+                // same address arithmetic as `elt_addr`, so both can share it
+                let lin = self.b.ins().iadd_imm_s(i, -1);
+                let off = self.b.ins().ishl_imm_u(lin, 3);
                 let addr = self.b.ins().iadd(data, off);
-                vec![self.b.ins().load(ty, MemFlagsData::trusted(), addr, -8)]
+                vec![self.b.ins().load(ty, MemFlagsData::trusted(), addr, 0)]
             }
             Op::Index(a, idx) => {
                 let k = self.kind(*a);
@@ -552,9 +554,10 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let x = self.val(*v);
                 let stored = if k == Kind::VecI { x } else { self.to_f64(self.kind(*v), x) };
                 let i = self.val(*i);
-                let off = self.b.ins().ishl_imm_u(i, 3);
+                let lin = self.b.ins().iadd_imm_s(i, -1);
+                let off = self.b.ins().ishl_imm_u(lin, 3);
                 let addr = self.b.ins().iadd(arr[1], off);
-                self.b.ins().store(MemFlagsData::trusted(), stored, addr, -8);
+                self.b.ins().store(MemFlagsData::trusted(), stored, addr, 0);
                 arr
             }
             Op::Fill(v, dims) => {

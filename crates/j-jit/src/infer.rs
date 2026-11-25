@@ -369,7 +369,7 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             Ty::K(k) => return bail(format!("loop over {}", k.name())),
         },
         Op::Elt(a, _) => match ty(a) {
-            Ty::K(Kind::VecF) => Ty::K(Kind::Float),
+            Ty::K(Kind::VecF | Kind::MatF) => Ty::K(Kind::Float),
             Ty::K(Kind::VecI) => Ty::K(Kind::Int),
             Ty::Bottom => Ty::Bottom,
             Ty::K(k) => return bail(format!("loop over {}", k.name())),

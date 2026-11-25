@@ -10,7 +10,8 @@
 //! - definite assignment: no instruction may use a variable that is unassigned on some path
 //!   (T0 would raise `UndefVarError`; compiled code does not track definedness);
 //! - updated parameters: values connected by in-place updates, in-out calls and block arguments
-//!   share one buffer ("class"). A parameter whose class is updated is owned by the callee.
+//!   share one buffer ("class"). A parameter whose class is updated is owned by the callee;
+//! - bounds checks: `a[i]` in `for i in eachindex(a)` (or `1:length(a)`) needs none.
 use crate::infer::{IResult, bail, callee_value, eachindex_arg, node_name};
 use crate::ir::*;
 use j_vm::interp::Interp;
@@ -43,6 +44,7 @@ pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
         ncalls: 0,
         calls_user: false,
         counter: None,
+        in_bounds: Vec::new(),
     };
     let entry = b.new_block();
     b.seal(entry);
@@ -98,6 +100,8 @@ struct Builder<'a> {
     calls_user: bool,
     /// Counter of the innermost counted loop being emitted.
     counter: Option<V>,
+    /// (loop counter, length): counters running over `1:length` of an array.
+    in_bounds: Vec<(V, V)>,
 }
 
 impl<'a> Builder<'a> {
@@ -131,6 +135,11 @@ impl<'a> Builder<'a> {
         }
         self.blocks[self.cur as usize].insts.push(inst);
         dst
+    }
+
+    /// Is `v` defined in the current block by an instruction satisfying `pred`?
+    fn is_op(&self, v: V, pred: impl Fn(&Op) -> bool) -> bool {
+        self.blocks[self.cur as usize].insts.iter().rev().find(|i| i.dst == v).is_some_and(|i| pred(&i.op))
     }
 
     fn lit(&mut self, l: Lit) -> V {
@@ -311,6 +320,13 @@ impl<'a> Builder<'a> {
                 self.push(Op::Not(x))
             }
             While(c, body) => return self.emit_while(c, body),
+            ForRange { slot, start, step: None, stop, body } if matches!(**start, Const(Value::Int(1))) && length_arg(self.it, stop).is_some() => {
+                let arr = length_arg(self.it, stop).unwrap();
+                let Some(arr) = self.emit(arr, true)? else { return Ok(None) };
+                let n = self.push(Op::Len(arr));
+                let one = self.lit(Lit::Int(1));
+                return self.emit_counted(one, Step::Const(1), n, Bind::Counter(*slot), &mut |s| s.emit(body, false));
+            }
             ForRange { slot, start, step, stop, body } => {
                 let Some(a) = self.emit(start, true)? else { return Ok(None) };
                 let st = match step {
@@ -632,6 +648,9 @@ impl<'a> Builder<'a> {
         let header = self.new_block();
         let i = self.new_val(None);
         self.blocks[header as usize].params.push(i);
+        if matches!(step, Step::Const(1)) && self.is_op(a, |op| matches!(op, Op::Const(Lit::Int(1)))) && self.is_op(b, |op| matches!(op, Op::Len(_))) {
+            self.in_bounds.push((i, b));
+        }
         self.jump(header, vec![a]);
         self.cur = header;
         let go = match (step, dir) {
@@ -699,7 +718,7 @@ impl<'a> Builder<'a> {
     // ------------------------------------------------------------------------- finishing
 
     fn finish(self) -> IResult<Func> {
-        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, .. } = self;
+        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, .. } = self;
         let nvals = var.len();
         let mut f = Func {
             name: lam.name.clone(),
@@ -813,6 +832,25 @@ impl<'a> Builder<'a> {
             }
         }
         check_defined(&f, &undefs)?;
+        // `a[i]` with `i` counting over `1:length(a)` (the same array value): no bounds check
+        let mut len_of: HashMap<V, V> = HashMap::new();
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                if let Op::Len(a) = inst.op {
+                    len_of.insert(inst.dst, a);
+                }
+            }
+        }
+        let safe: Vec<(V, V)> = in_bounds.iter().filter_map(|(i, n)| len_of.get(&res(&alias, *n)).map(|a| (res(&alias, *i), *a))).collect();
+        for blk in &mut f.blocks {
+            for inst in &mut blk.insts {
+                if let Op::Index(a, idx) = &inst.op {
+                    if idx.len() == 1 && safe.contains(&(idx[0], *a)) {
+                        inst.op = Op::Elt(*a, idx[0]);
+                    }
+                }
+            }
+        }
         f.updated = updated_params(&f);
         Ok(f)
     }
@@ -824,6 +862,19 @@ fn const_type(it: &Interp, n: &Node) -> Option<Type> {
         Value::Type(t) => Some((*t).clone()),
         _ => None,
     }
+}
+
+/// `length(a)` with the built-in `length`: its operand.
+fn length_arg<'n>(it: &Interp, n: &'n Node) -> Option<&'n Node> {
+    if let Node::Call { f, args, kw, .. } = n {
+        if let (Some(Value::Func(fid)), [a], true) = (callee_value(it, f), &args[..], kw.is_empty()) {
+            let func = &it.fns[fid as usize];
+            if &*func.name == "length" && func.methods.is_empty() && !a.splat {
+                return Some(&a.node);
+            }
+        }
+    }
+    None
 }
 
 /// `a:b` with the built-in `:`: its two operands.

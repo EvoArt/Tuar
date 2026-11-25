@@ -61,7 +61,7 @@ pub enum Op {
     Final(V),
     /// Number of elements of an array.
     Len(V),
-    /// `v[i]` for a vector being iterated (`1 <= i <= length(v)` is known; no bounds check).
+    /// `v[i]` (linear) where `1 <= i <= length(v)` is known: no bounds check.
     Elt(V, V),
     /// Bounds-checked `a[i]` / `a[i, j]`.
     Index(V, Vec<V>),
