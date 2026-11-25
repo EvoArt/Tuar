@@ -184,7 +184,10 @@ pub struct Lambda {
     pub line: u32,
 }
 
-pub const KNOWN_MODULES: &[&str] = &["Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils"];
+pub const KNOWN_MODULES: &[&str] = &[
+    "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
+    "LogExpFunctions", "StatsBase",
+];
 
 // ----------------------------------------------------------------------------- scope bookkeeping
 

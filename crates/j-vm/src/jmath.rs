@@ -698,14 +698,16 @@ fn pow_impl<F: Fma>(x: f64, y: f64) -> f64 {
     if y == yint as f64 {
         return pow_int_impl::<F>(x, yint);
     }
+    // Julia: abs(y)*Inf*(!(y>0)), where `false` is a strong zero (Inf*false == 0.0)
     if 2u64.wrapping_mul(xu) == 0 {
-        return y.abs() * f64::INFINITY * (!(y > 0.0) as i64 as f64);
+        return if y > 0.0 { 0.0 } else { f64::INFINITY };
     }
     if x < 0.0 {
         return f64::NAN; // DomainError (raised by the caller)
     }
     if !x.is_finite() {
-        return x * ((y > 0.0 || x.is_nan()) as i64 as f64);
+        // x*(y>0 || isnan(x)) with a strong-zero Bool
+        return if y > 0.0 || x.is_nan() { x } else { 0.0 };
     }
     if xu < (1u64 << 52) {
         xu = (x * 4503599627370496.0).to_bits();

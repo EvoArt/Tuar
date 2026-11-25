@@ -67,7 +67,7 @@ pub enum Target {
 const RT_NAMES: &[&str] = &[
     "sum", "prod", "maximum", "minimum", "mean", "var", "std", "median", "dot", "norm", "map", "count", "any", "all", "sort", "reverse", "copy", "cumsum", "cumprod", "sort!",
     "reverse!", "push!", "append!", "fill!", "rand", "randn", "min", "max", "round", "floor", "ceil", "trunc", "isnan", "isinf", "isfinite", "hypot", "atan", "print", "println",
-    "xlogy", "xlog1py", "logbeta", "beta",
+    "xlogy", "xlog1py", "logbeta", "beta", "muladd", "fma", "iszero", "isone", "isinteger", "_check_dom", "_check_arg", "copysign", "ifelse", "default_rng", "randexp",
 ];
 
 /// Function or type a callee node refers to, if it is a compile-time constant.
@@ -218,7 +218,17 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("push!", [VecI, Int]) | ("append!", [VecI, VecI]) => VecI,
         ("fill!", [a @ (VecF | MatF), Int | Float]) => *a,
         ("fill!", [VecI, Int]) => VecI,
-        ("rand" | "randn", []) => Float,
+        ("default_rng", []) => match it.global_value("TaskLocalRNG") {
+            Some(Value::Type(t)) => match **t {
+                j_vm::value::Type::Struct(def) => Struct(def),
+                _ => return bail("TaskLocalRNG"),
+            },
+            _ => return bail("TaskLocalRNG"),
+        },
+        ("rand" | "randn" | "randexp", [Struct(def)]) if is_task_rng(it, *def) => Float,
+        ("rand" | "randn" | "randexp", [Struct(def), Int]) if is_task_rng(it, *def) => VecF,
+        ("rand" | "randn" | "randexp", []) => Float,
+        ("randexp", [Int]) => VecF,
         ("rand" | "randn", [Int]) => VecF,
         ("rand" | "randn", [Int, Int]) => MatF,
         ("min" | "max", [Int, Int]) => Int,
@@ -226,10 +236,21 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("round" | "floor" | "ceil" | "trunc", [Float]) => Float,
         ("isnan" | "isinf" | "isfinite", [Float]) => Bool,
         ("hypot" | "atan" | "xlogy" | "xlog1py" | "logbeta" | "beta", [x, y]) if num(*x) && num(*y) => Float,
+        ("muladd" | "fma", [x, y, z]) if num(*x) && num(*y) && num(*z) => Float,
+        ("iszero" | "isone" | "isinteger", [x]) if num(*x) => Bool,
+        ("copysign", [Float, y]) if num(*y) => Float,
+        ("copysign", [Int, Int]) => Int,
+        ("ifelse", [Bool, x, y]) if x == y && matches!(x, Int | Float | Bool) => *x,
+        ("_check_dom", [Bool, Const(_), v, Const(_)]) if num(*v) => Nothing,
+        ("_check_arg", [Bool, Const(_), Const(_)]) => Nothing,
         ("print" | "println", _) => Nothing,
         _ => return bail(format!("builtin {name}({})", ks.iter().map(|k| k.name()).collect::<Vec<_>>().join(", "))),
     };
     Ok(Ty::K(k))
+}
+
+fn is_task_rng(it: &Interp, def: u32) -> bool {
+    matches!(it.global_value("TaskLocalRNG"), Some(Value::Type(t)) if **t == j_vm::value::Type::Struct(def))
 }
 
 /// Result type of a broadcast: elementwise over arrays (vectors and matrices), scalars repeat.

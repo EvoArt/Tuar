@@ -903,21 +903,47 @@ fn rounding(it: &mut Interp, name: &str, a: &mut Vec<Value>, kw: Kw, f: fn(f64) 
         Value::Float(x) => {
             if let Some(d) = kwarg(kw, "digits") {
                 let d = to_i64(it, d)?;
-                let p = 10f64.powi(d as i32);
-                return Ok(Value::Float(f(x * p) / p));
+                return Ok(Value::Float(if x.is_finite() { round_digits(*x, d, f) } else { *x }));
             }
             if let Some(d) = kwarg(kw, "sigdigits") {
                 let d = to_i64(it, d)?;
-                if *x == 0.0 {
-                    return Ok(Value::Float(0.0));
+                if !x.is_finite() {
+                    return Ok(Value::Float(*x));
                 }
-                let e = x.abs().log10().floor() as i32;
-                let p = 10f64.powi(d as i32 - 1 - e);
-                return Ok(Value::Float(f(x * p) / p));
+                // Julia's hidigit: 1 + floor(Int, log10(abs(x)))
+                let h = if *x == 0.0 { 0 } else { 1 + crate::jmath::log10(x.abs()).floor() as i64 };
+                return Ok(Value::Float(round_digits(*x, d - h, f)));
             }
             Ok(Value::Float(f(*x)))
         }
         _ => Err(no_method(it, name, a)),
+    }
+}
+
+/// Julia's `_round_digits(x, r, digits, 10)` (base/floatfuncs.jl).
+fn round_digits(x: f64, digits: i64, f: fn(f64) -> f64) -> f64 {
+    use crate::jmath::{pow, pow_int};
+    if digits >= 0 {
+        let invstep = pow_int(10.0, digits);
+        if invstep.is_finite() {
+            let y = f(x * invstep) / invstep;
+            return if y.is_finite() { y } else { x };
+        }
+        let s = pow(10.0, digits as f64 / 2.0);
+        let y = f((x * s) * s) / s / s;
+        if y.is_finite() { y } else { x }
+    } else {
+        let step = pow_int(10.0, -digits);
+        let y = f(x / step) * step;
+        if y.is_finite() {
+            y
+        } else if x > 0.0 {
+            if f(0.5) == 1.0 && f(0.1) == 1.0 { f64::INFINITY } else { 0.0 }
+        } else if x < 0.0 {
+            if f(-0.1) == -1.0 { f64::NEG_INFINITY } else { -0.0 }
+        } else {
+            x
+        }
     }
 }
 
@@ -1071,7 +1097,7 @@ fn b_muladd(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let x = to_f64(it, &a[0])?;
     let y = to_f64(it, &a[1])?;
     let z = to_f64(it, &a[2])?;
-    Ok(Value::Float(x * y + z))
+    Ok(Value::Float(crate::jmath::fma(x, y, z))) // Julia fuses muladd on CPUs with FMA
 }
 
 fn b_fma(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {

@@ -608,8 +608,20 @@ impl<'a> Lexer<'a> {
 }
 
 fn longest_op(s: &str) -> Option<(&'static str, crate::ops_table::Prec, bool)> {
-    // SYM_OPS is sorted longest-first
-    SYM_OPS.iter().find(|(op, _, _)| s.starts_with(op)).copied()
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    type Entry = (&'static str, crate::ops_table::Prec, bool);
+    // operators by first character, longest first (SYM_OPS is sorted longest-first)
+    static BY_FIRST: OnceLock<HashMap<char, Vec<Entry>>> = OnceLock::new();
+    let table = BY_FIRST.get_or_init(|| {
+        let mut m: HashMap<char, Vec<Entry>> = HashMap::new();
+        for e in SYM_OPS {
+            m.entry(e.0.chars().next().unwrap()).or_default().push(*e);
+        }
+        m
+    });
+    let c = s.chars().next()?;
+    table.get(&c)?.iter().find(|(op, _, _)| s.starts_with(op)).copied()
 }
 
 /// Julia's triple-quoted string rules: drop a leading newline, remove common indentation.

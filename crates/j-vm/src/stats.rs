@@ -121,6 +121,46 @@ fn b_oftype(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     crate::builtins::convert_to(it, &t, a[1].clone())
 }
 
+/// `_check_dom(cond, name, value, condition)`: Distributions' `@check_args` (DomainError).
+fn b_check_dom(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "_check_dom", a, 4, 4)?;
+    if matches!(a[0], Value::Bool(true)) {
+        return Ok(Value::Nothing);
+    }
+    let msg = format!("{}: the condition {} is not satisfied.", it.types.print_str(&a[1]), it.types.print_str(&a[3]));
+    let def = struct_def(it, "DomainError");
+    let v = Value::Struct(Rc::new(StructVal { def, fields: vec![a[2].clone(), Value::str(&msg)] }));
+    throw_value(it, v)
+}
+
+/// `_check_arg(cond, name, condition)`: Distributions' `@check_args` (ArgumentError).
+fn b_check_arg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "_check_arg", a, 3, 3)?;
+    if matches!(a[0], Value::Bool(true)) {
+        return Ok(Value::Nothing);
+    }
+    let msg = format!("{}: the condition {} is not satisfied.", it.types.print_str(&a[1]), it.types.print_str(&a[2]));
+    let def = struct_def(it, "ArgumentError");
+    let v = Value::Struct(Rc::new(StructVal { def, fields: vec![Value::str(&msg)] }));
+    throw_value(it, v)
+}
+
+fn throw_value(it: &mut Interp, v: Value) -> R {
+    let mut args = vec![v];
+    let fid = it.builtin_fid("throw");
+    it.call_fid(fid, &mut args, &[], None)
+}
+
+fn b_leading_zeros(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "leading_zeros", a, 1, 1)?;
+    Ok(Value::Int(to_i64(it, &a[0])?.leading_zeros() as i64))
+}
+
+fn b_trailing_zeros(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "trailing_zeros", a, 1, 1)?;
+    Ok(Value::Int(to_i64(it, &a[0])?.trailing_zeros() as i64))
+}
+
 fn b_logabsgamma(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "logabsgamma", a, 1, 1)?;
     let (y, s) = sf::logabsgamma(to_f64(it, &a[0])?);
@@ -709,6 +749,8 @@ fn register_rng_types(it: &mut Interp) {
     let tid = it.types.structs.len() as u32;
     let tctor = it.def_builtin("TaskLocalRNG", b_task_local_rng);
     it.types.structs.push(StructDef { name: Rc::from("TaskLocalRNG"), fields: vec![], types: vec![], mutable: false, supertype: Some(aid), ctor: tctor });
+    // compiled code passes the (field-less) default generator around for free
+    crate::tier::set_struct_layout(tid, Some(vec![]));
     it.set_global("TaskLocalRNG", Value::Type(Rc::new(Type::Struct(tid))));
     it.def_builtin("default_rng", b_task_local_rng);
     it.def_builtin("_copy_rng", b_copy_rng);
@@ -726,6 +768,10 @@ pub fn register(it: &mut Interp) {
         ("beta_inc_inv", b_beta_inc_inv),
         ("logabsgamma", b_logabsgamma),
         ("copysign", b_copysign),
+        ("leading_zeros", b_leading_zeros),
+        ("_check_dom", b_check_dom),
+        ("_check_arg", b_check_arg),
+        ("trailing_zeros", b_trailing_zeros),
         ("signbit", b_signbit),
         ("ifelse", b_ifelse),
         ("nextfloat", b_nextfloat),

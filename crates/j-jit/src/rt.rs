@@ -194,6 +194,13 @@ fn unbox(v: Value, k: Kind, out: *mut u64) -> Result<(), Value> {
     let put = |i: usize, w: u64| unsafe { *out.add(i) = w };
     match (k, v) {
         (Kind::Nothing, Value::Nothing) => {}
+        (Kind::Struct(def), Value::Struct(st)) if st.def == def => {
+            let mut ws = Vec::with_capacity(k.words());
+            j_vm::tier::struct_words(&st, &mut ws);
+            for (i, w) in ws.into_iter().enumerate() {
+                put(i, w);
+            }
+        }
         (Kind::Bool, Value::Bool(b)) => put(0, b as u64),
         (Kind::Int, Value::Int(i)) => put(0, i as u64),
         (Kind::Float, Value::Float(x)) => put(0, x.to_bits()),

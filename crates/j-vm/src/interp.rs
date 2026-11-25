@@ -100,7 +100,15 @@ pub struct Interp {
     argpool: Vec<Vec<Value>>,
     /// Set by `tier_call` when the specialisation stays in T0 for good.
     pub(crate) tier_failed: bool,
+    /// Standard-library files not loaded yet: name they define -> index in `STDLIB`.
+    lazy: HashMap<Sym, usize>,
+    stdlib_loaded: Vec<bool>,
 }
+
+mod stdlib_index {
+    include!(concat!(env!("OUT_DIR"), "/stdlib_index.rs"));
+}
+pub use stdlib_index::STDLIB;
 
 impl Default for Interp {
     fn default() -> Self {
@@ -137,14 +145,24 @@ impl Interp {
             compile_ns: 0,
             argpool: Vec::new(),
             tier_failed: false,
+            lazy: HashMap::new(),
+            stdlib_loaded: vec![false; STDLIB.len()],
         };
         crate::tier::clear_struct_layouts();
         crate::builtins::register(&mut it);
         it.base_mode = true;
         if let Err(e) = it.run_source(include_str!("prelude.j")) {
-            panic!("J prelude failed to load: {}", e.msg);
+            panic!("J prelude failed to load: {}: {}", e.line, e.msg);
         }
         it.base_mode = false;
+        // the rest of the standard library loads on first use
+        for (i, (_, _, _, names)) in STDLIB.iter().enumerate() {
+            for n in names.iter() {
+                if it.global_value(n).is_none() {
+                    it.lazy.insert(Rc::from(*n), i);
+                }
+            }
+        }
         it
     }
 
@@ -293,6 +311,7 @@ impl Interp {
                     if !crate::lower::KNOWN_MODULES.contains(&name) {
                         return Err(JError::new(format!("package `{name}` not found (J has a built-in standard library; packages are not supported yet)"), line));
                     }
+                    self.load_stdlib_module(name)?;
                 }
                 Ok(Value::Nothing)
             }
@@ -313,6 +332,10 @@ impl Interp {
     }
 
     fn user_fid(&mut self, name: &str, line: u32) -> Result<u32, JError> {
+        // adding methods to a standard-library function that is not loaded yet
+        if !self.base_mode {
+            self.load_stdlib_name(name)?;
+        }
         match self.global_value(name).cloned() {
             Some(Value::Func(f)) => Ok(f),
             Some(Value::Type(t)) => match *t {
@@ -575,10 +598,13 @@ impl Interp {
                     "Float32" | "Float16" | "Int32" | "Int16" | "Int8" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "UInt" | "Int128" | "BigInt" | "BigFloat" => {
                         return Err(JError::new(format!("`{s}` is not part of J's numeric tower (Bool, Int64, Float64)"), line))
                     }
-                    _ => match self.global_value(s) {
-                        Some(Value::Type(t)) => (**t).clone(),
-                        _ => return Err(JError::new(format!("UndefVarError: type `{s}` not defined"), line)),
-                    },
+                    _ => {
+                        self.load_stdlib_name(s)?;
+                        match self.global_value(s) {
+                            Some(Value::Type(t)) => (**t).clone(),
+                            _ => return Err(JError::new(format!("UndefVarError: type `{s}` not defined"), line)),
+                        }
+                    }
                 };
                 Ok(Some(t))
             }
@@ -607,10 +633,13 @@ impl Interp {
                     "UnitRange" | "AbstractRange" | "StepRange" => Type::Range,
                     "Type" => Type::DataType,
                     "Union" => Type::Any,
-                    _ => match self.global_value(base) {
-                        Some(Value::Type(t)) => (**t).clone(),
-                        _ => return Err(JError::new(format!("UndefVarError: type `{base}` not defined"), line)),
-                    },
+                    _ => {
+                        self.load_stdlib_name(base)?;
+                        match self.global_value(base) {
+                            Some(Value::Type(t)) => (**t).clone(),
+                            _ => return Err(JError::new(format!("UndefVarError: type `{base}` not defined"), line)),
+                        }
+                    }
                 }))
             }
             Expr::Node(h, a) if h == "." => {
@@ -937,6 +966,54 @@ impl Interp {
         Ok(())
     }
 
+    /// Load standard-library file `i` (written in J) if it is not loaded yet.
+    pub fn load_stdlib(&mut self, i: usize) -> Result<(), JError> {
+        if self.stdlib_loaded[i] {
+            return Ok(());
+        }
+        self.stdlib_loaded[i] = true;
+        self.lazy.retain(|_, v| *v != i);
+        let (file, src, _, _) = STDLIB[i];
+        let t = Instant::now();
+        let (base, line) = (std::mem::replace(&mut self.base_mode, true), self.line);
+        let r = self.run_source(src);
+        self.base_mode = base;
+        self.line = line;
+        self.epoch += 1;
+        if std::env::var_os("J_STDLIB_TIMES").is_some() {
+            eprintln!("loaded stdlib/{file} in {:.3} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
+        r.map(|_| ()).map_err(|e| JError::new(format!("internal error loading the standard library ({file}:{}): {}", e.line, e.msg), self.line))
+    }
+
+    /// If `name` is defined by a standard-library file not loaded yet, load it (true if loaded).
+    pub fn load_stdlib_name(&mut self, name: &str) -> Result<bool, JError> {
+        match self.lazy.get(name).copied() {
+            Some(i) => self.load_stdlib(i).map(|_| true),
+            None => Ok(false),
+        }
+    }
+
+    /// `using M` / `import M`: load the standard-library files of module M.
+    pub fn load_stdlib_module(&mut self, module: &str) -> Result<(), JError> {
+        for i in 0..STDLIB.len() {
+            if STDLIB[i].2.contains(&module) {
+                self.load_stdlib(i)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn global_lazy(&mut self, g: u32) -> R {
+        let name = self.global_names[g as usize].clone();
+        match self.load_stdlib_name(&name) {
+            Ok(true) if !matches!(self.globals[g as usize], Value::Undef) => Ok(self.globals[g as usize].clone()),
+            Ok(_) => Err(self.undef_global(g)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn undef_global(&self, g: u32) -> Ctrl {
         let name = &self.global_names[g as usize];
         self.err(format!("UndefVarError: `{name}` not defined"))
@@ -964,7 +1041,7 @@ impl Interp {
             Node::Global(g) => {
                 let v = &self.globals[*g as usize];
                 if let Value::Undef = v {
-                    return Err(self.undef_global(*g));
+                    return self.global_lazy(*g);
                 }
                 Ok(v.clone())
             }

@@ -36,11 +36,22 @@ pub fn is_reserved(s: &str) -> bool {
 
 /// Precedence group of an operator spelling (dotted operators share their base operator's group).
 pub fn op_prec(op: &str) -> Option<Prec> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static PREC: OnceLock<HashMap<&'static str, Prec>> = OnceLock::new();
+    let table = PREC.get_or_init(|| {
+        let mut m: HashMap<&'static str, Prec> = HashMap::with_capacity(SYM_OPS.len() + WORD_OPS.len());
+        // first match wins, as the linear search did
+        for (o, p, _) in SYM_OPS.iter().rev() {
+            m.insert(o, *p);
+        }
+        for (w, p) in WORD_OPS.iter().rev() {
+            m.insert(w, *p);
+        }
+        m
+    });
     let base = if op.len() > 1 && op.starts_with('.') && op != ".." && op != "..." { &op[1..] } else { op };
-    if let Some((_, p)) = WORD_OPS.iter().find(|(w, _)| *w == base) {
-        return Some(*p);
-    }
-    SYM_OPS.iter().find(|(o, _, _)| *o == base).map(|(_, p, _)| *p)
+    table.get(base).copied()
 }
 
 fn is_dotted(op: &str) -> bool {
