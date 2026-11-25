@@ -7,8 +7,10 @@ function f(n)
     end
     s
 end
+tf0 = time_ns()
 f(10)
+tf = (time_ns() - tf0) / 1e9
 t0 = time_ns()
 r = f(2_000_000)
 t1 = time_ns()
-println("RESULT scalar_loop ", (t1 - t0) / 1e9, " ", r)
+println("RESULT scalar_loop ", (t1 - t0) / 1e9, " ", r, " ", tf)

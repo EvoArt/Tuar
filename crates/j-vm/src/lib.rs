@@ -1,11 +1,14 @@
 //! J runtime: lowering, values, dispatch and the T0 interpreter.
+pub mod alloc;
 pub mod broadcast;
 pub mod builtins;
 pub mod index;
 pub mod interp;
 pub mod jmath;
 pub mod linalg;
+mod measure;
 pub mod lower;
+pub mod prof;
 pub mod rng;
 pub mod stats;
 pub mod tier;

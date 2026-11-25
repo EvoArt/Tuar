@@ -32,8 +32,10 @@ function rwmh(n)
     end
     return sx / n + acc
 end
+tf0 = time_ns()
 rwmh(10)
+tf = (time_ns() - tf0) / 1e9
 t0 = time_ns()
 r = rwmh(500_000)
 t1 = time_ns()
-println("RESULT rwmh ", (t1 - t0) / 1e9, " ", r)
+println("RESULT rwmh ", (t1 - t0) / 1e9, " ", r, " ", tf)

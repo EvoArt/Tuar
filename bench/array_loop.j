@@ -22,8 +22,10 @@ function kernel(n, reps)
     end
     s
 end
+tf0 = time_ns()
 kernel(10, 2)
+tf = (time_ns() - tf0) / 1e9
 t0 = time_ns()
 r = kernel(100_000, 10)
 t1 = time_ns()
-println("RESULT array_loop ", (t1 - t0) / 1e9, " ", r)
+println("RESULT array_loop ", (t1 - t0) / 1e9, " ", r, " ", tf)

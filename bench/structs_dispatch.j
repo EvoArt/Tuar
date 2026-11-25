@@ -22,8 +22,10 @@ function total(n)
     end
     s
 end
+tf0 = time_ns()
 total(10)
+tf = (time_ns() - tf0) / 1e9
 t0 = time_ns()
 r = total(100_000)
 t1 = time_ns()
-println("RESULT structs_dispatch ", (t1 - t0) / 1e9, " ", r)
+println("RESULT structs_dispatch ", (t1 - t0) / 1e9, " ", r, " ", tf)

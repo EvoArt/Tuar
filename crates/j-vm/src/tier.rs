@@ -98,6 +98,8 @@ pub struct NativeEntry {
     /// `!` function: native code hands back the final value of the first argument (also when it
     /// raises), which the caller writes back to its variable.
     pub inout: bool,
+    /// Signature, e.g. `f(::Float64)` (profiler, logs).
+    pub name: String,
 }
 
 /// Shared state between the interpreter and native code. `err` must stay the first field: native
@@ -172,9 +174,14 @@ pub const CALLS_BEFORE_COMPILE: u32 = 16;
 
 pub trait JitBackend {
     /// Compile method `m` of function `fid` for the argument types of `args`.
-    fn compile(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value]) -> Option<Rc<NativeEntry>>;
+    /// `Err(reason)` if it stays in the interpreter.
+    fn compile(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value]) -> Result<Rc<NativeEntry>, String>;
     /// Human-readable listing of the compiled code for `@code_ir` / `@code_native`.
     fn describe(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value], native: bool) -> String;
+    /// Cumulative compile time per pass, in seconds.
+    fn pass_times(&self) -> Vec<(&'static str, f64)> {
+        Vec::new()
+    }
 }
 
 #[derive(Clone)]
@@ -253,8 +260,22 @@ impl Interp {
             Some(_) => return None,
             None => {
                 let mut jit = self.jit.take()?;
+                if let Some(p) = &mut self.prof {
+                    let name = self.fns[fid as usize].name.clone();
+                    p.enter(crate::prof::Where::Compile, fid as usize, || name.to_string());
+                }
+                let t0 = std::time::Instant::now();
                 let r = jit.compile(self, fid, m, args);
+                self.compile_ns += t0.elapsed().as_nanos() as u64;
                 self.jit = Some(jit);
+                if self.prof.is_some() {
+                    if let Err(why) = &r {
+                        let sig = self.call_sig(fid, args);
+                        self.prof.as_mut().unwrap().bail(sig, why.clone());
+                    }
+                    self.prof.as_mut().unwrap().exit();
+                }
+                let r = r.ok();
                 let method = &self.fns[fid as usize].methods[m as usize];
                 let mut tier = method.tier.borrow_mut();
                 if let Some(slot) = tier.iter_mut().find(|s| s.key == key) {
@@ -266,7 +287,19 @@ impl Interp {
                 r?
             }
         };
+        if let Some(p) = &mut self.prof {
+            p.enter(crate::prof::Where::T1, Rc::as_ptr(&ne) as usize, || ne.name.clone());
+            let r = self.call_native(&ne, args);
+            self.prof.as_mut().unwrap().exit();
+            return Some(r);
+        }
         Some(self.call_native(&ne, args))
+    }
+
+    /// `f(::T1, ::T2)` for messages.
+    pub fn call_sig(&self, fid: u32, args: &[Value]) -> String {
+        let tys: Vec<String> = args.iter().map(|a| format!("::{}", self.type_name_of(a))).collect();
+        format!("{}({})", self.fns[fid as usize].name, tys.join(", "))
     }
 
     /// Call native code with interpreter values.
@@ -353,7 +386,7 @@ impl Node {
         use Node::*;
         match self {
             Const(_) | Local(_) | Global(_) | Line(_) | Break | Continue | NewStruct(..) | TypeVal(_) => {}
-            SetLocal(_, v) | SetGlobal(_, v) | Not(v) | Return(v) | Neg(_, v) | GetField(v, _) | TypeAssert(v, _) | Time(v) | Elapsed(v) | Assert(v, _) | Show(_, v) => f(v),
+            SetLocal(_, v) | SetGlobal(_, v) | Not(v) | Return(v) | Neg(_, v) | GetField(v, _) | TypeAssert(v, _) | Measure(_, v) | Assert(v, _) | Show(_, v) => f(v),
             BroadcastAssign { val, .. } | Destructure { val, .. } => f(val),
             Block(ns) | HCat(ns) | StrCat(ns) => ns.iter().for_each(|n| f(n)),
             If(a, b, c) => {
@@ -409,6 +442,17 @@ impl Node {
                 f(val)
             }
             MakeClosure { captures, .. } => captures.iter().for_each(|n| f(n)),
+            Bench { body, setup, opts, .. } => {
+                f(body);
+                if let Some(s) = setup {
+                    f(s);
+                }
+                opts.iter().for_each(|(_, n)| f(n));
+            }
+            CodeIr { f: g, args, .. } => {
+                f(g);
+                args.iter().for_each(|a| f(&a.node));
+            }
             Broadcast { f: g, args, kw, .. } => {
                 f(g);
                 args.iter().for_each(|n| f(n));

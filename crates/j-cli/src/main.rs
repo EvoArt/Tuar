@@ -2,6 +2,7 @@
 //!
 //!   j file.j            run a file
 //!   j -e 'code'         run code
+//!   j --profile file.j  run, then print a function-level profile to stderr
 //!   j                   REPL
 //!   j parse file.j      print the parsed S-expression (Julia-comparable)
 //!   j parse-check cases.jl expected.txt [--summary]
@@ -11,6 +12,9 @@ use std::io::{BufRead, Write};
 
 const STACK: usize = 1 << 30;
 
+#[global_allocator]
+static ALLOC: j_vm::alloc::Counting = j_vm::alloc::Counting;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // run on a thread with a large stack: the tree-walking interpreter recurses deeply
@@ -19,7 +23,12 @@ fn main() {
     std::process::exit(code);
 }
 
-fn real_main(args: Vec<String>) -> i32 {
+fn real_main(mut args: Vec<String>) -> i32 {
+    let profile = args.first().is_some_and(|a| a == "--profile");
+    if profile {
+        args.remove(0);
+    }
+    let run = |src: &str, file: &str, show_last: bool| run(src, file, show_last, profile);
     match args.first().map(|s| s.as_str()) {
         None => repl(),
         Some("-v") | Some("--version") => {
@@ -27,7 +36,8 @@ fn real_main(args: Vec<String>) -> i32 {
             0
         }
         Some("-h") | Some("--help") => {
-            println!("usage: j [file.j | -e code | parse file | parse-check cases expected [--summary]]");
+            println!("usage: j [--profile] [file.j | -e code] | j parse file | j parse-check cases expected [--summary]");
+            println!("environment: J_JIT=off|auto|always, J_JIT_LOG=1|ir");
             0
         }
         Some("-e") => {
@@ -74,10 +84,13 @@ fn real_main(args: Vec<String>) -> i32 {
     }
 }
 
-fn run(src: &str, file: &str, show_last: bool) -> i32 {
+fn run(src: &str, file: &str, show_last: bool, profile: bool) -> i32 {
     let mut it = Interp::new();
     j_jit::install(&mut it);
     it.file = file.to_string();
+    if profile {
+        it.prof = Some(Box::default());
+    }
     let r = it.run_source(src);
     let code = match r {
         Ok(v) => {
@@ -96,6 +109,10 @@ fn run(src: &str, file: &str, show_last: bool) -> i32 {
         }
     };
     it.flush_out();
+    if let Some(p) = it.prof.take() {
+        let passes = it.jit.as_ref().map(|j| j.pass_times()).unwrap_or_default();
+        eprint!("{}", p.report(&passes));
+    }
     code
 }
 

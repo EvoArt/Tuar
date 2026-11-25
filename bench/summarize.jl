@@ -1,16 +1,39 @@
-# Summarise a bench results CSV: median per (bench, lang), and J/Julia ratios.
+# Summarise a bench results CSV: medians per (bench, lang) and J/Julia ratios.
 #     julia bench/summarize.jl bench/results/<file>.csv
+# Columns are looked up by header name, so older result files (without j_t0, first_s or
+# peak_kb) are summarised too; missing values print as "-".
 using Statistics
-rows = [split(l, ',') for l in readlines(ARGS[1])[2:end]]
+lines = readlines(ARGS[1])
+hdr = split(lines[1], ',')
+col(name) = findfirst(==(name), hdr)
+rows = [split(l, ',') for l in lines[2:end]]
 benches = unique(r[1] for r in rows)
-med(b, l, col) = (v = [tryparse(Float64, r[col]) for r in rows if r[1] == b && r[2] == l]; v = filter(!isnothing, v); isempty(v) ? NaN : median(v))
-res(b, l) = first([r[6] for r in rows if r[1] == b && r[2] == l])
-println(rpad("bench", 18), lpad("J cold", 9), lpad("Jl cold", 9), lpad("ratio", 8), "   ", lpad("J kern", 9), lpad("Jl kern", 9), lpad("ratio", 9), "   result match")
-for b in benches
-    jc, lc = med(b, "j", 4), med(b, "julia", 4)
-    jk, lk = med(b, "j", 5), med(b, "julia", 5)
+function med(b, l, name)
+    c = col(name)
+    c === nothing && return NaN
+    v = filter(!isnothing, [tryparse(Float64, r[c]) for r in rows if r[1] == b && r[2] == l])
+    isempty(v) ? NaN : median(v)
+end
+res(b, l) = (v = [r[col("result")] for r in rows if r[1] == b && r[2] == l]; isempty(v) ? "" : first(v))
+f(x) = isnan(x) ? lpad("-", 9) : lpad(string(round(x; sigdigits = 3)), 9)
+ratio(a, b) = isnan(a) || isnan(b) ? lpad("-", 7) : lpad(string(round(a / b; sigdigits = 2)), 7)
+function match(b)
+    b == "startup" && return ""
     rj, rl = res(b, "j"), res(b, "julia")
-    m = rj == rl ? "exact" : (tryparse(Float64, rj) !== nothing && tryparse(Float64, rl) !== nothing && isapprox(parse(Float64, rj), parse(Float64, rl); rtol = 1e-9)) ? "≈" : "DIFF $rj vs $rl"
-    f(x) = isnan(x) ? lpad("-", 9) : lpad(string(round(x; sigdigits = 3)), 9)
-    println(rpad(b, 18), f(jc), f(lc), lpad(string(round(jc / lc; sigdigits = 2)), 8), "   ", f(jk), f(lk), lpad(isnan(jk) ? "-" : string(round(jk / lk; sigdigits = 2)), 9), "   ", b == "startup" ? "" : m)
+    pj, pl = tryparse(Float64, rj), tryparse(Float64, rl)
+    rj == rl ? "exact" : (pj !== nothing && pl !== nothing && isapprox(pj, pl; rtol = 1e-9)) ? "≈" : "DIFF $rj vs $rl"
+end
+println("kernel time (s, median) and ratio to Julia; T0 = J with the JIT off")
+println(rpad("bench", 18), lpad("J", 9), lpad("J T0", 9), lpad("Julia", 9), lpad("J/Jl", 7), lpad("T0/Jl", 7), "   result")
+for b in benches
+    b == "startup" && continue
+    jk, tk, lk = med(b, "j", "kernel_s"), med(b, "j_t0", "kernel_s"), med(b, "julia", "kernel_s")
+    println(rpad(b, 18), f(jk), f(tk), f(lk), ratio(jk, lk), ratio(tk, lk), "   ", match(b))
+end
+println()
+println("cold process wall time (s), first call of the kernel on a small input (s, incl. compilation), peak memory (MB)")
+println(rpad("bench", 18), lpad("J cold", 9), lpad("Jl cold", 9), lpad("J 1st", 9), lpad("Jl 1st", 9), lpad("J MB", 9), lpad("Jl MB", 9))
+for b in benches
+    mb(l) = med(b, l, "peak_kb") / 1024
+    println(rpad(b, 18), f(med(b, "j", "cold_wall_s")), f(med(b, "julia", "cold_wall_s")), f(med(b, "j", "first_s")), f(med(b, "julia", "first_s")), f(mb("j")), f(mb("julia")))
 end

@@ -63,7 +63,7 @@ pub struct Function {
 }
 
 const MAX_DEPTH: usize = 20_000;
-const NO_METHOD: u32 = u32::MAX;
+pub(crate) const NO_METHOD: u32 = u32::MAX;
 
 pub struct Interp {
     pub globals: Vec<Value>,
@@ -91,6 +91,10 @@ pub struct Interp {
     pub jit_ctx: Box<crate::tier::JitCtx>,
     /// Native stack native code may use per entry from the interpreter.
     pub native_stack_budget: usize,
+    /// Function-level profiler (`j --profile`).
+    pub prof: Option<Box<crate::prof::Profiler>>,
+    /// Total time spent compiling (JIT), in nanoseconds (`@time`).
+    pub compile_ns: u64,
 }
 
 impl Default for Interp {
@@ -124,6 +128,8 @@ impl Interp {
             jit_mode: crate::tier::JitMode::Off,
             jit_ctx: Box::new(crate::tier::JitCtx::new()),
             native_stack_budget: 16 << 20,
+            prof: None,
+            compile_ns: 0,
         };
         crate::builtins::register(&mut it);
         it.base_mode = true;
@@ -603,6 +609,9 @@ impl Interp {
         let f = &self.fns[fid as usize];
         if f.methods.is_empty() {
             if let Some(b) = f.builtin {
+                if self.prof.is_some() {
+                    return self.call_builtin_profiled(fid, b, args, kw);
+                }
                 return b(self, args, kw);
             }
             let name = f.name.clone();
@@ -626,6 +635,9 @@ impl Interp {
         };
         if m == NO_METHOD {
             if let Some(b) = self.fns[fid as usize].builtin {
+                if self.prof.is_some() {
+                    return self.call_builtin_profiled(fid, b, args, kw);
+                }
                 return b(self, args, kw);
             }
             return Err(self.method_error(fid, args));
@@ -637,6 +649,15 @@ impl Interp {
         }
         let lam = self.fns[fid as usize].methods[m as usize].lambda.clone();
         self.invoke(&lam, args, kw, &[])
+    }
+
+    #[inline(never)]
+    fn call_builtin_profiled(&mut self, fid: u32, b: Builtin, args: &mut Vec<Value>, kw: &[(Sym, Value)]) -> R {
+        let name = self.fns[fid as usize].name.clone();
+        self.prof.as_mut().unwrap().enter(crate::prof::Where::Builtin, fid as usize, || name.to_string());
+        let r = b(self, args, kw);
+        self.prof.as_mut().unwrap().exit();
+        r
     }
 
     pub fn method_error(&self, fid: u32, args: &[Value]) -> Ctrl {
@@ -654,7 +675,7 @@ impl Interp {
     }
 
     /// Most specific applicable method, or NO_METHOD.
-    fn dispatch(&self, fid: u32, args: &[Value]) -> u32 {
+    pub(crate) fn dispatch(&self, fid: u32, args: &[Value]) -> u32 {
         let f = &self.fns[fid as usize];
         let mut best: Option<usize> = None;
         for (i, m) in f.methods.iter().enumerate() {
@@ -733,6 +754,9 @@ impl Interp {
         for (i, s) in lam.capture_slots.iter().enumerate() {
             self.stack[base + *s as usize] = caps[i].clone();
         }
+        if let Some(p) = &mut self.prof {
+            p.enter(crate::prof::Where::T0, Rc::as_ptr(lam) as usize, || if lam.line > 0 { format!("{} (line {})", lam.name, lam.line) } else { lam.name.to_string() });
+        }
         let saved_base = self.base;
         let saved_line = self.line;
         self.base = base;
@@ -782,6 +806,9 @@ impl Interp {
         self.base = saved_base;
         self.line = saved_line;
         self.depth -= 1;
+        if let Some(p) = &mut self.prof {
+            p.exit();
+        }
         r
     }
 
@@ -1157,17 +1184,17 @@ impl Interp {
                 }
                 r
             }
-            Node::Time(b) => {
-                let t0 = Instant::now();
-                let v = self.eval(b)?;
-                let dt = t0.elapsed().as_secs_f64();
-                self.write_out(&format!("  {dt:.6} seconds\n"));
-                Ok(v)
-            }
-            Node::Elapsed(b) => {
-                let t0 = Instant::now();
-                self.eval(b)?;
-                Ok(Value::Float(t0.elapsed().as_secs_f64()))
+            Node::Measure(kind, b) => self.measure(*kind, b),
+            Node::Bench { elapsed, body, setup, opts } => self.bench(*elapsed, body, setup.as_deref(), opts),
+            Node::CodeIr { native, f, args } => {
+                let fv = self.eval(f)?;
+                let argv = self.eval_args(args)?;
+                let s = self.code_ir(&fv, &argv, *native)?;
+                self.write_out(&s);
+                if !s.ends_with('\n') {
+                    self.write_out("\n");
+                }
+                Ok(Value::Nothing)
             }
             Node::Assert(c, msg) => {
                 if self.cond(c)? {

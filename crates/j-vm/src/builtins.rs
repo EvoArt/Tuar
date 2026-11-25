@@ -89,6 +89,10 @@ pub fn print_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
 }
 
 pub fn show_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
+    if let Value::Func(fid) = v {
+        // Julia prints a generic function as its name
+        return Ok(it.fns[*fid as usize].name.to_string());
+    }
     if let Some(s) = user_show(it, v)? {
         return Ok(s);
     }

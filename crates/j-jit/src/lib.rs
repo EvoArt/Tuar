@@ -68,7 +68,11 @@ pub struct Jit {
     fctx: FunctionBuilderContext,
     log: bool,
     dump: bool,
+    /// Cumulative compile time per pass (seconds): build, infer, rc, codegen, cranelift.
+    pub times: [f64; 5],
 }
+
+pub const PASSES: [&str; 5] = ["build", "infer", "rc", "codegen", "cranelift"];
 
 impl Default for Jit {
     fn default() -> Self {
@@ -111,6 +115,7 @@ impl Jit {
             fctx: FunctionBuilderContext::new(),
             log: std::env::var("J_JIT_LOG").is_ok_and(|v| !v.is_empty() && v != "0"),
             dump: std::env::var("J_JIT_LOG").is_ok_and(|v| v == "ir"),
+            times: [0.0; 5],
         }
     }
 
@@ -121,7 +126,9 @@ impl Jit {
         }
         let method = &it.fns[fid as usize].methods[m as usize];
         let lam = method.lambda.clone();
+        let t0 = std::time::Instant::now();
         let built = self.irs.entry(Rc::as_ptr(&lam)).or_insert_with(|| build::build(it, &lam).map(Rc::new).map_err(|Bail(why)| why)).clone();
+        self.times[0] += t0.elapsed().as_secs_f64();
         let (ir, state) = match built {
             Ok(ir) => (Some(ir), SpecState::Pending),
             Err(why) => (None, SpecState::Failed(why)),
@@ -204,7 +211,10 @@ impl Jit {
                 if self.specs[i].state == SpecState::Pending {
                     let ir = self.specs[i].ir.clone().expect("pending specialisation without IR");
                     let params = self.specs[i].params.clone();
-                    match infer::infer(it, self, &ir, &params) {
+                    let t0 = std::time::Instant::now();
+                    let r = infer::infer(it, self, &ir, &params);
+                    self.times[1] += t0.elapsed().as_secs_f64();
+                    match r {
                         Ok(t) => {
                             let s = &mut self.specs[i];
                             if s.t != t {
@@ -245,7 +255,12 @@ impl Jit {
             }
         }
         if !group.is_empty() {
-            if let Err(Bail(why)) = self.compile_group(it, &group) {
+            let t0 = std::time::Instant::now();
+            let r = self.compile_group(it, &group);
+            if self.log {
+                eprintln!("[jit] compiled {} function(s) in {:.3} ms", group.len(), t0.elapsed().as_secs_f64() * 1e3);
+            }
+            if let Err(Bail(why)) = r {
                 for &i in &group {
                     self.specs[i].state = SpecState::Failed(format!("codegen: {why}"));
                 }
@@ -263,6 +278,7 @@ impl Jit {
 
     fn compile_group(&mut self, it: &mut Interp, group: &[usize]) -> IResult<()> {
         // ownership and reference counting
+        let t_rc = std::time::Instant::now();
         for &sid in group {
             let s = &self.specs[sid];
             let f = s.ir.clone().expect("compiling a specialisation without IR");
@@ -292,6 +308,8 @@ impl Jit {
             s.code = Some(code);
             s.ctys = ctys;
         }
+        self.times[2] += t_rc.elapsed().as_secs_f64();
+        let t_gen = std::time::Instant::now();
         // declare everything first so the group can call itself
         let mut entries = Vec::new();
         for &sid in group {
@@ -308,6 +326,8 @@ impl Jit {
             funcs.push((self.specs[sid].func.unwrap(), f));
             funcs.push((entries[k], e));
         }
+        self.times[3] += t_gen.elapsed().as_secs_f64();
+        let t_cl = std::time::Instant::now();
         for (k, (id, f)) in funcs.into_iter().enumerate() {
             if k % 2 == 0 {
                 self.specs[group[k / 2]].clif = f.display().to_string();
@@ -320,6 +340,7 @@ impl Jit {
             self.module.define_function(id, &mut ctx).map_err(|e| Bail(format!("{e:?}")))?;
         }
         self.module.finalize_definitions().map_err(|e| Bail(e.to_string()))?;
+        self.times[4] += t_cl.elapsed().as_secs_f64();
         for (k, &sid) in group.iter().enumerate() {
             let p = self.module.get_finalized_function(entries[k]);
             // SAFETY: `p` is the entry wrapper generated with `entry_sig`, matching `EntryFn`.
@@ -329,7 +350,9 @@ impl Jit {
                 Ty::K(k) => k,
                 Ty::Bottom => Kind::Nothing,
             };
-            s.entry = Some(Rc::new(NativeEntry { entry, params: s.params.clone(), owned: s.owned.clone(), ret, inout: s.lam.inout }));
+            let name = self.sig_desc(sid);
+            let s = &mut self.specs[sid];
+            s.entry = Some(Rc::new(NativeEntry { entry, params: s.params.clone(), owned: s.owned.clone(), ret, inout: s.lam.inout, name }));
             s.state = SpecState::Compiled;
         }
         Ok(())
@@ -337,7 +360,7 @@ impl Jit {
 }
 
 impl JitBackend for Jit {
-    fn compile(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value]) -> Option<Rc<NativeEntry>> {
+    fn compile(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value]) -> Result<Rc<NativeEntry>, String> {
         if it.epoch != self.epoch {
             // methods were (re)defined: start over (old code stays allocated)
             self.specs.clear();
@@ -345,10 +368,13 @@ impl JitBackend for Jit {
             self.irs.clear();
             self.epoch = it.epoch;
         }
-        let kinds = args.iter().map(Kind::of).collect::<Option<Vec<_>>>()?;
+        let Some(kinds) = args.iter().map(Kind::of).collect::<Option<Vec<_>>>() else {
+            let bad: Vec<String> = args.iter().filter(|a| Kind::of(a).is_none()).map(|a| it.type_name_of(a)).collect();
+            return Err(format!("argument type {} is not supported by the JIT", bad.join(", ")));
+        };
         match self.ensure(it, fid, m, kinds) {
-            Ok(sid) => self.specs[sid].entry.clone(),
-            Err(_) => None,
+            Ok(sid) => self.specs[sid].entry.clone().ok_or_else(|| "not compiled".to_string()),
+            Err(Bail(why)) => Err(why),
         }
     }
 
@@ -370,18 +396,38 @@ impl JitBackend for Jit {
             Err(Bail(why)) => format!("not compiled (runs in the interpreter): {why}"),
         }
     }
+
+    fn pass_times(&self) -> Vec<(&'static str, f64)> {
+        PASSES.iter().copied().zip(self.times).collect()
+    }
 }
 
 /// Creates the Cranelift module on first use, so scripts that compile nothing pay no start-up cost.
 #[derive(Default)]
-pub struct LazyJit(Option<Jit>);
+pub struct LazyJit(Option<Jit>, f64);
+
+impl LazyJit {
+    fn get(&mut self) -> &mut Jit {
+        if self.0.is_none() {
+            let t0 = std::time::Instant::now();
+            self.0 = Some(Jit::new());
+            self.1 = t0.elapsed().as_secs_f64();
+        }
+        self.0.as_mut().unwrap()
+    }
+}
 
 impl JitBackend for LazyJit {
-    fn compile(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value]) -> Option<Rc<NativeEntry>> {
-        self.0.get_or_insert_with(Jit::new).compile(it, fid, m, args)
+    fn compile(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value]) -> Result<Rc<NativeEntry>, String> {
+        self.get().compile(it, fid, m, args)
     }
     fn describe(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value], native: bool) -> String {
-        self.0.get_or_insert_with(Jit::new).describe(it, fid, m, args, native)
+        self.get().describe(it, fid, m, args, native)
+    }
+    fn pass_times(&self) -> Vec<(&'static str, f64)> {
+        let mut v = vec![("setup", self.1)];
+        v.extend(self.0.as_ref().map(|j| j.pass_times()).unwrap_or_default());
+        v
     }
 }
 

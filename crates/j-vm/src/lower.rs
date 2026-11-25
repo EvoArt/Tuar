@@ -140,13 +140,26 @@ pub enum Node {
     Destructure { targets: Vec<LValue>, val: Box<Node> },
     TypeAssert(Box<Node>, Type),
     Try { body: Box<Node>, var: Option<LValue>, catch: Box<Node>, finally: Option<Box<Node>> },
-    Time(Box<Node>),
-    Elapsed(Box<Node>),
+    /// `@time`, `@elapsed`, `@allocated`, `@allocations`
+    Measure(Measure, Box<Node>),
+    /// `@btime` / `@belapsed` (BenchmarkTools): evaluate `body` repeatedly, `setup` before each
+    /// sample; `opts` are `evals`, `samples`, `seconds`.
+    Bench { elapsed: bool, body: Box<Node>, setup: Option<Box<Node>>, opts: Vec<(Sym, Node)> },
+    /// `@code_ir f(args...)` (typed SSA) / `@code_native f(args...)` (Cranelift IR)
+    CodeIr { native: bool, f: Box<Node>, args: Vec<Arg> },
     Assert(Box<Node>, String),
     Show(String, Box<Node>),
     NewStruct(u32, usize),
     /// Lower a value-level type expression lazily (e.g. `Vector{Float64}` used as a value).
     TypeVal(Type),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Measure {
+    Time,
+    Elapsed,
+    Allocated,
+    Allocations,
 }
 
 pub struct KwParam {
@@ -168,7 +181,7 @@ pub struct Lambda {
     pub line: u32,
 }
 
-pub const KNOWN_MODULES: &[&str] = &["Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main"];
+pub const KNOWN_MODULES: &[&str] = &["Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils"];
 
 // ----------------------------------------------------------------------------- scope bookkeeping
 
@@ -1081,8 +1094,39 @@ impl<'a> Lowerer<'a> {
         };
         let args = &a[1..];
         match name.as_str() {
-            "@time" => Ok(Node::Time(Box::new(self.lower_block(args)?))),
-            "@elapsed" => Ok(Node::Elapsed(Box::new(self.lower_block(args)?))),
+            "@time" => Ok(Node::Measure(Measure::Time, Box::new(self.lower_block(args)?))),
+            "@elapsed" => Ok(Node::Measure(Measure::Elapsed, Box::new(self.lower_block(args)?))),
+            "@allocated" => Ok(Node::Measure(Measure::Allocated, Box::new(self.lower_block(args)?))),
+            "@allocations" => Ok(Node::Measure(Measure::Allocations, Box::new(self.lower_block(args)?))),
+            "@btime" | "@belapsed" => {
+                // BenchmarkTools: `$x` interpolates a value; J evaluates `x` on every evaluation,
+                // which costs the same for a variable
+                let args: Vec<&Expr> = args.iter().filter(|e| !matches!(e, Expr::Line(_))).collect();
+                let Some(body) = args.first() else { return err(line, format!("{name} needs an expression")) };
+                let body = Box::new(self.lower(&strip_interp(body))?);
+                let mut setup = None;
+                let mut opts = Vec::new();
+                for o in &args[1..] {
+                    match o {
+                        Expr::Node(h, kv) if h == "=" && kv.len() == 2 => match kv[0].as_sym() {
+                            Some("setup") => setup = Some(Box::new(self.lower(&strip_interp(&kv[1]))?)),
+                            Some(k @ ("evals" | "samples" | "seconds")) => opts.push((Rc::from(k), self.lower(&kv[1])?)),
+                            Some("teardown" | "gcsample" | "gctrial" | "time_tolerance" | "memory_tolerance") => {}
+                            _ => return err(line, format!("unsupported {name} option `{}`", j_syntax::sexpr::sexpr(o))),
+                        },
+                        _ => return err(line, format!("unsupported {name} argument `{}`", j_syntax::sexpr::sexpr(o))),
+                    }
+                }
+                Ok(Node::Bench { elapsed: name == "@belapsed", body, setup, opts })
+            }
+            "@code_ir" | "@code_typed" | "@code_native" | "@code_llvm" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
+                Some(Expr::Node(h, c)) if h == "call" && !c.is_empty() => {
+                    let f = Box::new(self.lower(&c[0])?);
+                    let (cargs, _) = self.lower_args(&c[1..])?;
+                    Ok(Node::CodeIr { native: matches!(name.as_str(), "@code_native" | "@code_llvm"), f, args: cargs })
+                }
+                _ => err(line, format!("{name} needs a function call, e.g. `{name} f(1.0)`")),
+            },
             "@assert" => {
                 let msg = match args.get(1) {
                     Some(Expr::Str(s)) => s.clone(),
@@ -1118,6 +1162,15 @@ impl<'a> Lowerer<'a> {
             }
             _ => err(line, format!("unknown macro `{name}` (J has no user macros yet)")),
         }
+    }
+}
+
+/// Remove BenchmarkTools-style `$x` interpolation.
+fn strip_interp(e: &Expr) -> Expr {
+    match e {
+        Expr::Node(h, a) if h == "$" && a.len() == 1 => strip_interp(&a[0]),
+        Expr::Node(h, a) => Expr::Node(h.clone(), a.iter().map(strip_interp).collect()),
+        other => other.clone(),
     }
 }
 

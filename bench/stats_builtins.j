@@ -9,8 +9,10 @@ function kernel(n)
     z = sort(x)
     return m + s + q + z[div(n, 3)] + sum(abs2, x) / n
 end
+tf0 = time_ns()
 kernel(10)
+tf = (time_ns() - tf0) / 1e9
 t0 = time_ns()
 r = kernel(1_000_000)
 t1 = time_ns()
-println("RESULT stats_builtins ", (t1 - t0) / 1e9, " ", r)
+println("RESULT stats_builtins ", (t1 - t0) / 1e9, " ", r, " ", tf)
