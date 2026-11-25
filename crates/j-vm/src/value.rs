@@ -514,8 +514,17 @@ impl TypeRegistry {
     /// Julia omits the element type when it is implied by the elements (numbers, strings, ...).
     pub fn elt_prefix(&self, a: &Array) -> String {
         let t = a.eltype();
-        let implicit = matches!(t, Type::Float64 | Type::Int64 | Type::Bool | Type::String | Type::Char | Type::Symbol | Type::Nothing | Type::Tuple(_));
+        // Bool arrays keep the prefix and show their elements as 1/0: Bool[1, 0]
+        let implicit = matches!(t, Type::Float64 | Type::Int64 | Type::String | Type::Char | Type::Symbol | Type::Nothing | Type::Tuple(_));
         if a.len() > 0 && implicit { String::new() } else { self.type_name(&t) }
+    }
+
+    /// An element as shown inside an array (Bool arrays show 1/0, as Julia).
+    fn show_elt(&self, a: &Array, i: usize, out: &mut String) {
+        match &a.data {
+            ArrData::Bool(b) => out.push(if b[i] { '1' } else { '0' }),
+            _ => self.show_into(&a.get(i), out, true),
+        }
     }
 
     fn show_array_inline(&self, a: &Array, out: &mut String) {
@@ -531,7 +540,7 @@ impl TypeRegistry {
                     if j > 0 {
                         out.push(' ');
                     }
-                    self.show_into(&a.get(i + j * m), out, true);
+                    self.show_elt(a, i + j * m, out);
                 }
             }
             out.push(']');
@@ -542,7 +551,7 @@ impl TypeRegistry {
             if i > 0 {
                 out.push_str(", ");
             }
-            self.show_into(&a.get(i), out, true);
+            self.show_elt(a, i, out);
         }
         out.push(']');
     }
@@ -566,10 +575,14 @@ impl TypeRegistry {
         }
         let mut out = header;
         out.push(':');
-        let cell = |x: &Value| -> String { self.show(x) };
+        let cell = |k: usize| -> String {
+            let mut s = String::new();
+            self.show_elt(a, k, &mut s);
+            s
+        };
         match a.dims.len() {
             1 => {
-                let strs: Vec<String> = (0..a.len()).map(|i| cell(&a.get(i))).collect();
+                let strs: Vec<String> = (0..a.len()).map(cell).collect();
                 let aligned = align_column(&strs);
                 let n = aligned.len();
                 let show_rows: Vec<usize> = if n > 20 { (0..10).chain(n - 10..n).collect() } else { (0..n).collect() };
@@ -585,7 +598,7 @@ impl TypeRegistry {
                 let (m, n) = (a.dims[0], a.dims[1]);
                 let mut cols: Vec<Vec<String>> = Vec::new();
                 for j in 0..n {
-                    let col: Vec<String> = (0..m).map(|i| cell(&a.get(i + j * m))).collect();
+                    let col: Vec<String> = (0..m).map(|i| cell(i + j * m)).collect();
                     cols.push(align_column(&col));
                 }
                 for i in 0..m {

@@ -14,3 +14,9 @@
 isequal(x) = y -> isequal(y, x)
 in(xs) = y -> y in xs
 !(f::Function) = (args...) -> !f(args...)
+|>(x, f) = f(x)
+∘(f, g) = (args...) -> f(g(args...))
+
+# random number generators (state lives in Rust; see stats.rs)
+copy(r::Xoshiro) = _copy_rng(r)
+copy(r::TaskLocalRNG) = _copy_rng(r)

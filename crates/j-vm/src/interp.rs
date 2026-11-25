@@ -123,7 +123,7 @@ impl Interp {
             depth: 0,
             line: 0,
             epoch: 0,
-            rng: crate::rng::Xoshiro::seed(42),
+            rng: crate::rng::Xoshiro::from_seed(42),
             out: Vec::with_capacity(1 << 16),
             capture: false,
             start: Instant::now(),

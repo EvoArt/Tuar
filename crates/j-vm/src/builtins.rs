@@ -84,20 +84,27 @@ fn arr_f64(v: Vec<f64>, dims: Vec<usize>) -> Value {
 pub fn print_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
     match v {
         Value::Str(_) | Value::Char(_) | Value::Sym(_) => Ok(it.types.print_str(v)),
+        Value::Func(fid) => Ok(it.fns[*fid as usize].name.to_string()),
         _ => show_string(it, v),
     }
 }
 
 pub fn show_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
     if let Value::Func(fid) = v {
-        // Julia prints a generic function as its name
-        return Ok(it.fns[*fid as usize].name.to_string());
+        // Julia shows a generic function as its name, qualified unless it is Base's (Julia 1.11)
+        let f = &it.fns[*fid as usize];
+        return Ok(if f.base { f.name.to_string() } else { format!("Main.{}", f.name) });
     }
     if let Some(s) = user_show(it, v)? {
         return Ok(s);
     }
-    // containers whose elements may have user-defined `show`
-    if has_user_show(it) {
+    // containers whose elements may have user-defined `show`, or are functions
+    let has_funcs = match v {
+        Value::Arr(a) => matches!(&a.data, ArrData::Any(x) if x.iter().any(|e| matches!(e, Value::Func(_)))),
+        Value::Tuple(t) => t.iter().any(|e| matches!(e, Value::Func(_))),
+        _ => false,
+    };
+    if has_funcs || has_user_show(it) {
         match v {
             Value::Arr(a) if a.dims.len() == 1 && matches!(a.data, ArrData::Any(_)) => {
                 let mut s = it.types.elt_prefix(a);

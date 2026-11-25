@@ -5,6 +5,9 @@
 # The programs must be valid Julia *and* valid J. J's standard library is built in, so Julia
 # gets a prelude loading the corresponding stdlibs. Programs relying on J-only semantics
 # (value semantics, in-out `!` functions) don't belong here; see tests/run/j_only/.
+# Record with Julia 1.11 (the version J is benchmarked against on the cluster): random streams
+# (shuffle!, randn's tail) and `show` of functions differ in 1.10.
+VERSION >= v"1.11" || error("record expected output with Julia 1.11 or later (this is $VERSION)")
 const PRELUDE = "using Statistics, LinearAlgebra, Printf, Random\n"
 root = normpath(joinpath(@__DIR__, "..", ".."))
 dir = joinpath(root, "tests", "run")

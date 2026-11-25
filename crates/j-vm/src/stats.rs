@@ -1,6 +1,6 @@
 //! Statistics, special functions and random numbers (built in, R-style).
 use crate::builtins::{f64s, kwarg, nargs, no_method, pairwise_sum, to_f64, to_i64, Kw};
-use crate::interp::{Interp, R};
+use crate::interp::{Ctrl, Interp, R};
 use crate::value::*;
 use std::rc::Rc;
 
@@ -323,121 +323,371 @@ fn b_cor(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 }
 
 // ----------------------------------------------------------------------------------- random
+//
+// All draws go through `it.rng` (Julia 1.11's algorithms, see rng.rs). An explicit generator
+// argument (`rand(rng, ...)`, `Xoshiro(seed)`) is swapped into `it.rng` for the call.
 
-fn b_seed(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn struct_def(it: &Interp, name: &str) -> u32 {
+    match it.global_value(name) {
+        Some(Value::Type(t)) => match **t {
+            Type::Struct(id) => id,
+            _ => u32::MAX,
+        },
+        _ => u32::MAX,
+    }
+}
+
+fn xoshiro_state(m: &StructVal) -> crate::rng::Xoshiro {
+    let w = |k: usize| match m.fields[k] {
+        Value::Int(i) => i as u64,
+        _ => 0,
+    };
+    crate::rng::Xoshiro { s: [w(0), w(1), w(2), w(3)] }
+}
+
+fn xoshiro_value(it: &Interp, r: &crate::rng::Xoshiro) -> Value {
+    let def = struct_def(it, "Xoshiro");
+    let fields = r.s.iter().map(|x| Value::Int(*x as i64)).collect();
+    Value::MStruct(Rc::new(std::cell::RefCell::new(StructVal { def, fields })))
+}
+
+/// Run `f` with the generator given as the first argument (removed from `a`), if any.
+fn with_rng(it: &mut Interp, a: &mut Vec<Value>, kw: Kw, f: fn(&mut Interp, &mut Vec<Value>, Kw) -> R) -> R {
+    match a.first() {
+        Some(Value::MStruct(m)) if m.borrow().def == struct_def(it, "Xoshiro") => {
+            let m = m.clone();
+            a.remove(0);
+            let st = xoshiro_state(&m.borrow());
+            let saved = std::mem::replace(&mut it.rng, st);
+            let r = f(it, a, kw);
+            let st = std::mem::replace(&mut it.rng, saved);
+            m.borrow_mut().fields = st.s.iter().map(|x| Value::Int(*x as i64)).collect();
+            r
+        }
+        Some(Value::Struct(s)) if s.def == struct_def(it, "TaskLocalRNG") => {
+            a.remove(0);
+            f(it, a, kw)
+        }
+        _ => f(it, a, kw),
+    }
+}
+
+macro_rules! rng_builtin {
+    ($name:ident, $imp:ident) => {
+        fn $name(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+            with_rng(it, a, kw, $imp)
+        }
+    };
+}
+rng_builtin!(b_seed, seed_impl);
+rng_builtin!(b_rand, rand_impl);
+rng_builtin!(b_randn, randn_impl);
+rng_builtin!(b_randexp, randexp_impl);
+rng_builtin!(b_randperm, randperm_impl);
+rng_builtin!(b_shuffle, shuffle_impl);
+
+fn random_seed(it: &Interp) -> i64 {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    (t ^ (it.start.elapsed().as_nanos() as u64).rotate_left(32)) as i64 & i64::MAX
+}
+
+fn seed_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "seed!", a, 0, 1)?;
     let s = match a.first() {
-        Some(v) => to_i64(it, v)? as u64,
-        None => it.start.elapsed().as_nanos() as u64,
+        Some(v) => to_i64(it, v)?,
+        None => random_seed(it),
     };
-    it.rng = crate::rng::Xoshiro::seed(s);
+    it.rng = crate::rng::Xoshiro::from_seed(s);
     Ok(Value::Nothing)
 }
 
-fn b_rand(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    // rand(), rand(n...), rand(Float64, n...), rand(collection[, n...])
-    match a.first().cloned() {
-        None => Ok(Value::Float(it.rng.next_f64())),
-        Some(Value::Type(t)) if *t == Type::Float64 => {
-            let dims = crate::builtins::dims_from(it, &a[1..])?;
-            if dims.is_empty() {
-                return Ok(Value::Float(it.rng.next_f64()));
-            }
-            let n: usize = dims.iter().product();
-            let v: Vec<f64> = (0..n).map(|_| it.rng.next_f64()).collect();
-            Ok(arr(v, dims))
+/// `Xoshiro(seed)` / `Xoshiro()`
+fn b_xoshiro(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "Xoshiro", a, 0, 1)?;
+    let s = match a.first() {
+        Some(v) => to_i64(it, v)?,
+        None => random_seed(it),
+    };
+    Ok(xoshiro_value(it, &crate::rng::Xoshiro::from_seed(s)))
+}
+
+fn b_task_local_rng(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "TaskLocalRNG", a, 0, 0)?;
+    Ok(Value::Struct(Rc::new(StructVal { def: struct_def(it, "TaskLocalRNG"), fields: vec![] })))
+}
+
+fn b_copy_rng(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    match a.first() {
+        Some(Value::MStruct(m)) if m.borrow().def == struct_def(it, "Xoshiro") => {
+            let st = xoshiro_state(&m.borrow());
+            Ok(xoshiro_value(it, &st))
         }
-        Some(Value::Type(t)) if *t == Type::Bool => Ok(Value::Bool(it.rng.next_u64() & 1 == 1)),
-        Some(Value::Int(_)) | Some(Value::Tuple(_)) => {
-            let dims = crate::builtins::dims_from(it, a)?;
-            let n: usize = dims.iter().product();
-            let v: Vec<f64> = (0..n).map(|_| it.rng.next_f64()).collect();
-            Ok(arr(v, dims))
-        }
-        Some(Value::Range(r)) => {
-            let dims = crate::builtins::dims_from(it, &a[1..])?;
-            let pick = |it: &mut Interp| -> Value {
-                match *r {
-                    Range::Int { start, step, .. } => {
-                        let k = it.rng.range_i64(0, r.len() as i64 - 1);
-                        Value::Int(start + step * k)
+        Some(Value::Struct(s)) if s.def == struct_def(it, "TaskLocalRNG") => Ok(xoshiro_value(it, &it.rng.clone())),
+        _ => Err(no_method(it, "copy", a)),
+    }
+}
+
+/// Shape of the result: `None` for a scalar.
+fn rand_dims(it: &Interp, a: &[Value]) -> Result<Option<Vec<usize>>, Ctrl> {
+    if a.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(crate::builtins::dims_from(it, a)?))
+}
+
+fn draw_index(it: &mut Interp, n: usize) -> Result<usize, Ctrl> {
+    if n == 0 {
+        return Err(it.err("ArgumentError: collection must be non-empty"));
+    }
+    Ok(it.rng.below(n as u64) as usize)
+}
+
+fn rand_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let first = match a.first() {
+        None => return Ok(Value::Float(it.rng.next_f64())),
+        Some(v) => v.clone(),
+    };
+    match first {
+        Value::Type(t) => {
+            let dims = rand_dims(it, &a[1..])?;
+            let n = dims.as_ref().map_or(1, |d| d.iter().product());
+            let data = match *t {
+                Type::Float64 => match dims {
+                    None => return Ok(Value::Float(it.rng.next_f64())),
+                    Some(_) => ArrData::F64(it.rng.fill_f64(n)),
+                },
+                Type::Bool => match dims {
+                    None => return Ok(Value::Bool(it.rng.next_bool())),
+                    Some(_) => ArrData::Bool(it.rng.fill_bool(n)),
+                },
+                Type::Int64 => match dims {
+                    None => return Ok(Value::Int(it.rng.next_u64() as i64)),
+                    Some(_) => {
+                        let mut w = vec![0u64; n];
+                        it.rng.fill_u64(&mut w);
+                        ArrData::I64(w.into_iter().map(|x| x as i64).collect())
                     }
-                    _ => r.get(it.rng.range_i64(0, r.len() as i64 - 1) as usize),
+                },
+                _ => return Err(no_method(it, "rand", a)),
+            };
+            Ok(Value::arr(Array { dims: dims.unwrap(), data }))
+        }
+        Value::Int(_) => {
+            let dims = crate::builtins::dims_from(it, a)?;
+            let n = dims.iter().product();
+            Ok(arr(it.rng.fill_f64(n), dims))
+        }
+        Value::Range(r) => {
+            let dims = rand_dims(it, &a[1..])?;
+            let len = r.len();
+            let mut pick = |it: &mut Interp| -> R {
+                Ok(match *r {
+                    Range::Int { start, step, .. } => {
+                        let k = draw_index(it, len)? as i64;
+                        Value::Int(start.wrapping_add(step.wrapping_mul(k)))
+                    }
+                    _ => {
+                        let k = draw_index(it, len)?;
+                        r.get(k)
+                    }
+                })
+            };
+            match dims {
+                None => pick(it),
+                Some(dims) => {
+                    let n: usize = dims.iter().product();
+                    let mut vals = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        vals.push(pick(it)?);
+                    }
+                    let data = match r.as_ref() {
+                        Range::Int { .. } => ArrData::I64(vals.iter().map(|v| v.as_i64().unwrap()).collect()),
+                        _ => ArrData::F64(vals.iter().map(|v| v.as_f64().unwrap()).collect()),
+                    };
+                    Ok(Value::arr(Array { dims, data }))
+                }
+            }
+        }
+        Value::Str(s) => {
+            // Julia picks a random code unit and retries until it starts a character
+            let dims = rand_dims(it, &a[1..])?;
+            let mut pick = |it: &mut Interp| -> R {
+                loop {
+                    let k = draw_index(it, s.len())?;
+                    if s.is_char_boundary(k) {
+                        return Ok(Value::Char(s[k..].chars().next().unwrap()));
+                    }
                 }
             };
-            if r.len() == 0 {
-                return Err(it.err("ArgumentError: collection must be non-empty"));
+            match dims {
+                None => pick(it),
+                Some(dims) => {
+                    let n: usize = dims.iter().product();
+                    let mut vals = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        vals.push(pick(it)?);
+                    }
+                    Ok(Value::arr(Array { dims, data: ArrData::Any(vals) }))
+                }
             }
-            if dims.is_empty() {
-                return Ok(pick(it));
-            }
-            let n: usize = dims.iter().product();
-            let vals: Vec<Value> = (0..n).map(|_| pick(it)).collect();
-            Ok(Value::arr(Array::from_values(vals, dims)))
         }
-        Some(coll @ (Value::Arr(_) | Value::Str(_))) => {
-            let vals = crate::builtins::values_of(it, &coll)?;
-            if vals.is_empty() {
-                return Err(it.err("ArgumentError: collection must be non-empty"));
+        coll @ (Value::Arr(_) | Value::Tuple(_)) => {
+            let dims = rand_dims(it, &a[1..])?;
+            let pick = |it: &mut Interp, coll: &Value| -> R {
+                match coll {
+                    Value::Arr(x) => {
+                        let k = draw_index(it, x.len())?;
+                        Ok(x.get(k))
+                    }
+                    Value::Tuple(t) => {
+                        let k = draw_index(it, t.len())?;
+                        Ok(t[k].clone())
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            match dims {
+                None => pick(it, &coll),
+                Some(dims) => {
+                    let n: usize = dims.iter().product();
+                    let mut vals = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        vals.push(pick(it, &coll)?);
+                    }
+                    let data = match &coll {
+                        Value::Arr(x) => match &x.data {
+                            ArrData::F64(_) => ArrData::F64(vals.iter().map(|v| v.as_f64().unwrap()).collect()),
+                            ArrData::I64(_) => ArrData::I64(vals.iter().map(|v| v.as_i64().unwrap()).collect()),
+                            ArrData::Bool(_) => ArrData::Bool(vals.iter().map(|v| matches!(v, Value::Bool(true))).collect()),
+                            ArrData::Any(_) => ArrData::Any(vals),
+                        },
+                        _ => return Ok(Value::arr(Array::from_values(vals, dims))),
+                    };
+                    Ok(Value::arr(Array { dims, data }))
+                }
             }
-            let dims = crate::builtins::dims_from(it, &a[1..])?;
-            if dims.is_empty() {
-                let k = it.rng.range_i64(0, vals.len() as i64 - 1) as usize;
-                return Ok(vals[k].clone());
-            }
-            let n: usize = dims.iter().product();
-            let out: Vec<Value> = (0..n).map(|_| vals[it.rng.range_i64(0, vals.len() as i64 - 1) as usize].clone()).collect();
-            Ok(Value::arr(Array::from_values(out, dims)))
         }
         _ => Err(no_method(it, "rand", a)),
     }
 }
 
-fn b_randn(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+/// `randn([Float64,] dims...)` and `randexp(...)`
+fn float_draws(it: &mut Interp, name: &str, a: &mut Vec<Value>, one: fn(&mut crate::rng::Xoshiro) -> f64, many: fn(&mut crate::rng::Xoshiro, usize) -> Vec<f64>) -> R {
     let rest = match a.first() {
-        Some(Value::Type(_)) => &a[1..],
+        Some(Value::Type(t)) if **t == Type::Float64 => &a[1..],
+        Some(Value::Type(_)) => return Err(no_method(it, name, a)),
         _ => &a[..],
     };
-    let dims = crate::builtins::dims_from(it, rest)?;
-    if dims.is_empty() {
-        return Ok(Value::Float(it.rng.next_normal()));
+    match rand_dims(it, rest)? {
+        None => Ok(Value::Float(one(&mut it.rng))),
+        Some(dims) => {
+            let n = dims.iter().product();
+            Ok(arr(many(&mut it.rng, n), dims))
+        }
     }
-    let n: usize = dims.iter().product();
-    let v: Vec<f64> = (0..n).map(|_| it.rng.next_normal()).collect();
-    Ok(arr(v, dims))
 }
 
-fn b_randperm(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn randn_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    float_draws(it, "randn", a, crate::rng::Xoshiro::normal, crate::rng::Xoshiro::fill_normal)
+}
+
+fn randexp_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    float_draws(it, "randexp", a, crate::rng::Xoshiro::exp, crate::rng::Xoshiro::fill_exp)
+}
+
+fn randperm_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "randperm", a, 1, 1)?;
     let n = to_i64(it, &a[0])?;
-    let mut v: Vec<i64> = (1..=n).collect();
-    for i in (1..v.len()).rev() {
-        let j = it.rng.range_i64(0, i as i64) as usize;
-        v.swap(i, j);
+    if n < 0 {
+        return Err(it.err(format!("ArgumentError: invalid Array dimensions")));
     }
-    Ok(Value::arr(Array::vec_i64(v)))
+    Ok(Value::arr(Array::vec_i64(it.rng.randperm(n as usize))))
 }
 
-fn b_shuffle(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn shuffled(it: &mut Interp, v: &Value) -> R {
+    match v {
+        Value::Arr(x) => {
+            let mut x = (**x).clone();
+            match &mut x.data {
+                ArrData::F64(d) => it.rng.shuffle(d),
+                ArrData::I64(d) => it.rng.shuffle(d),
+                ArrData::Bool(d) => it.rng.shuffle_bool(d),
+                ArrData::Any(d) => it.rng.shuffle(d),
+            }
+            Ok(Value::arr(x))
+        }
+        Value::Range(r) => {
+            let mut vals: Vec<Value> = (0..r.len()).map(|i| r.get(i)).collect();
+            it.rng.shuffle(&mut vals);
+            let n = vals.len();
+            Ok(Value::arr(Array::from_values(vals, vec![n])))
+        }
+        _ => Err(no_method(it, "shuffle", std::slice::from_ref(v))),
+    }
+}
+
+fn shuffle_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "shuffle", a, 1, 1)?;
-    let mut vals = crate::builtins::values_of(it, &a[0])?;
-    for i in (1..vals.len()).rev() {
-        let j = it.rng.range_i64(0, i as i64) as usize;
-        vals.swap(i, j);
-    }
-    let n = vals.len();
-    Ok(Value::arr(Array::from_values(vals, vec![n])))
+    shuffled(it, &a[0])
 }
 
-fn b_randexp(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    let dims = crate::builtins::dims_from(it, a)?;
-    let mut draw = |it: &mut Interp| -it.rng.next_f64().max(f64::MIN_POSITIVE).ln();
-    if dims.is_empty() {
-        return Ok(Value::Float(draw(it)));
+/// `shuffle!(v)`: in-out (the caller's variable gets the shuffled vector).
+fn b_shuffle_inplace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "shuffle!", a, 1, 1)?;
+    if !matches!(a[0], Value::Arr(_)) {
+        return Err(no_method(it, "shuffle!", a));
     }
-    let n: usize = dims.iter().product();
-    let v: Vec<f64> = (0..n).map(|_| draw(it)).collect();
-    Ok(arr(v, dims))
+    let r = shuffled(it, &a[0])?;
+    a[0] = r.clone();
+    Ok(r)
+}
+
+/// `rand!(A)`, `randn!(A)`, `randexp!(A)`: in-out, refill a Float64 array (or Bool/Int for rand!).
+fn refill(it: &mut Interp, name: &str, a: &mut Vec<Value>, many: fn(&mut crate::rng::Xoshiro, usize) -> Vec<f64>) -> R {
+    nargs(it, name, a, 1, 1)?;
+    let Value::Arr(x) = &a[0] else { return Err(no_method(it, name, a)) };
+    let dims = x.dims.clone();
+    let n = x.len();
+    let data = match (&x.data, name) {
+        (ArrData::F64(_), _) => ArrData::F64(many(&mut it.rng, n)),
+        (ArrData::Bool(_), "rand!") => ArrData::Bool(it.rng.fill_bool(n)),
+        (ArrData::I64(_), "rand!") => {
+            let mut w = vec![0u64; n];
+            it.rng.fill_u64(&mut w);
+            ArrData::I64(w.into_iter().map(|x| x as i64).collect())
+        }
+        _ => return Err(no_method(it, name, a)),
+    };
+    let r = Value::arr(Array { dims, data });
+    a[0] = r.clone();
+    Ok(r)
+}
+
+fn b_rand_inplace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    refill(it, "rand!", a, crate::rng::Xoshiro::fill_f64)
+}
+fn b_randn_inplace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    refill(it, "randn!", a, crate::rng::Xoshiro::fill_normal)
+}
+fn b_randexp_inplace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    refill(it, "randexp!", a, crate::rng::Xoshiro::fill_exp)
+}
+
+fn register_rng_types(it: &mut Interp) {
+    let aid = it.types.abstracts.len() as u32;
+    it.types.abstracts.push(AbstractDef { name: Rc::from("AbstractRNG"), supertype: None });
+    it.set_global("AbstractRNG", Value::Type(Rc::new(Type::Abstract(aid))));
+    let sid = it.types.structs.len() as u32;
+    let ctor = it.def_builtin("Xoshiro", b_xoshiro);
+    let fields = ["s0", "s1", "s2", "s3"].iter().map(|f| Rc::from(*f)).collect();
+    it.types.structs.push(StructDef { name: Rc::from("Xoshiro"), fields, types: vec![Type::Int64; 4], mutable: true, supertype: Some(aid), ctor });
+    it.set_global("Xoshiro", Value::Type(Rc::new(Type::Struct(sid))));
+    let tid = it.types.structs.len() as u32;
+    let tctor = it.def_builtin("TaskLocalRNG", b_task_local_rng);
+    it.types.structs.push(StructDef { name: Rc::from("TaskLocalRNG"), fields: vec![], types: vec![], mutable: false, supertype: Some(aid), ctor: tctor });
+    it.set_global("TaskLocalRNG", Value::Type(Rc::new(Type::Struct(tid))));
+    it.def_builtin("default_rng", b_task_local_rng);
+    it.def_builtin("_copy_rng", b_copy_rng);
 }
 
 pub fn register(it: &mut Interp) {
@@ -468,9 +718,14 @@ pub fn register(it: &mut Interp) {
         ("randexp", b_randexp),
         ("randperm", b_randperm),
         ("shuffle", b_shuffle),
+        ("shuffle!", b_shuffle_inplace),
+        ("rand!", b_rand_inplace),
+        ("randn!", b_randn_inplace),
+        ("randexp!", b_randexp_inplace),
     ];
     for (name, f) in table {
         it.def_builtin(name, *f);
     }
+    register_rng_types(it);
     let _ = Rc::<str>::from("");
 }

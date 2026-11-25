@@ -13,6 +13,7 @@ pub mod rng;
 pub mod stats;
 pub mod tier;
 pub mod value;
+mod ziggurat;
 
 pub use interp::{Interp, JError};
 pub use value::Value;
