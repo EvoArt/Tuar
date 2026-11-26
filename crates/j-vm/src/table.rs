@@ -420,8 +420,8 @@ fn next_up(x: f64) -> f64 {
 /// `show(io, MIME"text/plain"(), ::CoefTable)` (Base's `print_matrix` alignment, compact numbers,
 /// test statistics with 2 decimals, p-values as `PValue`).
 fn b_coeftable_show(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    let rownms: Vec<String> = items(it, &a[0], "coeftable")?.iter().map(crate::value::repr_plain).collect();
-    let colnms: Vec<String> = items(it, &a[1], "coeftable")?.iter().map(crate::value::repr_plain).collect();
+    let rownms: Vec<String> = items(it, &a[0], "coeftable")?.iter().map(plain_str).collect();
+    let colnms: Vec<String> = items(it, &a[1], "coeftable")?.iter().map(plain_str).collect();
     let cols = items(it, &a[2], "coeftable")?;
     let pcol = a[3].as_i64().unwrap_or(0);
     let tcol = a[4].as_i64().unwrap_or(0);
@@ -495,4 +495,12 @@ pub fn register(it: &mut Interp) {
     it.def_builtin("_csv_write", b_csv_write);
     it.def_builtin("_df_show", b_df_show);
     it.def_builtin("_coeftable_show", b_coeftable_show);
+}
+
+/// A string as `print` shows it (no quotes); other values as `show`.
+fn plain_str(v: &Value) -> String {
+    match v {
+        Value::Str(s) => s.to_string(),
+        _ => crate::value::repr_plain(v),
+    }
 }

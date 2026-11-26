@@ -462,6 +462,15 @@ impl<'a> Lowerer<'a> {
     // ----------------------------------------------------------------------------- expressions
 
     pub fn lower(&mut self, e: &Expr) -> LResult<Node> {
+        // R-style: a bare binary `y ~ terms` is a formula (Base Julia defines no binary `~`)
+        if let Expr::Node(h, x) = e {
+            if h == "call" && x.len() == 3 && x[0].as_sym() == Some("~") {
+                return match formula_expr(e) {
+                    Ok(f) => self.lower(&f),
+                    Err(m) => err(self.line, m),
+                };
+            }
+        }
         match e {
             Expr::Int(i) => Ok(Node::Const(Value::Int(*i))),
             Expr::Float(x) => Ok(Node::Const(Value::Float(*x))),
@@ -1194,6 +1203,13 @@ impl<'a> Lowerer<'a> {
                 };
                 Ok(Node::Assert(Box::new(self.lower(&args[0])?), msg))
             }
+            "@formula" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
+                Some(ex) => match formula_expr(ex) {
+                    Ok(f) => self.lower(&f),
+                    Err(m) => err(line, m),
+                },
+                None => err(line, "@formula needs an expression `y ~ terms`"),
+            },
             "@show" => {
                 let mut out = Vec::new();
                 for x in args {
@@ -1483,5 +1499,37 @@ fn expr_text(e: &Expr) -> String {
             format!("{}[{}]", expr_text(&a[0]), a[1..].iter().map(expr_text).collect::<Vec<_>>().join(", "))
         }
         _ => j_syntax::sexpr::sexpr(e),
+    }
+}
+
+/// `@formula(y ~ a + b & c + 0)` -> `_formula(:y, (:a, (:b, :c), 0))`: symbols for columns, tuples for
+/// interactions, integers for intercept terms; `a * b` -> `_star(a, b)`. `models.j` builds the formula.
+fn formula_expr(e: &Expr) -> Result<Expr, String> {
+    fn term(e: &Expr) -> Result<Expr, String> {
+        match e {
+            Expr::Sym(s) => Ok(Expr::node("inert", vec![Expr::sym(s)])),
+            Expr::Int(k) => Ok(Expr::Int(*k)),
+            Expr::Node(h, x) if h == "call" && x.len() == 2 && x[0].as_sym() == Some("-") => match &x[1] {
+                Expr::Int(k) => Ok(Expr::Int(-*k)),
+                _ => Err("unsupported formula term".into()),
+            },
+            Expr::Node(h, x) if h == "call" && x[0].as_sym() == Some("&") => Ok(Expr::node("tuple", x[1..].iter().map(term).collect::<Result<_, _>>()?)),
+            Expr::Node(h, x) if h == "call" && x[0].as_sym() == Some("*") => Ok(Expr::call("_star", x[1..].iter().map(term).collect::<Result<_, _>>()?)),
+            _ => Err(format!("formula term `{}` is not supported yet (only columns, `&`, `*`, 0/1/-1)", expr_text(e))),
+        }
+    }
+    fn terms(e: &Expr, out: &mut Vec<Expr>) -> Result<(), String> {
+        match e {
+            Expr::Node(h, x) if h == "call" && x[0].as_sym() == Some("+") => x[1..].iter().try_for_each(|t| terms(t, out)),
+            _ => Ok(out.push(term(e)?)),
+        }
+    }
+    match e {
+        Expr::Node(h, x) if h == "call" && x.len() == 3 && x[0].as_sym() == Some("~") => {
+            let mut rhs = Vec::new();
+            terms(&x[2], &mut rhs)?;
+            Ok(Expr::call("_formula", vec![term(&x[1])?, Expr::node("tuple", rhs)]))
+        }
+        _ => Err("@formula needs an expression `y ~ terms`".into()),
     }
 }
