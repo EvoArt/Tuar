@@ -101,14 +101,18 @@ pub struct Interp {
     /// Set by `tier_call` when the specialisation stays in T0 for good.
     pub(crate) tier_failed: bool,
     /// Standard-library files not loaded yet: name they define -> index in `STDLIB`.
-    lazy: HashMap<Sym, usize>,
-    stdlib_loaded: Vec<bool>,
+    /// Standard-library statements not loaded yet, by the name that needs them (`STDLIB_STMTS`
+    /// indices: definitions of the name first, then methods whose signatures mention it).
+    lazy: HashMap<Sym, Vec<u32>>,
+    stmt_loaded: Vec<bool>,
+    /// Nesting depth of standard-library loading (for `J_STDLIB_TIMES`).
+    load_depth: u32,
 }
 
 mod stdlib_index {
     include!(concat!(env!("OUT_DIR"), "/stdlib_index.rs"));
 }
-pub use stdlib_index::STDLIB;
+pub use stdlib_index::{STDLIB, STDLIB_STMTS, STDLIB_TYPES};
 
 impl Default for Interp {
     fn default() -> Self {
@@ -146,7 +150,8 @@ impl Interp {
             argpool: Vec::new(),
             tier_failed: false,
             lazy: HashMap::new(),
-            stdlib_loaded: vec![false; STDLIB.len()],
+            stmt_loaded: vec![false; STDLIB_STMTS.len()],
+            load_depth: 0,
         };
         crate::tier::clear_struct_layouts();
         crate::builtins::register(&mut it);
@@ -155,12 +160,35 @@ impl Interp {
             panic!("J prelude failed to load: {}: {}", e.line, e.msg);
         }
         it.base_mode = false;
-        // the rest of the standard library loads on first use
-        for (i, (_, _, _, names)) in STDLIB.iter().enumerate() {
-            for n in names.iter() {
-                if it.global_value(n).is_none() {
-                    it.lazy.insert(Rc::from(*n), i);
+        // the rest of the standard library loads on first use, statement by statement
+        let mut eager = Vec::new();
+        for (k, (_, _, _, _, defines, types)) in STDLIB_STMTS.iter().enumerate() {
+            let k = k as u32;
+            for d in defines.iter() {
+                if it.global_value(d).is_some() {
+                    // a method of a builtin for builtin types only: needed from the start
+                    if types.is_empty() {
+                        eager.push(k);
+                    }
+                    continue;
                 }
+                let e = it.lazy.entry(Rc::from(*d)).or_default();
+                if types.is_empty() || STDLIB_TYPES.contains(d) {
+                    e.push(k);
+                }
+            }
+            for t in types.iter() {
+                it.lazy.entry(Rc::from(*t)).or_default().push(k);
+            }
+        }
+        // a type's own definitions before the methods that mention it
+        for (name, list) in it.lazy.iter_mut() {
+            list.sort_by_key(|k| (!STDLIB_STMTS[*k as usize].4.contains(&&**name), *k));
+            list.dedup();
+        }
+        for k in eager {
+            if let Err(e) = it.load_stmt(k) {
+                panic!("J standard library failed to load: {}", e.msg);
             }
         }
         it
@@ -326,7 +354,7 @@ impl Interp {
                     if !crate::lower::KNOWN_MODULES.contains(&name) {
                         return Err(JError::new(format!("package `{name}` not found (J has a built-in standard library; packages are not supported yet)"), line));
                     }
-                    self.load_stdlib_module(name)?;
+                    // the standard library loads on first use of each name: nothing to do
                 }
                 Ok(Value::Nothing)
             }
@@ -994,32 +1022,69 @@ impl Interp {
         Ok(())
     }
 
-    /// Load standard-library file `i` (written in J) if it is not loaded yet.
-    pub fn load_stdlib(&mut self, i: usize) -> Result<(), JError> {
-        if self.stdlib_loaded[i] {
+    /// Run standard-library statement group `k` (parsing just its lines) if not done yet.
+    pub fn load_stmt(&mut self, k: u32) -> Result<(), JError> {
+        if self.stmt_loaded[k as usize] {
             return Ok(());
         }
-        self.stdlib_loaded[i] = true;
-        self.lazy.retain(|_, v| *v != i);
-        let (file, src, _, _) = STDLIB[i];
-        let t = Instant::now();
-        let (base, line) = (std::mem::replace(&mut self.base_mode, true), self.line);
-        let r = self.run_source(src);
+        self.stmt_loaded[k as usize] = true;
+        let (fi, start, end, line, _, _) = STDLIB_STMTS[k as usize];
+        let (file, src, _, _) = STDLIB[fi as usize];
+        let text = &src[start as usize..end as usize];
+        let (base, cur) = (std::mem::replace(&mut self.base_mode, true), self.line);
+        let r = j_syntax::parse_toplevel_at(text, line).map_err(|e| JError::new(format!("syntax: {}", e.msg), e.line)).and_then(|ast| self.run_toplevel(&ast));
         self.base_mode = base;
-        self.line = line;
+        self.line = cur;
         self.epoch += 1;
-        if std::env::var_os("J_STDLIB_TIMES").is_some() {
-            eprintln!("loaded stdlib/{file} in {:.3} ms", t.elapsed().as_secs_f64() * 1e3);
+        r.map_err(|e| JError::new(format!("internal error loading the standard library ({file}:{}): {}", e.line, e.msg), self.line))?;
+        // a function that exists now has all its methods for non-library types too
+        for d in STDLIB_STMTS[k as usize].4 {
+            if self.lazy.contains_key(*d) {
+                self.load_stdlib_name(d)?;
+            }
         }
-        r.map(|_| ()).map_err(|e| JError::new(format!("internal error loading the standard library ({file}:{}): {}", e.line, e.msg), self.line))
+        Ok(())
     }
 
-    /// If `name` is defined by a standard-library file not loaded yet, load it (true if loaded).
-    pub fn load_stdlib_name(&mut self, name: &str) -> Result<bool, JError> {
-        match self.lazy.get(name).copied() {
-            Some(i) => self.load_stdlib(i).map(|_| true),
-            None => Ok(false),
+    /// Load all of standard-library file `i` (building the precompiled image).
+    pub fn load_stdlib(&mut self, i: usize) -> Result<(), JError> {
+        for k in 0..STDLIB_STMTS.len() {
+            if STDLIB_STMTS[k].0 as usize == i {
+                self.load_stmt(k as u32)?;
+            }
         }
+        let loaded = &self.stmt_loaded;
+        self.lazy.retain(|_, v| v.iter().any(|k| !loaded[*k as usize]));
+        Ok(())
+    }
+
+    /// If `name` is defined by the standard library and not loaded yet, load what it needs (true
+    /// if anything was loaded).
+    pub fn load_stdlib_name(&mut self, name: &str) -> Result<bool, JError> {
+        let Some(list) = self.lazy.remove(name) else { return Ok(false) };
+        let t = Instant::now();
+        self.load_depth += 1;
+        let mut r = Ok(());
+        for &k in &list {
+            r = self.load_stmt(k);
+            if r.is_err() {
+                break;
+            }
+        }
+        self.load_depth -= 1;
+        r?;
+        // a function whose methods all mention standard-library types: it exists (empty) now,
+        // and gets its methods with the types
+        if self.global_value(name).is_none() && !STDLIB_TYPES.contains(&name) {
+            let base = std::mem::replace(&mut self.base_mode, true);
+            self.builtin_fid(name);
+            self.base_mode = base;
+        }
+        if self.load_depth == 0 && std::env::var_os("J_STDLIB_TIMES").is_some() {
+            let n = self.stmt_loaded.iter().filter(|x| **x).count();
+            eprintln!("loaded `{name}` in {:.3} ms ({n} of {} standard-library statements loaded)", t.elapsed().as_secs_f64() * 1e3, STDLIB_STMTS.len());
+        }
+        Ok(true)
     }
 
     /// Before compiling a method: load the standard-library files that define names it (or user
@@ -1048,7 +1113,7 @@ impl Interp {
                         let name = self.global_names[g as usize].clone();
                         let _ = self.load_stdlib_name(&name);
                     }
-                    Value::Func(f) if !self.fns[*f as usize].base => {
+                    Value::Func(f) => {
                         let f = *f;
                         todo.extend(self.fns[f as usize].methods.iter().map(|m| m.lambda.clone()));
                     }
@@ -1056,16 +1121,6 @@ impl Interp {
                 }
             }
         }
-    }
-
-    /// `using M` / `import M`: load the standard-library files of module M.
-    pub fn load_stdlib_module(&mut self, module: &str) -> Result<(), JError> {
-        for i in 0..STDLIB.len() {
-            if STDLIB[i].2.contains(&module) {
-                self.load_stdlib(i)?;
-            }
-        }
-        Ok(())
     }
 
     #[cold]

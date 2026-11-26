@@ -12,4 +12,4 @@ pub mod parser;
 pub mod sexpr;
 
 pub use expr::Expr;
-pub use parser::{parse_toplevel, ParseError};
+pub use parser::{parse_toplevel, parse_toplevel_at, ParseError};

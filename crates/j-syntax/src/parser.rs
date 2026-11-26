@@ -1780,7 +1780,12 @@ fn describe(t: &Tok) -> String {
 
 /// Parse a whole source file/cell into `(toplevel ...)`.
 pub fn parse_toplevel(src: &str) -> Result<Expr, ParseError> {
-    let toks = tokenize(src, 1).map_err(|e| ParseError { msg: e.msg, line: e.line, incomplete: e.incomplete })?;
+    parse_toplevel_at(src, 1)
+}
+
+/// Parse source that starts at line `first_line` of its file (line numbers in the tree count from there).
+pub fn parse_toplevel_at(src: &str, first_line: u32) -> Result<Expr, ParseError> {
+    let toks = tokenize(src, first_line).map_err(|e| ParseError { msg: e.msg, line: e.line, incomplete: e.incomplete })?;
     let mut p = Parser::new(toks);
     p.parse_toplevel()
 }
