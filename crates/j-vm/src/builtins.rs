@@ -799,6 +799,10 @@ pub const MATH1: &[(&str, fn(f64) -> f64, bool)] = &[
     ("atan", libm::atan, false),
 ];
 
+/// Two-argument Float64 functions compiled code calls natively (T0 registers them as builtins
+/// elsewhere; both tiers use these same functions).
+pub const MATH2: &[(&str, fn(f64, f64) -> f64)] = &[("xlogy", crate::specfun::xlogy), ("xlog1py", crate::specfun::xlog1py), ("logbeta", crate::specfun::logbeta)];
+
 fn math1_builtin<const I: usize>(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     unary_float(it, MATH1[I].0, a, MATH1[I].1)
 }

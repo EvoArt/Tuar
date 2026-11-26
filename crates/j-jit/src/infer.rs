@@ -49,6 +49,11 @@ pub enum Intr {
     IsEven,
     IsOdd,
     Abs2,
+    /// index into `MATH2`
+    Math2(usize),
+    IsInteger,
+    /// `_check_dom` / `_check_arg` (builtin fid): a branch, the runtime is called only to raise
+    Check(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +123,12 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
         ("iseven", [Kind::Int]) => Intr::IsEven,
         ("isodd", [Kind::Int]) => Intr::IsOdd,
         (_, [k]) if scalar(*k) && MATH1.iter().any(|m| m.0 == name) => Intr::Math1(MATH1.iter().position(|m| m.0 == name).unwrap()),
+        (_, [x, y]) if scalar(*x) && scalar(*y) && j_vm::builtins::MATH2.iter().any(|m| m.0 == name) => {
+            Intr::Math2(j_vm::builtins::MATH2.iter().position(|m| m.0 == name).unwrap())
+        }
+        ("isinteger", [k]) if scalar(*k) => Intr::IsInteger,
+        ("_check_dom", [Kind::Bool, Kind::Const(_), v, Kind::Const(_)]) if scalar(*v) => Intr::Check(fid),
+        ("_check_arg", [Kind::Bool, Kind::Const(_), Kind::Const(_)]) => Intr::Check(fid),
         _ if RT_NAMES.contains(&name) => return Ok(Target::Rt(fid)),
         _ => return bail(format!("builtin {name}")),
     };
@@ -129,7 +140,9 @@ pub fn intr_kind(i: Intr, args: &[Kind]) -> Kind {
         Intr::Math1(_) | Intr::Sqrt | Intr::ToFloat => Kind::Float,
         Intr::Abs | Intr::Abs2 => args[0],
         Intr::Length | Intr::Size => Kind::Int,
-        Intr::IsEven | Intr::IsOdd => Kind::Bool,
+        Intr::IsEven | Intr::IsOdd | Intr::IsInteger => Kind::Bool,
+        Intr::Math2(_) => Kind::Float,
+        Intr::Check(_) => Kind::Nothing,
     }
 }
 

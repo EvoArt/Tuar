@@ -283,15 +283,20 @@ fn sorted_f64(mut x: Vec<f64>) -> Vec<f64> {
 }
 
 /// Julia's default quantile (type 7, as R's default).
+/// Statistics' `_quantile` (type 7: alpha = beta = 1), operation for operation.
 pub fn quantile_sorted(x: &[f64], p: f64) -> f64 {
     let n = x.len();
     if n == 1 {
         return x[0];
     }
-    let h = (n - 1) as f64 * p;
-    let lo = h.floor() as usize;
-    let hi = (lo + 1).min(n - 1);
-    x[lo] + (h - lo as f64) * (x[hi] - x[lo])
+    let m = 1.0 + p * (1.0 - 1.0 - 1.0);
+    let aleph = n as f64 * p + m;
+    let j = (aleph.trunc() as i64).clamp(1, n as i64 - 1) as usize;
+    let g = (aleph - j as f64).clamp(0.0, 1.0);
+    let (a, b) = (x[j - 1], x[j]);
+    // a ≈ b (isapprox with rtol = sqrt(eps)): a + γ(b - a), else (1 - γ)a + γb
+    let close = a == b || (a - b).abs() <= 1.4901161193847656e-8 * a.abs().max(b.abs());
+    if a.is_finite() && b.is_finite() && close { a + g * (b - a) } else { (1.0 - g) * a + g * b }
 }
 
 fn b_median(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {

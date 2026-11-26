@@ -97,6 +97,10 @@ pub extern "C" fn jit_math1(f: i64, x: f64) -> f64 {
     (MATH1[f as usize].1)(x)
 }
 
+pub extern "C" fn jit_math2(f: i64, x: f64, y: f64) -> f64 {
+    (j_vm::builtins::MATH2[f as usize].1)(x, y)
+}
+
 // ----------------------------------------------------------------------------- arrays
 // Arrays are `Rc<Array>`; native code holds the pointer `Rc::into_raw`/`Rc::as_ptr` returns.
 
@@ -320,6 +324,7 @@ pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
         ("jit_rem", jit_rem as *const u8, "iiii", "i"),
         ("jit_div", jit_div as *const u8, "iiii", "i"),
         ("jit_math1", jit_math1 as *const u8, "if", "f"),
+        ("jit_math2", jit_math2 as *const u8, "iff", "f"),
         ("jit_inc", jit_inc as *const u8, "i", ""),
         ("jit_dec", jit_dec as *const u8, "i", ""),
         ("jit_unique", jit_unique as *const u8, "i", "i"),

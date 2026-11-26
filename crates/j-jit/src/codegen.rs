@@ -591,6 +591,19 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let kinds: Vec<Kind> = args.iter().map(|a| self.kind(*a)).collect();
                 let flat: Vec<Cv> = args.iter().flat_map(|a| self.vals[*a as usize].clone()).collect();
                 match self.spec.t.targets[*site as usize].ok_or_else(|| Bail("unresolved call".into()))? {
+                    Target::Intr(Intr::Check(fid)) => {
+                        // parameter check: the runtime builtin runs (and raises) only when it fails
+                        let ok = flat[0];
+                        let cold = self.b.create_block();
+                        let cont = self.b.create_block();
+                        self.b.set_cold_block(cold);
+                        self.b.ins().brif(ok, cont, &[], cold, &[]);
+                        self.b.switch_to_block(cold);
+                        self.emit_rt(RtFn::Builtin(fid), args, dst, false);
+                        self.b.ins().jump(cont, &[]);
+                        self.b.switch_to_block(cont);
+                        vec![]
+                    }
                     Target::Intr(i) => self.emit_intr(i, &kinds, &flat)?,
                     Target::Rt(fid) => self.emit_rt(RtFn::Builtin(fid), args, dst, *inout),
                     Target::User { fid, m } => {
@@ -869,6 +882,23 @@ impl<'a, 'b> Gen<'a, 'b> {
                 self.raise_if(bad, "jit_raise_domain", &[idx, x]);
                 y
             }
+            Intr::Math2(f) => {
+                let x = self.to_f64(k0, args[0]);
+                let y = self.to_f64(kinds[1], args[1]);
+                let idx = self.iconst(f as i64);
+                self.call_helper("jit_math2", &[idx, x, y])[0]
+            }
+            Intr::IsInteger => match k0 {
+                Kind::Int => self.b.ins().iconst(types::I8, 1),
+                _ => {
+                    // Julia: x - trunc(x) == 0 (false for Inf and NaN)
+                    let t = self.b.ins().trunc(args[0]);
+                    let d = self.b.ins().fsub(args[0], t);
+                    let zero = self.b.ins().f64const(0.0);
+                    self.b.ins().fcmp(FloatCC::Equal, d, zero)
+                }
+            },
+            Intr::Check(_) => unreachable!("handled at the call"),
             Intr::Abs => match k0 {
                 Kind::Int => self.b.ins().iabs(args[0]),
                 _ => self.b.ins().fabs(args[0]),
