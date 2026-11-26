@@ -1107,17 +1107,20 @@ impl Interp {
                 n.for_each_child(&mut |c| walk(c, out));
             }
             walk(&lam.body, &mut globals);
+            for p in &lam.kwparams {
+                if let Some(d) = &p.default {
+                    walk(d, &mut globals);
+                }
+            }
             for g in globals {
-                match &self.globals[g as usize] {
-                    Value::Undef => {
-                        let name = self.global_names[g as usize].clone();
-                        let _ = self.load_stdlib_name(&name);
-                    }
-                    Value::Func(f) => {
-                        let f = *f;
-                        todo.extend(self.fns[f as usize].methods.iter().map(|m| m.lambda.clone()));
-                    }
-                    _ => {}
+                if let Value::Undef = &self.globals[g as usize] {
+                    let name = self.global_names[g as usize].clone();
+                    let _ = self.load_stdlib_name(&name);
+                }
+                // a function just loaded needs what it uses too
+                if let Value::Func(f) = &self.globals[g as usize] {
+                    let f = *f;
+                    todo.extend(self.fns[f as usize].methods.iter().map(|m| m.lambda.clone()));
                 }
             }
         }
@@ -2101,6 +2104,11 @@ fn arg_key(args: &[Value]) -> u64 {
             Value::Closure(_) => 17,
             Value::Struct(s) => 100 + s.def as u64,
             Value::MStruct(s) => 100 + s.borrow().def as u64,
+            // tuples by their interned kind (one id per element-kind list)
+            Value::Tuple(_) => match crate::tier::Kind::of(a) {
+                Some(crate::tier::Kind::Tuple(id)) if id < 0x3fff => 0xc000 | id as u64,
+                _ => return 0,
+            },
             _ => return 0,
         };
         if t > 0xffff {

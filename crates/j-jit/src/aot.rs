@@ -96,13 +96,22 @@ pub fn kind_ser(it: &Interp, k: Kind) -> Option<String> {
         Kind::Float => "f".into(),
         Kind::VecF => "vf".into(),
         Kind::VecI => "vi".into(),
+        Kind::VecB => "vb".into(),
         Kind::MatF => "mf".into(),
         Kind::Struct(def) => format!("s:{}", it.types.structs[def as usize].name),
+        // `t[k;k;...]`: no `,` or `|`, which separate kinds and fields of the manifest
+        Kind::Tuple(id) => format!("t[{}]", j_vm::tier::tuple_elts(id).iter().map(|k| kind_ser(it, *k)).collect::<Option<Vec<_>>>()?.join(";")),
         Kind::Func(fid) => format!("fn:{}", fid_name(it, fid)?),
         Kind::Const(id) => match j_vm::tier::const_value(id) {
             Value::Str(s) => format!("cs:{}", hex(&s)),
             Value::Char(c) => format!("cc:{}", hex(&c.to_string())),
             Value::Sym(s) => format!("cy:{}", hex(&s)),
+            Value::Type(t) => match *t {
+                Type::Int64 => "ct:Int64".into(),
+                Type::Float64 => "ct:Float64".into(),
+                Type::Bool => "ct:Bool".into(),
+                _ => return None,
+            },
             _ => return None,
         },
     })
@@ -116,7 +125,29 @@ pub fn kind_de(it: &Interp, s: &str) -> Option<Kind> {
         "f" => Kind::Float,
         "vf" => Kind::VecF,
         "vi" => Kind::VecI,
+        "vb" => Kind::VecB,
         "mf" => Kind::MatF,
+        _ if s.starts_with("t[") && s.ends_with(']') => {
+            let inner = &s[2..s.len() - 1];
+            // split at the `;`s outside nested tuples
+            let mut elts = Vec::new();
+            let (mut depth, mut start) = (0, 0);
+            for (i, c) in inner.char_indices() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    ';' if depth == 0 => {
+                        elts.push(kind_de(it, &inner[start..i])?);
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if !inner.is_empty() {
+                elts.push(kind_de(it, &inner[start..])?);
+            }
+            j_vm::tier::tuple_kind(&elts)
+        }
         _ => {
             let (tag, rest) = s.split_once(':')?;
             match tag {
@@ -125,6 +156,15 @@ pub fn kind_de(it: &Interp, s: &str) -> Option<Kind> {
                 "cs" => Kind::Const(j_vm::tier::const_id(&Value::str(&unhex(rest)?))),
                 "cc" => Kind::Const(j_vm::tier::const_id(&Value::Char(unhex(rest)?.chars().next()?))),
                 "cy" => Kind::Const(j_vm::tier::const_id(&Value::Sym(Rc::from(unhex(rest)?.as_str())))),
+                "ct" => {
+                    let t = match rest {
+                        "Int64" => Type::Int64,
+                        "Float64" => Type::Float64,
+                        "Bool" => Type::Bool,
+                        _ => return None,
+                    };
+                    Kind::Const(j_vm::tier::const_id(&Value::Type(Rc::new(t))))
+                }
                 _ => return None,
             }
         }
@@ -207,6 +247,7 @@ pub fn isa() -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     flags.set("opt_level", "speed").unwrap();
     flags.set("use_colocated_libcalls", "false").unwrap();
     flags.set("is_pic", "false").unwrap();
+    flags.set("enable_multi_ret_implicit_sret", "true").unwrap();
     let mut triple = target_lexicon::Triple::host();
     if triple.architecture != target_lexicon::Architecture::X86_64 {
         return Err(format!("precompiled code is only built for x86-64 (this is {})", triple.architecture));

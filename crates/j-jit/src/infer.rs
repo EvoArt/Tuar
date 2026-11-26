@@ -57,6 +57,27 @@ pub enum Intr {
     Clamp,
     /// `_check_dom` / `_check_arg` (builtin fid): a branch, the runtime is called only to raise
     Check(u32),
+    /// `floor(Int, x)` and friends (mode: floor, ceil, round, trunc; builtin fid, called only to
+    /// raise the InexactError)
+    ToInt(u8, u32),
+}
+
+/// The type a `Kind::Const` stands for, if it is one.
+pub fn const_type(id: u32) -> Option<Type> {
+    match j_vm::tier::const_value(id) {
+        Value::Type(t) => Some((*t).clone()),
+        _ => None,
+    }
+}
+
+/// Kind of the values of a (constant) scalar type.
+fn scalar_type_kind(id: u32) -> Option<Kind> {
+    match const_type(id)? {
+        Type::Int64 => Some(Kind::Int),
+        Type::Float64 => Some(Kind::Float),
+        Type::Bool => Some(Kind::Bool),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,9 +94,74 @@ pub enum Target {
 
 /// Builtins compiled code may call through the runtime (see `rt_kind` for their signatures).
 const RT_NAMES: &[&str] = &[
-    "sum", "prod", "maximum", "minimum", "mean", "var", "std", "median", "dot", "norm", "map", "count", "any", "all", "sort", "reverse", "copy", "cumsum", "cumprod", "sort!",
-    "reverse!", "push!", "append!", "fill!", "rand", "randn", "min", "max", "round", "floor", "ceil", "trunc", "isnan", "isinf", "isfinite", "hypot", "atan", "print", "println",
-    "xlogy", "xlog1py", "logbeta", "beta", "muladd", "fma", "iszero", "isone", "isinteger", "_check_dom", "_check_arg", "copysign", "ifelse", "default_rng", "randexp",
+    "sum",
+    "prod",
+    "maximum",
+    "minimum",
+    "mean",
+    "var",
+    "std",
+    "median",
+    "dot",
+    "norm",
+    "map",
+    "count",
+    "any",
+    "all",
+    "sort",
+    "reverse",
+    "copy",
+    "cumsum",
+    "cumprod",
+    "sort!",
+    "reverse!",
+    "push!",
+    "append!",
+    "fill!",
+    "rand",
+    "randn",
+    "min",
+    "max",
+    "round",
+    "floor",
+    "ceil",
+    "trunc",
+    "isnan",
+    "isinf",
+    "isfinite",
+    "hypot",
+    "atan",
+    "print",
+    "println",
+    "xlogy",
+    "xlog1py",
+    "logbeta",
+    "beta",
+    "muladd",
+    "fma",
+    "iszero",
+    "isone",
+    "isinteger",
+    "_check_dom",
+    "_check_arg",
+    "copysign",
+    "ifelse",
+    "default_rng",
+    "randexp",
+    "size",
+    "extrema",
+    "findmax",
+    "findmin",
+    "zero",
+    "one",
+    "typemax",
+    "typemin",
+    "eps",
+    "factorial",
+    "falses",
+    "trues",
+    "error",
+    "_tmul",
 ];
 
 /// Function or type a callee node refers to, if it is a compile-time constant.
@@ -136,6 +222,9 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
         ("clamp", [x, l, h]) if scalar(*x) && scalar(*l) && scalar(*h) => Intr::Clamp,
         ("_check_dom", [Kind::Bool, Kind::Const(_), v, Kind::Const(_)]) if scalar(*v) => Intr::Check(fid),
         ("_check_arg", [Kind::Bool, Kind::Const(_), Kind::Const(_)]) => Intr::Check(fid),
+        ("floor" | "ceil" | "round" | "trunc", [Kind::Const(c), x]) if scalar(*x) && scalar_type_kind(*c) == Some(Kind::Int) => {
+            Intr::ToInt(["floor", "ceil", "round", "trunc"].iter().position(|n| *n == name).unwrap() as u8, fid)
+        }
         _ if RT_NAMES.contains(&name) => return Ok(Target::Rt(fid)),
         _ => return bail(format!("builtin {name}")),
     };
@@ -157,6 +246,7 @@ pub fn intr_kind(i: Intr, args: &[Kind]) -> Kind {
             }
         }
         Intr::Check(_) => Kind::Nothing,
+        Intr::ToInt(..) => Kind::Int,
     }
 }
 
@@ -178,11 +268,34 @@ pub fn bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
     }
 }
 
+/// Result kind of a built-in operator on arrays (computed by the runtime): linear algebra and
+/// elementwise `+`/`-` of equal shapes, scaling by scalars.
+pub fn arr_bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
+    use BinOp::*;
+    use Kind::*;
+    let num = |k: Kind| matches!(k, Int | Float);
+    Some(match (op, a, b) {
+        (Mul, MatF, VecF) => VecF,
+        (Mul, MatF, MatF) => MatF,
+        (Mul, s, VecF) | (Mul, VecF, s) if num(s) => VecF,
+        (Mul, s, MatF) | (Mul, MatF, s) if num(s) => MatF,
+        (Mul, Int, VecI) | (Mul, VecI, Int) => VecI,
+        (Mul, Float, VecI) | (Mul, VecI, Float) => VecF,
+        (Div, VecF | VecI, s) if num(s) => VecF,
+        (Div, MatF, s) if num(s) => MatF,
+        (Add | Sub, VecI, VecI) => VecI,
+        (Add | Sub, VecF | VecI, VecF | VecI) => VecF,
+        (Add | Sub, MatF, MatF) => MatF,
+        _ => return None,
+    })
+}
+
 /// Element kind of an array kind.
 fn elt_kind(k: Kind) -> Option<Kind> {
     match k {
         Kind::VecF | Kind::MatF => Some(Kind::Float),
         Kind::VecI => Some(Kind::Int),
+        Kind::VecB => Some(Kind::Bool),
         _ => None,
     }
 }
@@ -213,9 +326,11 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
     let arr = |k: Kind| elt_kind(k).is_some();
     let k = match (name, ks) {
         _ if inout != name.ends_with('!') => return bail(format!("in-out call of builtin {name}")),
+        // Julia sums Bools with `+`, which gives an Int
+        ("sum", [VecB]) => Int,
         ("sum" | "prod" | "maximum" | "minimum", [a]) if arr(*a) => elt_kind(*a).unwrap(),
         ("mean" | "var" | "std" | "median" | "norm", [a]) if arr(*a) => Float,
-        ("dot", [a, b]) if arr(*a) && arr(*b) => {
+        ("dot", [a, b]) if arr(*a) && arr(*b) && *a != VecB && *b != VecB => {
             if elt_kind(*a) == Some(Int) && elt_kind(*b) == Some(Int) {
                 Int
             } else {
@@ -228,6 +343,7 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
                 Ty::K(y) => y,
             };
             match (name, y) {
+                ("sum", Bool) => Int,
                 ("sum" | "prod" | "maximum" | "minimum", Int | Float) => y,
                 ("mean", Int | Float) => Float,
                 ("map", Float) if *a == MatF => MatF,
@@ -254,6 +370,12 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         },
         ("rand" | "randn" | "randexp", [Struct(def)]) if is_task_rng(it, *def) => Float,
         ("rand" | "randn" | "randexp", [Struct(def), Int]) if is_task_rng(it, *def) => VecF,
+        ("rand", [Struct(def), Const(c)]) if is_task_rng(it, *def) && scalar_type_kind(*c).is_some() => scalar_type_kind(*c).unwrap(),
+        ("rand", [Const(c)]) if scalar_type_kind(*c).is_some() => scalar_type_kind(*c).unwrap(),
+        ("zero" | "one" | "typemax" | "typemin", [Const(c)]) if matches!(scalar_type_kind(*c), Some(Int | Float)) => scalar_type_kind(*c).unwrap(),
+        ("zero" | "one", [x]) if num(*x) => *x,
+        ("eps", [Const(c)]) if scalar_type_kind(*c) == Some(Float) => Float,
+        ("eps", [Float]) => Float,
         ("rand" | "randn" | "randexp", []) => Float,
         ("randexp", [Int]) => VecF,
         ("rand" | "randn", [Int]) => VecF,
@@ -270,6 +392,17 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("ifelse", [Bool, x, y]) if x == y && matches!(x, Int | Float | Bool) => *x,
         ("_check_dom", [Bool, Const(_), v, Const(_)]) if num(*v) => Nothing,
         ("_check_arg", [Bool, Const(_), Const(_)]) => Nothing,
+        ("size", [VecF | VecI]) => j_vm::tier::tuple_kind(&[Int]),
+        ("size", [MatF]) => j_vm::tier::tuple_kind(&[Int, Int]),
+        ("extrema", [a @ (VecF | VecI)]) => j_vm::tier::tuple_kind(&[elt_kind(*a).unwrap(); 2]),
+        ("findmax" | "findmin", [a @ (VecF | VecI)]) => j_vm::tier::tuple_kind(&[elt_kind(*a).unwrap(), Int]),
+        ("_tmul", [VecF, VecF]) | ("_tmul", [VecF, MatF, VecF]) => Float,
+        ("_tmul", [MatF, VecF]) => VecF,
+        ("_tmul", [MatF | VecF, MatF]) => MatF,
+        ("factorial", [Int]) => Int,
+        ("falses" | "trues", [Int]) => VecB,
+        // raises: the call never returns
+        ("error", [Const(_)]) => return Ok(Ty::Bottom),
         ("print" | "println", _) => Nothing,
         _ => return bail(format!("builtin {name}({})", ks.iter().map(|k| k.name()).collect::<Vec<_>>().join(", "))),
     };
@@ -290,14 +423,18 @@ fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Ki
             Int | Float | Bool => (0, *k),
             VecF => (1, Float),
             VecI => (1, Int),
+            VecB => (1, Bool),
             MatF => (2, Float),
             _ => return bail(format!("broadcast over {}", k.name())),
         };
         nd = nd.max(d);
         elts.push(e);
     }
+    // arithmetic and comparisons promote Bool to Int (Julia: `true + true == 2`), except `^`
+    let promoted: Vec<Kind> = elts.iter().map(|k| if *k == Bool { Int } else { *k }).collect();
     let y = match op {
-        Some(op) if elts.len() == 2 => match bin_kind(op, elts[0], elts[1]) {
+        Some(BinOp::Pow) if elts.contains(&Bool) => return bail("broadcast ^ of Bool"),
+        Some(op) if elts.len() == 2 => match bin_kind(op, promoted[0], promoted[1]) {
             Some(k) => k,
             None => return bail(format!("broadcast {} on {} and {}", op.name(), elts[0].name(), elts[1].name())),
         },
@@ -310,6 +447,7 @@ fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Ki
         (0, k) => k,
         (1, Float) => VecF,
         (1, Int) => VecI,
+        (1, Bool) => VecB,
         (2, Float) => MatF,
         (_, k) => return bail(format!("broadcast giving an array of {}", k.name())),
     }))
@@ -364,12 +502,19 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
     for (p, k) in f.blocks[0].params.iter().zip(params) {
         t.tys[*p as usize] = Ty::K(*k);
     }
-    // in-out calls: call value -> its in-out argument
+    // in-out calls: call value -> its in-out argument; integer constants (tuple indices)
     let mut finals = HashMap::new();
+    let mut ints = HashMap::new();
     for &b in &f.rpo {
         for inst in &f.blocks[b as usize].insts {
-            if let Op::Call { args, inout: true, .. } = &inst.op {
-                finals.insert(inst.dst, args[0]);
+            match &inst.op {
+                Op::Call { args, inout: true, .. } => {
+                    finals.insert(inst.dst, args[0]);
+                }
+                Op::Const(Lit::Int(i)) => {
+                    ints.insert(inst.dst, *i);
+                }
+                _ => {}
             }
         }
     }
@@ -378,7 +523,7 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
         for &b in &f.rpo {
             let blk = &f.blocks[b as usize];
             for inst in &blk.insts {
-                let ty = op_ty(it, jit, &inst.op, &mut t, &finals)?;
+                let ty = op_ty(it, jit, &inst.op, &mut t, &finals, &ints)?;
                 let d = inst.dst as usize;
                 if ty != t.tys[d] {
                     t.tys[d] = join(t.tys[d], ty).ok_or_else(|| Bail("expression changes type".into()))?;
@@ -435,7 +580,18 @@ fn kinds(t: &Typed, vs: &[V]) -> Option<Vec<Kind>> {
         .collect()
 }
 
-fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V, V>) -> IResult<Ty> {
+/// Element `i` (0-based) of a tuple of kind `k`.
+pub fn tuple_elt(k: Kind, i: i64) -> IResult<Kind> {
+    let Kind::Tuple(id) = k else { return bail(format!("destructuring or indexing {} as a tuple", k.name())) };
+    let elts = j_vm::tier::tuple_elts(id);
+    match usize::try_from(i).ok().and_then(|i| elts.get(i)) {
+        Some(e) => Ok(*e),
+        // T0 raises the BoundsError
+        None => bail("tuple index out of range"),
+    }
+}
+
+fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V, V>, consts: &HashMap<V, i64>) -> IResult<Ty> {
     let tys = &t.tys;
     let ty = |v: &V| tys[*v as usize];
     let need_bool = |x: Ty| match x {
@@ -459,7 +615,7 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             Lit::Const(id) => Kind::Const(*id),
         }),
         Op::Bin(op, a, b) => match (ty(a), ty(b)) {
-            (Ty::K(x), Ty::K(y)) => match bin_kind(*op, x, y) {
+            (Ty::K(x), Ty::K(y)) => match bin_kind(*op, x, y).or_else(|| arr_bin_kind(*op, x, y)) {
                 Some(k) => Ty::K(k),
                 None => {
                     return bail(format!("operator {} on {} and {}", op.name(), x.name(), y.name()));
@@ -522,9 +678,10 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             ints(idx)?;
             match (ty(a), idx.len(), ty(v)) {
                 (Ty::Bottom, ..) | (_, _, Ty::Bottom) => ty(a),
-                (Ty::K(Kind::VecF), 1, Ty::K(Kind::Float | Kind::Int)) | (Ty::K(Kind::MatF), 1 | 2, Ty::K(Kind::Float | Kind::Int)) | (Ty::K(Kind::VecI), 1, Ty::K(Kind::Int)) => {
-                    ty(a)
-                }
+                (Ty::K(Kind::VecF), 1, Ty::K(Kind::Float | Kind::Int))
+                | (Ty::K(Kind::MatF), 1 | 2, Ty::K(Kind::Float | Kind::Int))
+                | (Ty::K(Kind::VecI), 1, Ty::K(Kind::Int))
+                | (Ty::K(Kind::VecB), 1, Ty::K(Kind::Bool)) => ty(a),
                 _ => return bail("unsupported indexed assignment"),
             }
         }
@@ -534,7 +691,7 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             }
             match (ty(a), rs.len()) {
                 (Ty::Bottom, _) => Ty::Bottom,
-                (Ty::K(Kind::VecF | Kind::VecI), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Bool),
+                (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Bool),
                 _ => return bail("unsupported indexing"),
             }
         }
@@ -601,6 +758,19 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             };
             bcast_kind(it, jit, f, *op, &ks)?
         }
+        Op::MkTuple(xs) => {
+            let Some(ks) = kinds(t, xs) else {
+                return Ok(Ty::Bottom);
+            };
+            if ks.iter().any(|k| matches!(k, Kind::Func(_) | Kind::Const(_))) {
+                return bail("tuple of functions or strings");
+            }
+            Ty::K(j_vm::tier::tuple_kind(&ks))
+        }
+        Op::Part(a, i) => match ty(a) {
+            Ty::Bottom => Ty::Bottom,
+            Ty::K(k) => Ty::K(tuple_elt(k, *i as i64)?),
+        },
         Op::Inc(_) | Op::Dec(_) => Ty::K(Kind::Nothing),
         Op::Unique(a) => ty(a),
         Op::Len(a) => match ty(a) {
@@ -611,8 +781,13 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
         Op::Index(a, idx) | Op::Elt(a, idx) => {
             ints(idx)?;
             match (ty(a), idx.len()) {
+                (Ty::K(k @ Kind::Tuple(_)), 1) => match consts.get(&idx[0]) {
+                    Some(i) => Ty::K(tuple_elt(k, i - 1)?),
+                    None => return bail("tuple index that is not a constant"),
+                },
                 (Ty::K(Kind::VecF), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Float),
                 (Ty::K(Kind::VecI), 1) => Ty::K(Kind::Int),
+                (Ty::K(Kind::VecB), 1) => Ty::K(Kind::Bool),
                 (Ty::Bottom, _) => Ty::Bottom,
                 _ => return bail("unsupported indexing"),
             }
@@ -624,6 +799,7 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
                 (Ty::K(Kind::VecF), 1, Ty::K(Kind::Float | Kind::Int)) => true,
                 (Ty::K(Kind::MatF), 1 | 2, Ty::K(Kind::Float | Kind::Int)) => true,
                 (Ty::K(Kind::VecI), 1, Ty::K(Kind::Int)) => true,
+                (Ty::K(Kind::VecB), 1, Ty::K(Kind::Bool)) => true,
                 _ => false,
             };
             if !ok {

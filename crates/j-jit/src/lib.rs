@@ -105,6 +105,8 @@ impl Jit {
         flags.set("opt_level", "speed").unwrap();
         flags.set("use_colocated_libcalls", "false").unwrap();
         flags.set("is_pic", "false").unwrap();
+        // tuples and structs may need more return values than there are return registers
+        flags.set("enable_multi_ret_implicit_sret", "true").unwrap();
         let isa = cranelift_native::builder().expect("host machine is not supported by Cranelift").finish(settings::Flags::new(flags)).expect("Cranelift ISA");
         let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
         for (name, ptr, _, _) in &rt::helpers() {
@@ -501,7 +503,11 @@ impl JitBackend for Jit {
         }
         let Some(kinds) = args.iter().map(Kind::of).collect::<Option<Vec<_>>>() else {
             let bad: Vec<String> = args.iter().filter(|a| Kind::of(a).is_none()).map(|a| it.type_name_of(a)).collect();
-            return Err(format!("argument type {} is not supported by the JIT", bad.join(", ")));
+            let why = format!("argument type {} is not supported by the JIT", bad.join(", "));
+            if self.log {
+                eprintln!("[jit] stays in T0: {}: {why}", it.call_sig(fid, args));
+            }
+            return Err(why);
         };
         if self.aot.is_none() && it.jit_ctx.aot_sites.is_empty() {
             if let Some(img) = aot::loaded() {

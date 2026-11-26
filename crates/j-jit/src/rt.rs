@@ -2,8 +2,8 @@
 //! including error messages, so both tiers behave identically.
 use j_syntax::fmt::fmt_float;
 use j_vm::builtins::MATH1;
-use j_vm::interp::pow_int;
 use j_vm::interp::Ctrl;
+use j_vm::interp::pow_int;
 use j_vm::lower::BinOp;
 use j_vm::tier::{JitCtx, Kind, arr_data_ptr};
 use j_vm::value::{ArrData, Array, Value};
@@ -217,13 +217,33 @@ fn unbox(v: Value, k: Kind, out: *mut u64) -> Result<(), Value> {
                 put(i, w);
             }
         }
+        (Kind::Tuple(id), Value::Tuple(t)) => {
+            let elts = j_vm::tier::tuple_elts(id);
+            if elts.len() != t.len() {
+                return Err(Value::Tuple(t));
+            }
+            // check every element first, so an error leaks no references
+            if elts.iter().zip(t.iter()).any(|(k, x)| !fits(*k, x)) {
+                return Err(Value::Tuple(t));
+            }
+            let mut off = 0;
+            for (k, x) in elts.iter().zip(t.iter()) {
+                // SAFETY: the element's words lie within the tuple's
+                unbox(x.clone(), *k, unsafe { out.add(off) })?;
+                off += k.words();
+            }
+        }
         (Kind::Bool, Value::Bool(b)) => put(0, b as u64),
         (Kind::Int, Value::Int(i)) => put(0, i as u64),
         (Kind::Float, Value::Float(x)) => put(0, x.to_bits()),
-        (Kind::VecF | Kind::VecI | Kind::MatF, Value::Arr(mut a)) => {
+        (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF, Value::Arr(mut a)) => {
             // T0 makes some empty results `Vector{Any}`; compiled code has a concrete type
             if a.len() == 0 && matches!(a.data, ArrData::Any(_)) {
-                let data = if k == Kind::VecI { ArrData::I64(Vec::new()) } else { ArrData::F64(Vec::new()) };
+                let data = match k {
+                    Kind::VecI => ArrData::I64(Vec::new()),
+                    Kind::VecB => ArrData::Bool(Vec::new()),
+                    _ => ArrData::F64(Vec::new()),
+                };
                 a = Rc::new(Array { dims: a.dims.clone(), data });
             }
             if Kind::of(&Value::Arr(a.clone())) != Some(k) {
@@ -238,6 +258,20 @@ fn unbox(v: Value, k: Kind, out: *mut u64) -> Result<(), Value> {
         (_, v) => return Err(v),
     }
     Ok(())
+}
+
+/// Can `unbox` write `v` as kind `k`?
+fn fits(k: Kind, v: &Value) -> bool {
+    match (k, v) {
+        (Kind::Tuple(id), Value::Tuple(t)) => {
+            let elts = j_vm::tier::tuple_elts(id);
+            elts.len() == t.len() && elts.iter().zip(t.iter()).all(|(k, x)| fits(*k, x))
+        }
+        (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF, Value::Arr(a)) => (a.len() == 0 && matches!(a.data, ArrData::Any(_))) || Kind::of(v) == Some(k),
+        (Kind::Struct(def), Value::Struct(st)) => st.def == def,
+        (Kind::Nothing, Value::Nothing) | (Kind::Bool, Value::Bool(_)) | (Kind::Int, Value::Int(_)) | (Kind::Float, Value::Float(_)) => true,
+        _ => false,
+    }
 }
 
 /// Call a builtin (or broadcast) from native code: box the flattened arguments at `words`, call
@@ -260,30 +294,10 @@ pub extern "C" fn jit_call_rt(c: *mut JitCtx, site: u64, d: *const RtDesc, words
     for (i, k) in d.args.iter().enumerate() {
         // SAFETY: native code stored `k.words()` words per argument.
         let word = |j: usize| unsafe { *words.add(w + j) };
-        args.push(match k {
-            Kind::Nothing => Value::Nothing,
-            Kind::Bool => Value::Bool(word(0) & 0xff != 0),
-            Kind::Int => Value::Int(word(0) as i64),
-            Kind::Float => Value::Float(f64::from_bits(word(0))),
-            Kind::Func(fid) => Value::Func(*fid),
-            Kind::Const(id) => j_vm::tier::const_value(*id),
-            Kind::Struct(def) => {
-                // SAFETY: native code stored one word per field
-                let ws: Vec<u64> = (0..k.words()).map(word).collect();
-                j_vm::tier::struct_from_words(*def, &ws)
-            }
-            Kind::VecF | Kind::VecI | Kind::MatF => {
-                let p = word(0) as *const Array;
-                // SAFETY: a live array; borrowed arguments get a reference of their own, the in-out
-                // argument's reference is handed over
-                unsafe {
-                    if !(d.inout && i == 0) {
-                        Rc::increment_strong_count(p);
-                    }
-                    Value::Arr(Rc::from_raw(p))
-                }
-            }
-        });
+        let ws: Vec<u64> = (0..k.words()).map(word).collect();
+        // SAFETY: native code stored a flattened value of kind `k` (live arrays); borrowed
+        // arguments get references of their own, the in-out argument's reference is handed over
+        args.push(unsafe { k.from_words(&ws, d.inout && i == 0) });
         w += k.words();
     }
     let r = match &d.f {

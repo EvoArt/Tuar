@@ -183,6 +183,8 @@ impl<'a, 'b> Gen<'a, 'b> {
                     _ => return None,
                 },
                 (Op::TypeAssert(..), _) => ops[0].1.clone(),
+                // arithmetic on whole arrays goes through the runtime
+                (Op::Bin(..), _) if ops.iter().any(|o| matches!(o.1, Sh::Arr(_))) => return None,
                 (Op::Bin(op, ..), Op::Bin(op2, ..)) if op == op2 => {
                     if all_uni && !matches!(op, BinOp::Pow | BinOp::Rem | BinOp::IntDiv) {
                         Sh::Uni

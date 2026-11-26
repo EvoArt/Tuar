@@ -125,7 +125,12 @@ pub fn insert_rc(f: &Func, tys: &[Ty], params: &[Kind], callee_owned: &dyn Fn(u3
 }
 
 impl<'a> Rc_<'a> {
+    /// Does the value hold array references (an array, or a tuple with arrays inside)?
     fn is_arr(&self, v: V) -> bool {
+        matches!(self.tys[v as usize], Ty::K(k) if k.has_refs())
+    }
+
+    fn is_array(&self, v: V) -> bool {
         matches!(self.tys[v as usize], Ty::K(k) if k.is_array())
     }
 
@@ -164,6 +169,10 @@ impl<'a> Rc_<'a> {
         match op {
             Op::SetIndex(a, ..) | Op::SetElt(a, ..) | Op::Unique(a) => {
                 cons.push(*a);
+            }
+            Op::MkTuple(xs) => {
+                cons.extend(xs.iter().copied().filter(|x| self.is_arr(*x)));
+                return (cons, borr);
             }
             Op::Call { args, .. } => {
                 let own = self.call_owned(op);
@@ -270,7 +279,7 @@ impl<'a> Rc_<'a> {
                     Op::SetIndex(..) | Op::SetElt(..) => vec![0],
                     Op::Call { args, .. } => {
                         let own = self.call_owned(&inst.op);
-                        (0..args.len()).filter(|i| own[*i] && self.is_arr(args[*i])).collect()
+                        (0..args.len()).filter(|i| own[*i] && self.is_array(args[*i])).collect()
                     }
                     _ => vec![],
                 };

@@ -26,6 +26,8 @@ pub enum Kind {
     VecF,
     /// `Vector{Int64}`
     VecI,
+    /// `Vector{Bool}` (one byte per element)
+    VecB,
     /// `Matrix{Float64}`
     MatF,
     /// A known function (a compile-time constant, no run-time representation). Only inside
@@ -37,10 +39,33 @@ pub enum Kind {
     /// An immutable struct whose fields are all declared `Float64`, `Int64` or `Bool`
     /// ([`struct_layout`]): one word per field, in order.
     Struct(u32),
+    /// A tuple of values of these kinds ([`tuple_elts`], interned by [`tuple_kind`]): its
+    /// elements' words, in order. Arrays inside are held by reference like any array.
+    Tuple(u32),
 }
 
 thread_local! {
     static LAYOUTS: std::cell::RefCell<Vec<Option<Rc<[Kind]>>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TUPLES: std::cell::RefCell<(Vec<Rc<[Kind]>>, std::collections::HashMap<Vec<Kind>, u32>)> = std::cell::RefCell::new((Vec::new(), std::collections::HashMap::new()));
+}
+
+/// The kind of a tuple of values of kinds `elts` (interned: equal element kinds, equal kind).
+pub fn tuple_kind(elts: &[Kind]) -> Kind {
+    TUPLES.with(|t| {
+        let mut t = t.borrow_mut();
+        if let Some(id) = t.1.get(elts) {
+            return Kind::Tuple(*id);
+        }
+        let id = t.0.len() as u32;
+        t.0.push(Rc::from(elts));
+        t.1.insert(elts.to_vec(), id);
+        Kind::Tuple(id)
+    })
+}
+
+/// Element kinds of tuple kind `id`.
+pub fn tuple_elts(id: u32) -> Rc<[Kind]> {
+    TUPLES.with(|t| t.borrow().0[id as usize].clone())
 }
 
 /// Field kinds of struct `def` if compiled code can hold it unboxed.
@@ -122,10 +147,12 @@ impl Kind {
             Value::Arr(a) => match (&a.data, a.dims.len()) {
                 (ArrData::F64(_), 1) => Kind::VecF,
                 (ArrData::I64(_), 1) => Kind::VecI,
+                (ArrData::Bool(_), 1) => Kind::VecB,
                 (ArrData::F64(_), 2) => Kind::MatF,
                 _ => return None,
             },
             Value::Struct(st) if struct_layout(st.def).is_some() => Kind::Struct(st.def),
+            Value::Tuple(t) => tuple_kind(&t.iter().map(Kind::of).collect::<Option<Vec<_>>>()?),
             _ => return None,
         })
     }
@@ -134,13 +161,40 @@ impl Kind {
         match self {
             Kind::Nothing | Kind::Func(_) | Kind::Const(_) => 0,
             Kind::Bool | Kind::Int | Kind::Float => 1,
-            Kind::VecF | Kind::VecI => 3,
+            Kind::VecF | Kind::VecI | Kind::VecB => 3,
             Kind::MatF => 4,
             Kind::Struct(def) => struct_layout(def).map_or(0, |l| l.len()),
+            Kind::Tuple(id) => tuple_elts(id).iter().map(|k| k.words()).sum(),
         }
     }
     pub fn is_array(self) -> bool {
-        matches!(self, Kind::VecF | Kind::VecI | Kind::MatF)
+        matches!(self, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF)
+    }
+    /// Does the flattened value hold array references (an array, or a tuple with one inside)?
+    pub fn has_refs(self) -> bool {
+        match self {
+            Kind::Tuple(id) => tuple_elts(id).iter().any(|k| k.has_refs()),
+            k => k.is_array(),
+        }
+    }
+    /// Word offsets of the array references in the flattened value (each is an `Rc` pointer).
+    pub fn ref_words(self) -> Vec<usize> {
+        fn go(k: Kind, base: usize, out: &mut Vec<usize>) {
+            match k {
+                Kind::Tuple(id) => {
+                    let mut off = base;
+                    for e in tuple_elts(id).iter() {
+                        go(*e, off, out);
+                        off += e.words();
+                    }
+                }
+                k if k.is_array() => out.push(base),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        go(self, 0, &mut out);
+        out
     }
     /// The J type, for dispatch.
     pub fn jtype(self) -> Type {
@@ -151,10 +205,12 @@ impl Kind {
             Kind::Float => Type::Float64,
             Kind::VecF => Type::Array(Some(Box::new(Type::Float64)), Some(1)),
             Kind::VecI => Type::Array(Some(Box::new(Type::Int64)), Some(1)),
+            Kind::VecB => Type::Array(Some(Box::new(Type::Bool)), Some(1)),
             Kind::MatF => Type::Array(Some(Box::new(Type::Float64)), Some(2)),
             Kind::Func(_) => Type::Function,
             Kind::Const(_) => Type::Any,
             Kind::Struct(def) => Type::Struct(def),
+            Kind::Tuple(id) => Type::Tuple(Some(tuple_elts(id).iter().map(|k| k.jtype()).collect())),
         }
     }
     pub fn name(self) -> &'static str {
@@ -165,10 +221,72 @@ impl Kind {
             Kind::Float => "Float64",
             Kind::VecF => "Vector{Float64}",
             Kind::VecI => "Vector{Int64}",
+            Kind::VecB => "Vector{Bool}",
             Kind::MatF => "Matrix{Float64}",
             Kind::Func(_) => "Function",
             Kind::Const(_) => "constant",
             Kind::Struct(_) => "struct",
+            Kind::Tuple(_) => "Tuple",
+        }
+    }
+
+    /// Append the flattened words of `v` (of this kind). Arrays are borrowed: `v` keeps them
+    /// alive (owned array arguments are handled by the caller).
+    pub fn push_words(self, v: &Value, words: &mut Vec<u64>) {
+        match (self, v) {
+            (Kind::Int, Value::Int(x)) => words.push(*x as u64),
+            (Kind::Float, Value::Float(x)) => words.push(x.to_bits()),
+            (Kind::Bool, Value::Bool(b)) => words.push(*b as u64),
+            (Kind::Nothing, Value::Nothing) => {}
+            (Kind::Struct(_), Value::Struct(st)) => struct_words(st, words),
+            (Kind::Tuple(id), Value::Tuple(t)) => {
+                for (k, x) in tuple_elts(id).iter().zip(t.iter()) {
+                    k.push_words(x, words);
+                }
+            }
+            (k, Value::Arr(rc)) if k.is_array() => {
+                words.push(Rc::as_ptr(rc) as u64);
+                words.push(arr_data_ptr(rc));
+                words.extend(rc.dims.iter().map(|d| *d as u64));
+            }
+            _ => unreachable!("native argument kind mismatch"),
+        }
+    }
+
+    /// The value of this kind from its flattened words. Array references are taken over
+    /// (`take`) or a new one is made (`!take`: the words stay valid).
+    ///
+    /// # Safety
+    /// The words must be a valid flattened value of this kind (live array pointers).
+    pub unsafe fn from_words(self, w: &[u64], take: bool) -> Value {
+        match self {
+            Kind::Nothing => Value::Nothing,
+            Kind::Bool => Value::Bool(w[0] & 0xff != 0),
+            Kind::Int => Value::Int(w[0] as i64),
+            Kind::Float => Value::Float(f64::from_bits(w[0])),
+            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF => {
+                let p = w[0] as *const Array;
+                // SAFETY: (caller) a live array pointer holding a reference for us if `take`
+                unsafe {
+                    if !take {
+                        Rc::increment_strong_count(p);
+                    }
+                    Value::Arr(Rc::from_raw(p))
+                }
+            }
+            Kind::Struct(def) => struct_from_words(def, &w[..self.words()]),
+            Kind::Tuple(id) => {
+                let mut off = 0;
+                let mut out = Vec::new();
+                for k in tuple_elts(id).iter() {
+                    // SAFETY: (caller) the element's words follow
+                    out.push(unsafe { k.from_words(&w[off..], take) });
+                    off += k.words();
+                }
+                Value::tuple(out)
+            }
+            Kind::Func(fid) => Value::Func(fid),
+            Kind::Const(id) => const_value(id),
         }
     }
 }
@@ -422,30 +540,18 @@ impl Interp {
         let mut words: Vec<u64> = Vec::with_capacity(16);
         for (i, a) in args.iter_mut().enumerate() {
             let k = ne.params[i];
-            match (k, a) {
-                (Kind::Int, Value::Int(x)) => words.push(*x as u64),
-                (Kind::Float, Value::Float(x)) => words.push(x.to_bits()),
-                (Kind::Bool, Value::Bool(b)) => words.push(*b as u64),
-                (Kind::Nothing, Value::Nothing) => {}
-                (Kind::Struct(_), Value::Struct(st)) => struct_words(st, &mut words),
-                (_, a @ Value::Arr(_)) if k.is_array() => {
-                    if ne.owned[i] {
-                        // hand over a unique reference (T0 copies on write the same way)
-                        let Value::Arr(mut rc) = std::mem::replace(a, Value::Nothing) else { unreachable!() };
-                        Rc::make_mut(&mut rc);
-                        let data = arr_data_ptr(&rc);
-                        let dims = rc.dims.clone();
-                        words.push(Rc::into_raw(rc) as u64);
-                        words.push(data);
-                        words.extend(dims.iter().map(|d| *d as u64));
-                    } else {
-                        let Value::Arr(rc) = a else { unreachable!() };
-                        words.push(Rc::as_ptr(rc) as u64);
-                        words.push(arr_data_ptr(rc));
-                        words.extend(rc.dims.iter().map(|d| *d as u64));
-                    }
+            match a {
+                a @ Value::Arr(_) if k.is_array() && ne.owned[i] => {
+                    // hand over a unique reference (T0 copies on write the same way)
+                    let Value::Arr(mut rc) = std::mem::replace(a, Value::Nothing) else { unreachable!() };
+                    Rc::make_mut(&mut rc);
+                    let data = arr_data_ptr(&rc);
+                    let dims = rc.dims.clone();
+                    words.push(Rc::into_raw(rc) as u64);
+                    words.push(data);
+                    words.extend(dims.iter().map(|d| *d as u64));
                 }
-                _ => unreachable!("native argument kind mismatch"),
+                a => k.push_words(a, &mut words),
             }
         }
         let nret = ne.ret.words() + if ne.inout { ne.params[0].words() } else { 0 };
@@ -483,15 +589,8 @@ impl Interp {
         }
         // SAFETY: native code returns arrays with a reference for the caller.
         let take_arr = |p: u64| Value::Arr(unsafe { Rc::from_raw(p as *const Array) });
-        let v = match ne.ret {
-            Kind::Nothing => Value::Nothing,
-            Kind::Bool => Value::Bool(ret[0] != 0),
-            Kind::Int => Value::Int(ret[0] as i64),
-            Kind::Float => Value::Float(f64::from_bits(ret[0])),
-            Kind::VecF | Kind::VecI | Kind::MatF => take_arr(ret[0]),
-            Kind::Struct(def) => struct_from_words(def, &ret[..ne.ret.words()]),
-            Kind::Func(_) | Kind::Const(_) => unreachable!("native functions do not return constants"),
-        };
+        // SAFETY: native code returned a flattened value of kind `ne.ret` (references for us)
+        let v = unsafe { ne.ret.from_words(ret, true) };
         if ne.inout {
             *args = vec![take_arr(ret[ne.ret.words()])];
         }

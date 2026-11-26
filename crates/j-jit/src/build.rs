@@ -21,8 +21,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
-    if !lam.kwparams.is_empty() || !lam.capture_slots.is_empty() || lam.vararg {
-        return bail("keyword parameters, varargs or captures");
+    if !lam.capture_slots.is_empty() || lam.vararg {
+        return bail("varargs or captures");
     }
     let mut b = Builder {
         it,
@@ -51,6 +51,13 @@ pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
         let p = b.new_val(Some(lam.slot_names[i].clone()));
         b.blocks[0].params.push(p);
         b.write(i as u32, entry, p);
+    }
+    // keyword parameters: compiled code is entered without keyword arguments (T0 runs calls
+    // that pass some), so each takes its default, in order, as T0's `invoke`
+    for kp in &lam.kwparams {
+        let Some(d) = &kp.default else { return bail(format!("keyword argument `{}` without a default", kp.name)) };
+        let Some(v) = b.emit(d, true)? else { return bail("keyword default does not return") };
+        b.write(kp.slot, b.cur, v);
     }
     if let Some(v) = b.emit(&lam.body, true)? {
         b.ret(v);
@@ -282,7 +289,7 @@ impl<'a> Builder<'a> {
                 Value::Bool(x) => self.lit(Lit::Bool(*x)),
                 Value::Nothing => self.nothing(),
                 Value::Func(fid) => self.lit(Lit::Func(*fid)),
-                Value::Str(_) | Value::Char(_) | Value::Sym(_) => self.lit(Lit::Const(j_vm::tier::const_id(v))),
+                Value::Str(_) | Value::Char(_) | Value::Sym(_) | Value::Type(_) => self.lit(Lit::Const(j_vm::tier::const_id(v))),
                 _ => return bail("constant of unsupported type"),
             },
             Local(s) => self.read(*s, self.cur),
@@ -299,6 +306,8 @@ impl<'a> Builder<'a> {
                     (Value::Bool(x), true) => self.lit(Lit::Bool(*x)),
                     // function bindings are constants for compiled code (rebinding one recompiles)
                     (Value::Func(fid), _) => self.lit(Lit::Func(*fid)),
+                    // a type passed as a value (`floor(Int, x)`); type bindings are constants
+                    (v @ Value::Type(_), _) => self.lit(Lit::Const(j_vm::tier::const_id(v))),
                     _ => return bail(format!("global `{}`", self.it.global_names[g])),
                 }
             }
@@ -389,7 +398,7 @@ impl<'a> Builder<'a> {
                 if !kw.is_empty() {
                     return bail("keyword arguments");
                 }
-                let Some(fv) = callee_value(self.it, f) else { return bail("call of a non-constant function") };
+                let Some(fv) = callee_value(self.it, f) else { return bail(format!("call of a non-constant function{}", self.callee_desc(f))) };
                 if let Some(r) = self.emit_constructor(&fv, args)? {
                     return Ok(r);
                 }
@@ -404,7 +413,7 @@ impl<'a> Builder<'a> {
                     return bail("keyword arguments");
                 }
                 let LValue::Local(s) = target else { return bail("in-out call on a global") };
-                let Some(fv) = callee_value(self.it, f) else { return bail("call of a non-constant function") };
+                let Some(fv) = callee_value(self.it, f) else { return bail(format!("call of a non-constant function{}", self.callee_desc(f))) };
                 // T0's order: the other arguments, then the in-out variable
                 let Some(rest) = self.emit_args(&args[1..])? else { return Ok(None) };
                 let x = self.read(*s, self.cur);
@@ -457,9 +466,40 @@ impl<'a> Builder<'a> {
                 if !kw.is_empty() {
                     return bail("broadcast with keyword arguments");
                 }
-                let Some(fv) = callee_value(self.it, f) else { return bail("broadcast of a non-constant function") };
+                let Some(fv) = callee_value(self.it, f) else { return bail(format!("broadcast of a non-constant function{}", self.callee_desc(f))) };
                 let Some(xs) = self.emit_all(&args.iter().collect::<Vec<_>>())? else { return Ok(None) };
                 self.push(Op::Bcast { f: fv, op: *op, args: xs })
+            }
+            Tuple(args) => {
+                let Some(xs) = self.emit_args(args)? else { return Ok(None) };
+                self.push(Op::MkTuple(xs))
+            }
+            Destructure { targets, val } => {
+                let slots: Vec<u32> = targets
+                    .iter()
+                    .map(|t| match t {
+                        LValue::Local(s) => Ok(*s),
+                        LValue::Global(_) => bail("destructuring into a global"),
+                    })
+                    .collect::<IResult<_>>()?;
+                match &**val {
+                    // `a, b = x, y` as a statement: no tuple (all right-hand sides first, as T0)
+                    Tuple(args) if !want && args.len() == slots.len() && args.iter().all(|a| !a.splat) => {
+                        let Some(xs) = self.emit_args(args)? else { return Ok(None) };
+                        for (s, x) in slots.iter().zip(xs) {
+                            self.write(*s, self.cur, x);
+                        }
+                        self.nothing()
+                    }
+                    v => {
+                        let Some(t) = self.emit(v, true)? else { return Ok(None) };
+                        for (i, s) in slots.iter().enumerate() {
+                            let x = self.push(Op::Part(t, i as u32));
+                            self.write(*s, self.cur, x);
+                        }
+                        t
+                    }
+                }
             }
             TypedVect(t, elts) if elts.is_empty() => {
                 // `Float64[]` / `Int[]`: an empty vector
@@ -472,8 +512,18 @@ impl<'a> Builder<'a> {
                 let n = self.lit(Lit::Int(0));
                 self.push(Op::Fill(x, vec![n]))
             }
+            TypeVal(t) => self.lit(Lit::Const(j_vm::tier::const_id(&Value::Type(Rc::new(t.clone()))))),
             other => return bail(format!("unsupported construct {}", node_name(other))),
         }))
+    }
+
+    /// ` `name`` of a callee node, for messages.
+    fn callee_desc(&self, f: &Node) -> String {
+        match f {
+            Node::Global(g) => format!(" `{}`", self.it.global_names[*g as usize]),
+            Node::Local(s) => format!(" `{}`", self.slot_name(*s)),
+            _ => String::new(),
+        }
     }
 
     fn call(&mut self, fv: Value, args: Vec<V>, inout: bool) -> IResult<V> {
@@ -675,13 +725,18 @@ impl<'a> Builder<'a> {
         let header = self.new_block();
         self.jump(header, vec![]);
         self.cur = header;
-        let Some(cv) = self.emit(c, true)? else {
-            self.seal(header);
-            return Ok(None);
-        };
         let bodyb = self.new_block();
         let exit = self.new_block();
-        self.br(cv, bodyb, vec![], exit, vec![]);
+        if matches!(c, Node::Const(Value::Bool(true))) {
+            // `while true`: leaves only by `break` (or `return`)
+            self.jump(bodyb, vec![]);
+        } else {
+            let Some(cv) = self.emit(c, true)? else {
+                self.seal(header);
+                return Ok(None);
+            };
+            self.br(cv, bodyb, vec![], exit, vec![]);
+        }
         self.seal(bodyb);
         self.cur = bodyb;
         self.loops.push((header, exit));
@@ -1355,7 +1410,9 @@ impl Classes {
         for &b in &f.rpo {
             for inst in &f.blocks[b as usize].insts {
                 match &inst.op {
-                    Op::SetIndex(a, ..) | Op::SetElt(a, ..) | Op::TypeAssert(a, _) | Op::Unique(a) => c.union(*a, inst.dst),
+                    Op::SetIndex(a, ..) | Op::SetElt(a, ..) | Op::TypeAssert(a, _) | Op::Unique(a) | Op::Part(a, _) => c.union(*a, inst.dst),
+                    // a tuple shares its arrays' buffers
+                    Op::MkTuple(xs) => xs.iter().for_each(|x| c.union(*x, inst.dst)),
                     Op::Call { args, inout: true, .. } => {
                         first_arg.insert(inst.dst, args[0]);
                     }

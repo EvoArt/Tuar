@@ -96,6 +96,11 @@ pub enum Op {
     NewStruct(u32, Vec<V>),
     /// `x.field` of a struct.
     GetField(V, Sym),
+    /// A tuple of the operands (`(a, b)`); takes a reference to arrays among them.
+    MkTuple(Vec<V>),
+    /// Element `i` (0-based) of a tuple (`t[i + 1]`, destructuring); an array element comes with
+    /// a reference of its own.
+    Part(V, u32),
     /// `f.(args...)` / `a .op b` (not fused): computed by the runtime's broadcast.
     Bcast {
         f: Value,
@@ -119,10 +124,20 @@ impl Op {
     pub fn operands(&self) -> Vec<V> {
         match self {
             Op::Undef | Op::Const(_) => vec![],
-            Op::Neg(a) | Op::Not(a) | Op::Len(a) | Op::TypeAssert(a, _) | Op::Check(_, a) | Op::Final(a) | Op::Inc(a) | Op::Dec(a) | Op::Unique(a) | Op::GetField(a, _) => vec![*a],
+            Op::Neg(a)
+            | Op::Not(a)
+            | Op::Len(a)
+            | Op::TypeAssert(a, _)
+            | Op::Check(_, a)
+            | Op::Final(a)
+            | Op::Inc(a)
+            | Op::Dec(a)
+            | Op::Unique(a)
+            | Op::GetField(a, _)
+            | Op::Part(a, _) => vec![*a],
             Op::NewVec { len, .. } => vec![*len],
             Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) => vec![*a, *b],
-            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) => args.clone(),
+            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) | Op::MkTuple(args) => args.clone(),
             Op::Index(a, idx) | Op::Elt(a, idx) | Op::Fill(a, idx) => std::iter::once(*a).chain(idx.iter().copied()).collect(),
             Op::SetIndex(a, idx, v) | Op::SetElt(a, idx, v) => std::iter::once(*a).chain(idx.iter().copied()).chain(std::iter::once(*v)).collect(),
             Op::Select(a, i, v) => vec![*a, *i, *v],
@@ -133,15 +148,23 @@ impl Op {
     pub fn map_operands(&mut self, f: &mut dyn FnMut(V) -> V) {
         match self {
             Op::Undef | Op::Const(_) => {}
-            Op::Neg(a) | Op::Not(a) | Op::Len(a) | Op::TypeAssert(a, _) | Op::Check(_, a) | Op::Final(a) | Op::Inc(a) | Op::Dec(a) | Op::Unique(a) | Op::GetField(a, _) => {
-                *a = f(*a)
-            }
+            Op::Neg(a)
+            | Op::Not(a)
+            | Op::Len(a)
+            | Op::TypeAssert(a, _)
+            | Op::Check(_, a)
+            | Op::Final(a)
+            | Op::Inc(a)
+            | Op::Dec(a)
+            | Op::Unique(a)
+            | Op::GetField(a, _)
+            | Op::Part(a, _) => *a = f(*a),
             Op::NewVec { len, .. } => *len = f(*len),
             Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) => {
                 *a = f(*a);
                 *b = f(*b);
             }
-            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) => args.iter_mut().for_each(|a| *a = f(*a)),
+            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) | Op::MkTuple(args) => args.iter_mut().for_each(|a| *a = f(*a)),
             Op::Index(a, idx) | Op::Elt(a, idx) | Op::Fill(a, idx) => {
                 *a = f(*a);
                 idx.iter_mut().for_each(|x| *x = f(*x));
@@ -395,6 +418,8 @@ impl Func {
                     Op::VecLit(xs) => format!("[{}]", list(xs)),
                     Op::NewStruct(def, xs) => format!("new struct#{def}({})", list(xs)),
                     Op::GetField(a, fld) => format!("{}.{fld}", name(*a)),
+                    Op::MkTuple(xs) => format!("({}{})", list(xs), if xs.len() == 1 { "," } else { "" }),
+                    Op::Part(a, i) => format!("part {}[{}]", name(*a), i + 1),
                     Op::Bcast { op: Some(op), args, .. } => format!("broadcast {}({})", op.name(), list(args)),
                     Op::Bcast { args, .. } => format!("broadcast f.({})", list(args)),
                     Op::TypeAssert(a, t) => format!("{}::{t:?}", name(*a)),

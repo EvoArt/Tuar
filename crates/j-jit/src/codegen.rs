@@ -24,7 +24,7 @@ use cranelift_module::{FuncId, Linkage, Module};
 use j_vm::interp::Interp;
 use j_vm::lower::BinOp;
 use j_vm::tier::Kind;
-use j_vm::value::Sym;
+use j_vm::value::{Sym, Value};
 use std::collections::HashMap;
 
 mod simd;
@@ -44,9 +44,10 @@ fn kind_types(k: Kind) -> Vec<Type> {
         Kind::Bool => vec![types::I8],
         Kind::Int => vec![types::I64],
         Kind::Float => vec![types::F64],
-        Kind::VecF | Kind::VecI => vec![types::I64; 3],
+        Kind::VecF | Kind::VecI | Kind::VecB => vec![types::I64; 3],
         Kind::MatF => vec![types::I64; 4],
         Kind::Struct(def) => j_vm::tier::struct_layout(def).expect("struct layout").iter().flat_map(|f| kind_types(*f)).collect(),
+        Kind::Tuple(id) => j_vm::tier::tuple_elts(id).iter().flat_map(|e| kind_types(*e)).collect(),
     }
 }
 
@@ -86,6 +87,20 @@ pub fn entry_sig(m: &dyn Module) -> Signature {
         sig.params.push(AbiParam::new(types::I64));
     }
     sig
+}
+
+/// Cranelift type of an array kind's elements.
+fn elt_type(k: Kind) -> Type {
+    match k {
+        Kind::VecI => types::I64,
+        Kind::VecB => types::I8,
+        _ => types::F64,
+    }
+}
+
+/// Byte offset of linear (0-based) element `lin` of an array of kind `k`.
+fn elt_offset(g: &mut Gen, k: Kind, lin: Cv) -> Cv {
+    if k == Kind::VecB { lin } else { g.b.ins().ishl_imm_u(lin, 3) }
 }
 
 fn bargs(vals: &[Cv]) -> Vec<BlockArg> {
@@ -162,6 +177,8 @@ struct Gen<'a, 'b> {
     fields: Vec<Vec<Sym>>,
     /// Block parameters replaced by the value whose buffer they always hold.
     alias: HashMap<V, V>,
+    /// Generic function of each operator (arithmetic on arrays calls it through the runtime).
+    op_fids: HashMap<BinOp, u32>,
 }
 
 pub fn gen_native(jit: &mut Jit, it: &mut Interp, sid: usize) -> IResult<Function> {
@@ -209,6 +226,19 @@ pub fn gen_native(jit: &mut Jit, it: &mut Interp, sid: usize) -> IResult<Functio
             site_ids: HashMap::new(),
             fields: it.types.structs.iter().map(|d| d.fields.clone()).collect(),
             alias: HashMap::new(),
+            op_fids: {
+                let mut m = HashMap::new();
+                for &b in &f.rpo {
+                    for inst in &f.blocks[b as usize].insts {
+                        if let Op::Bin(op, ..) = inst.op {
+                            if let Some(Value::Func(fid)) = it.global_value(op.name()) {
+                                m.insert(op, *fid);
+                            }
+                        }
+                    }
+                }
+                m
+            },
         };
         let r = g.body();
         let Gen { b, sites, .. } = g;
@@ -370,13 +400,23 @@ impl<'a, 'b> Gen<'a, 'b> {
                 self.raise_if(bad, "jit_raise_stack", &[]);
             }
             let simd = f.unrolled.iter().find(|u| u.block == bb).is_some_and(|u| self.emit_simd(u));
+            let mut dead = false;
             if !simd {
                 for inst in &f.blocks[bb as usize].insts {
                     self.line = inst.line;
                     self.unwind = inst.unwind.clone();
                     let out = self.emit(&inst.op, inst.dst)?;
                     self.vals[inst.dst as usize] = out;
+                    if matches!(inst.op, Op::Call { .. }) && self.ty(inst.dst) == Ty::Bottom {
+                        // a builtin that always raises (`error`): the rest of the block never runs
+                        self.return_dummy();
+                        dead = true;
+                        break;
+                    }
                 }
+            }
+            if dead {
+                continue;
             }
             match f.term(bb) {
                 Term::Unreachable => self.return_dummy(),
@@ -518,8 +558,9 @@ impl<'a, 'b> Gen<'a, 'b> {
     fn release(&mut self) {
         let u = self.unwind.clone();
         for v in &u.dec {
-            let rc = self.vals[*v as usize][0];
-            self.call_helper("jit_dec", &[rc]);
+            for rc in self.refs(*v) {
+                self.call_helper("jit_dec", &[rc]);
+            }
         }
         if u.drop_callee_final {
             let ctx = self.ctx;
@@ -553,6 +594,25 @@ impl<'a, 'b> Gen<'a, 'b> {
         self.b.switch_to_block(cont);
     }
 
+    /// The `Rc` pointers of the arrays a value holds (itself, or inside a tuple).
+    fn refs(&self, v: V) -> Vec<Cv> {
+        let vals = &self.vals[v as usize];
+        self.kind(v).ref_words().into_iter().map(|w| vals[w]).collect()
+    }
+
+    /// Element `i` of tuple `t`: its words, with a reference to each array in it.
+    fn part(&mut self, t: V, i: usize) -> IResult<Vec<Cv>> {
+        let Kind::Tuple(id) = self.kind(t) else { return Err(Bail("part of a non-tuple".into())) };
+        let elts = j_vm::tier::tuple_elts(id);
+        let e = *elts.get(i).ok_or_else(|| Bail("tuple index".into()))?;
+        let off: usize = elts[..i].iter().map(|k| k.words()).sum();
+        let ws = self.vals[t as usize][off..off + e.words()].to_vec();
+        for w in e.ref_words() {
+            self.call_helper("jit_inc", &[ws[w]]);
+        }
+        Ok(ws)
+    }
+
     fn to_f64(&mut self, k: Kind, v: Cv) -> Cv {
         match k {
             Kind::Int => self.b.ins().fcvt_from_sint(types::F64, v),
@@ -579,6 +639,10 @@ impl<'a, 'b> Gen<'a, 'b> {
                 Lit::Bool(x) => vec![self.b.ins().iconst(types::I8, *x as i64)],
                 Lit::Func(_) | Lit::Const(_) => vec![],
             },
+            Op::Bin(op, a, b) if self.kind(*a).is_array() || self.kind(*b).is_array() => {
+                let fid = *self.op_fids.get(op).ok_or_else(|| Bail(format!("operator {}", op.name())))?;
+                self.emit_rt(RtFn::Builtin(fid), &[*a, *b], dst, false)
+            }
             Op::Bin(op, a, b) => {
                 let x = (self.kind(*a), self.val(*a));
                 let y = (self.kind(*b), self.val(*b));
@@ -610,6 +674,8 @@ impl<'a, 'b> Gen<'a, 'b> {
                 }
                 out
             }
+            Op::MkTuple(xs) => xs.iter().flat_map(|x| self.vals[*x as usize].clone()).collect(),
+            Op::Part(t, i) => self.part(*t, *i as usize)?,
             Op::GetField(o, field) => {
                 let Kind::Struct(def) = self.kind(*o) else { return Err(Bail("field access".into())) };
                 let i = self.it_fields(def).iter().position(|f| f == field).ok_or_else(|| Bail("field".into()))?;
@@ -632,6 +698,33 @@ impl<'a, 'b> Gen<'a, 'b> {
                         self.b.ins().jump(cont, &[]);
                         self.b.switch_to_block(cont);
                         vec![]
+                    }
+                    Target::Intr(Intr::ToInt(mode, fid)) => {
+                        // in range: native; otherwise the builtin raises T0's InexactError
+                        let x = self.to_f64(kinds[1], flat[0]);
+                        let y = match mode {
+                            0 => self.b.ins().floor(x),
+                            1 => self.b.ins().ceil(x),
+                            2 => self.b.ins().nearest(x),
+                            _ => self.b.ins().trunc(x),
+                        };
+                        let ay = self.b.ins().fabs(y);
+                        let lim = self.b.ins().f64const(9.2e18);
+                        let ok = self.b.ins().fcmp(FloatCC::LessThanOrEqual, ay, lim);
+                        let fast = self.b.create_block();
+                        let cold = self.b.create_block();
+                        let cont = self.b.create_block();
+                        let r = self.b.append_block_param(cont, types::I64);
+                        self.b.set_cold_block(cold);
+                        self.b.ins().brif(ok, fast, &[], cold, &[]);
+                        self.b.switch_to_block(fast);
+                        let n = self.b.ins().fcvt_to_sint(types::I64, y);
+                        self.b.ins().jump(cont, &[BlockArg::Value(n)]);
+                        self.b.switch_to_block(cold);
+                        let v = self.emit_rt(RtFn::Builtin(fid), args, dst, false);
+                        self.b.ins().jump(cont, &[BlockArg::Value(v[0])]);
+                        self.b.switch_to_block(cont);
+                        vec![r]
                     }
                     Target::Intr(i) => self.emit_intr(i, &kinds, &flat)?,
                     Target::Rt(fid) => self.emit_rt(RtFn::Builtin(fid), args, dst, *inout),
@@ -671,9 +764,9 @@ impl<'a, 'b> Gen<'a, 'b> {
             Op::Elt(a, idx) => {
                 let arr = self.vals[*a as usize].clone();
                 let iv: Vec<Cv> = idx.iter().map(|x| self.val(*x)).collect();
-                let addr = self.elt_addr_unchecked(&arr, &iv);
-                let ty = if self.kind(*a) == Kind::VecI { types::I64 } else { types::F64 };
-                vec![self.b.ins().load(ty, MemFlagsData::trusted(), addr, 0)]
+                let k = self.kind(*a);
+                let addr = self.elt_addr_unchecked(k, &arr, &iv);
+                vec![self.b.ins().load(elt_type(k), MemFlagsData::trusted(), addr, 0)]
             }
             Op::InBounds(a, rs) => {
                 let k = self.kind(*a);
@@ -692,13 +785,16 @@ impl<'a, 'b> Gen<'a, 'b> {
                 }
                 vec![ok]
             }
+            Op::Index(a, idx) if matches!(self.kind(*a), Kind::Tuple(_)) => {
+                let Some(Lit::Int(i)) = self.consts[idx[0] as usize] else { return Err(Bail("tuple index".into())) };
+                self.part(*a, (i - 1) as usize)?
+            }
             Op::Index(a, idx) => {
                 let k = self.kind(*a);
                 let arr = self.vals[*a as usize].clone();
                 let iv: Vec<Cv> = idx.iter().map(|x| self.val(*x)).collect();
                 let addr = self.elt_addr(k, &arr, &iv);
-                let ty = if k == Kind::VecI { types::I64 } else { types::F64 };
-                vec![self.b.ins().load(ty, MemFlagsData::trusted(), addr, 0)]
+                vec![self.b.ins().load(elt_type(k), MemFlagsData::trusted(), addr, 0)]
             }
             Op::SetIndex(a, idx, v) => {
                 // in place: `build::check_inplace` proved no other version of the buffer is live
@@ -707,7 +803,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let iv: Vec<Cv> = idx.iter().map(|x| self.val(*x)).collect();
                 let addr = self.elt_addr(k, &arr, &iv);
                 let x = self.val(*v);
-                let stored = if k == Kind::VecI { x } else { self.to_f64(self.kind(*v), x) };
+                let stored = if elt_type(k) == types::F64 { self.to_f64(self.kind(*v), x) } else { x };
                 self.b.ins().store(MemFlagsData::trusted(), stored, addr, 0);
                 arr
             }
@@ -722,9 +818,9 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let k = self.kind(*a);
                 let arr = self.vals[*a as usize].clone();
                 let x = self.val(*v);
-                let stored = if k == Kind::VecI { x } else { self.to_f64(self.kind(*v), x) };
+                let stored = if elt_type(k) == types::F64 { self.to_f64(self.kind(*v), x) } else { x };
                 let iv: Vec<Cv> = idx.iter().map(|x| self.val(*x)).collect();
-                let addr = self.elt_addr_unchecked(&arr, &iv);
+                let addr = self.elt_addr_unchecked(k, &arr, &iv);
                 self.b.ins().store(MemFlagsData::trusted(), stored, addr, 0);
                 arr
             }
@@ -763,13 +859,15 @@ impl<'a, 'b> Gen<'a, 'b> {
                 arr
             }
             Op::Inc(a) => {
-                let rc = self.vals[*a as usize][0];
-                self.call_helper("jit_inc", &[rc]);
+                for rc in self.refs(*a) {
+                    self.call_helper("jit_inc", &[rc]);
+                }
                 vec![]
             }
             Op::Dec(a) => {
-                let rc = self.vals[*a as usize][0];
-                self.call_helper("jit_dec", &[rc]);
+                for rc in self.refs(*a) {
+                    self.call_helper("jit_dec", &[rc]);
+                }
                 vec![]
             }
             Op::Unique(a) => {
@@ -852,14 +950,14 @@ impl<'a, 'b> Gen<'a, 'b> {
 
     /// Address of `arr[idx...]` (1-based) for indices known to be in bounds. Same arithmetic as
     /// `elt_addr`, so the two can share it.
-    fn elt_addr_unchecked(&mut self, arr: &[Cv], idx: &[Cv]) -> Cv {
+    fn elt_addr_unchecked(&mut self, k: Kind, arr: &[Cv], idx: &[Cv]) -> Cv {
         let mut lin = self.b.ins().iadd_imm_s(idx[0], -1);
         if idx.len() > 1 {
             let j0 = self.b.ins().iadd_imm_s(idx[1], -1);
             let col = self.b.ins().imul(j0, arr[2]);
             lin = self.b.ins().iadd(lin, col);
         }
-        let off = self.b.ins().ishl_imm_u(lin, 3);
+        let off = elt_offset(self, k, lin);
         self.b.ins().iadd(arr[1], off)
     }
 
@@ -884,7 +982,7 @@ impl<'a, 'b> Gen<'a, 'b> {
         let n = self.iconst(idx.len() as i64);
         let j = if idx.len() > 1 { idx[1] } else { self.iconst(0) };
         self.raise_if(bad, "jit_raise_bounds", &[arr[0], n, idx[0], j]);
-        let off = self.b.ins().ishl_imm_u(lin, 3);
+        let off = elt_offset(self, k, lin);
         self.b.ins().iadd(arr[1], off)
     }
 
@@ -950,7 +1048,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                     self.b.ins().fcmp(FloatCC::Equal, d, zero)
                 }
             },
-            Intr::Check(_) => unreachable!("handled at the call"),
+            Intr::Check(_) | Intr::ToInt(..) => unreachable!("handled at the call"),
             Intr::Abs => match k0 {
                 Kind::Int => self.b.ins().iabs(args[0]),
                 _ => self.b.ins().fabs(args[0]),
