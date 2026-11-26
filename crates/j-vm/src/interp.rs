@@ -518,7 +518,7 @@ impl Interp {
         }
         let sid = self.types.structs.len() as u32;
         let ctor = self.fns.len() as u32;
-        self.fns.push(Function { name: Rc::from(name.as_str()), methods: Vec::new(), builtin: None, base: false });
+        self.fns.push(Function { name: Rc::from(name.as_str()), methods: Vec::new(), builtin: None, base: self.base_mode });
         let n = fields.len();
         let lam = Lambda {
             name: Rc::from(name.as_str()),
@@ -539,7 +539,7 @@ impl Interp {
             self.fns[ctor as usize].methods.push(Method::new(vec![Type::Any; n], false, Rc::new(lam)));
         } else {
             let nf = self.fns.len() as u32;
-            self.fns.push(Function { name: Rc::from(name.as_str()), methods: vec![Method::new(vec![Type::Any; n], false, Rc::new(lam))], builtin: None, base: false });
+            self.fns.push(Function { name: Rc::from(name.as_str()), methods: vec![Method::new(vec![Type::Any; n], false, Rc::new(lam))], builtin: None, base: self.base_mode });
             self.set_global(&new_name, Value::Func(nf));
         }
         // compiled code holds immutable structs of Float64 / Int64 / Bool fields unboxed
@@ -1019,6 +1019,42 @@ impl Interp {
         match self.lazy.get(name).copied() {
             Some(i) => self.load_stdlib(i).map(|_| true),
             None => Ok(false),
+        }
+    }
+
+    /// Before compiling a method: load the standard-library files that define names it (or user
+    /// functions it calls) refers to, so the compiler sees them as known functions and types.
+    pub fn preload_for_jit(&mut self, fid: u32, m: u32) {
+        if self.lazy.is_empty() {
+            return;
+        }
+        let mut todo = vec![self.fns[fid as usize].methods[m as usize].lambda.clone()];
+        let mut seen: std::collections::HashSet<*const Lambda> = std::collections::HashSet::new();
+        while let Some(lam) = todo.pop() {
+            if !seen.insert(Rc::as_ptr(&lam)) {
+                continue;
+            }
+            let mut globals = Vec::new();
+            fn walk(n: &Node, out: &mut Vec<u32>) {
+                if let Node::Global(g) = n {
+                    out.push(*g);
+                }
+                n.for_each_child(&mut |c| walk(c, out));
+            }
+            walk(&lam.body, &mut globals);
+            for g in globals {
+                match &self.globals[g as usize] {
+                    Value::Undef => {
+                        let name = self.global_names[g as usize].clone();
+                        let _ = self.load_stdlib_name(&name);
+                    }
+                    Value::Func(f) if !self.fns[*f as usize].base => {
+                        let f = *f;
+                        todo.extend(self.fns[f as usize].methods.iter().map(|m| m.lambda.clone()));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 

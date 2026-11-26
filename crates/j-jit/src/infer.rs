@@ -51,7 +51,10 @@ pub enum Intr {
     Abs2,
     /// index into `MATH2`
     Math2(usize),
+    /// index into `MATH3`
+    Math3(usize),
     IsInteger,
+    Clamp,
     /// `_check_dom` / `_check_arg` (builtin fid): a branch, the runtime is called only to raise
     Check(u32),
 }
@@ -126,7 +129,11 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
         (_, [x, y]) if scalar(*x) && scalar(*y) && j_vm::builtins::MATH2.iter().any(|m| m.0 == name) => {
             Intr::Math2(j_vm::builtins::MATH2.iter().position(|m| m.0 == name).unwrap())
         }
+        (_, [x, y, z]) if scalar(*x) && scalar(*y) && scalar(*z) && j_vm::builtins::MATH3.iter().any(|m| m.0 == name) => {
+            Intr::Math3(j_vm::builtins::MATH3.iter().position(|m| m.0 == name).unwrap())
+        }
         ("isinteger", [k]) if scalar(*k) => Intr::IsInteger,
+        ("clamp", [x, l, h]) if scalar(*x) && scalar(*l) && scalar(*h) => Intr::Clamp,
         ("_check_dom", [Kind::Bool, Kind::Const(_), v, Kind::Const(_)]) if scalar(*v) => Intr::Check(fid),
         ("_check_arg", [Kind::Bool, Kind::Const(_), Kind::Const(_)]) => Intr::Check(fid),
         _ if RT_NAMES.contains(&name) => return Ok(Target::Rt(fid)),
@@ -141,7 +148,14 @@ pub fn intr_kind(i: Intr, args: &[Kind]) -> Kind {
         Intr::Abs | Intr::Abs2 => args[0],
         Intr::Length | Intr::Size => Kind::Int,
         Intr::IsEven | Intr::IsOdd | Intr::IsInteger => Kind::Bool,
-        Intr::Math2(_) => Kind::Float,
+        Intr::Math2(_) | Intr::Math3(_) => Kind::Float,
+        Intr::Clamp => {
+            if args.iter().all(|k| *k == Kind::Int) {
+                Kind::Int
+            } else {
+                Kind::Float
+            }
+        }
         Intr::Check(_) => Kind::Nothing,
     }
 }

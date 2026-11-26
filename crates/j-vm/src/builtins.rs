@@ -801,7 +801,49 @@ pub const MATH1: &[(&str, fn(f64) -> f64, bool)] = &[
 
 /// Two-argument Float64 functions compiled code calls natively (T0 registers them as builtins
 /// elsewhere; both tiers use these same functions).
-pub const MATH2: &[(&str, fn(f64, f64) -> f64)] = &[("xlogy", crate::specfun::xlogy), ("xlog1py", crate::specfun::xlog1py), ("logbeta", crate::specfun::logbeta)];
+pub const MATH2: &[(&str, fn(f64, f64) -> f64)] = &[
+    ("xlogy", crate::specfun::xlogy),
+    ("xlog1py", crate::specfun::xlog1py),
+    ("logbeta", crate::specfun::logbeta),
+    // regularized incomplete gamma P(a, x) and Q(a, x), one at a time (compiled code has no tuples)
+    ("_gamma_p", |a, x| crate::specfun::gamma_inc(a, x).0),
+    ("_gamma_q", |a, x| crate::specfun::gamma_inc(a, x).1),
+];
+
+/// Three-argument Float64 functions compiled code calls natively (and T0 builtins).
+pub const MATH3: &[(&str, fn(f64, f64, f64) -> f64)] = &[
+    ("_beta_p", |a, b, x| crate::specfun::beta_inc(a, b, x).0),
+    ("_beta_q", |a, b, x| crate::specfun::beta_inc(a, b, x).1),
+    ("gamma_inc_inv", crate::specfun::gamma_inc_inv),
+    // x with I_x(a, b) = p, and with 1 - I_x(a, b) = q
+    ("_beta_inv", |a, b, p| crate::specfun::beta_inc_inv(a, b, p, 1.0 - p)),
+    ("_beta_cinv", |a, b, q| crate::specfun::beta_inc_inv(a, b, 1.0 - q, q)),
+];
+
+fn math2_builtin<const I: usize>(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, MATH2[I].0, a, 2, 2)?;
+    let (x, y) = (to_f64(it, &a[0])?, to_f64(it, &a[1])?);
+    Ok(Value::Float((MATH2[I].1)(x, y)))
+}
+
+fn math3_builtin<const I: usize>(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, MATH3[I].0, a, 3, 3)?;
+    let (x, y, z) = (to_f64(it, &a[0])?, to_f64(it, &a[1])?, to_f64(it, &a[2])?);
+    Ok(Value::Float((MATH3[I].1)(x, y, z)))
+}
+
+/// T0 builtins for the `_`-prefixed MATH2/MATH3 entries (the others are registered elsewhere).
+fn register_math23(it: &mut Interp) {
+    macro_rules! reg2 {
+        ($($i:literal)*) => { $(if $i < MATH2.len() && MATH2[$i].0.starts_with('_') { it.def_builtin(MATH2[$i].0, math2_builtin::<$i>); })* };
+    }
+    macro_rules! reg3 {
+        ($($i:literal)*) => { $(if $i < MATH3.len() && (MATH3[$i].0.starts_with('_')) { it.def_builtin(MATH3[$i].0, math3_builtin::<$i>); })* };
+    }
+    reg2!(0 1 2 3 4 5 6 7);
+    reg3!(0 1 2 3 4 5 6 7);
+    assert!(MATH2.len() <= 8 && MATH3.len() <= 8, "extend register_math23");
+}
 
 fn math1_builtin<const I: usize>(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     unary_float(it, MATH1[I].0, a, MATH1[I].1)
@@ -980,6 +1022,15 @@ fn b_max(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 fn b_clamp(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "clamp", a, 3, 3)?;
+    // scalars: Julia's ifelse(x > hi, hi, ifelse(x < lo, lo, x)) in the promoted type (as the JIT)
+    match (&a[0], &a[1], &a[2]) {
+        (Value::Int(x), Value::Int(lo), Value::Int(hi)) => return Ok(Value::Int(if x > hi { *hi } else if x < lo { *lo } else { *x })),
+        (x, lo, hi) if matches!(x, Value::Int(_) | Value::Float(_)) && matches!(lo, Value::Int(_) | Value::Float(_)) && matches!(hi, Value::Int(_) | Value::Float(_)) => {
+            let (x, lo, hi) = (x.as_f64().unwrap(), lo.as_f64().unwrap(), hi.as_f64().unwrap());
+            return Ok(Value::Float(if x > hi { hi } else if x < lo { lo } else { x }));
+        }
+        _ => {}
+    }
     let mut lo = vec![a[0].clone(), a[1].clone()];
     let x = minmax_impl(it, "max", &mut lo, true)?;
     let mut hi = vec![x, a[2].clone()];
@@ -3443,6 +3494,7 @@ pub fn register(it: &mut Interp) {
     }
 
     register_math1(it);
+    register_math23(it);
     it.def_builtin("-", neg);
     // `-` must handle both unary and binary; neg dispatches on arity
     crate::stats::register(it);

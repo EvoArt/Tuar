@@ -205,6 +205,8 @@ pub struct JitCtx {
     pub error: Option<JError>,
     /// Error sites (function name, line), indexed by the site ids baked into native code.
     pub sites: Vec<(Sym, u32)>,
+    /// Sites of the precompiled standard library (ids with the top bit set).
+    pub aot_sites: Vec<(Sym, u32)>,
     /// The interpreter running the native code (set on every entry), for runtime calls of
     /// builtins from native code.
     pub interp: *mut Interp,
@@ -212,11 +214,16 @@ pub struct JitCtx {
 
 impl JitCtx {
     pub fn new() -> JitCtx {
-        JitCtx { err: 0, stack_limit: 0, final_: 0, error: None, sites: Vec::new(), interp: std::ptr::null_mut() }
+        JitCtx { err: 0, stack_limit: 0, final_: 0, error: None, sites: Vec::new(), aot_sites: Vec::new(), interp: std::ptr::null_mut() }
+    }
+    /// (function name, line) of a site id baked into native code.
+    pub fn site_info(&self, site: u32) -> (Sym, u32) {
+        const AOT: u32 = 1 << 31;
+        if site & AOT != 0 { self.aot_sites[(site & !AOT) as usize].clone() } else { self.sites[site as usize].clone() }
     }
     /// Record an error raised at `site` (sets the flag native code tests).
     pub fn raise(&mut self, site: u32, msg: String) {
-        let (name, line) = self.sites[site as usize].clone();
+        let (name, line) = self.site_info(site);
         let mut e = JError::new(msg, line);
         e.trace.push((name, line));
         self.error = Some(e);
@@ -224,7 +231,7 @@ impl JitCtx {
     }
     /// An error passed through the native frame `site` on its way out.
     pub fn trace(&mut self, site: u32) {
-        let s = self.sites[site as usize].clone();
+        let s = self.site_info(site);
         if let Some(e) = &mut self.error {
             e.trace.push(s);
         }
@@ -274,6 +281,11 @@ pub trait JitBackend {
     /// Cumulative compile time per pass, in seconds.
     fn pass_times(&self) -> Vec<(&'static str, f64)> {
         Vec::new()
+    }
+    /// Is native code for this call built into the binary (precompiled standard library)? Then
+    /// it is used from the first call.
+    fn precompiled(&self, _it: &Interp, _fid: u32, _m: u32, _args: &[Value]) -> bool {
+        false
     }
 }
 
@@ -327,14 +339,16 @@ impl Interp {
             let pos = match tier.iter().position(|s| s.key == key) {
                 Some(p) => p,
                 None => {
-                    tier.push(TierSlot { key, epoch, state: TierState::Interp { calls: 0, hot: is_hot(&method.lambda, fid, self) } });
+                    let pre = self.jit.as_ref().is_some_and(|j| j.precompiled(self, fid, m, args));
+                    tier.push(TierSlot { key, epoch, state: TierState::Interp { calls: 0, hot: pre || is_hot(&method.lambda, fid, self) } });
                     tier.len() - 1
                 }
             };
             let slot = &mut tier[pos];
             if slot.epoch != epoch {
                 slot.epoch = epoch;
-                slot.state = TierState::Interp { calls: 0, hot: is_hot(&method.lambda, fid, self) };
+                let pre = self.jit.as_ref().is_some_and(|j| j.precompiled(self, fid, m, args));
+                slot.state = TierState::Interp { calls: 0, hot: pre || is_hot(&method.lambda, fid, self) };
             }
             match &mut slot.state {
                 TierState::Interp { calls, hot } => {
@@ -356,6 +370,7 @@ impl Interp {
             Some(TierState::Native(ne)) => ne,
             Some(_) => return None,
             None => {
+                self.preload_for_jit(fid, m);
                 let mut jit = self.jit.take()?;
                 if let Some(p) = &mut self.prof {
                     let name = self.fns[fid as usize].name.clone();

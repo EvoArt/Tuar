@@ -299,15 +299,15 @@ function gammalogpdf(k::Real, θ::Real, x::Real)
     x < 0 ? -Inf : val
 end
 gammapdf(k::Real, θ::Real, x::Real) = exp(gammalogpdf(k, θ, x))
-gammacdf(k::Real, θ::Real, x::Real) = gamma_inc(k, max(0, x) / θ)[1]
-gammaccdf(k::Real, θ::Real, x::Real) = gamma_inc(k, max(0, x) / θ)[2]
+gammacdf(k::Real, θ::Real, x::Real) = _gamma_p(k, max(0, x) / θ)
+gammaccdf(k::Real, θ::Real, x::Real) = _gamma_q(k, max(0, x) / θ)
 function gammalogcdf(k::Real, θ::Real, x::Real)
-    l, u = gamma_inc(k, max(0, x) / θ)
-    l < 0.7 ? log(l) : log1p(-u)
+    l = _gamma_p(k, max(0, x) / θ)
+    l < 0.7 ? log(l) : log1p(-_gamma_q(k, max(0, x) / θ))
 end
 function gammalogccdf(k::Real, θ::Real, x::Real)
-    l, u = gamma_inc(k, max(0, x) / θ)
-    u < 0.7 ? log(u) : log1p(-l)
+    u = _gamma_q(k, max(0, x) / θ)
+    u < 0.7 ? log(u) : log1p(-_gamma_p(k, max(0, x) / θ))
 end
 gammainvcdf(k::Real, θ::Real, p::Real) = θ * gamma_inc_inv(k, p, 1 - p)
 gammainvccdf(k::Real, θ::Real, p::Real) = θ * gamma_inc_inv(k, 1 - p, p)
@@ -390,15 +390,15 @@ function betalogpdf(α::Real, β::Real, x::Real)
     val = xlogy(α - 1, y) + xlog1py(β - 1, -y) - logbeta(α, β)
     x < 0 || x > 1 ? -Inf : val
 end
-betacdf(α::Real, β::Real, x::Real) = beta_inc(α, β, clamp(x, 0, 1))[1]
-betaccdf(α::Real, β::Real, x::Real) = beta_inc(α, β, clamp(x, 0, 1))[2]
+betacdf(α::Real, β::Real, x::Real) = _beta_p(α, β, clamp(x, 0, 1))
+betaccdf(α::Real, β::Real, x::Real) = _beta_q(α, β, clamp(x, 0, 1))
 
 pdf(d::Beta, x::Real) = exp(betalogpdf(d.α, d.β, x))
 logpdf(d::Beta, x::Real) = betalogpdf(d.α, d.β, x)
 cdf(d::Beta, x::Real) = betacdf(d.α, d.β, x)
 ccdf(d::Beta, x::Real) = betaccdf(d.α, d.β, x)
-quantile(d::Beta, p::Real) = beta_inc_inv(d.α, d.β, p)[1]
-cquantile(d::Beta, p::Real) = beta_inc_inv(d.α, d.β, 1 - p, p)[1]
+quantile(d::Beta, p::Real) = _beta_inv(d.α, d.β, p)
+cquantile(d::Beta, p::Real) = _beta_cinv(d.α, d.β, p)
 function rand(rng::AbstractRNG, d::Beta)
     α, β = d.α, d.β
     if (α <= 1.0) && (β <= 1.0)
@@ -581,7 +581,7 @@ function tdistcdf(ν::Real, x::Real)
     end
 end
 function _fdistinvccdf(ν1, ν2, y)
-    x = beta_inc_inv(ν1 / 2, ν2 / 2, 1 - y, y)[1]
+    x = _beta_cinv(ν1 / 2, ν2 / 2, y)
     x / (1 - x) * ν2 / ν1
 end
 function tdistinvcdf(ν::Real, p::Real)

@@ -101,6 +101,10 @@ pub extern "C" fn jit_math2(f: i64, x: f64, y: f64) -> f64 {
     (j_vm::builtins::MATH2[f as usize].1)(x, y)
 }
 
+pub extern "C" fn jit_math3(f: i64, x: f64, y: f64, z: f64) -> f64 {
+    (j_vm::builtins::MATH3[f as usize].1)(x, y, z)
+}
+
 // ----------------------------------------------------------------------------- arrays
 // Arrays are `Rc<Array>`; native code holds the pointer `Rc::into_raw`/`Rc::as_ptr` returns.
 
@@ -190,6 +194,14 @@ pub struct RtDesc {
     /// `f!(x, ...)`: the first argument is owned (handed over); its final value comes back after
     /// the result.
     pub inout: bool,
+    /// Precompiled code: the descriptor by name (`aot::desc_ser`), resolved on its first call.
+    pub pending: Option<Box<str>>,
+}
+
+impl RtDesc {
+    pub fn new(f: RtFn, args: Vec<Kind>, ret: Kind, inout: bool) -> RtDesc {
+        RtDesc { f, args, ret, inout, pending: None }
+    }
 }
 
 /// Write `v` (of kind `k`) as flattened words at `out`. Arrays come with a reference.
@@ -235,7 +247,14 @@ pub extern "C" fn jit_call_rt(c: *mut JitCtx, site: u64, d: *const RtDesc, words
     // SAFETY: `d` is the descriptor compiled into the call site; `c` is the live context, whose
     // `interp` is the interpreter that entered native code (and is not otherwise in use while
     // native code runs).
-    let (d, it) = unsafe { (&*d, &mut *(*c).interp) };
+    let (d, it) = unsafe { (&mut *(d as *mut RtDesc), &mut *(*c).interp) };
+    if let Some(s) = d.pending.take() {
+        if let Err(e) = crate::aot::resolve_desc(it, d, &s) {
+            it.jit_ctx.raise(site as u32, format!("internal error in precompiled code: {e}"));
+            return;
+        }
+    }
+    let d = &*d;
     let mut args: Vec<Value> = Vec::with_capacity(d.args.len());
     let mut w = 0usize;
     for (i, k) in d.args.iter().enumerate() {
@@ -293,7 +312,7 @@ pub extern "C" fn jit_call_rt(c: *mut JitCtx, site: u64, d: *const RtDesc, words
                 it.jit_ctx.final_ = Rc::into_raw(a) as u64;
             }
             let cx = &mut *it.jit_ctx;
-            let (_, line) = cx.sites[site as usize].clone();
+            let (_, line) = cx.site_info(site as u32);
             if e.trace.is_empty() {
                 e.line = line;
             }
@@ -325,6 +344,7 @@ pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
         ("jit_div", jit_div as *const u8, "iiii", "i"),
         ("jit_math1", jit_math1 as *const u8, "if", "f"),
         ("jit_math2", jit_math2 as *const u8, "iff", "f"),
+        ("jit_math3", jit_math3 as *const u8, "ifff", "f"),
         ("jit_inc", jit_inc as *const u8, "i", ""),
         ("jit_dec", jit_dec as *const u8, "i", ""),
         ("jit_unique", jit_unique as *const u8, "i", "i"),

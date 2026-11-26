@@ -20,8 +20,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::FunctionBuilder;
-use cranelift_jit::JITModule;
-use cranelift_module::{FuncId, Module};
+use cranelift_module::{FuncId, Linkage, Module};
 use j_vm::interp::Interp;
 use j_vm::lower::BinOp;
 use j_vm::tier::Kind;
@@ -67,7 +66,7 @@ pub fn ret_sig(s: &Spec) -> Vec<Type> {
     v
 }
 
-pub fn native_sig(_m: &JITModule, s: &Spec) -> Signature {
+pub fn native_sig(_m: &dyn Module, s: &Spec) -> Signature {
     let mut sig = Signature::new(CallConv::Tail);
     sig.params.push(AbiParam::new(types::I64));
     for k in &s.params {
@@ -81,7 +80,7 @@ pub fn native_sig(_m: &JITModule, s: &Spec) -> Signature {
     sig
 }
 
-pub fn entry_sig(m: &JITModule) -> Signature {
+pub fn entry_sig(m: &dyn Module) -> Signature {
     let mut sig = m.make_signature();
     for _ in 0..3 {
         sig.params.push(AbiParam::new(types::I64));
@@ -96,9 +95,10 @@ fn bargs(vals: &[Cv]) -> Vec<BlockArg> {
 /// `entry(ctx, args, ret)`: unpack flattened words, call the native function, store the result.
 pub fn gen_entry(jit: &mut Jit, sid: usize, id: FuncId) -> IResult<Function> {
     let spec = &jit.specs[sid];
-    let tc = jit.module.target_config();
-    let mut func = Function::with_name_signature(UserFuncName::user(1, id.as_u32()), entry_sig(&jit.module));
-    let callee = jit.module.declare_func_in_func(spec.func.unwrap(), &mut func);
+    let module = jit.module.get();
+    let tc = module.target_config();
+    let mut func = Function::with_name_signature(UserFuncName::user(1, id.as_u32()), entry_sig(module));
+    let callee = module.declare_func_in_func(spec.func.unwrap(), &mut func);
     let mut b = FunctionBuilder::new(&mut func, &mut jit.fctx);
     let blk = b.create_block();
     b.append_block_params_for_function_params(blk);
@@ -134,7 +134,9 @@ pub fn gen_entry(jit: &mut Jit, sid: usize, id: FuncId) -> IResult<Function> {
 
 struct Gen<'a, 'b> {
     b: FunctionBuilder<'b>,
-    module: &'a mut JITModule,
+    module: &'a mut dyn Module,
+    /// Building the precompiled image: descriptors and sites are recorded here, by symbol.
+    aot: Option<&'a mut crate::aot::AotOut>,
     specs: &'a [Spec],
     map: &'a HashMap<(u32, u32, Vec<Kind>), usize>,
     helpers: &'a HashMap<&'static str, FuncId>,
@@ -163,11 +165,15 @@ struct Gen<'a, 'b> {
 }
 
 pub fn gen_native(jit: &mut Jit, it: &mut Interp, sid: usize) -> IResult<Function> {
-    let Jit { module, specs, map, helpers, fctx, .. } = jit;
+    let Jit { module, specs, map, helpers, fctx, aot, .. } = jit;
+    let module = module.get();
     let spec = &specs[sid];
     let sig = native_sig(module, spec);
     let mut func = Function::with_name_signature(UserFuncName::user(0, spec.func.unwrap().as_u32()), sig);
-    let site_base = it.jit_ctx.sites.len() as u32;
+    let site_base = match aot {
+        Some(a) => crate::aot::AOT_SITE_BIT | a.sites.len() as u32,
+        None => it.jit_ctx.sites.len() as u32,
+    };
     let tc = module.target_config();
     let f = spec.code.as_ref().ok_or_else(|| Bail("no IR".into()))?;
     let mut consts = vec![None; f.nvals as usize];
@@ -183,6 +189,7 @@ pub fn gen_native(jit: &mut Jit, it: &mut Interp, sid: usize) -> IResult<Functio
         let mut g = Gen {
             b,
             module,
+            aot: aot.as_mut(),
             specs,
             map,
             helpers,
@@ -211,7 +218,10 @@ pub fn gen_native(jit: &mut Jit, it: &mut Interp, sid: usize) -> IResult<Functio
         (sites, r)
     };
     res?;
-    it.jit_ctx.sites.extend(sites);
+    match &mut jit.aot {
+        Some(a) => a.sites.extend(sites),
+        None => it.jit_ctx.sites.extend(sites),
+    }
     Ok(func)
 }
 
@@ -439,6 +449,25 @@ impl<'a, 'b> Gen<'a, 'b> {
             }
         };
         self.b.ins().iconst(types::I64, id as i64)
+    }
+
+    /// Address of a runtime-call descriptor: baked into JIT code (the descriptor lives as long as
+    /// the code, which is never freed); an imported symbol `jaot_d<k>` in the precompiled image,
+    /// resolved when the image is loaded.
+    fn desc_value(&mut self, desc: RtDesc) -> Cv {
+        match &mut self.aot {
+            None => {
+                let p = Box::into_raw(Box::new(desc)) as i64;
+                self.iconst(p)
+            }
+            Some(a) => {
+                let k = a.descs.len();
+                a.descs.push(desc);
+                let id = self.module.declare_data(&format!("jaot_d{k}"), Linkage::Import, false, false).expect("declare descriptor");
+                let gv = self.module.declare_data_in_func(id, self.b.func);
+                self.b.ins().symbol_value(types::I64, gv)
+            }
+        }
     }
 
     fn helper(&mut self, name: &'static str) -> FuncRef {
@@ -768,8 +797,7 @@ impl<'a, 'b> Gen<'a, 'b> {
         let flat: Vec<Cv> = args.iter().flat_map(|a| self.vals[*a as usize].clone()).collect();
         let nin = flat.len().max(1);
         let nout = (ret.words() + if inout { kinds[0].words() } else { 0 }).max(1);
-        // the descriptor lives as long as the code (compiled code is never freed)
-        let desc = Box::into_raw(Box::new(RtDesc { f, args: kinds.clone(), ret, inout })) as i64;
+        let desc = RtDesc::new(f, kinds.clone(), ret, inout);
         let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (8 * (nin + nout)) as u32, 3));
         for (i, v) in flat.iter().enumerate() {
             let v = if self.b.func.dfg.value_type(*v) == types::I8 { self.b.ins().uextend(types::I64, *v) } else { *v };
@@ -778,7 +806,7 @@ impl<'a, 'b> Gen<'a, 'b> {
         let argp = self.b.ins().stack_addr(types::I64, ss, 0);
         let retp = self.b.ins().stack_addr(types::I64, ss, 8 * nin as i32);
         let site = self.site();
-        let dv = self.iconst(desc);
+        let dv = self.desc_value(desc);
         let ctx = self.ctx;
         self.call_helper("jit_call_rt", &[ctx, site, dv, argp, retp]);
         self.check_err(false);
@@ -887,6 +915,30 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let y = self.to_f64(kinds[1], args[1]);
                 let idx = self.iconst(f as i64);
                 self.call_helper("jit_math2", &[idx, x, y])[0]
+            }
+            Intr::Math3(f) => {
+                let x = self.to_f64(k0, args[0]);
+                let y = self.to_f64(kinds[1], args[1]);
+                let z = self.to_f64(kinds[2], args[2]);
+                let idx = self.iconst(f as i64);
+                self.call_helper("jit_math3", &[idx, x, y, z])[0]
+            }
+            Intr::Clamp => {
+                if kinds.iter().all(|k| *k == Kind::Int) {
+                    let (x, lo, hi) = (args[0], args[1], args[2]);
+                    let gt = self.b.ins().icmp(IntCC::SignedGreaterThan, x, hi);
+                    let lt = self.b.ins().icmp(IntCC::SignedLessThan, x, lo);
+                    let inner = self.b.ins().select(lt, lo, x);
+                    self.b.ins().select(gt, hi, inner)
+                } else {
+                    let x = self.to_f64(k0, args[0]);
+                    let lo = self.to_f64(kinds[1], args[1]);
+                    let hi = self.to_f64(kinds[2], args[2]);
+                    let gt = self.b.ins().fcmp(FloatCC::GreaterThan, x, hi);
+                    let lt = self.b.ins().fcmp(FloatCC::LessThan, x, lo);
+                    let inner = self.b.ins().select(lt, lo, x);
+                    self.b.ins().select(gt, hi, inner)
+                }
             }
             Intr::IsInteger => match k0 {
                 Kind::Int => self.b.ins().iconst(types::I8, 1),

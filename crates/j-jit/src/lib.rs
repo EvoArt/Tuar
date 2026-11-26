@@ -8,6 +8,7 @@
 //! type for every SSA value, including all user functions it calls (recursively, with a fixpoint
 //! for recursion), and compiles the whole group with Cranelift. If anything in the group is outside
 //! the supported subset, the root stays in the interpreter.
+pub mod aot;
 pub mod build;
 mod codegen;
 pub mod infer;
@@ -19,7 +20,8 @@ use cranelift_codegen::ir::Function;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Module, default_libcall_names};
+use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
+use cranelift_object::{ObjectBuilder, ObjectModule};
 use infer::{Bail, IResult, Ty, Typed};
 use j_vm::interp::Interp;
 use j_vm::lower::Lambda;
@@ -57,8 +59,25 @@ pub struct Spec {
     pub clif: String,
 }
 
+/// Where compiled code goes: memory (the JIT) or an object file (the precompiled image).
+pub enum Mods {
+    Jit(Box<JITModule>),
+    Obj(Box<ObjectModule>),
+}
+
+impl Mods {
+    pub fn get(&mut self) -> &mut dyn Module {
+        match self {
+            Mods::Jit(m) => &mut **m,
+            Mods::Obj(m) => &mut **m,
+        }
+    }
+}
+
 pub struct Jit {
-    module: JITModule,
+    module: Mods,
+    /// Building the precompiled image (`aot::build_image`).
+    aot: Option<aot::AotOut>,
     pub specs: Vec<Spec>,
     map: HashMap<(u32, u32, Vec<Kind>), usize>,
     /// SSA IR per method (keyed by its lambda), or why it cannot be built.
@@ -88,25 +107,38 @@ impl Jit {
         flags.set("is_pic", "false").unwrap();
         let isa = cranelift_native::builder().expect("host machine is not supported by Cranelift").finish(settings::Flags::new(flags)).expect("Cranelift ISA");
         let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
-        let hs = rt::helpers();
-        for (name, ptr, _, _) in &hs {
+        for (name, ptr, _, _) in &rt::helpers() {
             jb.symbol(*name, *ptr);
         }
-        let mut module = JITModule::new(jb);
+        // calls into the precompiled standard library
+        jb.symbol_lookup_fn(Box::new(aot::symbol));
+        Jit::with_module(Mods::Jit(Box::new(JITModule::new(jb))), None)
+    }
+
+    /// A JIT that writes into the precompiled image instead of memory.
+    pub fn new_aot() -> Result<Jit, String> {
+        let ob = ObjectBuilder::new(aot::isa()?, "j-stdlib", default_libcall_names()).map_err(|e| e.to_string())?;
+        Ok(Jit::with_module(Mods::Obj(Box::new(ObjectModule::new(ob))), Some(aot::AotOut::default())))
+    }
+
+    fn with_module(mut module: Mods, aot: Option<aot::AotOut>) -> Jit {
+        let hs = rt::helpers();
         let mut helpers = HashMap::new();
+        let m = module.get();
         for (name, _, params, rets) in &hs {
-            let mut sig = module.make_signature();
+            let mut sig = m.make_signature();
             for c in params.chars() {
                 sig.params.push(codegen::abi_param(c));
             }
             for c in rets.chars() {
                 sig.returns.push(codegen::abi_param(c));
             }
-            let id = module.declare_function(name, cranelift_module::Linkage::Import, &sig).expect("declare helper");
+            let id = m.declare_function(name, cranelift_module::Linkage::Import, &sig).expect("declare helper");
             helpers.insert(*name, id);
         }
         Jit {
             module,
+            aot,
             specs: Vec::new(),
             map: HashMap::new(),
             irs: HashMap::new(),
@@ -126,6 +158,11 @@ impl Jit {
         }
         let method = &it.fns[fid as usize].methods[m as usize];
         let lam = method.lambda.clone();
+        if self.aot.is_none() {
+            if let Some(sid) = self.spec_precompiled(it, fid, m, &params, &lam) {
+                return Ok(sid);
+            }
+        }
         let t0 = std::time::Instant::now();
         let built = self.irs.entry(Rc::as_ptr(&lam)).or_insert_with(|| build::build(it, &lam).map(Rc::new).map_err(|Bail(why)| why)).clone();
         self.times[0] += t0.elapsed().as_secs_f64();
@@ -156,6 +193,53 @@ impl Jit {
         });
         self.map.insert((fid, m, params), sid);
         Ok(sid)
+    }
+
+    /// A specialisation from the precompiled image: compiled, callable through its symbol.
+    fn spec_precompiled(&mut self, it: &Interp, fid: u32, m: u32, params: &[Kind], lam: &Rc<Lambda>) -> Option<usize> {
+        if !it.fns[fid as usize].base {
+            return None;
+        }
+        let img = aot::loaded()?;
+        let key = aot::spec_key(it, fid, m, params)?;
+        let a = img.specs.get(&key)?;
+        let ret = aot::kind_de(it, &a.ret)?;
+        let sid = self.specs.len();
+        self.specs.push(Spec {
+            fid,
+            m,
+            params: params.to_vec(),
+            name: lam.name.clone(),
+            lam: lam.clone(),
+            ir: None,
+            t: Typed { tys: Vec::new(), ret: Ty::K(ret), targets: Vec::new() },
+            owned: a.owned.clone(),
+            code: None,
+            ctys: Vec::new(),
+            state: SpecState::Compiled,
+            func: None,
+            entry: None,
+            clif: "precompiled (built into the binary)".into(),
+        });
+        let sig = codegen::native_sig(self.module.get(), &self.specs[sid]);
+        let id = self.module.get().declare_function(&a.native, Linkage::Import, &sig).ok()?;
+        // SAFETY: the image's entry wrapper of this specialisation, generated with `entry_sig`
+        let entry: EntryFn = unsafe { std::mem::transmute::<usize, EntryFn>(a.entry) };
+        let name = self.sig_desc(sid);
+        let s = &mut self.specs[sid];
+        s.func = Some(id);
+        s.entry = Some(Rc::new(NativeEntry { entry, params: s.params.clone(), owned: s.owned.clone(), ret, inout: a.inout, name }));
+        self.map.insert((fid, m, params.to_vec()), sid);
+        Some(sid)
+    }
+
+    /// Finish the precompiled image: (ELF object, manifest).
+    pub fn finish_aot(self, it: &Interp) -> Result<(Vec<u8>, String), String> {
+        let out = self.aot.ok_or("not building an image")?;
+        let manifest = aot::manifest(it, &out)?;
+        let Mods::Obj(m) = self.module else { return Err("not building an image".into()) };
+        let obj = m.finish().emit().map_err(|e| e.to_string())?;
+        Ok((obj, manifest))
     }
 
     /// The typed SSA listing of a specialisation.
@@ -250,6 +334,7 @@ impl Jit {
                     SpecState::Failed(why) => {
                         eprintln!("[jit] stays in T0: {}: {why}", self.sig_desc(i))
                     }
+                    SpecState::Compiled if self.specs[i].ir.is_none() => eprintln!("[jit] precompiled: {}", self.sig_desc(i)),
                     _ => eprintln!("[jit] compiling {} -> {:?}", self.sig_desc(i), self.specs[i].t.ret),
                 }
             }
@@ -316,12 +401,27 @@ impl Jit {
         let t_gen = std::time::Instant::now();
         // declare everything first so the group can call itself
         let mut entries = Vec::new();
+        let mut names = Vec::new();
         for &sid in group {
-            let sig = codegen::native_sig(&self.module, &self.specs[sid]);
-            let id = self.module.declare_anonymous_function(&sig).map_err(|e| Bail(e.to_string()))?;
+            let sig = codegen::native_sig(self.module.get(), &self.specs[sid]);
+            let esig = codegen::entry_sig(self.module.get());
+            let (id, eid) = match &mut self.aot {
+                None => (
+                    self.module.get().declare_anonymous_function(&sig).map_err(|e| Bail(e.to_string()))?,
+                    self.module.get().declare_anonymous_function(&esig).map_err(|e| Bail(e.to_string()))?,
+                ),
+                Some(a) => {
+                    let n = a.next_fn;
+                    a.next_fn += 1;
+                    let (fname, ename) = (format!("jaot_f{n}"), format!("jaot_e{n}"));
+                    let id = self.module.get().declare_function(&fname, Linkage::Export, &sig).map_err(|e| Bail(e.to_string()))?;
+                    let eid = self.module.get().declare_function(&ename, Linkage::Export, &esig).map_err(|e| Bail(e.to_string()))?;
+                    names.push((fname, ename));
+                    (id, eid)
+                }
+            };
             self.specs[sid].func = Some(id);
-            let esig = codegen::entry_sig(&self.module);
-            entries.push(self.module.declare_anonymous_function(&esig).map_err(|e| Bail(e.to_string()))?);
+            entries.push(eid);
         }
         let mut funcs: Vec<(FuncId, Function)> = Vec::new();
         for (k, &sid) in group.iter().enumerate() {
@@ -339,9 +439,9 @@ impl Jit {
                     eprintln!("{}\n{}", self.typed_ir(group[k / 2]), f.display());
                 }
             }
-            let mut ctx = self.module.make_context();
+            let mut ctx = self.module.get().make_context();
             ctx.func = f;
-            self.module.define_function(id, &mut ctx).map_err(|e| Bail(format!("{e:?}")))?;
+            self.module.get().define_function(id, &mut ctx).map_err(|e| Bail(format!("{e:?}")))?;
             // `J_JIT_DUMP=dir`: machine code of each native function, for `objdump -D -b binary
             // -m i386:x86-64 dir/<n>-<name>.bin`
             if let (Ok(dir), true) = (std::env::var("J_JIT_DUMP"), k % 2 == 0) {
@@ -353,10 +453,27 @@ impl Jit {
                 }
             }
         }
-        self.module.finalize_definitions().map_err(|e| Bail(e.to_string()))?;
         self.times[4] += t_cl.elapsed().as_secs_f64();
+        if self.aot.is_some() {
+            // into the image: record each specialisation in the manifest (no code to run now)
+            for (k, &sid) in group.iter().enumerate() {
+                let s = &self.specs[sid];
+                let ret = match s.t.ret {
+                    Ty::K(k) => k,
+                    Ty::Bottom => Kind::Nothing,
+                };
+                let key = aot::spec_key(it, s.fid, s.m, &s.params).ok_or_else(|| Bail("specialisation cannot be named".into()))?;
+                let line = aot::spec_line(it, &key, ret, &s.owned, s.lam.inout, &names[k].0, &names[k].1).ok_or_else(|| Bail("result kind cannot be named".into()))?;
+                self.aot.as_mut().unwrap().specs.push(line);
+                self.specs[sid].state = SpecState::Compiled;
+            }
+            return Ok(());
+        }
+        let Mods::Jit(jm) = &mut self.module else { unreachable!() };
+        jm.finalize_definitions().map_err(|e| Bail(e.to_string()))?;
         for (k, &sid) in group.iter().enumerate() {
-            let p = self.module.get_finalized_function(entries[k]);
+            let Mods::Jit(jm) = &mut self.module else { unreachable!() };
+            let p = jm.get_finalized_function(entries[k]);
             // SAFETY: `p` is the entry wrapper generated with `entry_sig`, matching `EntryFn`.
             let entry: EntryFn = unsafe { std::mem::transmute::<*const u8, EntryFn>(p) };
             let s = &mut self.specs[sid];
@@ -386,7 +503,14 @@ impl JitBackend for Jit {
             let bad: Vec<String> = args.iter().filter(|a| Kind::of(a).is_none()).map(|a| it.type_name_of(a)).collect();
             return Err(format!("argument type {} is not supported by the JIT", bad.join(", ")));
         };
+        if self.aot.is_none() && it.jit_ctx.aot_sites.is_empty() {
+            if let Some(img) = aot::loaded() {
+                it.jit_ctx.aot_sites = img.sites.clone();
+            }
+        }
         match self.ensure(it, fid, m, kinds) {
+            // building the image: the interpreter runs the call
+            Ok(_) if self.aot.is_some() => Err("precompiling".into()),
             Ok(sid) => self.specs[sid].entry.clone().ok_or_else(|| "not compiled".to_string()),
             Err(Bail(why)) => Err(why),
         }
@@ -437,6 +561,9 @@ impl JitBackend for LazyJit {
     }
     fn describe(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value], native: bool) -> String {
         self.get().describe(it, fid, m, args, native)
+    }
+    fn precompiled(&self, it: &Interp, fid: u32, m: u32, args: &[Value]) -> bool {
+        aot::has(it, fid, m, args)
     }
     fn pass_times(&self) -> Vec<(&'static str, f64)> {
         let mut v = vec![("setup", self.1)];

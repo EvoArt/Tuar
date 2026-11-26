@@ -15,7 +15,12 @@ const STACK: usize = 1 << 30;
 #[global_allocator]
 static ALLOC: j_vm::alloc::Counting = j_vm::alloc::Counting;
 
+/// The precompiled standard library (built by build.rs; empty with `J_NO_AOT=1`).
+static STDLIB_OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stdlib.o"));
+static STDLIB_MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/stdlib.manifest"));
+
 fn main() {
+    j_jit::aot::install_image(STDLIB_OBJ, STDLIB_MANIFEST);
     let args: Vec<String> = std::env::args().skip(1).collect();
     // run on a thread with a large stack: the tree-walking interpreter recurses deeply
     let child = std::thread::Builder::new().stack_size(STACK).spawn(move || real_main(args)).expect("spawn interpreter thread");
