@@ -1401,7 +1401,17 @@ pub fn cformat(it: &mut Interp, fmt: &str, args: &[Value]) -> Result<String, Ctr
                 break;
             }
         }
+        // `*` takes the width or precision from the next argument
+        let star = |it: &mut Interp, ai: &mut usize| -> Result<String, Ctrl> {
+            let Some(v) = args.get(*ai) else { return Err(it.err("@printf: not enough arguments")) };
+            *ai += 1;
+            Ok(to_i64(it, v)?.max(0).to_string())
+        };
         let mut width = String::new();
+        if chars.peek() == Some(&'*') {
+            chars.next();
+            width = star(it, &mut ai)?;
+        }
         while let Some(&d) = chars.peek() {
             if d.is_ascii_digit() {
                 width.push(d);
@@ -1414,6 +1424,10 @@ pub fn cformat(it: &mut Interp, fmt: &str, args: &[Value]) -> Result<String, Ctr
         if chars.peek() == Some(&'.') {
             chars.next();
             let mut p = String::new();
+            if chars.peek() == Some(&'*') {
+                chars.next();
+                p = star(it, &mut ai)?;
+            }
             while let Some(&d) = chars.peek() {
                 if d.is_ascii_digit() {
                     p.push(d);
@@ -1503,6 +1517,16 @@ fn b_printf(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         None => it.write_out(&s),
     }
     Ok(Value::Nothing)
+}
+
+fn b_display_color(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::Bool(crate::value::DISPLAY_COLOR.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// Terminal width for rich display; a very large width when unlimited.
+fn b_display_width(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    let w = crate::value::DISPLAY_WIDTH.load(std::sync::atomic::Ordering::Relaxed);
+    Ok(Value::Int(if w == 0 { 1 << 40 } else { w as i64 }))
 }
 
 fn b_sprintf(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -3367,6 +3391,8 @@ pub fn register(it: &mut Interp) {
         ("sprint", b_sprint),
         ("@printf", b_printf),
         ("@sprintf", b_sprintf),
+        ("_display_color", b_display_color),
+        ("_display_width", b_display_width),
         ("printf", b_printf),
         ("typeof", b_typeof),
         ("isa", b_isa),

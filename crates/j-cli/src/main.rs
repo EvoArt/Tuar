@@ -10,6 +10,8 @@ use j_syntax::conformance;
 use j_vm::{Interp, Value};
 use std::io::{BufRead, Write};
 
+mod term;
+
 const STACK: usize = 1 << 30;
 
 #[global_allocator]
@@ -29,6 +31,7 @@ fn main() {
 }
 
 fn real_main(mut args: Vec<String>) -> i32 {
+    term::init();
     let profile = args.first().is_some_and(|a| a == "--profile");
     if profile {
         args.remove(0);
@@ -42,7 +45,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
         }
         Some("-h") | Some("--help") => {
             println!("usage: j [--profile] [file.j | -e code] | j parse file | j parse-check cases expected [--summary]");
-            println!("environment: J_JIT=off|auto|always, J_JIT_LOG=1|ir");
+            println!("environment: J_JIT=off|auto|always, J_JIT_LOG=1|ir, J_COLOR=1|0 (NO_COLOR is honoured)");
             0
         }
         Some("-e") => {

@@ -642,6 +642,13 @@ impl TypeRegistry {
 /// print everything, as Julia's `display` does).
 pub static DISPLAY_LIMIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Rich `display` of statistical results (`_display_color()`, `_display_width()`): whether to
+/// write ANSI colour, and the terminal width (0: unlimited). Set by the embedder (the CLI, from
+/// the terminal it writes to); the defaults give plain text of any width, so output captured in
+/// tests and files does not depend on the terminal.
+pub static DISPLAY_COLOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static DISPLAY_WIDTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Screen size for limited display: `LINES`/`COLUMNS`, else 24×80 (Julia's default).
 fn displaysize() -> (usize, usize) {
     if !DISPLAY_LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
