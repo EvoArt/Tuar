@@ -634,7 +634,8 @@ impl Parser {
 
     fn parse_juxtapose(&mut self) -> PResult<Expr> {
         let e = self.parse_unary()?;
-        if matches!(e, Expr::Int(_) | Expr::Float(_)) {
+        let mut terms = vec![e];
+        if matches!(terms[0], Expr::Int(_) | Expr::Float(_)) {
             let t = self.peek().clone();
             let juxt = !t.ws
                 && match &t.tok {
@@ -643,11 +644,19 @@ impl Parser {
                     _ => false,
                 };
             if juxt {
-                let rhs = self.parse_unary()?;
-                return Ok(Expr::call("*", vec![e, rhs]));
+                terms.push(self.parse_unary()?);
             }
         }
-        Ok(e)
+        // `X'X` is `X' * X`, `a'b'c` is `a' * b' * c` (an identifier right after a postfix `'`)
+        while self.pos > 0 && matches!(self.toks[self.pos - 1].tok, Tok::Prime) {
+            let t = self.peek().clone();
+            let juxt = !t.ws && matches!(&t.tok, Tok::Ident(s) if !is_reserved(s) && !is_word_op(s));
+            if !juxt {
+                break;
+            }
+            terms.push(self.parse_unary()?);
+        }
+        Ok(if terms.len() == 1 { terms.pop().unwrap() } else { Expr::call("*", terms) })
     }
 
     fn parse_unary(&mut self) -> PResult<Expr> {

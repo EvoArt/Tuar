@@ -111,6 +111,10 @@ pub fn broadcast_kw(it: &mut Interp, f: &Value, op: Option<BinOp>, args: Vec<Val
             ctr[k] = 0;
         }
     }
+    // tuples (and scalars) broadcast to a tuple, as Julia
+    if args.iter().all(|a| matches!(a, Value::Tuple(_)) || shape_of(a).is_none()) {
+        return Ok(Value::tuple(out));
+    }
     Ok(Value::arr(Array::from_values(out, out_dims)))
 }
 

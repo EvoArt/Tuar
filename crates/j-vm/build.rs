@@ -5,7 +5,7 @@ use j_syntax::Expr;
 use std::fmt::Write;
 
 /// (file, modules that load it)
-const FILES: &[(&str, &[&str])] = &[("distributions.j", &["Distributions", "StatsFuns"])];
+const FILES: &[(&str, &[&str])] = &[("distributions.j", &["Distributions", "StatsFuns"]), ("linalg.j", &["LinearAlgebra"])];
 
 fn sym(e: &Expr) -> Option<&str> {
     match e {

@@ -201,6 +201,12 @@ impl Interp {
         if let Some(f) = self.fn_by_name.get(name) {
             return *f;
         }
+        // a standard-library function defined in J
+        if let Some(Value::Func(f)) = self.global_value(name) {
+            let f = *f;
+            self.fn_by_name.insert(Rc::from(name), f);
+            return f;
+        }
         let fid = self.fns.len() as u32;
         let s: Sym = Rc::from(name);
         self.fns.push(Function { name: s.clone(), methods: Vec::new(), builtin: None, base: true });
@@ -282,6 +288,15 @@ impl Interp {
             Expr::Node(h, a) if h == "abstract" => self.define_abstract(&a[0], line),
             Expr::Node(h, a) if h == "macrocall" && a[0].as_sym() == Some("Core.@doc") => self.run_stmt(&a[2], line),
             Expr::Node(h, a) if h == "const" => {
+                if self.base_mode {
+                    if let Expr::Node(_, b) = &a[0] {
+                        if let Some(n) = b[0].as_sym() {
+                            if self.global_value(n).is_some() {
+                                return Ok(Value::Nothing);
+                            }
+                        }
+                    }
+                }
                 let v = self.run_stmt(&a[0], line)?;
                 if let Expr::Node(_, b) = &a[0] {
                     if let Some(n) = b[0].as_sym() {
@@ -332,10 +347,6 @@ impl Interp {
     }
 
     fn user_fid(&mut self, name: &str, line: u32) -> Result<u32, JError> {
-        // adding methods to a standard-library function that is not loaded yet
-        if !self.base_mode {
-            self.load_stdlib_name(name)?;
-        }
         match self.global_value(name).cloned() {
             Some(Value::Func(f)) => Ok(f),
             Some(Value::Type(t)) => match *t {
@@ -354,6 +365,23 @@ impl Interp {
 
     fn define_method(&mut self, sig_e: &Expr, body: &Expr, line: u32) -> Result<Value, JError> {
         let sig = crate::lower::parse_signature(sig_e, line)?;
+        // A standard-library function that is not loaded yet: a method for one of the user's own
+        // types extends it (load it first); otherwise the user's definition owns the name.
+        if !self.base_mode && self.lazy.contains_key(sig.name.as_str()) {
+            let mut owns = false;
+            for p in &sig.params {
+                if let Some(t) = &p.ty {
+                    if let Ok(t) = self.resolve_type(t, &[], line) {
+                        owns |= self.involves_user_type(&t);
+                    }
+                }
+            }
+            if owns {
+                self.load_stdlib_name(&sig.name)?;
+            } else {
+                self.lazy.remove(sig.name.as_str());
+            }
+        }
         let fid = self.user_fid(&sig.name, line)?;
         let mut where_vars = Vec::new();
         for (v, bound) in &sig.where_vars {
@@ -1014,6 +1042,28 @@ impl Interp {
         }
     }
 
+    /// Call the function bound to global `name` (a function defined in J or a builtin).
+    pub fn call_global(&mut self, name: &str, args: &mut Vec<Value>) -> R {
+        match self.global_value(name) {
+            Some(Value::Func(f)) => {
+                let f = *f;
+                self.call_fid(f, args, &[], None)
+            }
+            _ => Err(self.err(format!("UndefVarError: `{name}` not defined"))),
+        }
+    }
+
+    /// Does function `name` (if defined) have a method for these argument types?
+    pub fn has_method(&mut self, name: &str, tys: &[Type]) -> bool {
+        match self.global_value(name) {
+            Some(Value::Func(f)) => {
+                let f = *f;
+                self.dispatch_types(f, tys).is_some()
+            }
+            _ => false,
+        }
+    }
+
     fn undef_global(&self, g: u32) -> Ctrl {
         let name = &self.global_names[g as usize];
         self.err(format!("UndefVarError: `{name}` not defined"))
@@ -1590,6 +1640,12 @@ impl Interp {
             Value::NamedTuple(nt) => IterSource::Vals(Rc::new(nt.1.clone())),
             Value::Str(s) => IterSource::Vals(Rc::new(s.chars().map(Value::Char).collect())),
             Value::Int(_) | Value::Float(_) | Value::Bool(_) => IterSource::Vals(Rc::new(vec![v])),
+            Value::Struct(_) if self.has_method("_components", &[type_of_simple(&v)]) => {
+                match self.call_global("_components", &mut vec![v])? {
+                    Value::Tuple(t) => IterSource::Vals(t),
+                    _ => return Err(self.err("internal error: _components must return a tuple")),
+                }
+            }
             other => {
                 let t = self.type_name_of(&other);
                 return Err(self.err(format!("MethodError: no method matching iterate(::{t})")));
@@ -1647,6 +1703,18 @@ impl Interp {
         Ok(Value::arr(Array::from_values(out, shape)))
     }
 
+    /// `x.name` for a struct without that field: `getproperty(x, :name)` if it has a method
+    /// (Julia's derived properties, e.g. `cholesky(A).L`).
+    fn getproperty_fallback(&mut self, o: &Value, field: &str) -> Option<R> {
+        let fid = match self.global_value("getproperty") {
+            Some(Value::Func(f)) => *f,
+            _ => return None,
+        };
+        let tys = [type_of_simple(o), Type::Symbol];
+        self.dispatch_types(fid, &tys)?;
+        Some(self.call_fid(fid, &mut vec![o.clone(), Value::Sym(Rc::from(field))], &[], None))
+    }
+
     pub fn getfield(&mut self, o: &Value, field: &str) -> R {
         match o {
             Value::Struct(s) => {
@@ -1655,6 +1723,9 @@ impl Interp {
                     Some(i) => Ok(s.fields[i].clone()),
                     None => {
                         let name = d.name.clone();
+                        if let Some(r) = self.getproperty_fallback(o, field) {
+                            return r;
+                        }
                         Err(self.err(format!("type {name} has no field {field}")))
                     }
                 }

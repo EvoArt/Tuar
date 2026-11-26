@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 j-syntax = { path = "../j-syntax" }
 libm = "0.2"
+faer = { version = "0.24", default-features = false, features = ["std", "linalg"] }
 
 [build-dependencies]
 j-syntax = { path = "../j-syntax" }

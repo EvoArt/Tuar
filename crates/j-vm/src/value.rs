@@ -567,86 +567,206 @@ impl TypeRegistry {
     }
 
     fn display_array(&self, a: &Array) -> String {
-        let tname = self.type_name(&Type::Array(Some(Box::new(a.eltype())), Some(a.dims.len() as u8)));
+        self.display_matrix(a, None, None)
+    }
+
+    /// Julia's `show(io, MIME"text/plain", X)` for vectors and matrices: summary line, then
+    /// `print_matrix` (compact elements for matrices with more than one column, column
+    /// alignment, truncation to the display size with ⋮ … ⋱). `zero_mask(i, j)` marks structural
+    /// zeros shown as `⋅` (triangular matrices); `tname` replaces the type in the summary.
+    pub fn display_matrix(&self, a: &Array, zero_mask: Option<&dyn Fn(usize, usize) -> bool>, tname: Option<&str>) -> String {
+        let default_t = self.type_name(&Type::Array(Some(Box::new(a.eltype())), Some(a.dims.len() as u8)));
+        let tname = tname.unwrap_or(&default_t);
         let dims = a.dims.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("×");
-        let header = if a.dims.len() == 1 { format!("{}-element {tname}", a.dims[0]) } else { format!("{dims} {tname}") };
+        let mut out = if a.dims.len() == 1 { format!("{}-element {tname}", a.dims[0]) } else { format!("{dims} {tname}") };
         if a.len() == 0 {
-            return header;
+            return out;
         }
-        let mut out = header;
         out.push(':');
-        let cell = |k: usize| -> String {
-            let mut s = String::new();
-            self.show_elt(a, k, &mut s);
-            s
-        };
-        match a.dims.len() {
-            1 => {
-                let strs: Vec<String> = (0..a.len()).map(cell).collect();
-                let aligned = align_column(&strs);
-                let n = aligned.len();
-                let show_rows: Vec<usize> = if n > 20 { (0..10).chain(n - 10..n).collect() } else { (0..n).collect() };
-                for (k, i) in show_rows.iter().enumerate() {
-                    if n > 20 && k == 10 {
-                        out.push_str("\n ⋮");
-                    }
-                    out.push_str("\n ");
-                    out.push_str(&aligned[*i]);
-                }
-            }
-            2 => {
-                let (m, n) = (a.dims[0], a.dims[1]);
-                let mut cols: Vec<Vec<String>> = Vec::new();
-                for j in 0..n {
-                    let col: Vec<String> = (0..m).map(|i| cell(i + j * m)).collect();
-                    cols.push(align_column(&col));
-                }
-                for i in 0..m {
-                    out.push_str("\n ");
-                    for (j, col) in cols.iter().enumerate() {
-                        if j > 0 {
-                            out.push_str("  ");
-                        }
-                        out.push_str(&col[i]);
-                    }
-                }
-            }
-            _ => {
-                out.push('\n');
-                out.push_str(&self.show(&Value::Arr(Rc::new(a.clone()))));
-            }
+        if a.dims.len() > 2 {
+            out.push('\n');
+            out.push_str(&self.show(&Value::Arr(Rc::new(a.clone()))));
+            return out;
         }
-        // Julia does not pad the last column
-        out.lines().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n")
+        let (m, n) = (a.dims[0], if a.dims.len() == 2 { a.dims[1] } else { 1 });
+        let compact = n > 1;
+        let cell = |i: usize, j: usize| -> (String, (usize, usize)) {
+            let k = i + j * m;
+            let mut s = String::new();
+            let num = match &a.data {
+                ArrData::Bool(b) => {
+                    s.push(if b[k] { '1' } else { '0' });
+                    Some(true)
+                }
+                _ => match a.get(k) {
+                    Value::Float(x) => {
+                        s = if compact { j_syntax::fmt::fmt_float_compact(x) } else { fmt_float(x) };
+                        Some(false)
+                    }
+                    Value::Int(_) | Value::Bool(_) => {
+                        self.show_into(&a.get(k), &mut s, true);
+                        Some(true)
+                    }
+                    v => {
+                        self.show_into(&v, &mut s, true);
+                        None
+                    }
+                },
+            };
+            let w = s.chars().count();
+            let al = match num {
+                Some(true) => (w, 0),
+                // Julia: match(r"^(.*?)((?:[\.eEfF].*)?)$", s)
+                Some(false) => match s.find(['.', 'e', 'E', 'f', 'F']) {
+                    Some(p) => (s[..p].chars().count(), s[p..].chars().count()),
+                    None => (w, 0),
+                },
+                None => (0, w),
+            };
+            if zero_mask.is_some_and(|z| z(i, j)) {
+                let mut d: Vec<char> = vec![' '; w];
+                if w > 0 {
+                    d[w.div_ceil(2) - 1] = '⋅';
+                }
+                s = d.into_iter().collect();
+            }
+            (s, al)
+        };
+        out.push('\n');
+        out.push_str(&print_matrix(m, n, &cell));
+        out
     }
 }
 
-/// Align a column of numbers the way Julia does: integer parts right-aligned, fractional parts
-/// left-aligned.
-fn align_column(strs: &[String]) -> Vec<String> {
-    let split = |s: &str| -> (String, String) {
-        if s.starts_with('"') || s.starts_with('\'') {
-            // strings are left-aligned
-            return (String::new(), s.to_string());
+/// Truncate displayed arrays to the screen (Julia's `:limit => true`; the REPL sets it, scripts
+/// print everything, as Julia's `display` does).
+pub static DISPLAY_LIMIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Screen size for limited display: `LINES`/`COLUMNS`, else 24×80 (Julia's default).
+fn displaysize() -> (usize, usize) {
+    if !DISPLAY_LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
+        return (usize::MAX / 4, usize::MAX / 4);
+    }
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    (env("LINES", 24), env("COLUMNS", 80))
+}
+
+/// Port of Julia's `Base._print_matrix` with pre = " ", sep = "  ", hdots = "  …  ",
+/// vdots = "⋮", ddots = "  ⋱  ", hmod = vmod = 5, `:limit => true`.
+fn print_matrix(m: usize, n: usize, cell: &dyn Fn(usize, usize) -> (String, (usize, usize))) -> String {
+    const PRE: &str = " ";
+    const SEP: &str = "  ";
+    const HDOTS: &str = "  …  ";
+    const VDOTS: &str = "⋮";
+    const DDOTS: &str = "  ⋱  ";
+    const HMOD: usize = 5;
+    const VMOD: usize = 5;
+    let (h, w) = displaysize();
+    let screenheight = h.saturating_sub(4);
+    let screenwidth = w as i64 - PRE.len() as i64;
+    let sepsize = SEP.len() as i64;
+    let halfheight = screenheight / 2;
+    let rows: Vec<usize> = if m > screenheight { (0..halfheight).chain(m - (screenheight.saturating_sub(1)) / 2..m).collect() } else { (0..m).collect() };
+    let maxcols = (screenwidth / (1 + sepsize)).max(0) as usize;
+    let cols: Vec<usize> = if n > maxcols { (0..maxcols).chain(n - maxcols..n).collect() } else { (0..n).collect() };
+    let width = |a: &[(usize, usize)]| a.iter().map(|x| (x.0 + x.1) as i64).sum::<i64>() + sepsize * a.len() as i64;
+    let alignment = |cols: &mut dyn Iterator<Item = usize>, if_complete: i64, otherwise: i64| -> Vec<(usize, usize)> {
+        let mut a: Vec<(usize, usize)> = Vec::new();
+        for j in cols {
+            let (mut l, mut r) = (0, 0);
+            for &i in &rows {
+                let (_, al) = cell(i, j);
+                l = l.max(al.0);
+                r = r.max(al.1);
+            }
+            a.push((l, r));
+            if a.len() > 1 && width(&a) >= if_complete {
+                a.pop();
+                break;
+            }
         }
-        match s.find(['.', 'e']) {
-            Some(k) => (s[..k].to_string(), s[k..].to_string()),
-            None => (s.to_string(), String::new()),
+        if 1 < a.len() && a.len() < n {
+            while width(&a) >= otherwise {
+                a.pop();
+            }
+        }
+        a
+    };
+    let row = |out: &mut String, a: &[(usize, usize)], i: usize, cols: &mut dyn Iterator<Item = usize>| {
+        for (k, j) in cols.enumerate() {
+            if k >= a.len() {
+                break;
+            }
+            let (s, al) = cell(i, j);
+            out.push_str(&" ".repeat(a[k].0.saturating_sub(al.0)));
+            out.push_str(&s);
+            if j != n - 1 {
+                out.push_str(&" ".repeat(a[k].1.saturating_sub(al.1)));
+            }
+            if k + 1 < a.len() {
+                out.push_str(SEP);
+            }
         }
     };
-    let parts: Vec<(String, String)> = strs.iter().map(|s| split(s)).collect();
-    let wl = parts.iter().map(|p| p.0.chars().count()).max().unwrap_or(0);
-    let wr = parts.iter().map(|p| p.1.chars().count()).max().unwrap_or(0);
-    parts
-        .into_iter()
-        .map(|(l, r)| {
-            let mut s = " ".repeat(wl - l.chars().count());
-            s.push_str(&l);
-            s.push_str(&r);
-            s.push_str(&" ".repeat(wr - r.chars().count()));
-            s
-        })
-        .collect()
+    let vdots_row = |out: &mut String, a: &[(usize, usize)], first: usize, pad_right: bool| {
+        for k in 1..=a.len() {
+            let w = a[k - 1].0 + a[k - 1].1;
+            if k % VMOD == first {
+                let l = a[k - 1].0.saturating_sub(1);
+                out.push_str(&" ".repeat(l));
+                out.push_str(VDOTS);
+                if !(k == a.len() && !pad_right) {
+                    out.push_str(&" ".repeat(w.saturating_sub(1 + l)));
+                }
+            } else if k != a.len() || pad_right {
+                out.push_str(&" ".repeat(w));
+            }
+            if k < a.len() {
+                out.push_str(SEP);
+            }
+        }
+    };
+    let a = alignment(&mut cols.iter().copied(), screenwidth, screenwidth);
+    let fits_h = n <= a.len();
+    let (lalign, ralign) = if fits_h {
+        (a.clone(), Vec::new())
+    } else {
+        let hd = HDOTS.chars().count() as i64;
+        let c = (screenwidth - hd + 1) / 2 + 1;
+        let mut r = alignment(&mut cols.iter().rev().copied(), c, c);
+        r.reverse();
+        let c = screenwidth - r.iter().map(|x| (x.0 + x.1) as i64).sum::<i64>() - (r.len() as i64 - 1) * sepsize - hd;
+        (alignment(&mut cols.iter().copied(), c, c), r)
+    };
+    let mut out = String::new();
+    let last = *rows.last().unwrap();
+    for (ri, &i) in rows.iter().enumerate() {
+        out.push_str(PRE);
+        if fits_h {
+            row(&mut out, &lalign, i, &mut cols.iter().copied());
+        } else {
+            row(&mut out, &lalign, i, &mut (0..lalign.len()));
+            out.push_str(if (i - rows[0]) % HMOD == 0 { HDOTS } else { "     " });
+            row(&mut out, &ralign, i, &mut (n - ralign.len()..n));
+        }
+        let at_half = m > screenheight && ri + 1 == halfheight;
+        if i != last || at_half {
+            out.push('\n');
+        }
+        if at_half {
+            out.push_str(PRE);
+            if fits_h {
+                vdots_row(&mut out, &lalign, 1, false);
+            } else {
+                vdots_row(&mut out, &lalign, 1, true);
+                out.push_str(DDOTS);
+                let r = (ralign.len() as i64 - n as i64 + 1).rem_euclid(VMOD as i64) as usize;
+                vdots_row(&mut out, &ralign, r, false);
+            }
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Debug representation without a registry (for internal error messages).

@@ -30,3 +30,14 @@ DomainError(val) = DomainError(val, "")
 struct ArgumentError
     msg::String
 end
+
+# linear algebra exceptions (raised by the kernels in linalg.rs)
+struct SingularException
+    info::Int
+end
+struct PosDefException
+    info::Int
+end
+struct DimensionMismatch
+    msg::String
+end

@@ -578,7 +578,8 @@ fn arith(it: &mut Interp, op: BinOp, a: &mut Vec<Value>) -> R {
         }
         (Value::Arr(_) | Value::Range(_), Value::Arr(_) | Value::Range(_)) => match op {
             BinOp::Add | BinOp::Sub => elementwise(it, op, &x, &y),
-            BinOp::Mul => matmul(it, &x, &y),
+            BinOp::Mul => crate::linalg::matmul(it, &x, &y),
+            BinOp::Div => crate::linalg::rdiv(it, &x, &y),
             _ => Err(no_method(it, op.name(), &[x, y])),
         },
         (Value::Arr(_) | Value::Range(_), _) if y.as_f64().is_some() && matches!(op, BinOp::Mul | BinOp::Div) => {
@@ -622,41 +623,6 @@ fn arith(it: &mut Interp, op: BinOp, a: &mut Vec<Value>) -> R {
             _ => Err(no_method(it, op.name(), &[x, y])),
         },
     }
-}
-
-fn matmul(it: &mut Interp, x: &Value, y: &Value) -> R {
-    let (dx, dy) = (dims_of(x), dims_of(y));
-    let a = f64s(it, x)?;
-    let b = f64s(it, y)?;
-    let (m, k) = match dx.len() {
-        2 => (dx[0], dx[1]),
-        1 => (dx[0], 1),
-        _ => return Err(it.err("matrix multiplication needs vectors or matrices")),
-    };
-    let (k2, n) = match dy.len() {
-        2 => (dy[0], dy[1]),
-        1 => (dy[0], 1),
-        _ => return Err(it.err("matrix multiplication needs vectors or matrices")),
-    };
-    if k != k2 {
-        return Err(it.err(format!("DimensionMismatch: matrix A has dimensions ({m},{k}), matrix B has dimensions ({k2},{n})")));
-    }
-    let mut c = vec![0.0; m * n];
-    for j in 0..n {
-        for p in 0..k {
-            let bpj = b[p + j * k];
-            if bpj == 0.0 {
-                continue;
-            }
-            let col = &a[p * m..(p + 1) * m];
-            let out = &mut c[j * m..(j + 1) * m];
-            for i in 0..m {
-                out[i] += col[i] * bpj;
-            }
-        }
-    }
-    let dims = if dy.len() == 1 { vec![m] } else { vec![m, n] };
-    Ok(arr_f64(c, dims))
 }
 
 macro_rules! arith_builtin {
@@ -1296,6 +1262,12 @@ fn b_display(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 }
 
 pub fn display_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
+    // multi-line text/plain form defined by the standard library (Julia's 3-argument show)
+    if matches!(v, Value::Struct(_)) && it.has_method("_show_plain", &[Type::Any, type_of_simple(v)]) {
+        let io = new_iobuffer(it);
+        it.call_global("_show_plain", &mut vec![io.clone(), v.clone()])?;
+        return Ok(take_iobuffer(&io));
+    }
     if let Some(s) = user_show(it, v)? {
         return Ok(s);
     }
@@ -3278,6 +3250,28 @@ pub fn register(it: &mut Interp) {
         ("one", b_one),
         ("float", b_float),
         ("inv", b_inv),
+        ("\\", crate::linalg::b_ldiv),
+        ("det", crate::linalg::b_det),
+        ("logdet", crate::linalg::b_logdet),
+        ("logabsdet", crate::linalg::b_logabsdet),
+        ("_chol", crate::linalg::b_chol),
+        ("_lu", crate::linalg::b_lu),
+        ("_qr", crate::linalg::b_qr),
+        ("_eigen", crate::linalg::b_eigen),
+        ("_svd", crate::linalg::b_svd),
+        ("svdvals", crate::linalg::b_svdvals),
+        ("tr", crate::linalg::b_tr),
+        ("diag", crate::linalg::b_diag),
+        ("diagm", crate::linalg::b_diagm),
+        ("triu", crate::linalg::b_triu),
+        ("tril", crate::linalg::b_tril),
+        ("issymmetric", crate::linalg::b_issymmetric),
+        ("isposdef", crate::linalg::b_isposdef),
+        ("kron", crate::linalg::b_kron),
+        ("_symmetric", crate::linalg::b_symmetric),
+        ("opnorm", crate::linalg::b_opnorm),
+        ("_display_tri", crate::linalg::b_display_tri),
+        ("_display_string", crate::linalg::b_display_string),
         ("eps", b_eps),
         ("typemax", b_typemax),
         ("typemin", b_typemin),

@@ -57,6 +57,72 @@ pub fn fmt_float(x: f64) -> String {
     out
 }
 
+/// Julia's `show(IOContext(io, :compact => true), x)` for a Float64: at most 6 significant
+/// digits (Ryu's `writeshortest` with `compact=true`), as used when displaying matrices.
+pub fn fmt_float_compact(x: f64) -> String {
+    if !x.is_finite() || x == 0.0 {
+        return fmt_float(x);
+    }
+    // shortest round-trip digits b with |x| = b * 10^nexp
+    let s = format!("{:e}", x.abs());
+    let (mant, exp) = s.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    let digits: String = mant.chars().filter(|c| c.is_ascii_digit()).collect();
+    let mut b: u64 = digits.parse().unwrap();
+    let mut nexp = exp - (digits.len() as i32 - 1);
+    if b > 999_999 {
+        // ties go to even only when the shortest digits are the exact value (integers here)
+        let mut allzero = x.fract() == 0.0 && x.abs() < 9007199254740992.0;
+        let mut roundup = false;
+        while b > 999_999 {
+            let m = b % 10;
+            b /= 10;
+            roundup = if allzero && b % 2 == 0 { m > 5 } else { m >= 5 };
+            allzero &= m == 0;
+            nexp += 1;
+        }
+        b += roundup as u64;
+        while b % 10 == 0 {
+            b /= 10;
+            nexp += 1;
+        }
+    }
+    let ds = b.to_string();
+    let olength = ds.len() as i32;
+    let pt = nexp + olength;
+    let jl_mod = |a: f64, m: f64| {
+        let r = a % m;
+        if r != 0.0 && (r < 0.0) != (m < 0.0) { r + m } else { r }
+    };
+    let fixed = -4 < pt && pt <= 6 && !(pt >= olength && (jl_mod(x + 0.05, 10f64.powi(pt - olength)) - 0.05).abs() > 0.05);
+    let mut out = String::new();
+    if x < 0.0 {
+        out.push('-');
+    }
+    if fixed {
+        if pt <= 0 {
+            out.push_str("0.");
+            out.push_str(&"0".repeat((-pt) as usize));
+            out.push_str(&ds);
+        } else if pt >= olength {
+            out.push_str(&ds);
+            out.push_str(&"0".repeat(nexp as usize));
+            out.push_str(".0");
+        } else {
+            out.push_str(&ds[..pt as usize]);
+            out.push('.');
+            out.push_str(&ds[pt as usize..]);
+        }
+    } else {
+        out.push_str(&ds[..1]);
+        out.push('.');
+        out.push_str(if olength > 1 { &ds[1..] } else { "0" });
+        out.push('e');
+        out.push_str(&(nexp + olength - 1).to_string());
+    }
+    out
+}
+
 fn escape_char_into(out: &mut String, c: char, quote: char) {
     match c {
         '\n' => out.push_str("\\n"),

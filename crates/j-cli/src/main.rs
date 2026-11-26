@@ -120,6 +120,7 @@ fn repl() -> i32 {
     let mut it = Interp::new();
     j_jit::install(&mut it);
     it.file = "REPL".into();
+    j_vm::value::DISPLAY_LIMIT.store(true, std::sync::atomic::Ordering::Relaxed);
     println!("J {} (Julia syntax, stats built in). Ctrl-D to exit.", env!("CARGO_PKG_VERSION"));
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
