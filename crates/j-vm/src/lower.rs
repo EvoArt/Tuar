@@ -730,6 +730,29 @@ impl<'a> Lowerer<'a> {
         if let Expr::Sym(name) = f {
             let is_local = self.fns.last().is_some_and(|sc| sc.lookup(name).is_some());
             if !is_local && plain_args {
+                // `A' * B * ...`: `_tmul(A, B, ...)` multiplies by A' without forming it, and
+                // treats a vector's adjoint as a row vector (`x'y` and `x'A*x` are scalars)
+                // `(x'A) * x` (how `x'A*x` parses) flattens to `x' * A * x`
+                let mut flat: Vec<Expr> = args.to_vec();
+                while name == "*" && flat.len() >= 2 {
+                    match &flat[0] {
+                        Expr::Node(h, inner) if h == "call" && inner.len() >= 3 && inner[0].as_sym() == Some("*") && inner[1].is_head("'") => {
+                            let mut v = inner[1..].to_vec();
+                            v.extend_from_slice(&flat[1..]);
+                            flat = v;
+                        }
+                        _ => break,
+                    }
+                }
+                let args = &flat[..];
+                if name == "*" && args.len() >= 2 && args[0].is_head("'") {
+                    let fid = self.it.builtin_fid("_tmul");
+                    let mut cargs = vec![Arg { node: self.lower(&args[0].args()[0])?, splat: false }];
+                    for x in &args[1..] {
+                        cargs.push(Arg { node: self.lower(x)?, splat: false });
+                    }
+                    return Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args: cargs, kw: vec![], cache: Default::default() });
+                }
                 // operators with fast paths
                 if args.len() == 2 {
                     if let Some(op) = BinOp::from_name(name) {

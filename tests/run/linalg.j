@@ -54,3 +54,7 @@ for f in (() -> cholesky([1.0 2; 2 1]), () -> cholesky(B), () -> inv([1.0 2; 2 4
         println(e)
     end
 end
+
+# transposed products (x'y and x'A*x are scalars; Int stays Int)
+x = [1.0, 2]; v = [3.0, 4]; M = [1 2; 3 4]; z = [1, 2]
+println(x'v, " ", x' * v, " ", M'M, " ", B' * [1.0, 1], " ", x' * B, " ", x'A*x, " ", x'A, " ", z'z, " ", z'M, " ", z'M*z, " ", x' * A * A * x, " ", B'B*[1.0, 0])

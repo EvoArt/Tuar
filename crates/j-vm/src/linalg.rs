@@ -9,48 +9,56 @@ use crate::interp::{Ctrl, Interp, R};
 use crate::value::*;
 use faer::linalg::solvers::{DenseSolveCore, Solve, SolveLstsq};
 use faer::{Accum, Mat, MatRef, Par, Side};
+use std::borrow::Cow;
 
-/// A column-major Float64 matrix.
-pub struct M {
+/// A column-major Float64 matrix (borrowing the array's buffer when it is Float64).
+pub struct M<'a> {
     pub m: usize,
     pub n: usize,
-    pub d: Vec<f64>,
+    pub d: Cow<'a, [f64]>,
 }
 
-impl M {
+impl M<'_> {
     fn view(&self) -> MatRef<'_, f64> {
         MatRef::from_column_major_slice(&self.d, self.m, self.n)
     }
     fn at(&self, i: usize, j: usize) -> f64 {
         self.d[i + j * self.m]
     }
-    fn from_faer(a: MatRef<'_, f64>) -> M {
+    fn from_faer(a: MatRef<'_, f64>) -> M<'static> {
         let (m, n) = (a.nrows(), a.ncols());
         let mut d = Vec::with_capacity(m * n);
         for j in 0..n {
-            for i in 0..m {
-                d.push(a[(i, j)]);
+            match a.col(j).try_as_col_major() {
+                Some(c) => d.extend_from_slice(c.as_slice()),
+                None => d.extend((0..m).map(|i| a[(i, j)])),
             }
         }
-        M { m, n, d }
+        M { m, n, d: Cow::Owned(d) }
     }
     fn value(self) -> Value {
-        Value::arr(Array { dims: vec![self.m, self.n], data: ArrData::F64(self.d) })
+        Value::arr(Array { dims: vec![self.m, self.n], data: ArrData::F64(self.d.into_owned()) })
     }
 }
 
-fn vec_value(v: Vec<f64>) -> Value {
-    Value::arr(Array::vec_f64(v))
+fn vec_value(v: impl Into<Vec<f64>>) -> Value {
+    Value::arr(Array::vec_f64(v.into()))
 }
 
 /// A matrix argument (a vector is an n×1 matrix); `vector` says whether it was a vector.
-pub fn mat(it: &mut Interp, name: &str, v: &Value) -> Result<(M, bool), Ctrl> {
+pub fn mat<'v>(it: &mut Interp, name: &str, v: &'v Value) -> Result<(M<'v>, bool), Ctrl> {
     let dims = match v {
         Value::Arr(a) => a.dims.clone(),
         Value::Range(r) => vec![r.len()],
         _ => return Err(no_method(it, name, std::slice::from_ref(v))),
     };
-    let d = f64s(it, v)?;
+    let d: Cow<'v, [f64]> = match v {
+        Value::Arr(a) => match &a.data {
+            ArrData::F64(d) => Cow::Borrowed(d.as_slice()),
+            _ => Cow::Owned(f64s(it, v)?),
+        },
+        _ => Cow::Owned(f64s(it, v)?),
+    };
     match dims[..] {
         [m] => Ok((M { m, n: 1, d }, true)),
         [m, n] => Ok((M { m, n, d }, false)),
@@ -58,7 +66,7 @@ pub fn mat(it: &mut Interp, name: &str, v: &Value) -> Result<(M, bool), Ctrl> {
     }
 }
 
-fn square(it: &mut Interp, name: &str, v: &Value) -> Result<M, Ctrl> {
+fn square<'v>(it: &mut Interp, name: &str, v: &'v Value) -> Result<M<'v>, Ctrl> {
     let (a, isvec) = mat(it, name, v)?;
     if isvec && a.m != 1 || a.m != a.n {
         return Err(it.err(format!("DimensionMismatch: matrix is not square: dimensions are ({}, {})", a.m, a.n)));
@@ -100,7 +108,63 @@ pub fn matmul(it: &mut Interp, x: &Value, y: &Value) -> R {
         return Ok(Value::arr(Array { dims, data: ArrData::I64(c) }));
     }
     let c = M::from_faer(matmul_into(a.view(), b.view()).as_ref());
-    Ok(Value::arr(Array { dims, data: ArrData::F64(c.d) }))
+    Ok(Value::arr(Array { dims, data: ArrData::F64(c.d.into_owned()) }))
+}
+
+/// x' * y (both vectors) computed as a 1-element array: the scalar, as Julia.
+fn scalar_if_row_vec(x: &Value, y: &Value, r: Value) -> Value {
+    let vec = |v: &Value| matches!(v, Value::Arr(a) if a.dims.len() == 1);
+    match &r {
+        Value::Arr(a) if vec(x) && vec(y) && a.len() == 1 => a.get(0),
+        _ => r,
+    }
+}
+
+/// `_tmul(A, B, C...)` = `A' * B * C ...` (what such products, `X'X` and `x'y` lower to):
+/// A' is never formed, and a vector's adjoint is a row vector, so `x'y` and `x'A*x` are scalars.
+pub fn b_tmul(it: &mut Interp, args: &mut Vec<Value>, _: &[(Sym, Value)]) -> R {
+    let numeric = |v: &Value| matches!(v, Value::Arr(a) if matches!(a.data, ArrData::F64(_) | ArrData::I64(_)) && a.dims.len() <= 2);
+    let is_vec = |v: &Value| matches!(v, Value::Arr(a) if a.dims.len() == 1);
+    let all_float = |vs: &[Value]| vs.iter().all(|v| matches!(v, Value::Arr(a) if matches!(a.data, ArrData::F64(_))));
+    let rest: Vec<Value> = args.split_off(2.min(args.len()));
+    let (a, b) = (args[0].clone(), args[1].clone());
+    let fid = it.builtin_fid("*");
+    let int = |v: &Value| matches!(v, Value::Arr(a) if matches!(a.data, ArrData::I64(_)));
+    let mut acc = if is_vec(&a) && numeric(&b) && !(int(&a) && int(&b)) {
+        // row vector a' times b
+        let (av, _) = mat(it, "*", &a)?;
+        let (bm, bv) = mat(it, "*", &b)?;
+        if av.m != bm.m {
+            return Err(it.err(format!("DimensionMismatch: first array has length {} which does not match the length of the second, {}", av.m, bm.m)));
+        }
+        if bv {
+            Value::Float(av.d.iter().zip(bm.d.iter()).map(|(x, y)| x * y).sum())
+        } else {
+            let r = M::from_faer(matmul_into(bm.view().transpose(), av.view()).as_ref());
+            Value::arr(Array { dims: vec![1, r.m], data: ArrData::F64(r.d.into_owned()) })
+        }
+    } else if numeric(&a) && numeric(&b) && all_float(&[a.clone()]) | all_float(&[b.clone()]) {
+        let (am, _) = mat(it, "*", &a)?;
+        let (bm, bv) = mat(it, "*", &b)?;
+        if am.m != bm.m {
+            return Err(it.err(format!("DimensionMismatch: matrix A has dimensions ({}, {}), matrix B has dimensions ({}, {})", am.n, am.m, bm.m, bm.n)));
+        }
+        let c = M::from_faer(matmul_into(am.view().transpose(), bm.view()).as_ref());
+        let dims = if bv { vec![c.m] } else { vec![c.m, c.n] };
+        Value::arr(Array { dims, data: ArrData::F64(c.d.into_owned()) })
+    } else {
+        // Int matrices, user types: adjoint, then *
+        let at = it.call_global("adjoint", &mut vec![a.clone()])?;
+        let r = it.call_fid(fid, &mut vec![at, b.clone()], &[], None)?;
+        scalar_if_row_vec(&a, &b, r)
+    };
+    for x in rest {
+        // a row (1×n) times a vector is a scalar, as Julia's adjoint-vector
+        let row = matches!(&acc, Value::Arr(r) if r.dims.len() == 2 && r.dims[0] == 1) && is_vec(&args[0]);
+        let r = it.call_fid(fid, &mut vec![acc, x.clone()], &[], None)?;
+        acc = if row && is_vec(&x) { scalar_if_row_vec(&args[0], &x, r) } else { r };
+    }
+    Ok(acc)
 }
 
 /// Raise the exception struct `name(info)` with message `msg` (as Julia's `showerror`).
@@ -141,7 +205,7 @@ fn is_symmetric(a: &M) -> bool {
 }
 
 /// Solve `A x = B` for square A: triangular solves when A is triangular (as Julia), else LU.
-fn solve_square(it: &Interp, a: &M, b: &M) -> Result<M, Ctrl> {
+fn solve_square(it: &Interp, a: &M, b: &M) -> Result<M<'static>, Ctrl> {
     let mut x = Mat::<f64>::from_fn(b.m, b.n, |i, j| b.at(i, j));
     if is_triu(a) || is_tril(a) {
         if let Some(k) = (0..a.n).find(|&k| a.at(k, k) == 0.0) {
@@ -199,14 +263,14 @@ pub fn rdiv(it: &mut Interp, x: &Value, y: &Value) -> R {
     Ok(transpose(&r).value())
 }
 
-fn transpose(a: &M) -> M {
+fn transpose(a: &M) -> M<'static> {
     let mut d = Vec::with_capacity(a.m * a.n);
     for i in 0..a.m {
         for j in 0..a.n {
             d.push(a.at(i, j));
         }
     }
-    M { m: a.n, n: a.m, d }
+    M { m: a.n, n: a.m, d: d.into() }
 }
 
 pub fn inv(it: &mut Interp, v: &Value) -> R {
@@ -381,7 +445,7 @@ pub fn b_eigen(it: &mut Interp, a: &mut Vec<Value>, _: &[(Sym, Value)]) -> R {
             let nrm = (0..n).map(|i| u[(i, k)].re * u[(i, k)].re).sum::<f64>().sqrt();
             d.extend((0..n).map(|i| u[(i, k)].re / nrm));
         }
-        M { m: n, n, d }.value()
+        M { m: n, n, d: d.into() }.value()
     } else {
         Value::Nothing
     };
@@ -529,21 +593,23 @@ pub fn b_kron(it: &mut Interp, a: &mut Vec<Value>, _: &[(Sym, Value)]) -> R {
             }
         }
     }
-    Ok(if xv && yv { vec_value(d) } else { M { m, n, d }.value() })
+    Ok(if xv && yv { vec_value(d) } else { M { m, n, d: d.into() }.value() })
 }
 
 /// `_symmetric(A, upper)`: A with one triangle mirrored onto the other.
 pub fn b_symmetric(it: &mut Interp, a: &mut Vec<Value>, _: &[(Sym, Value)]) -> R {
     nargs(it, "Symmetric", a, 1, 2)?;
     let upper = !matches!(a.get(1), Some(Value::Bool(false)));
-    let mut m = square(it, "Symmetric", &a[0])?;
+    let m = square(it, "Symmetric", &a[0])?;
     let n = m.n;
+    let mut m = M { m: m.m, n, d: Cow::Owned(m.d.into_owned()) };
+    let d = m.d.to_mut();
     for j in 0..n {
         for i in j + 1..n {
             if upper {
-                m.d[i + j * n] = m.d[j + i * n];
+                d[i + j * n] = d[j + i * n];
             } else {
-                m.d[j + i * n] = m.d[i + j * n];
+                d[j + i * n] = d[i + j * n];
             }
         }
     }
@@ -594,7 +660,7 @@ mod tests {
     #[test]
     fn lu_permutation_convention() {
         // A[p, :] == L U
-        let a = M { m: 3, n: 3, d: vec![1.0, 4.0, 7.0, 2.0, 5.0, 8.0, 3.0, 6.0, 10.0] };
+        let a = M { m: 3, n: 3, d: vec![1.0, 4.0, 7.0, 2.0, 5.0, 8.0, 3.0, 6.0, 10.0].into() };
         let lu = a.view().partial_piv_lu();
         let lu_prod = matmul_into(lu.L(), lu.U());
         let (fwd, _) = lu.P().arrays();
@@ -608,7 +674,7 @@ mod tests {
     #[test]
     fn qr_signs_like_lapack() {
         // LAPACK: R[1,1] = -sign(A[1,1]) * norm(A[:,1])
-        let a = M { m: 3, n: 2, d: vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0] };
+        let a = M { m: 3, n: 2, d: vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0].into() };
         let qr = a.view().qr();
         assert!(qr.thin_R()[(0, 0)] < 0.0);
     }

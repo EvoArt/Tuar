@@ -2779,6 +2779,25 @@ fn b_transpose(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
                 2 => (x.dims[0], x.dims[1]),
                 _ => return Err(it.err("transpose is only defined for vectors and matrices")),
             };
+            // typed storage: transpose the buffer directly
+            fn tr<T: Clone>(d: &[T], m: usize, n: usize) -> Vec<T> {
+                let mut out = Vec::with_capacity(m * n);
+                for i in 0..m {
+                    for j in 0..n {
+                        out.push(d[i + j * m].clone());
+                    }
+                }
+                out
+            }
+            let data = match &x.data {
+                ArrData::F64(d) => Some(ArrData::F64(tr(d, m, n))),
+                ArrData::I64(d) => Some(ArrData::I64(tr(d, m, n))),
+                ArrData::Bool(d) => Some(ArrData::Bool(tr(d, m, n))),
+                ArrData::Any(_) => None,
+            };
+            if let Some(data) = data {
+                return Ok(Value::arr(Array { dims: vec![n, m], data }));
+            }
             let vals = x.to_values();
             let mut out = Vec::with_capacity(m * n);
             for i in 0..m {
@@ -3271,6 +3290,7 @@ pub fn register(it: &mut Interp) {
         ("_symmetric", crate::linalg::b_symmetric),
         ("opnorm", crate::linalg::b_opnorm),
         ("_display_tri", crate::linalg::b_display_tri),
+        ("_tmul", crate::linalg::b_tmul),
         ("_display_string", crate::linalg::b_display_string),
         ("eps", b_eps),
         ("typemax", b_typemax),
