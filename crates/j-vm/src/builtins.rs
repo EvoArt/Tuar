@@ -418,6 +418,7 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
         },
         Type::Symbol => match args.as_slice() {
             [Value::Str(s)] => Ok(Value::Sym(Rc::from(&**s))),
+            [Value::Sym(s)] => Ok(Value::Sym(s.clone())),
             _ => Err(no_method(it, "Symbol", args)),
         },
         Type::Array(e, nd) => {
@@ -1346,8 +1347,12 @@ fn b_repr(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::str(&show_string(it, &a[0])?))
 }
 
-fn b_iobuffer(it: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
-    Ok(new_iobuffer(it))
+fn b_iobuffer(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let b = new_iobuffer(it);
+    if let ([Value::Str(s)], Value::MStruct(m)) = (a.as_slice(), &b) {
+        m.borrow_mut().fields[0] = Value::Str(s.clone());
+    }
+    Ok(b)
 }
 
 fn b_take(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -3498,6 +3503,7 @@ pub fn register(it: &mut Interp) {
     it.def_builtin("-", neg);
     // `-` must handle both unary and binary; neg dispatches on arity
     crate::stats::register(it);
+    crate::table::register(it);
 }
 
 fn b_error_exception(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {

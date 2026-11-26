@@ -134,7 +134,9 @@ pub enum Node {
     SetIndex { target: LValue, idx: Vec<Node>, val: Box<Node>, broadcast: bool },
     /// `x.f`; the cell caches (struct def + 1) << 32 | field index.
     GetField(Box<Node>, Sym, Cell<u64>),
-    SetField { obj: Box<Node>, field: Sym, val: Box<Node> },
+    /// `obj.field = val`; `target`: the variable `obj` is (a `setproperty!` method updates it in
+    /// place, as an in-out call).
+    SetField { obj: Box<Node>, field: Sym, val: Box<Node>, target: Option<LValue> },
     MakeClosure { lam: Rc<Lambda>, captures: Vec<Node> },
     StrCat(Vec<Node>),
     /// `f.(args...)` / `a .+ b`
@@ -177,6 +179,8 @@ pub struct Lambda {
     pub vararg: bool,
     pub capture_slots: Vec<u32>,
     pub kwparams: Vec<KwParam>,
+    /// `kwargs...`: the slot receiving the other keyword arguments as a named tuple.
+    pub kwrest: Option<u32>,
     pub nslots: usize,
     pub body: Node,
     pub inout: bool,
@@ -186,8 +190,19 @@ pub struct Lambda {
 
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
-    "LogExpFunctions", "StatsBase",
+    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI",
 ];
+
+/// Module-qualified names that are not the plain name in J's flat namespace (`CSV.read` is not
+/// Base's `read`).
+pub fn qualified_name(module: &str, name: &str) -> Option<&'static str> {
+    Some(match (module, name) {
+        ("CSV", "read") => "_CSV_read",
+        ("CSV", "write") => "_CSV_write",
+        ("CSV", "File") => "_CSV_File",
+        _ => return None,
+    })
+}
 
 // ----------------------------------------------------------------------------- scope bookkeeping
 
@@ -266,6 +281,7 @@ impl<'a> Lowerer<'a> {
             vararg: false,
             capture_slots: vec![],
             kwparams: vec![],
+            kwrest: None,
             nslots: sc.slot_names.len(),
             body,
             inout: false,
@@ -290,9 +306,15 @@ impl<'a> Lowerer<'a> {
             }
         }
         let mut kw_slots = Vec::new();
+        let mut kwrest = None;
         for (k, _) in kwparams {
-            kw_slots.push(sc.declare(k));
+            match k.strip_suffix("...") {
+                Some(name) => kwrest = Some(sc.declare(name)),
+                None => kw_slots.push(sc.declare(k)),
+            }
         }
+        let kwparams: Vec<(Sym, Option<Expr>)> = kwparams.iter().filter(|(k, _)| !k.ends_with("...")).cloned().collect();
+        let kwparams = &kwparams[..];
         // pre-scan assignments → function-level locals
         let mut assigned = Vec::new();
         let mut globals = HashSet::new();
@@ -343,6 +365,7 @@ impl<'a> Lowerer<'a> {
             vararg: params.last().is_some_and(|p| p.vararg),
             capture_slots: cap_slots,
             kwparams: kw,
+            kwrest,
             nslots: sc.slot_names.len(),
             body,
             inout: name.ends_with('!'),
@@ -478,7 +501,11 @@ impl<'a> Lowerer<'a> {
             match x {
                 Expr::Node(h, p) if h == "parameters" => {
                     for k in p {
-                        self.lower_kw(k, &mut kw)?;
+                        match k {
+                            // `f(; kw...)`
+                            Expr::Node(h2, s) if h2 == "..." => kw.push((Rc::from("..."), self.lower(&s[0])?)),
+                            _ => self.lower_kw(k, &mut kw)?,
+                        }
                     }
                 }
                 Expr::Node(h, _) if h == "kw" => self.lower_kw(x, &mut kw)?,
@@ -820,7 +847,7 @@ impl<'a> Lowerer<'a> {
             if let (Some(Expr::Sym(m)), Some(Expr::Node(ih, n))) = (f.args().first(), f.args().get(1)) {
                 if ih == "inert" && KNOWN_MODULES.contains(&m.as_str()) {
                     if let Some(name) = n[0].as_sym() {
-                        return self.read_var(name);
+                        return self.read_var(qualified_name(m, name).unwrap_or(name));
                     }
                 }
             }
@@ -845,7 +872,7 @@ impl<'a> Lowerer<'a> {
                 let field = n[0].as_sym().unwrap_or("?");
                 if let Expr::Sym(m) = &a[0] {
                     if KNOWN_MODULES.contains(&m.as_str()) && self.fns.last().is_none_or(|sc| sc.lookup(m).is_none()) {
-                        return self.read_var(field);
+                        return self.read_var(qualified_name(m, field).unwrap_or(field));
                     }
                 }
                 let obj = self.lower(&a[0])?;
@@ -906,7 +933,11 @@ impl<'a> Lowerer<'a> {
                 };
                 let obj = self.lower(&a[0])?;
                 let v = self.lower(rhs)?;
-                Ok(Node::SetField { obj: Box::new(obj), field: Rc::from(field.as_str()), val: Box::new(v) })
+                let target = match &a[0] {
+                    Expr::Sym(name) => Some(self.lvalue(name)?),
+                    _ => None,
+                };
+                Ok(Node::SetField { obj: Box::new(obj), field: Rc::from(field.as_str()), val: Box::new(v), target })
             }
             Expr::Node(h, _) if h == "call" || h == "where" => {
                 // local function definition (closure) inside a function body
@@ -1257,7 +1288,11 @@ fn parse_kwparam(k: &Expr, line: u32) -> LResult<(Sym, Option<Expr>)> {
             Ok((Rc::from(name.as_str()), Some(a[1].clone())))
         }
         Expr::Node(h, a) if h == "::" => Ok((Rc::from(a[0].as_sym().unwrap_or("?")), None)),
-        Expr::Node(h, _) if h == "..." => err(line, "`kwargs...` is not supported yet"),
+        // `kwargs...`: marked by the name's `...` suffix (`lower_lambda` gives it its own slot)
+        Expr::Node(h, a) if h == "..." => match a[0].as_sym() {
+            Some(s) => Ok((Rc::from(format!("{s}...").as_str()), None)),
+            None => err(line, "invalid keyword parameter"),
+        },
         _ => err(line, "invalid keyword parameter"),
     }
 }

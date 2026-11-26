@@ -12,6 +12,7 @@ pub mod prof;
 pub mod rng;
 pub mod specfun;
 pub mod stats;
+pub mod table;
 pub mod tier;
 pub mod value;
 mod ziggurat;

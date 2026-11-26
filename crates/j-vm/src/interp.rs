@@ -456,7 +456,14 @@ impl Interp {
                     call.push(p.default.clone().unwrap());
                 }
                 if !sig.kwparams.is_empty() {
-                    let kws = sig.kwparams.iter().map(|(n, _)| Expr::node("kw", vec![Expr::Sym(n.to_string()), Expr::Sym(n.to_string())])).collect();
+                    let kws = sig
+                        .kwparams
+                        .iter()
+                        .map(|(n, _)| match n.strip_suffix("...") {
+                            Some(r) => Expr::node("...", vec![Expr::Sym(r.to_string())]),
+                            None => Expr::node("kw", vec![Expr::Sym(n.to_string()), Expr::Sym(n.to_string())]),
+                        })
+                        .collect();
                     call.insert(1, Expr::node("parameters", kws));
                 }
                 (clone_params(&sig.params[..k]), Expr::node("call", call))
@@ -554,6 +561,7 @@ impl Interp {
             vararg: false,
             capture_slots: vec![],
             kwparams: vec![],
+            kwrest: None,
             nslots: n,
             body: Node::NewStruct(sid, n),
             inout: false,
@@ -926,10 +934,19 @@ impl Interp {
         self.depth += 1;
         let mut r: R = Ok(Value::Nothing);
         // keyword arguments
-        for (k, _) in kw {
+        let mut rest: Vec<(Sym, Value)> = Vec::new();
+        for (k, v) in kw {
             if !lam.kwparams.iter().any(|p| p.name == *k) {
-                r = Err(self.err(format!("MethodError: {} got unsupported keyword argument \"{k}\"", lam.name)));
+                if lam.kwrest.is_some() {
+                    rest.push((k.clone(), v.clone()));
+                } else {
+                    r = Err(self.err(format!("MethodError: {} got unsupported keyword argument \"{k}\"", lam.name)));
+                }
             }
+        }
+        if let Some(s) = lam.kwrest {
+            let (names, vals) = rest.into_iter().unzip();
+            self.stack[base + s as usize] = Value::NamedTuple(Rc::new((names, vals)));
         }
         if r.is_ok() {
             for p in &lam.kwparams {
@@ -1292,7 +1309,10 @@ impl Interp {
 
     #[inline(never)]
     fn eval_index(&mut self, base: &Node, idx: &[Node]) -> R {
-        if let Node::Local(s) = *base {
+        let is_struct = |it: &Self, s: u32| matches!(it.stack[it.base + s as usize], Value::Struct(_) | Value::MStruct(_));
+        if let Node::Local(s) = *base
+            && !is_struct(self, s)
+        {
             if let [i] = idx {
                 let i = self.eval(i)?;
                 let b = &self.stack[self.base + s as usize];
@@ -1327,7 +1347,10 @@ impl Interp {
     #[inline(never)]
     fn eval_setindex(&mut self, target: LValue, idx: &[Node], val: &Node, broadcast: bool) -> R {
         let v = self.eval(val)?;
-        if let [i] = idx {
+        let is_struct = matches!(self.lv_slot(target), Value::Struct(_) | Value::MStruct(_));
+        if let [i] = idx
+            && !is_struct
+        {
             let i = self.eval(i)?;
             let line = self.line;
             let slot = self.lv_slot(target);
@@ -1340,6 +1363,21 @@ impl Interp {
         }
         let line = self.line;
         let slot = self.lv_slot(target);
+        if let (Value::Struct(_) | Value::MStruct(_), false) = (&*slot, broadcast) {
+            // `x[i...] = v` on a struct: `setindex!(x, v, i...)`, in-out (`x` takes its result)
+            let obj = slot.clone();
+            let fid = match self.global_value("setindex!") {
+                Some(Value::Func(f)) => *f,
+                _ => return Err(self.err("no setindex! method")),
+            };
+            let mut args = vec![obj, v.clone()];
+            args.extend(iv);
+            self.call_fid(fid, &mut args, &[], None)?;
+            if let Some(x) = args.into_iter().next() {
+                self.assign(target, x)?;
+            }
+            return Ok(v);
+        }
         crate::index::setindex(slot, &iv, v.clone(), broadcast).map_err(|m| Ctrl::Err(Box::new(JError::new(m, line))))?;
         Ok(v)
     }
@@ -1470,9 +1508,12 @@ impl Interp {
                 }
             }
             Node::Comprehension { specs, filter, body, flatten } => self.comprehension(specs, filter.as_deref(), body, *flatten),
-            Node::SetField { obj, field, val } => {
+            Node::SetField { obj, field, val, target } => {
                 let o = self.eval(obj)?;
                 let v = self.eval(val)?;
+                if let Some(r) = self.setproperty_hook(&o, field, &v, *target) {
+                    return r;
+                }
                 match &o {
                     Value::MStruct(s) => {
                         let def = s.borrow().def;
@@ -1631,6 +1672,17 @@ impl Interp {
     fn eval_kw(&mut self, kw: &[(Sym, Node)]) -> Result<Vec<(Sym, Value)>, Ctrl> {
         let mut out = Vec::with_capacity(kw.len());
         for (k, n) in kw {
+            if &**k == "..." {
+                // `f(; kw...)`: the pairs of a named tuple
+                match self.eval(n)? {
+                    Value::NamedTuple(nt) => out.extend(nt.0.iter().cloned().zip(nt.1.iter().cloned())),
+                    other => {
+                        let t = self.type_name_of(&other);
+                        return Err(self.err(format!("cannot splat a value of type {t} as keyword arguments")));
+                    }
+                }
+                continue;
+            }
             out.push((k.clone(), self.eval(n)?));
         }
         Ok(out)
@@ -1807,6 +1859,34 @@ impl Interp {
         let tys = [type_of_simple(o), Type::Symbol];
         self.dispatch_types(fid, &tys)?;
         Some(self.call_fid(fid, &mut vec![o.clone(), Value::Sym(Rc::from(field))], &[], None))
+    }
+
+    /// `x.name = v` for a struct without that field, or an immutable one: `setproperty!(x, :name,
+    /// v)` if it has a method, called in-out (the variable `x` takes the updated value).
+    fn setproperty_hook(&mut self, o: &Value, field: &str, v: &Value, target: Option<LValue>) -> Option<R> {
+        let def = match o {
+            Value::Struct(s) => s.def,
+            Value::MStruct(s) => s.borrow().def,
+            _ => return None,
+        };
+        let d = &self.types.structs[def as usize];
+        if d.mutable && d.fields.iter().any(|f| &**f == field) {
+            return None;
+        }
+        let fid = match self.global_value("setproperty!") {
+            Some(Value::Func(f)) => *f,
+            _ => return None,
+        };
+        let tys = [type_of_simple(o), Type::Symbol, type_of_simple(v)];
+        self.dispatch_types(fid, &tys)?;
+        let mut args = vec![o.clone(), Value::Sym(Rc::from(field)), v.clone()];
+        let r = self.call_fid(fid, &mut args, &[], None);
+        if let (Ok(_), Some(lv), Some(x)) = (&r, target, args.into_iter().next()) {
+            if let Err(e) = self.assign(lv, x) {
+                return Some(Err(e));
+            }
+        }
+        Some(r.map(|_| v.clone()))
     }
 
     pub fn getfield(&mut self, o: &Value, field: &str) -> R {
