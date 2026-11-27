@@ -120,6 +120,7 @@ fn errors_match_interpreter() {
         "f(a, b) = dot(a, b)\nf([1.0, 2.0], [1.0])",
         "f(A, B) = A .* B .+ 1.0\nf([1.0 2.0; 3.0 4.0], [1.0 2.0 3.0; 4.0 5.0 6.0])",
         "f(k, m) = k .^ m .+ 1\nf([2, 3], [1, -1])",
+        "f(x) = x .^ 0.5 .+ 1.0\nf([4.0, -1.0])",
     ];
     for src in cases {
         // recursion depth limits differ between the tiers (frames vs native stack)

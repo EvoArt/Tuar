@@ -138,6 +138,19 @@ fn fast_f64(op: BinOp, a: &Value, b: &Value) -> Option<Value> {
         _ => return None,
     };
     let dims_of = |v: &Value| if let Value::Arr(a) = v { a.dims.clone() } else { vec![] };
+    if op == BinOp::Pow {
+        // Float64 operands only (an Int exponent is the scalar `x^n`), and no negative base with
+        // a non-integer exponent (the scalar `^` raises the DomainError, as Julia and compiled
+        // code do)
+        let float = |v: &Value| matches!(v, Value::Float(_)) || matches!(v, Value::Arr(x) if matches!(x.data, ArrData::F64(_)));
+        let any = |v: &Value, p: &dyn Fn(f64) -> bool| match as_f64_slice(v) {
+            Some(s) => s.iter().any(|x| p(*x)),
+            None => v.as_f64().is_some_and(p),
+        };
+        if !float(a) || !float(b) || (any(a, &|x| x < 0.0) && any(b, &|y| y.is_finite() && y.fract() != 0.0)) {
+            return None;
+        }
+    }
     match (as_f64_slice(a), as_f64_slice(b)) {
         (Some(x), Some(y)) if x.len() == y.len() && dims_of(a) == dims_of(b) => {
             let d: Vec<f64> = x.iter().zip(y).map(|(p, q)| f(*p, *q)).collect();
