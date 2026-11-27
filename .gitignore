@@ -3,6 +3,7 @@
 /PLAN.md
 /CLAUDE.md
 /HANDOVER.md
+/HANDOVER-*.md
 /tests/syntax/corpus/
 /bench/out/
 *.svg.tmp
