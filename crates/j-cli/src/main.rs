@@ -10,6 +10,8 @@ use j_syntax::conformance;
 use j_vm::{Interp, Value};
 use std::io::{BufRead, Write};
 
+mod banner;
+mod install;
 mod term;
 
 const STACK: usize = 1 << 30;
@@ -22,6 +24,9 @@ static STDLIB_OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stdlib.o"))
 static STDLIB_MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/stdlib.manifest"));
 
 fn main() {
+    if let Some(code) = install::refresh() {
+        std::process::exit(code);
+    }
     j_jit::aot::install_image(STDLIB_OBJ, STDLIB_MANIFEST);
     let args: Vec<String> = std::env::args().skip(1).collect();
     // run on a thread with a large stack: the tree-walking interpreter recurses deeply
@@ -129,15 +134,17 @@ fn repl() -> i32 {
     j_jit::install(&mut it);
     it.file = "REPL".into();
     j_vm::value::DISPLAY_LIMIT.store(true, std::sync::atomic::Ordering::Relaxed);
-    println!("J {} (Julia syntax, stats built in). Ctrl-D to exit.", env!("CARGO_PKG_VERSION"));
+    banner::print();
+    let prompt = banner::prompt();
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     loop {
-        print!("j> ");
+        print!("{prompt}");
         let _ = std::io::stdout().flush();
         let mut buf = String::new();
         loop {
-            let Some(Ok(line)) = lines.next() else {
+            // a Windows console or mintty passes Ctrl-D / Ctrl-Z on its own line as a character
+            let Some(Ok(line)) = lines.next().filter(|l| !matches!(l, Ok(l) if l.trim() == "\u{4}" || l.trim() == "\u{1a}")) else {
                 println!();
                 return 0;
             };
