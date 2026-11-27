@@ -89,8 +89,13 @@ struct Rev<'a> {
     loop_of: Vec<Option<usize>>,
     /// The loop whose counter each value is.
     iv_of: HashMap<V, usize>,
-    /// Integer `+`, `-`, `*` and type assertions, which the reverse sweep may recompute.
-    int_defs: HashMap<V, Op>,
+    /// Cheap scalar operations the reverse sweep may recompute instead of taping their results
+    /// (`free`): `+ - *` (and `/` of floats), negation, comparisons, `!`, type assertions.
+    cheap_defs: HashMap<V, Op>,
+    /// Join blocks entered from the two arms of one branch whose condition the reverse sweep can
+    /// recompute (`free`): the condition and the index of the predecessor its `true` arm reaches.
+    /// They have no tag.
+    join_cond: Vec<Option<(V, usize)>>,
     /// Per exit edge of counted loops: the loops it leaves, outermost first.
     exits: HashMap<(B, usize), Vec<usize>>,
     vjp: bool,
@@ -276,18 +281,27 @@ impl<'a> Rev<'a> {
             for inst in &p.blocks[b as usize].insts {
                 if let Op::Index(a, idx) | Op::Elt(a, idx) = &inst.op {
                     let d = cfg.def[*a as usize];
-                    if is_arr(kind(*a)) && d != u32::MAX && direct[d as usize] && !updated.contains(&bufs.find(*a)) {
+                    let arr = matches!(kind(*a), Some(Kind::VecF | Kind::MatF | Kind::VecI | Kind::VecB));
+                    if arr && d != u32::MAX && direct[d as usize] && !updated.contains(&bufs.find(*a)) {
                         reloads.insert(inst.dst, (*a, idx.clone()));
                     }
                 }
             }
         }
         // counted loops (headers in reverse postorder: outer loops first)
-        let mut int_defs = HashMap::new();
+        let mut cheap_defs = HashMap::new();
         for &b in &p.rpo {
             for inst in &p.blocks[b as usize].insts {
-                if kind(inst.dst) == Some(Kind::Int) && matches!(inst.op, Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul, ..) | Op::TypeAssert(..)) {
-                    int_defs.insert(inst.dst, inst.op.clone());
+                let cheap = match (&inst.op, kind(inst.dst)) {
+                    (Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul, ..), Some(Kind::Int | Kind::Float)) => true,
+                    (Op::Bin(BinOp::Div, ..), Some(Kind::Float)) => true,
+                    (Op::Bin(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, ..), Some(Kind::Bool)) => true,
+                    (Op::Neg(_), Some(Kind::Int | Kind::Float)) | (Op::Not(_), Some(Kind::Bool)) => true,
+                    (Op::TypeAssert(..), Some(Kind::Int | Kind::Float | Kind::Bool)) => true,
+                    _ => false,
+                };
+                if cheap {
+                    cheap_defs.insert(inst.dst, inst.op.clone());
                 }
             }
         }
@@ -341,7 +355,7 @@ impl<'a> Rev<'a> {
                 if kind(iv) != Some(Kind::Int) {
                     return None;
                 }
-                let step = match int_defs.get(&bargs[k]) {
+                let step = match cheap_defs.get(&bargs[k]) {
                     Some(Op::Bin(BinOp::Add, a, c)) if *a == iv => int_const(*c),
                     Some(Op::Bin(BinOp::Add, c, a)) if *a == iv => int_const(*c),
                     Some(Op::Bin(BinOp::Sub, a, c)) if *a == iv => int_const(*c).and_then(|n| n.checked_neg()),
@@ -377,7 +391,8 @@ impl<'a> Rev<'a> {
             loops,
             loop_of,
             iv_of,
-            int_defs,
+            cheap_defs,
+            join_cond: vec![None; nb],
             exits,
             vjp,
             slots: vec![0; nslots as usize],
@@ -565,15 +580,23 @@ impl<'a> Rev<'a> {
         if d != u32::MAX && self.direct[d as usize] {
             return Ok(u);
         }
-        if self.free(u, 0) {
-            // a loop counter, or integer arithmetic on counters and available values
+        if self.free(u) {
+            // a loop counter, or cheap arithmetic on counters and available values
             let v = match self.iv_of.get(&u) {
                 Some(&l) => self.riv[l],
-                None => match self.int_defs.get(&u).cloned() {
+                None => match self.cheap_defs.get(&u).cloned() {
                     Some(Op::Bin(op, a, b)) => {
                         let pa = self.prim(a)?;
                         let pb = self.prim(b)?;
                         self.g.bin(op, pa, pb)?
+                    }
+                    Some(Op::Neg(a)) => {
+                        let pa = self.prim(a)?;
+                        self.g.neg(pa)?
+                    }
+                    Some(Op::Not(a)) => {
+                        let pa = self.prim(a)?;
+                        self.g.emit(Op::Not(pa), Some(Kind::Bool))
                     }
                     Some(Op::TypeAssert(a, _)) => self.prim(a)?,
                     _ => return bail("internal: recomputing a value"),
@@ -601,7 +624,13 @@ impl<'a> Rev<'a> {
     /// value computed once before the turn, the counter of a loop containing `cur_c`, or integer
     /// arithmetic on such values? (Its operands' latest values are the ones `u` was computed
     /// from: `u`'s block dominates `cur_c`, and theirs dominate `u`'s.)
-    fn free(&self, u: V, depth: u32) -> bool {
+    fn free(&self, u: V) -> bool {
+        let mut budget = 8;
+        self.free_in(u, &mut budget)
+    }
+
+    /// `free`, recomputing at most `budget` operations.
+    fn free_in(&self, u: V, budget: &mut u32) -> bool {
         if const_of(self.p, &self.cfg, u).is_some() {
             return true;
         }
@@ -615,12 +644,16 @@ impl<'a> Rev<'a> {
         if let Some(&l) = self.iv_of.get(&u) {
             return self.loops[l].body[self.cur_c as usize];
         }
-        if depth >= 8 {
+        if *budget == 0 {
             return false;
         }
-        match self.int_defs.get(&u) {
-            Some(Op::Bin(_, a, b)) => self.free(*a, depth + 1) && self.free(*b, depth + 1),
-            Some(Op::TypeAssert(a, _)) => self.free(*a, depth + 1),
+        *budget -= 1;
+        if let Some((_, idx)) = self.reloads.get(&u) {
+            return idx.iter().all(|i| self.free_in(*i, budget));
+        }
+        match self.cheap_defs.get(&u) {
+            Some(Op::Bin(_, a, b)) => self.free_in(*a, budget) && self.free_in(*b, budget),
+            Some(Op::Neg(a) | Op::Not(a) | Op::TypeAssert(a, _)) => self.free_in(*a, budget),
             _ => false,
         }
     }
@@ -646,11 +679,42 @@ impl<'a> Rev<'a> {
         // counted loops whose start the reverse sweep can recompute at the header
         for l in 0..self.loops.len() {
             self.cur_c = self.loops[l].h;
-            self.loops[l].start_free = self.free(self.loops[l].start, 0);
+            self.loops[l].start_free = self.free(self.loops[l].start);
+        }
+        // joins of the two arms of a branch whose condition the reverse sweep can recompute: the
+        // last execution of the branch block decides the arm (each arm's first block has the
+        // branch as its only predecessor, critical edges being split, and dominates the
+        // predecessor of the join it reaches)
+        for &d in &p.rpo {
+            let ps = self.cfg.preds[d as usize].clone();
+            if ps.len() != 2 || self.loop_of[d as usize].is_some() {
+                continue;
+            }
+            let c = self.cfg.idom[d as usize];
+            if c == u32::MAX {
+                continue;
+            }
+            let Term::Br(cond, et, ef) = p.term(c) else { continue };
+            let (t, f, cond) = (et.to, ef.to, *cond);
+            if t == f {
+                continue;
+            }
+            let dom = |a: B, b: B| self.cfg.dominates(a, b);
+            let ti = if dom(t, ps[0].0) && dom(f, ps[1].0) {
+                0
+            } else if dom(t, ps[1].0) && dom(f, ps[0].0) {
+                1
+            } else {
+                continue;
+            };
+            self.cur_c = d;
+            if self.free(cond) {
+                self.join_cond[d as usize] = Some((cond, ti));
+            }
         }
         // forward sweep: tags of blocks with several predecessors (not counted-loop headers)
         for &d in &p.rpo {
-            if self.cfg.preds[d as usize].len() < 2 || self.loop_of[d as usize].is_some() {
+            if self.cfg.preds[d as usize].len() < 2 || self.loop_of[d as usize].is_some() || self.join_cond[d as usize].is_some() {
                 continue;
             }
             let tp = self.g.param(d, Some(Kind::Int));
@@ -777,6 +841,18 @@ impl<'a> Rev<'a> {
                 self.jump_state(re[&preds[entry]]);
                 self.g.cur = no;
                 self.jump_state(re[&preds[back]]);
+                continue;
+            }
+            if let Some((cond, ti)) = self.join_cond[c as usize] {
+                // the arm the branch took last
+                let pc = self.prim(cond)?;
+                let yes = self.g.block();
+                let no = self.g.block();
+                self.g.set_term(Term::Br(pc, Edge { to: yes, args: vec![] }, Edge { to: no, args: vec![] }));
+                self.g.cur = yes;
+                self.jump_state(re[&preds[ti]]);
+                self.g.cur = no;
+                self.jump_state(re[&preds[1 - ti]]);
                 continue;
             }
             match preds.len() {

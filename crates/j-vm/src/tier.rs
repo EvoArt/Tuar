@@ -625,7 +625,8 @@ impl Interp {
 
     /// Call native code with interpreter values.
     pub fn call_native(&mut self, ne: &NativeEntry, args: &mut Vec<Value>) -> R {
-        let mut words: Vec<u64> = Vec::with_capacity(16);
+        let mut words = std::mem::take(&mut self.native_words);
+        words.clear();
         for (i, a) in args.iter_mut().enumerate() {
             let k = ne.params[i];
             match a {
@@ -663,6 +664,7 @@ impl Interp {
         // SAFETY: `ne.entry` was compiled for exactly these argument kinds; borrowed arrays stay
         // alive (owned by `args`) for the duration of the call, owned ones were handed over.
         unsafe { (ne.entry)(ctx, words.as_ptr(), ret.as_mut_ptr()) };
+        self.native_words = words;
         self.jit_ctx.stack_limit = saved_limit;
         if self.jit_ctx.err != 0 {
             self.jit_ctx.err = 0;

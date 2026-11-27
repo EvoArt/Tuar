@@ -7,7 +7,7 @@
 //! `f` may be a generic function or a closure (its captured values are data too).
 use crate::interp::{Ctrl, Interp, R};
 use crate::lower::Lambda;
-use crate::tier::{AdMode, NativeEntry};
+use crate::tier::{AdMode, Kind, NativeEntry};
 use crate::value::*;
 use std::rc::Rc;
 
@@ -107,35 +107,131 @@ fn check_x(it: &Interp, name: &str, x: &Value) -> Result<(), Ctrl> {
     }
 }
 
-/// Compiled derivative code of `f` for these primal arguments (`x`, data...).
-fn compile(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value]) -> Result<(Rc<NativeEntry>, Vec<Value>), Ctrl> {
-    check_x(it, name, &primal[0])?;
-    let (lam, closure, all) = target(it, name, f, primal)?;
-    let Some(mut jit) = it.jit.take() else { return Err(it.err(format!("{name}: automatic differentiation needs the JIT"))) };
-    let r = jit.derivative(it, &lam, closure, mode, &all);
-    it.jit = Some(jit);
-    match r {
-        Ok((ne, globals)) => {
-            // non-constant globals the function reads: data, read now
-            let mut all = all;
-            all.extend(globals.iter().map(|g| it.globals[*g as usize].clone()));
-            Ok((ne, all))
-        }
-        Err(why) => {
-            let what = if lam.name.starts_with('#') { "the anonymous function".to_string() } else { format!("`{}`", lam.name) };
-            Err(it.err(format!("{name}: cannot differentiate {what}: {why}")))
-        }
+/// A compiled derivative recently used, found again without method selection, the JIT's cache
+/// or allocation (`lookup`): the same function (or closure body), mode and argument kinds,
+/// in the same epoch (no method or type defined since), with globals of the same kinds.
+struct Hit {
+    mode: AdMode,
+    key: usize,
+    epoch: u32,
+    /// Kinds of the primal arguments, then of a closure's captured values.
+    kinds: Vec<Kind>,
+    ne: Rc<NativeEntry>,
+    globals: Vec<u32>,
+    gkinds: Vec<Kind>,
+}
+
+const HITS_MAX: usize = 16;
+
+thread_local! {
+    static HITS: std::cell::RefCell<Vec<Hit>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Identity of `f` for `Hit`: a generic function (its method follows from the argument kinds)
+/// or a closure body.
+fn fkey(f: &Value) -> Option<usize> {
+    match f {
+        Value::Func(fid) => Some(((*fid as usize) << 1) | 1),
+        Value::Closure(c) => Some(Rc::as_ptr(&c.lambda) as usize),
+        _ => None,
     }
 }
 
-/// Call derivative code; `seed` (if any) goes after `x`. The tapes are reset even if it raises.
+fn captures(f: &Value) -> &[Value] {
+    match f {
+        Value::Closure(c) => &c.captures,
+        _ => &[],
+    }
+}
+
+fn lookup(it: &Interp, mode: AdMode, f: &Value, primal: &[Value]) -> Option<(Rc<NativeEntry>, Vec<u32>)> {
+    let key = fkey(f)?;
+    let caps = captures(f);
+    HITS.with(|h| {
+        let h = h.borrow();
+        let hit = h.iter().find(|h| {
+            h.key == key
+                && h.mode == mode
+                && h.epoch == it.epoch
+                && h.kinds.len() == primal.len() + caps.len()
+                && primal.iter().chain(caps).zip(&h.kinds).all(|(a, k)| Kind::of(a) == Some(*k))
+                && h.globals.iter().zip(&h.gkinds).all(|(g, k)| Kind::of(&it.globals[*g as usize]) == Some(*k))
+        })?;
+        Some((hit.ne.clone(), hit.globals.clone()))
+    })
+}
+
+fn remember(it: &Interp, mode: AdMode, f: &Value, primal: &[Value], ne: &Rc<NativeEntry>, globals: &[u32]) {
+    let Some(key) = fkey(f) else { return };
+    let kinds: Option<Vec<Kind>> = primal.iter().chain(captures(f)).map(Kind::of).collect();
+    let gkinds: Option<Vec<Kind>> = globals.iter().map(|g| Kind::of(&it.globals[*g as usize])).collect();
+    let (Some(kinds), Some(gkinds)) = (kinds, gkinds) else { return };
+    HITS.with(|h| {
+        let mut h = h.borrow_mut();
+        h.retain(|x| x.epoch == it.epoch);
+        if h.len() >= HITS_MAX {
+            h.remove(0);
+        }
+        h.push(Hit { mode, key, epoch: it.epoch, kinds, ne: ne.clone(), globals: globals.to_vec(), gkinds });
+    });
+}
+
+/// Derivative code of `f` at `primal` (`x`, data...), called with `seed` after `x`: the common
+/// path of the builtins, which finds code used before without recompiling anything.
+fn call(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value], seed: Option<Value>) -> R {
+    let (ne, globals) = match lookup(it, mode, f, primal) {
+        Some(hit) => hit,
+        None => {
+            check_x(it, name, &primal[0])?;
+            let (lam, closure, all) = target(it, name, f, primal)?;
+            let (ne, globals) = derive(it, name, mode, &lam, closure, &all)?;
+            remember(it, mode, f, primal, &ne, &globals);
+            (ne, globals)
+        }
+    };
+    let caps = captures(f);
+    let mut args = Vec::with_capacity(primal.len() + 1 + caps.len() + globals.len());
+    args.push(primal[0].clone());
+    args.extend(seed);
+    args.extend(primal[1..].iter().cloned());
+    args.extend(caps.iter().cloned());
+    args.extend(globals.iter().map(|g| it.globals[*g as usize].clone()));
+    run_args(it, &ne, &mut args)
+}
+
+fn derive(it: &mut Interp, name: &str, mode: AdMode, lam: &Rc<Lambda>, closure: bool, all: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), Ctrl> {
+    let Some(mut jit) = it.jit.take() else { return Err(it.err(format!("{name}: automatic differentiation needs the JIT"))) };
+    let r = jit.derivative(it, lam, closure, mode, all);
+    it.jit = Some(jit);
+    r.map_err(|why| {
+        let what = if lam.name.starts_with('#') { "the anonymous function".to_string() } else { format!("`{}`", lam.name) };
+        it.err(format!("{name}: cannot differentiate {what}: {why}"))
+    })
+}
+
+/// Compiled derivative code of `f` for these primal arguments (`x`, data...).
+fn compile(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value]) -> Result<(Rc<NativeEntry>, Vec<Value>), Ctrl> {
+    check_x(it, name, &primal[0])?;
+    let (lam, closure, mut all) = target(it, name, f, primal)?;
+    let (ne, globals) = derive(it, name, mode, &lam, closure, &all)?;
+    // non-constant globals the function reads: data, read now
+    all.extend(globals.iter().map(|g| it.globals[*g as usize].clone()));
+    Ok((ne, all))
+}
+
+/// Call derivative code; `seed` (if any) goes after `x`.
 fn run(it: &mut Interp, ne: &NativeEntry, all: &[Value], seed: Option<Value>) -> R {
     let mut args = Vec::with_capacity(all.len() + 1);
     args.push(all[0].clone());
     args.extend(seed);
     args.extend(all[1..].iter().cloned());
+    run_args(it, ne, &mut args)
+}
+
+/// Call derivative code with its full argument list. The tapes are reset even if it raises.
+fn run_args(it: &mut Interp, ne: &NativeEntry, args: &mut Vec<Value>) -> R {
     let (nf, ni) = (it.jit_ctx.tape_f.len(), it.jit_ctx.tape_i.len());
-    let r = it.call_native(ne, &mut args);
+    let r = it.call_native(ne, args);
     it.jit_ctx.tape_f.truncate(nf);
     it.jit_ctx.tape_i.truncate(ni);
     r
@@ -158,8 +254,7 @@ fn split<'a>(it: &Interp, name: &str, a: &'a [Value], min: usize) -> Result<(&'a
 /// `gradient(f, x, data...)`: ∇ₓ f(x, data...) for a Float64-valued `f`, shaped like `x`.
 fn b_gradient(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let (f, primal) = split(it, "gradient", a, 2)?;
-    let (ne, all) = compile(it, "gradient", AdMode::Gradient, f, primal)?;
-    let r = run(it, &ne, &all, None)?;
+    let r = call(it, "gradient", AdMode::Gradient, f, primal, None)?;
     Ok(pair(it, r)?.1)
 }
 
@@ -167,8 +262,7 @@ fn b_gradient(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 /// reverse sweep.
 fn b_value_and_gradient(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let (f, primal) = split(it, "value_and_gradient", a, 2)?;
-    let (ne, all) = compile(it, "value_and_gradient", AdMode::Gradient, f, primal)?;
-    run(it, &ne, &all, None)
+    call(it, "value_and_gradient", AdMode::Gradient, f, primal, None)
 }
 
 /// `derivative(f, x, data...)` for a Float64 `x`: d/dx f (forward mode; `f` may return a Float64
@@ -179,8 +273,7 @@ fn b_derivative(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         check_x(it, "derivative", &primal[0])?;
         return Err(it.err("derivative: x must be a Float64 (use gradient or jacobian for arrays)"));
     }
-    let (ne, all) = compile(it, "derivative", AdMode::Jvp, f, primal)?;
-    let r = run(it, &ne, &all, Some(Value::Float(1.0)))?;
+    let r = call(it, "derivative", AdMode::Jvp, f, primal, Some(Value::Float(1.0)))?;
     Ok(pair(it, r)?.1)
 }
 
@@ -208,8 +301,7 @@ fn b_jvp(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     check_seed(it, "jvp", "tangent", &v, &x)?;
     let mut primal = vec![x];
     primal.extend(a[3..].iter().cloned());
-    let (ne, all) = compile(it, "jvp", AdMode::Jvp, &f, &primal)?;
-    run(it, &ne, &all, Some(v))
+    call(it, "jvp", AdMode::Jvp, &f, &primal, Some(v))
 }
 
 /// `vjp(f, x, w, data...)`: `(f(x, data...), J'w)`, one reverse-mode sweep seeded with `w`.
@@ -289,8 +381,7 @@ fn b_hvp(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     check_seed(it, "hvp", "tangent", &v, &x)?;
     let mut primal = vec![x];
     primal.extend(a[3..].iter().cloned());
-    let (ne, all) = compile(it, "hvp", AdMode::Hvp, &f, &primal)?;
-    let r = run(it, &ne, &all, Some(v))?;
+    let r = call(it, "hvp", AdMode::Hvp, &f, &primal, Some(v))?;
     Ok(pair(it, r)?.1)
 }
 

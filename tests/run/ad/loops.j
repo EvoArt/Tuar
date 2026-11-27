@@ -145,6 +145,33 @@ function branchy(x, flag)
 end
 println(gradient(branchy, [2.0, 3.0, 4.0], true), " ", gradient(branchy, [2.0, 3.0, 4.0], false))   # [12, 8, 6] [1, 0, 0]
 
+# branches inside loops whose condition the reverse sweep recomputes (on x, the counter, Int
+# data with a short-circuit), one it cannot (a loop-carried value: tagged), and a cheap value
+# recomputed in another block (t)
+function arms(x, c)
+    s = 0.0
+    for i in eachindex(x)
+        t = 2.0 * x[i] + 1.0
+        if x[i] > 0
+            s += t * x[i]
+        else
+            s -= x[i]^2
+        end
+        if i <= 3
+            s += t * t
+        end
+        if c[i] >= 0 && isodd(c[i])
+            s += sin(x[i]) * t
+        end
+        if s > 2.0
+            s *= 0.5
+        end
+    end
+    s
+end
+check("arms", arms, x, [1, -2, 3, 4, -5, 7, 0])
+println(gradient(arms, [1.0, -1.0], [1, 2]))  # [(5 + 12 + 3cos 1 + 2sin 1)/4, (2 - 4)/2] = [5.076.., -1.0]
+
 # a scalar argument carried around nested loops
 function powsum(t, n)
     s = 0.0

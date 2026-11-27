@@ -96,6 +96,8 @@ pub struct Interp {
     pub jit_ctx: Box<crate::tier::JitCtx>,
     /// Native stack native code may use per entry from the interpreter.
     pub native_stack_budget: usize,
+    /// Argument words of `call_native`, reused across calls (a nested call takes a fresh one).
+    pub native_words: Vec<u64>,
     /// Function-level profiler (`j --profile`).
     pub prof: Option<Box<crate::prof::Profiler>>,
     /// Total time spent compiling (JIT), in nanoseconds (`@time`).
@@ -149,6 +151,7 @@ impl Interp {
             jit_mode: crate::tier::JitMode::Off,
             jit_ctx: Box::new(crate::tier::JitCtx::new()),
             native_stack_budget: 16 << 20,
+            native_words: Vec::new(),
             prof: None,
             compile_ns: 0,
             argpool: Vec::new(),
