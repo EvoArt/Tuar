@@ -1054,6 +1054,108 @@ ccdf(d::NegativeBinomial, x::Real) = x < 0 ? 1.0 : betaccdf(d.r, floor(x) + 1, d
 quantile(d::NegativeBinomial, p::Real) = _discrete_quantile(d, p, mean(d) + quantile(Normal(), p) * sqrt(var(d)))
 rand(rng::AbstractRNG, d::NegativeBinomial) = isone(d.p) ? 0 : _rand_poisson(rng, _rand_gamma(rng, d.r, (1 - d.p) / d.p))
 
+# ---------------------------------------------------------------------------- InverseGaussian
+
+# LogExpFunctions' logaddexp / logsubexp: log(exp(x) + exp(y)), log(|exp(x) - exp(y)|)
+function logaddexp(x::Real, y::Real)
+    if x < y
+        diff = x - y
+        mx = y
+    else
+        diff = x == y ? 0.0 : y - x
+        mx = !isnan(y) ? x : y
+    end
+    mx + log1pexp(diff)
+end
+logsubexp(x::Real, y::Real) = max(x, y) + log1mexp(-abs(x - y))
+
+# Newton's method from the mode for a continuous quantile (Distributions' quantile_newton uses
+# Roots.jl's Newton/ITP; the result agrees to about 1e-12 relative, not always to the last bit)
+function _quantile_newton(d, p::Real, xs::Real)
+    if 0 < p < 1
+        x = xs + (p - cdf(d, xs)) / pdf(d, xs)
+        x0 = xs
+        k = 0
+        while abs(x - x0) > max(abs(x), abs(x0)) * 1e-12 && k < 100
+            x0 = x
+            x = x0 + (p - cdf(d, x0)) / pdf(d, x0)
+            x = x <= minimum(d) ? (x0 + minimum(d)) / 2 : x
+            k += 1
+        end
+        return x
+    end
+    p == 0 && return float(minimum(d))
+    p == 1 && return float(maximum(d))
+    NaN
+end
+
+struct InverseGaussian <: ContinuousUnivariateDistribution
+    μ::Float64
+    λ::Float64
+    function InverseGaussian(μ::Real, λ::Real)
+        _check_dom(μ > 0, "InverseGaussian", float(μ), "μ > zero(μ)")
+        _check_dom(λ > 0, "InverseGaussian", float(λ), "λ > zero(λ)")
+        new(μ, λ)
+    end
+end
+InverseGaussian(μ::Real) = InverseGaussian(μ, 1.0)
+InverseGaussian() = InverseGaussian(1.0, 1.0)
+Base.show(io::IO, d::InverseGaussian) = print(io, "InverseGaussian{Float64}(μ=", d.μ, ", λ=", d.λ, ")")
+params(d::InverseGaussian) = (d.μ, d.λ)
+shape(d::InverseGaussian) = d.λ
+mean(d::InverseGaussian) = d.μ
+var(d::InverseGaussian) = d.μ^3 / d.λ
+skewness(d::InverseGaussian) = 3 * sqrt(d.μ / d.λ)
+kurtosis(d::InverseGaussian) = 15 * d.μ / d.λ
+function mode(d::InverseGaussian)
+    r = d.μ / d.λ
+    d.μ * (sqrt(1 + (3 * r / 2)^2) - (3 * r / 2))
+end
+median(d::InverseGaussian) = quantile(d, 0.5)
+minimum(d::InverseGaussian) = 0.0
+maximum(d::InverseGaussian) = Inf
+pdf(d::InverseGaussian, x::Real) = x > 0 ? sqrt(d.λ / (2π * x^3)) * exp(-d.λ * (x - d.μ)^2 / (2 * d.μ^2 * x)) : 0.0
+logpdf(d::InverseGaussian, x::Real) = x > 0 ? (log(d.λ) - (_log2π + 3 * log(x)) - d.λ * (x - d.μ)^2 / (d.μ^2 * x)) / 2 : -Inf
+function cdf(d::InverseGaussian, x::Real)
+    y = max(x, 0)
+    u = sqrt(d.λ / y)
+    v = y / d.μ
+    z = clamp(normcdf(u * (v - 1)) + exp(2 * d.λ / d.μ + normlogcdf(-u * (v + 1))), 0, 1)
+    isinf(x) && x > 0 ? 1.0 : z
+end
+function ccdf(d::InverseGaussian, x::Real)
+    y = max(x, 0)
+    u = sqrt(d.λ / y)
+    v = y / d.μ
+    z = clamp(normccdf(u * (v - 1)) - exp(2 * d.λ / d.μ + normlogcdf(-u * (v + 1))), 0, 1)
+    isinf(x) && x > 0 ? 0.0 : z
+end
+function logcdf(d::InverseGaussian, x::Real)
+    y = max(x, 0)
+    u = sqrt(d.λ / y)
+    v = y / d.μ
+    z = logaddexp(normlogcdf(u * (v - 1)), 2 * d.λ / d.μ + normlogcdf(-u * (v + 1)))
+    isinf(x) && x > 0 ? 0.0 : z
+end
+function logccdf(d::InverseGaussian, x::Real)
+    y = max(x, 0)
+    u = sqrt(d.λ / y)
+    v = y / d.μ
+    z = logsubexp(normlogccdf(u * (v - 1)), 2 * d.λ / d.μ + normlogcdf(-u * (v + 1)))
+    isinf(x) && x > 0 ? -Inf : z
+end
+quantile(d::InverseGaussian, p::Real) = _quantile_newton(d, p, mode(d))
+function rand(rng::AbstractRNG, d::InverseGaussian)
+    μ, λ = d.μ, d.λ
+    z = randn(rng)
+    v = z * z
+    w = μ * v
+    x1 = μ + μ / (2 * λ) * (w - sqrt(w * (4 * λ + w)))
+    p1 = μ / (μ + x1)
+    u = rand(rng)
+    u >= p1 ? μ^2 / x1 : x1
+end
+
 # ---------------------------------------------------------------------------------- Geometric
 
 struct Geometric <: DiscreteUnivariateDistribution

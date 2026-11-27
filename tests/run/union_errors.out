@@ -1,0 +1,12 @@
+round-ish or square | round-ish or square | other shape | int or string | int or string
+2.0 2.5
+DomainError -1.0
+DomainError -4.0
+DomainError 2.5 | custom
+ArgumentError bad
+ErrorException plain
+0.6931471805599453 -Inf
+inner
+-9.0 -2.0 -0.5 9.0 -6.0
+-2.0 4.0 -9.0 -9.0
+0.41111229050718745

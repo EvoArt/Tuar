@@ -23,7 +23,7 @@ true
 true
 12.0
 ErrorException("gradient: cannot differentiate with respect to an Int64 (use a Float64, e.g. 2.0 instead of 2)")
-ErrorException("DomainError with -1.0:\nlog was called with an argument outside its real domain.")
+DomainError(-1.0, "log was called with an argument outside its real domain.")
 [2.0, 0.0]
 ErrorException("gradient: cannot differentiate `mutating!`: cannot differentiate a `!` function")
 ErrorException("gradient: cannot differentiate the anonymous function: gradient needs a function returning a Float64, this one returns Vector{Float64}")

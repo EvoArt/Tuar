@@ -1066,6 +1066,18 @@ impl<'a, 'b> Gen<'a, 'b> {
             Intr::Math2(f) => {
                 let x = self.to_f64(k0, args[0]);
                 let y = self.to_f64(kinds[1], args[1]);
+                // xlogy(x, y) is x * log(y): a negative y is log's DomainError (log1p's below -1)
+                let dom = match j_vm::builtins::MATH2[f].0 {
+                    "xlogy" => Some(("log", 0.0)),
+                    "xlog1py" => Some(("log1p", -1.0)),
+                    _ => None,
+                };
+                if let Some((lname, bound)) = dom {
+                    let b = self.b.ins().f64const(bound);
+                    let bad = self.b.ins().fcmp(FloatCC::LessThan, y, b);
+                    let li = self.iconst(j_vm::builtins::MATH1.iter().position(|m| m.0 == lname).unwrap() as i64);
+                    self.raise_if(bad, "jit_raise_domain", &[li, y]);
+                }
                 let idx = self.iconst(f as i64);
                 self.call_helper("jit_math2", &[idx, x, y])[0]
             }

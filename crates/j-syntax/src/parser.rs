@@ -670,9 +670,24 @@ impl Parser {
             return self.parse_factor();
         }
         let n = self.peek2().clone();
-        // `+(a, b)`: operator used as a function name
+        // `+(a, b)`: operator used as a function name; but with one parenthesized operand it is
+        // the unary operator, binding looser than `^`, postfix and `::` as usual: `-(x)^2` is
+        // `-(x ^ 2)`, `-(x)[1]` is `-(x[1])` (Julia), while `-(a, b)^2` and `-(x...)^2` are calls
         if matches!(n.tok, Tok::LParen) && !n.ws {
-            return self.parse_factor();
+            let unary_paren = matches!(op.as_str(), "-" | "+" | "!" | "~" | "¬" | "√" | "∛" | "∜" | ".-" | ".+" | ".!" | ".~" | "±" | "∓");
+            if !unary_paren || !self.single_paren_operand(self.pos + 1) {
+                return self.parse_factor();
+            }
+            self.next();
+            let arg = self.parse_unary()?;
+            let u = Expr::Node("call".into(), vec![Expr::Sym(op.clone()), arg]);
+            // `-(x)y` is `-x * y` (juxtaposition, as after a call `f(x)y`)
+            let t = self.peek().clone();
+            if !t.ws && matches!(&t.tok, Tok::Ident(s) if !is_reserved(s) && !is_word_op(s)) {
+                let rhs = self.parse_unary()?;
+                return Ok(Expr::call("*", vec![u, rhs]));
+            }
+            return Ok(u);
         }
         // operator on its own as a value, e.g. `map(+, xs)` / `reduce(-, v)`
         if matches!(n.tok, Tok::Comma | Tok::RParen | Tok::RBracket | Tok::Semi | Tok::Newline | Tok::Eof) {
@@ -704,6 +719,33 @@ impl Parser {
             return Ok(Expr::Node(op.clone(), vec![arg]));
         }
         Ok(Expr::Node("call".into(), vec![Expr::Sym(op.clone()), arg]))
+    }
+
+    /// True when the parenthesis at token `at` holds exactly one operand: not empty, no comma
+    /// at its own level, not a splat `x...`.
+    fn single_paren_operand(&self, at: usize) -> bool {
+        let mut depth = 0usize;
+        let mut prev_dots = false;
+        let mut empty = true;
+        for t in &self.toks[at..] {
+            match &t.tok {
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return !empty && !prev_dots;
+                    }
+                }
+                Tok::Comma if depth == 1 => return false,
+                Tok::Eof => return false,
+                _ => {}
+            }
+            if depth >= 1 && !matches!(t.tok, Tok::LParen) || depth > 1 {
+                empty = false;
+            }
+            prev_dots = depth == 1 && matches!(&t.tok, Tok::Op(o) if o == "...");
+        }
+        false
     }
 
     fn parse_factor(&mut self) -> PResult<Expr> {

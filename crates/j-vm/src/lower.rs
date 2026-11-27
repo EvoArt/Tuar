@@ -1529,20 +1529,90 @@ fn expr_text(e: &Expr) -> String {
     }
 }
 
+/// An expression as Julia's `string(::Expr)` prints it, for the calls and operators that appear in
+/// formula function terms (`log(age)`, `x ^ 2`, `(a + b) / 2`, `-x`).
+fn julia_text(e: &Expr) -> String {
+    fn prec(e: &Expr) -> Option<u8> {
+        match e {
+            Expr::Node(h, a) if h == "call" && a.len() == 3 => a[0].as_sym().and_then(j_syntax::parser::op_prec).map(|p| p as u8),
+            _ => None,
+        }
+    }
+    match e {
+        Expr::Sym(s) => s.clone(),
+        Expr::Int(i) => i.to_string(),
+        Expr::Float(x) => j_syntax::fmt::fmt_float(*x),
+        Expr::Bool(b) => b.to_string(),
+        Expr::Str(s) => format!("{s:?}"),
+        Expr::Node(h, a) if h == "call" && a.len() == 3 && prec(e).is_some() => {
+            let p = prec(e).unwrap();
+            let op = a[0].as_sym().unwrap();
+            let right_assoc = op == "^";
+            let side = |x: &Expr, right: bool| {
+                let t = julia_text(x);
+                match prec(x) {
+                    Some(q) if q < p || (q == p && right != right_assoc) => format!("({t})"),
+                    _ => t,
+                }
+            };
+            format!("{} {op} {}", side(&a[1], false), side(&a[2], true))
+        }
+        Expr::Node(h, a) if h == "call" && a.len() == 2 && matches!(a[0].as_sym(), Some("-" | "+" | "!")) => {
+            let t = julia_text(&a[1]);
+            if prec(&a[1]).is_some() { format!("{}({t})", a[0].as_sym().unwrap()) } else { format!("{}{t}", a[0].as_sym().unwrap()) }
+        }
+        Expr::Node(h, a) if h == "call" => {
+            format!("{}({})", julia_text(&a[0]), a[1..].iter().map(julia_text).collect::<Vec<_>>().join(", "))
+        }
+        Expr::Node(h, a) if h == "ref" => {
+            format!("{}[{}]", julia_text(&a[0]), a[1..].iter().map(julia_text).collect::<Vec<_>>().join(", "))
+        }
+        _ => j_syntax::sexpr::sexpr(e),
+    }
+}
+
 /// `@formula(y ~ a + b & c + 0)` -> `_formula(:y, (:a, (:b, :c), 0))`: symbols for columns, tuples for
-/// interactions, integers for intercept terms; `a * b` -> `_star(a, b)`. `models.j` builds the formula.
+/// interactions, integers for intercept terms; `a * b` -> `_star(a, b)`; any other call is a
+/// function term, `log(x + 1)` -> `_fterm("log(x + 1)", (:x,), (x,) -> log(x + 1))` (StatsModels:
+/// every symbol in an argument position is a column). `models.j` builds the formula.
 fn formula_expr(e: &Expr) -> Result<Expr, String> {
+    fn columns(e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::Sym(s) if !matches!(s.as_str(), "π" | "pi" | "ℯ" | "Inf" | "NaN" | "missing" | "nothing") => {
+                if !out.contains(s) {
+                    out.push(s.clone())
+                }
+            }
+            Expr::Node(h, a) if h == "call" => a[1..].iter().for_each(|x| columns(x, out)),
+            Expr::Node(h, a) if h == "inert" || h == "quote" => {
+                let _ = a;
+            }
+            Expr::Node(_, a) => a.iter().for_each(|x| columns(x, out)),
+            _ => {}
+        }
+    }
     fn term(e: &Expr) -> Result<Expr, String> {
         match e {
             Expr::Sym(s) => Ok(Expr::node("inert", vec![Expr::sym(s)])),
             Expr::Int(k) => Ok(Expr::Int(*k)),
-            Expr::Node(h, x) if h == "call" && x.len() == 2 && x[0].as_sym() == Some("-") => match &x[1] {
+            Expr::Node(h, x) if h == "call" && x.len() == 2 && x[0].as_sym() == Some("-") && matches!(x[1], Expr::Int(_)) => match &x[1] {
                 Expr::Int(k) => Ok(Expr::Int(-*k)),
-                _ => Err("unsupported formula term".into()),
+                _ => unreachable!(),
             },
             Expr::Node(h, x) if h == "call" && x[0].as_sym() == Some("&") => Ok(Expr::node("tuple", x[1..].iter().map(term).collect::<Result<_, _>>()?)),
             Expr::Node(h, x) if h == "call" && x[0].as_sym() == Some("*") => Ok(Expr::call("_star", x[1..].iter().map(term).collect::<Result<_, _>>()?)),
-            _ => Err(format!("formula term `{}` is not supported yet (only columns, `&`, `*`, 0/1/-1)", expr_text(e))),
+            Expr::Node(h, x) if h == "call" && x[0].as_sym() == Some("+") => {
+                Err(format!("formula term `{}`: a sum is only allowed at the top level of a formula (use `({})` inside a function, e.g. `identity(...)`)", julia_text(e), julia_text(e)))
+            }
+            Expr::Node(h, _) if h == "call" => {
+                let mut cols = Vec::new();
+                columns(e, &mut cols);
+                let params = Expr::node("tuple", cols.iter().map(|c| Expr::sym(c)).collect());
+                let syms = Expr::node("tuple", cols.iter().map(|c| Expr::node("inert", vec![Expr::sym(c)])).collect());
+                let lam = Expr::node("->", vec![params, e.clone()]);
+                Ok(Expr::call("_fterm", vec![Expr::Str(julia_text(e)), syms, lam]))
+            }
+            _ => Err(format!("formula term `{}` is not supported (columns, `&`, `*`, 0/1/-1 and function calls are)", julia_text(e))),
         }
     }
     fn terms(e: &Expr, out: &mut Vec<Expr>) -> Result<(), String> {

@@ -441,16 +441,34 @@ impl Interp {
             };
             where_vars.push((v.clone(), b));
         }
-        let mut types = Vec::new();
+        // A parameter typed `Union{A, B, ...}` gives one method per member (J has no union
+        // type; per-member methods dispatch the same way, `Union{A, B}` being more specific
+        // than any common supertype of A and B).
+        let mut options: Vec<Vec<Type>> = Vec::new();
         for p in &sig.params {
-            types.push(match &p.ty {
-                Some(t) => self.resolve_type(t, &where_vars, line)?,
-                None => Type::Any,
+            options.push(match &p.ty {
+                Some(Expr::Node(h, a)) if h == "curly" && a[0].as_sym() == Some("Union") && a.len() > 1 => {
+                    let mut ts = Vec::new();
+                    for m in &a[1..] {
+                        let t = self.resolve_type(m, &where_vars, line)?;
+                        if !ts.contains(&t) {
+                            ts.push(t);
+                        }
+                    }
+                    ts
+                }
+                Some(t) => vec![self.resolve_type(t, &where_vars, line)?],
+                None => vec![Type::Any],
             });
         }
+        let mut combos: Vec<Vec<Type>> = vec![Vec::new()];
+        for opts in &options {
+            combos = combos.iter().flat_map(|c| opts.iter().map(move |t| [c.clone(), vec![t.clone()]].concat())).collect();
+        }
+        let types = combos[0].clone();
         // closed dispatch: extending a standard-library function needs one of your own types
         if self.fns[fid as usize].base && !self.base_mode {
-            let owns = types.iter().any(|t| self.involves_user_type(t));
+            let owns = combos.iter().all(|ts| ts.iter().any(|t| self.involves_user_type(t)));
             if !owns {
                 let tys = types.iter().map(|t| format!("::{}", self.types.type_name(t))).collect::<Vec<_>>().join(", ");
                 return Err(JError::new(
@@ -490,16 +508,18 @@ impl Interp {
                 }
                 (clone_params(&sig.params[..k]), Expr::node("call", call))
             };
-            let (lam, _caps) = {
-                let mut lw = Lowerer::new(self);
-                lw.lower_lambda(&sig.name, &params, &sig.kwparams, &body_e, line)?
-            };
-            let m = Method::new(types[..k].to_vec(), params.last().is_some_and(|p| p.vararg), Rc::new(lam));
-            let f = &mut self.fns[fid as usize];
-            if let Some(existing) = f.methods.iter_mut().find(|x| x.sig == m.sig && x.vararg == m.vararg) {
-                *existing = m;
-            } else {
-                f.methods.push(m);
+            for types in &combos {
+                let (lam, _caps) = {
+                    let mut lw = Lowerer::new(self);
+                    lw.lower_lambda(&sig.name, &params, &sig.kwparams, &body_e, line)?
+                };
+                let m = Method::new(types[..k].to_vec(), params.last().is_some_and(|p| p.vararg), Rc::new(lam));
+                let f = &mut self.fns[fid as usize];
+                if let Some(existing) = f.methods.iter_mut().find(|x| x.sig == m.sig && x.vararg == m.vararg) {
+                    *existing = m;
+                } else {
+                    f.methods.push(m);
+                }
             }
         }
         self.epoch += 1;
@@ -1643,7 +1663,7 @@ impl Interp {
                         if let Some(v) = var {
                             let ev = match e.value.clone() {
                                 Some(v) => v,
-                                None => crate::builtins::error_exception(self, &e.msg),
+                                None => crate::builtins::error_value(self, &e.msg),
                             };
                             self.assign(*v, ev)?;
                         }

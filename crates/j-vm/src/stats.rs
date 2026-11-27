@@ -26,8 +26,20 @@ macro_rules! sf2 {
 }
 sf2!(b_beta, "beta", |x, y| crate::jmath::exp(sf::logbeta(x, y)));
 sf2!(b_logbeta, "logbeta", sf::logbeta);
-sf2!(b_xlogy, "xlogy", sf::xlogy);
-sf2!(b_xlog1py, "xlog1py", sf::xlog1py);
+// xlogy(x, y) = x * log(y) (Julia: a negative y raises log's DomainError, also when x == 0)
+fn xlog_domain(it: &mut Interp, a: &[Value], name: &str, f: &str, bound: f64) -> R {
+    let (x, y) = f2(it, name, a)?;
+    if y < bound {
+        return Err(it.err(format!("DomainError with {}:\n{f} was called with an argument outside its real domain.", j_syntax::fmt::fmt_float(y))));
+    }
+    Ok(Value::Float(if f == "log" { sf::xlogy(x, y) } else { sf::xlog1py(x, y) }))
+}
+fn b_xlogy(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    xlog_domain(it, a, "xlogy", "log", 0.0)
+}
+fn b_xlog1py(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    xlog_domain(it, a, "xlog1py", "log1p", -1.0)
+}
 
 fn pair(p: (f64, f64)) -> Value {
     Value::tuple(vec![Value::Float(p.0), Value::Float(p.1)])

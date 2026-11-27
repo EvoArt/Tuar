@@ -10,3 +10,12 @@ end
 for (a, b) in [(0.5, 0.5), (2.0, 3.0), (1.5, 9.0), (10.0, 20.0), (100.0, 300.5), (0.1, 50.0)]
     println(logbeta(a, b), " ", xlogy(a, b), " ", xlog1py(a, b / 1000))
 end
+# xlogy(x, y) is x * log(y): a negative y is log's DomainError even when x == 0 (as Julia)
+for (f, x, y) in [(xlogy, 1.0, -2.0), (xlogy, 0.0, -1.0), (xlog1py, 0.0, -3.0)]
+    try
+        f(x, y)
+    catch e
+        println(typeof(e), " ", e.val)
+    end
+end
+println(xlogy(0.0, 0.0), " ", xlog1py(0.0, -1.0), " ", xlogy.(0.0, [0.0, 2.0]))

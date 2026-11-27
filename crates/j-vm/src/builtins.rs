@@ -1616,10 +1616,17 @@ fn b_error(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn b_throw(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "throw", a, 1, 1)?;
     let v = a.pop().unwrap();
-    let msg = print_string(it, &v)?;
+    let msg = error_message(it, &v)?;
     let mut e = crate::interp::JError::new(msg, it.line);
     e.value = Some(v);
     Err(Ctrl::Err(Box::new(e)))
+}
+
+fn b_rethrow(it: &mut Interp, a: &mut Vec<Value>, k: Kw) -> R {
+    if a.is_empty() {
+        return Err(it.err("rethrow() without an argument is not supported in J: use rethrow(e) with the caught exception"));
+    }
+    b_throw(it, a, k)
 }
 
 fn b_identity(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -3519,6 +3526,7 @@ pub fn register(it: &mut Interp) {
         ("getfield", b_getfield),
         ("error", b_error),
         ("throw", b_throw),
+        ("rethrow", b_rethrow),
         ("identity", b_identity),
         ("time_ns", b_time_ns),
         ("time", b_time),
@@ -3662,6 +3670,55 @@ fn b_error_exception(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "ErrorException", a, 1, 1)?;
     let msg = print_string(it, &a[0].clone())?;
     Ok(error_exception(it, &msg))
+}
+
+/// The message of an uncaught exception, as Julia's `showerror` writes it.
+pub fn error_message(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
+    if let Value::Struct(sv) = v {
+        let name = it.types.structs[sv.def as usize].name.to_string();
+        let field = |it: &mut Interp, i: usize| -> Result<String, Ctrl> { print_string(it, &sv.fields[i]) };
+        match (name.as_str(), sv.fields.len()) {
+            ("ErrorException", 1) => return field(it, 0),
+            ("DomainError", 2) => return Ok(format!("DomainError with {}:\n{}", field(it, 0)?, field(it, 1)?)),
+            ("ArgumentError" | "DimensionMismatch", 1) => return Ok(format!("{name}: {}", field(it, 0)?)),
+            _ => {}
+        }
+    }
+    print_string(it, v)
+}
+
+/// The exception value `catch e` binds for an error raised by the runtime: typed when the
+/// message says so (`DomainError with x:\n...`, `ArgumentError: ...`), else an ErrorException.
+pub fn error_value(it: &Interp, msg: &str) -> Value {
+    let make = |name: &str, fields: Vec<Value>| -> Option<Value> {
+        match it.global_value(name) {
+            Some(Value::Type(t)) => match **t {
+                Type::Struct(def) if it.types.structs[def as usize].fields.len() == fields.len() => Some(Value::Struct(Rc::new(StructVal { def, fields }))),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    if let Some(rest) = msg.strip_prefix("DomainError with ") {
+        if let Some((val, m)) = rest.split_once(":\n") {
+            let v = match (val.parse::<i64>(), val.parse::<f64>()) {
+                (Ok(i), _) => Value::Int(i),
+                (_, Ok(x)) => Value::Float(x),
+                _ => Value::str(val),
+            };
+            if let Some(e) = make("DomainError", vec![v, Value::str(m)]) {
+                return e;
+            }
+        }
+    }
+    for name in ["ArgumentError", "DimensionMismatch"] {
+        if let Some(m) = msg.strip_prefix(name).and_then(|r| r.strip_prefix(": ")) {
+            if let Some(e) = make(name, vec![Value::str(m)]) {
+                return e;
+            }
+        }
+    }
+    error_exception(it, msg)
 }
 
 pub fn error_exception(it: &Interp, msg: &str) -> Value {

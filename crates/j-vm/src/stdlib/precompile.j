@@ -59,3 +59,17 @@ normpdf(xf); normlogpdf(xf); normcdf(xf); normccdf(xf); normlogcdf(xf); norminvc
 normpdf(0.0, 1.0, xf); normlogpdf(0.0, 1.0, xf); normcdf(0.0, 1.0, xf)
 gammalogpdf(2.0, 1.0, xf); betalogpdf(2.0, 3.0, 0.4); poislogpdf(3.5, 2); binomlogpdf(10, 0.3, 2)
 tdistlogpdf(4.0, xf)
+
+# models: the per-observation IRLS loops and the small dense solves of lm/glm, for the usual
+# families and links (a first `glm` fit then runs native code)
+Xp = hcat(ones(6), [0.5, 1.0, 1.5, 2.0, 2.5, 3.0])
+yb = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0]
+yc = [1.0, 0.0, 2.0, 3.0, 2.0, 5.0]
+lm(Xp, yc); glm(Xp, yc, Normal())
+glm(Xp, yb, Binomial()); glm(Xp, yb, Binomial(), ProbitLink()); glm(Xp, yb, Bernoulli())
+glm(Xp, yc, Poisson()); glm(Xp, yc .+ 1.0, Gamma()); glm(Xp, yc .+ 1.0, Gamma(), LogLink())
+glm(Xp, yc, NegativeBinomial(2.0), LogLink())
+# the display of results (its number formatting and forest glyphs)
+df_p = DataFrame(y = yb, x = Xp[:, 2], g = ["a", "b", "a", "b", "a", "b"])
+_glm_text(_ui_plain(), glm(@formula(y ~ x + g), df_p, Binomial())); _lm_text(_ui_plain(), lm(@formula(y ~ x + g), df_p))
+_glm_text(_UI(true, 100), glm(Xp, yc, Poisson()))
