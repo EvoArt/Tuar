@@ -48,6 +48,9 @@ struct Rev<'a> {
     shadow_of: Vec<Option<usize>>,
     /// In-place updates that copy (the old version is used afterwards).
     copying: HashSet<V>,
+    /// Elements read from arrays whose buffer is never updated (`a[i]` of a parameter or data):
+    /// the reverse sweep reads them again instead of saving them.
+    reloads: HashMap<V, (V, Vec<V>)>,
     vjp: bool,
     // state while generating a reverse block
     adj: V,
@@ -188,6 +191,31 @@ impl<'a> Rev<'a> {
             shadow_of[c] = Some(reps.len());
             reps.push(rep);
         }
+        // arrays whose buffer nothing updates (in place or through an in-out call)
+        let mut bufs = crate::build::Classes::of(p);
+        let mut updated = HashSet::new();
+        for &b in &p.rpo {
+            for inst in &p.blocks[b as usize].insts {
+                let a = match &inst.op {
+                    Op::Call { args, inout: true, .. } => Some(args[0]),
+                    op => op.updates(),
+                };
+                if let Some(a) = a {
+                    updated.insert(bufs.find(a));
+                }
+            }
+        }
+        let mut reloads = HashMap::new();
+        for &b in &p.rpo {
+            for inst in &p.blocks[b as usize].insts {
+                if let Op::Index(a, idx) | Op::Elt(a, idx) = &inst.op {
+                    let d = cfg.def[*a as usize];
+                    if is_arr(kind(*a)) && d != u32::MAX && direct[d as usize] && !updated.contains(&bufs.find(*a)) {
+                        reloads.insert(inst.dst, (*a, idx.clone()));
+                    }
+                }
+            }
+        }
         let g = Gen::new(it, p.clone(), &t.tys);
         Ok(Rev {
             g,
@@ -202,6 +230,7 @@ impl<'a> Rev<'a> {
             reps,
             shadow_of,
             copying,
+            reloads,
             vjp,
             adj: 0,
             sh: Vec::new(),
@@ -367,6 +396,13 @@ impl<'a> Rev<'a> {
         if let Some(l) = const_of(self.p, &self.cfg, u) {
             let k = self.pk(u);
             let v = self.g.emit(Op::Const(l), k);
+            self.prims.insert(u, v);
+            return Ok(v);
+        }
+        if let Some((a, idx)) = self.reloads.get(&u).cloned() {
+            // the forward sweep checked the indices
+            let ix = self.prims_of(&idx)?;
+            let v = self.g.emit(Op::Elt(a, ix), self.pk(u));
             self.prims.insert(u, v);
             return Ok(v);
         }

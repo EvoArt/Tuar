@@ -287,7 +287,8 @@ impl<'a> Rc_<'a> {
                 for pos in positions {
                     let a = ops[pos];
                     let class = classes.find(a);
-                    let other_live = live.iter().any(|v| classes.find(v) == class);
+                    // only values holding arrays share buffers (a tuple's scalars join its class)
+                    let other_live = live.iter().any(|v| classes.find(v) == class && self.is_arr(v));
                     let used_twice = ops.iter().filter(|x| **x == a).count() > 1;
                     if !uniq[a as usize] || other_live || used_twice {
                         sites.push((b, k, pos));

@@ -13,7 +13,7 @@ for (w, n, p) in keys_
     g = [get(b, w, n, p, "grad") * 1e6 for b in backends]
     pr = [get(b, w, n, p, "primal") * 1e6 for b in backends]
     f = [get(b, w, n, p, "first") for b in backends]
-    best = minimum(filter(!isnan, g[2:3]); init = NaN)
+    best = minimum(filter(!isnan, g[2:3]); init = Inf)
     @printf("%-9s %6s %4s | %7.1f %7.1f %7.1f %7.1f | %8.2f %8.2f %8.2f | %14.2f | %.3f %.2f %.2f\n", w, n, p, g..., g[1] / pr[1], g[2] / pr[2], g[3] / pr[3], g[1] / best, f[1], f[2], f[3])
 end
 mism = [r for r in rows if r[5] == "mismatch"]
