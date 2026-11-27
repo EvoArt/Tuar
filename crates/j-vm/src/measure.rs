@@ -104,6 +104,9 @@ impl Interp {
         if m == NO_METHOD {
             return Err(self.method_error(fid, args));
         }
+        if self.jit_mode == crate::tier::JitMode::Off {
+            return Ok("the JIT is off (J_JIT=off)".into());
+        }
         let Some(mut jit) = self.jit.take() else { return Ok("the JIT is off (J_JIT=off)".into()) };
         let s = jit.describe(self, fid, m, args, native);
         self.jit = Some(jit);

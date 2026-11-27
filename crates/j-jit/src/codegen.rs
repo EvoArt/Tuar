@@ -878,6 +878,21 @@ impl<'a, 'b> Gen<'a, 'b> {
                 arr[1] = data;
                 arr
             }
+            Op::Push(a) => {
+                let v = self.val(*a);
+                let (v, off, grow) = match self.kind(*a) {
+                    Kind::Float => (v, j_vm::tier::TAPE_F, "jit_tape_grow_f"),
+                    Kind::Bool => (self.b.ins().uextend(types::I64, v), j_vm::tier::TAPE_I, "jit_tape_grow_i"),
+                    _ => (v, j_vm::tier::TAPE_I, "jit_tape_grow_i"),
+                };
+                self.tape_push(v, off, grow);
+                vec![]
+            }
+            Op::Pop(k) => {
+                let (ty, off) = if *k == Kind::Float { (types::F64, j_vm::tier::TAPE_F) } else { (types::I64, j_vm::tier::TAPE_I) };
+                let v = self.tape_pop(ty, off);
+                vec![if *k == Kind::Bool { self.b.ins().ireduce(types::I8, v) } else { v }]
+            }
             Op::Check(Check::StepNonzero, s) => {
                 let s = self.val(*s);
                 let z = self.b.ins().icmp_imm_s(IntCC::Equal, s, 0);
@@ -885,6 +900,43 @@ impl<'a, 'b> Gen<'a, 'b> {
                 vec![]
             }
         })
+    }
+
+    /// Push a word onto the tape at `off` in the context (`JitCtx::tape_f` / `tape_i`): inline,
+    /// calling `grow` first when it is full.
+    fn tape_push(&mut self, v: Cv, off: i32, grow: &'static str) {
+        let fl = MemFlagsData::trusted();
+        let len = self.b.ins().load(types::I64, fl, self.ctx, off + 8);
+        let cap = self.b.ins().load(types::I64, fl, self.ctx, off + 16);
+        let full = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, len, cap);
+        let cold = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.set_cold_block(cold);
+        self.b.ins().brif(full, cold, &[], cont, &[]);
+        self.b.switch_to_block(cold);
+        let ctx = self.ctx;
+        self.call_helper(grow, &[ctx]);
+        self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(cont);
+        let ptr = self.b.ins().load(types::I64, fl, self.ctx, off);
+        let byte = self.b.ins().ishl_imm_u(len, 3);
+        let addr = self.b.ins().iadd(ptr, byte);
+        self.b.ins().store(fl, v, addr, 0);
+        let len1 = self.b.ins().iadd_imm_s(len, 1);
+        self.b.ins().store(fl, len1, self.ctx, off + 8);
+    }
+
+    /// Pop the last word pushed onto the tape at `off` (the reverse sweep pops exactly what the
+    /// forward sweep pushed).
+    fn tape_pop(&mut self, ty: Type, off: i32) -> Cv {
+        let fl = MemFlagsData::trusted();
+        let len = self.b.ins().load(types::I64, fl, self.ctx, off + 8);
+        let len1 = self.b.ins().iadd_imm_s(len, -1);
+        self.b.ins().store(fl, len1, self.ctx, off + 8);
+        let ptr = self.b.ins().load(types::I64, fl, self.ctx, off);
+        let byte = self.b.ins().ishl_imm_u(len1, 3);
+        let addr = self.b.ins().iadd(ptr, byte);
+        self.b.ins().load(ty, fl, addr, 0)
     }
 
     /// Call a builtin through the runtime (`rt::jit_call_rt`): flattened arguments and the

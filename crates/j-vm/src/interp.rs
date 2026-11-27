@@ -1130,9 +1130,30 @@ impl Interp {
         if self.lazy.is_empty() {
             return;
         }
-        let mut todo = vec![self.fns[fid as usize].methods[m as usize].lambda.clone()];
+        let lam = self.fns[fid as usize].methods[m as usize].lambda.clone();
+        self.preload_lambda(&lam);
+    }
+
+    /// `preload_for_jit` for a lambda (a method body or a closure's).
+    pub fn preload_lambda(&mut self, lam: &Rc<Lambda>) {
+        if self.lazy.is_empty() {
+            return;
+        }
+        let mut todo = vec![lam.clone()];
         let mut seen: std::collections::HashSet<*const Lambda> = std::collections::HashSet::new();
-        while let Some(lam) = todo.pop() {
+        let mut funcs: Vec<u32> = Vec::new();
+        loop {
+            let Some(lam) = todo.pop() else {
+                // loading a type can add methods to functions already walked (`logpdf(::Poisson)`
+                // arrives with `Poisson`): walk those too
+                for &f in &funcs {
+                    todo.extend(self.fns[f as usize].methods.iter().map(|m| m.lambda.clone()).filter(|l| !seen.contains(&Rc::as_ptr(l))));
+                }
+                if todo.is_empty() {
+                    break;
+                }
+                continue;
+            };
             if !seen.insert(Rc::as_ptr(&lam)) {
                 continue;
             }
@@ -1157,6 +1178,9 @@ impl Interp {
                 // a function just loaded needs what it uses too
                 if let Value::Func(f) = &self.globals[g as usize] {
                     let f = *f;
+                    if !funcs.contains(&f) {
+                        funcs.push(f);
+                    }
                     todo.extend(self.fns[f as usize].methods.iter().map(|m| m.lambda.clone()));
                 }
             }

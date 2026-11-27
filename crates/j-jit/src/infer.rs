@@ -772,6 +772,11 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             Ty::K(k) => Ty::K(tuple_elt(k, *i as i64)?),
         },
         Op::Inc(_) | Op::Dec(_) => Ty::K(Kind::Nothing),
+        Op::Push(a) => match ty(a) {
+            Ty::Bottom | Ty::K(Kind::Float | Kind::Int | Kind::Bool) => Ty::K(Kind::Nothing),
+            Ty::K(k) => return bail(format!("tape push of {}", k.name())),
+        },
+        Op::Pop(k) => Ty::K(*k),
         Op::Unique(a) => ty(a),
         Op::Len(a) => match ty(a) {
             Ty::K(k) if k.is_array() => Ty::K(Kind::Int),

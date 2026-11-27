@@ -36,12 +36,20 @@ fn check(dir: &str, mode: &str) {
 fn programs_auto() {
     check("../../tests/run", "auto");
     check("../../tests/run/j_only", "auto");
+    check("../../tests/run/ad", "auto");
+}
+
+/// Derivative code compiles even with the JIT off for ordinary calls.
+#[test]
+fn ad_programs_jit_off() {
+    check("../../tests/run/ad", "off");
 }
 
 #[test]
 fn programs_always() {
     check("../../tests/run", "always");
     check("../../tests/run/j_only", "always");
+    check("../../tests/run/ad", "always");
 }
 
 /// A loop over standard-library densities compiles only the user's function.

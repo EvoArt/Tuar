@@ -1,0 +1,30 @@
+(6.7316890703380645, 7.4816890703380645)
+(6.7316890703380645, 7.4816890703380645)
+true 12.0
+1.875 1.875
+0.0
+25.5
+true
+405.0 405.0
+30.0
+[8.0, 3.0]
+[6.0, 8.0, 6.0]
+[2.0, -4.0] [2.0, -4.0]
+[3.0, 5.0]
+[1.0, 4.718281828459045]
+[2.0 4.0; 6.0 8.0]
+(8.0, [4.0, 2.0]) [2.0, 3.0]
+(8.0, [4.0, 2.0])
+12.0
+2.0
+3.0
+0.0 1.0 1.0
+true
+true
+12.0
+ErrorException("gradient: cannot differentiate with respect to an Int64 (use a Float64, e.g. 2.0 instead of 2)")
+ErrorException("DomainError with -1.0:\nlog was called with an argument outside its real domain.")
+[2.0, 0.0]
+ErrorException("gradient: cannot differentiate `mutating!`: cannot differentiate a `!` function")
+ErrorException("gradient: cannot differentiate the anonymous function: gradient needs a function returning a Float64, this one returns Vector{Float64}")
+ErrorException("gradient: cannot differentiate with respect to a String (expected Float64, Vector{Float64} or Matrix{Float64})")

@@ -8,6 +8,7 @@
 //! type for every SSA value, including all user functions it calls (recursively, with a fixpoint
 //! for recursion), and compiles the whole group with Cranelift. If anything in the group is outside
 //! the supported subset, the root stays in the interpreter.
+pub mod ad;
 pub mod aot;
 pub mod build;
 mod codegen;
@@ -25,7 +26,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use infer::{Bail, IResult, Ty, Typed};
 use j_vm::interp::Interp;
 use j_vm::lower::Lambda;
-use j_vm::tier::{EntryFn, JitBackend, Kind, NativeEntry};
+use j_vm::tier::{AdMode, EntryFn, JitBackend, Kind, NativeEntry};
 use j_vm::value::{Sym, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -79,7 +80,9 @@ pub struct Jit {
     /// Building the precompiled image (`aot::build_image`).
     aot: Option<aot::AotOut>,
     pub specs: Vec<Spec>,
-    map: HashMap<(u32, u32, Vec<Kind>), usize>,
+    pub(crate) map: HashMap<(u32, u32, Vec<Kind>), usize>,
+    /// Derivative code (`ad`) by (lambda, argument kinds, mode): its specialisation.
+    ad_map: HashMap<(usize, Vec<Kind>, AdMode), usize>,
     /// SSA IR per method (keyed by its lambda), or why it cannot be built.
     irs: HashMap<*const Lambda, Result<Rc<ir::Func>, String>>,
     epoch: u32,
@@ -143,6 +146,7 @@ impl Jit {
             aot,
             specs: Vec::new(),
             map: HashMap::new(),
+            ad_map: HashMap::new(),
             irs: HashMap::new(),
             epoch: u32::MAX,
             helpers,
@@ -268,6 +272,11 @@ impl Jit {
     fn ensure(&mut self, it: &mut Interp, fid: u32, m: u32, params: Vec<Kind>) -> IResult<usize> {
         let new = !self.map.contains_key(&(fid, m, params.clone()));
         let root = self.spec(it, fid, m, params)?;
+        self.finish_root(it, root, new)
+    }
+
+    /// Infer and compile specialisation `root` (just created if `new`) and its callees.
+    fn finish_root(&mut self, it: &mut Interp, root: usize, new: bool) -> IResult<usize> {
         match &self.specs[root].state {
             SpecState::Compiled => return Ok(root),
             SpecState::Failed(why) => {
@@ -492,15 +501,87 @@ impl Jit {
     }
 }
 
-impl JitBackend for Jit {
-    fn compile(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value]) -> Result<Rc<NativeEntry>, String> {
+impl Jit {
+    /// Methods were (re)defined: start over (old code stays allocated).
+    fn check_epoch(&mut self, it: &Interp) {
         if it.epoch != self.epoch {
-            // methods were (re)defined: start over (old code stays allocated)
             self.specs.clear();
             self.map.clear();
+            self.ad_map.clear();
             self.irs.clear();
             self.epoch = it.epoch;
         }
+    }
+
+    /// Derivative code (`ad`) of `lam` for `args`, compiled and cached like a specialisation.
+    fn derive(&mut self, it: &mut Interp, lam: &Rc<Lambda>, closure: bool, mode: AdMode, args: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), String> {
+        self.check_epoch(it);
+        let Some(kinds) = args.iter().map(Kind::of).collect::<Option<Vec<_>>>() else {
+            let bad: Vec<String> = args.iter().filter(|a| Kind::of(a).is_none()).map(|a| it.type_name_of(a)).collect();
+            return Err(format!("argument type {} is not supported by the JIT", bad.join(", ")));
+        };
+        if self.aot.is_none() && it.jit_ctx.aot_sites.is_empty() {
+            if let Some(img) = aot::loaded() {
+                it.jit_ctx.aot_sites = img.sites.clone();
+            }
+        }
+        let key = (Rc::as_ptr(lam) as usize, kinds.clone(), mode);
+        if let Some(&sid) = self.ad_map.get(&key) {
+            let s = &self.specs[sid];
+            let globals = s.ir.as_ref().map(|f| f.globals.clone()).unwrap_or_default();
+            // the globals it reads must still have the kinds it was compiled for
+            let now: Option<Vec<Kind>> = globals.iter().map(|g| Kind::of(&it.globals[*g as usize])).collect();
+            if now.as_deref() == Some(&s.params[s.params.len() - globals.len()..]) {
+                return match &s.state {
+                    SpecState::Compiled => s.entry.clone().map(|e| (e, globals)).ok_or_else(|| "not compiled".to_string()),
+                    SpecState::Failed(why) => Err(why.clone()),
+                    SpecState::Pending => Err("internal: derivative still pending".into()),
+                };
+            }
+            self.ad_map.remove(&key);
+        }
+        // load the standard-library code it may call, so it is inlined
+        it.preload_lambda(lam);
+        let t0 = std::time::Instant::now();
+        let (f, params) = ad::derive(self, it, lam, closure, &kinds, mode).map_err(|Bail(why)| why)?;
+        self.times[0] += t0.elapsed().as_secs_f64();
+        let what = match mode {
+            AdMode::Gradient => "gradient",
+            AdMode::Vjp => "vjp",
+            AdMode::Jvp => "jvp",
+            AdMode::Hvp => "hvp",
+        };
+        let name: Sym = Rc::from(format!("{what}({})", lam.name.trim_start_matches('#')));
+        let owned = params.iter().zip(&f.updated).map(|(k, u)| k.is_array() && *u).collect();
+        let globals = f.globals.clone();
+        let sid = self.specs.len();
+        self.specs.push(Spec {
+            fid: u32::MAX,
+            m: 0,
+            params,
+            lam: lam.clone(),
+            name,
+            ir: Some(Rc::new(f)),
+            t: Typed { tys: Vec::new(), ret: Ty::Bottom, targets: Vec::new() },
+            owned,
+            code: None,
+            ctys: Vec::new(),
+            state: SpecState::Pending,
+            func: None,
+            entry: None,
+            clif: String::new(),
+        });
+        self.ad_map.insert(key, sid);
+        match self.finish_root(it, sid, true) {
+            Ok(sid) => self.specs[sid].entry.clone().map(|e| (e, globals)).ok_or_else(|| "not compiled".to_string()),
+            Err(Bail(why)) => Err(format!("derivative code does not compile: {why}")),
+        }
+    }
+}
+
+impl JitBackend for Jit {
+    fn compile(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value]) -> Result<Rc<NativeEntry>, String> {
+        self.check_epoch(it);
         let Some(kinds) = args.iter().map(Kind::of).collect::<Option<Vec<_>>>() else {
             let bad: Vec<String> = args.iter().filter(|a| Kind::of(a).is_none()).map(|a| it.type_name_of(a)).collect();
             let why = format!("argument type {} is not supported by the JIT", bad.join(", "));
@@ -526,12 +607,7 @@ impl JitBackend for Jit {
         let Some(kinds) = args.iter().map(Kind::of).collect::<Option<Vec<_>>>() else {
             return "not compiled: argument types are not supported by the JIT".into();
         };
-        if it.epoch != self.epoch {
-            self.specs.clear();
-            self.map.clear();
-            self.irs.clear();
-            self.epoch = it.epoch;
-        }
+        self.check_epoch(it);
         match self.ensure(it, fid, m, kinds) {
             Ok(sid) => {
                 let s = &self.specs[sid];
@@ -543,6 +619,10 @@ impl JitBackend for Jit {
 
     fn pass_times(&self) -> Vec<(&'static str, f64)> {
         PASSES.iter().copied().zip(self.times).collect()
+    }
+
+    fn derivative(&mut self, it: &mut Interp, lam: &Rc<Lambda>, closure: bool, mode: AdMode, args: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), String> {
+        self.derive(it, lam, closure, mode, args)
     }
 }
 
@@ -571,6 +651,9 @@ impl JitBackend for LazyJit {
     fn precompiled(&self, it: &Interp, fid: u32, m: u32, args: &[Value]) -> bool {
         aot::has(it, fid, m, args)
     }
+    fn derivative(&mut self, it: &mut Interp, lam: &Rc<Lambda>, closure: bool, mode: AdMode, args: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), String> {
+        self.get().derive(it, lam, closure, mode, args)
+    }
     fn pass_times(&self) -> Vec<(&'static str, f64)> {
         let mut v = vec![("setup", self.1)];
         v.extend(self.0.as_ref().map(|j| j.pass_times()).unwrap_or_default());
@@ -578,12 +661,11 @@ impl JitBackend for LazyJit {
     }
 }
 
-/// Install the JIT into an interpreter, with the mode taken from `J_JIT`.
+/// Install the JIT into an interpreter, with the mode taken from `J_JIT`. With `J_JIT=off`
+/// ordinary calls stay in the interpreter, but derivative code (`gradient`, ...) still compiles.
 pub fn install(it: &mut Interp) {
     it.jit_mode = j_vm::tier::JitMode::from_env();
-    if it.jit_mode != j_vm::tier::JitMode::Off {
-        it.jit = Some(Box::new(LazyJit::default()));
-    }
+    it.jit = Some(Box::new(LazyJit::default()));
 }
 
 fn ty_name(t: Ty) -> &'static str {

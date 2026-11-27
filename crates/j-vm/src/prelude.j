@@ -41,3 +41,13 @@ end
 struct DimensionMismatch
     msg::String
 end
+
+# approximate equality (Base.isapprox): relative tolerance √eps by default, arrays by norm
+isapprox(x::Number, y::Number; atol::Real = 0, rtol::Real = atol > 0 ? 0 : sqrt(eps(Float64))) =
+    x == y || (isfinite(x) && isfinite(y) && abs(x - y) <= max(atol, rtol * max(abs(x), abs(y))))
+function isapprox(x::AbstractArray, y::AbstractArray; atol::Real = 0, rtol::Real = atol > 0 ? 0 : sqrt(eps(Float64)))
+    d = norm(x - y)
+    isfinite(d) ? d <= max(atol, rtol * max(norm(x), norm(y))) : x == y
+end
+≈(x, y) = isapprox(x, y)
+≉(x, y) = !isapprox(x, y)

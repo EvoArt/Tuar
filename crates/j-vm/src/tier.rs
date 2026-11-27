@@ -320,6 +320,12 @@ pub struct JitCtx {
     /// After an error in an in-out function: the `Rc` pointer of the final value of its in-out
     /// argument (a reference owned by whoever reads it).
     pub final_: u64,
+    /// Tapes of reverse-mode derivative code (`j_jit::ad`): primal values and branch tags the
+    /// reverse sweep needs, pushed by the forward sweep and popped in reverse order. Native code
+    /// pushes and pops inline (these fields are at fixed offsets: `TAPE_F`, `TAPE_I`) and calls
+    /// a helper only to grow a full tape.
+    pub tape_f: Tape<f64>,
+    pub tape_i: Tape<i64>,
     pub error: Option<JError>,
     /// Error sites (function name, line), indexed by the site ids baked into native code.
     pub sites: Vec<(Sym, u32)>,
@@ -330,9 +336,70 @@ pub struct JitCtx {
     pub interp: *mut Interp,
 }
 
+/// Byte offsets in `JitCtx` of the two tapes (each `ptr, len, cap` words).
+pub const TAPE_F: i32 = 24;
+pub const TAPE_I: i32 = 48;
+const _: () = assert!(std::mem::offset_of!(JitCtx, tape_f) == TAPE_F as usize && std::mem::offset_of!(JitCtx, tape_i) == TAPE_I as usize);
+
+/// A growable stack of words that native code pushes onto and pops from directly.
+#[repr(C)]
+pub struct Tape<T: Copy> {
+    pub ptr: *mut T,
+    pub len: usize,
+    pub cap: usize,
+}
+
+impl<T: Copy> Tape<T> {
+    pub const fn new() -> Tape<T> {
+        Tape { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, cap: 0 }
+    }
+    fn take_vec(&mut self) -> Vec<T> {
+        // SAFETY: (ptr, len, cap) always describe a Vec<T>'s allocation (or the empty one)
+        let v = unsafe { Vec::from_raw_parts(self.ptr, self.len, self.cap) };
+        // field by field: assigning a whole `Tape` would drop the old one
+        self.ptr = std::ptr::NonNull::dangling().as_ptr();
+        self.len = 0;
+        self.cap = 0;
+        v
+    }
+    fn put_vec(&mut self, v: Vec<T>) {
+        let mut v = std::mem::ManuallyDrop::new(v);
+        self.ptr = v.as_mut_ptr();
+        self.len = v.len();
+        self.cap = v.capacity();
+    }
+    /// Make room for at least one more element.
+    pub fn grow(&mut self) {
+        let mut v = self.take_vec();
+        v.reserve(v.len().max(1024));
+        self.put_vec(v);
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn truncate(&mut self, n: usize) {
+        self.len = self.len.min(n);
+    }
+}
+
+impl<T: Copy> Default for Tape<T> {
+    fn default() -> Self {
+        Tape::new()
+    }
+}
+
+impl<T: Copy> Drop for Tape<T> {
+    fn drop(&mut self) {
+        drop(self.take_vec());
+    }
+}
+
 impl JitCtx {
     pub fn new() -> JitCtx {
-        JitCtx { err: 0, stack_limit: 0, final_: 0, error: None, sites: Vec::new(), aot_sites: Vec::new(), interp: std::ptr::null_mut() }
+        JitCtx { err: 0, stack_limit: 0, final_: 0, tape_f: Tape::new(), tape_i: Tape::new(), error: None, sites: Vec::new(), aot_sites: Vec::new(), interp: std::ptr::null_mut() }
     }
     /// (function name, line) of a site id baked into native code.
     pub fn site_info(&self, site: u32) -> (Sym, u32) {
@@ -405,6 +472,27 @@ pub trait JitBackend {
     fn precompiled(&self, _it: &Interp, _fid: u32, _m: u32, _args: &[Value]) -> bool {
         false
     }
+    /// Compile derivative code (`j_jit::ad`, see [`AdMode`]) of `lam` for the primal arguments
+    /// `args` (a closure's captured values come last, after its own arguments). The entry takes
+    /// the arguments [`AdMode`] describes followed by the current values of the returned globals
+    /// (non-constant globals the function reads, passed as data).
+    fn derivative(&mut self, _it: &mut Interp, _lam: &Rc<Lambda>, _closure: bool, _mode: AdMode, _args: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), String> {
+        Err("automatic differentiation needs the JIT".into())
+    }
+}
+
+/// What derivative code computes for `f(x, data...)`, differentiated with respect to its first
+/// argument `x` (`Float64`, `Vector{Float64}` or `Matrix{Float64}`); `data` is held fixed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AdMode {
+    /// `(x, data...) -> (f, ∇f)` for a `Float64` result (reverse mode).
+    Gradient,
+    /// `(x, w, data...) -> (f, J'w)`, `w` shaped like the result (reverse mode).
+    Vjp,
+    /// `(x, v, data...) -> (f, J v)`, `v` shaped like `x` (forward mode).
+    Jvp,
+    /// `(x, v, data...) -> (∇f⋅v, H v)` for a `Float64` result (reverse over forward).
+    Hvp,
 }
 
 #[derive(Clone)]

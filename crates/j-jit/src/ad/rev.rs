@@ -1,0 +1,1182 @@
+//! Reverse mode: one function that runs the primal, then the adjoint code (`(f, ∇f)`).
+//!
+//! Layout of the generated function (`f` is the flattened primal):
+//!
+//! - **Forward sweep**: `f`'s own blocks, unchanged except that (a) a block with several
+//!   predecessors gets a tag parameter (which incoming edge was taken) and pushes it onto the
+//!   integer tape, (b) a block pushes the primal values its own adjoint code needs that are not
+//!   otherwise available there (values computed in loops or branches), and (c) returns jump to
+//!   a *turn* block instead.
+//! - **Turn block**: allocates the adjoint state, seeds the adjoint of the returned value and
+//!   jumps to the reverse of the block that returned.
+//! - **Reverse blocks**: one per primal block. It pops the values its forward copy pushed,
+//!   runs the adjoint of every active instruction last to first, then pops its tag and jumps,
+//!   through an edge block that passes block-parameter adjoints to the edge's arguments, to the
+//!   reverse of the predecessor actually taken. The reverse of the entry block returns
+//!   `(f, ∇f)`.
+//!
+//! Adjoint state is explicit SSA threaded through the reverse blocks: a `Vector{Float64}` of
+//! slots for scalar adjoints that cross blocks (adjoints local to one block stay SSA values),
+//! and one shadow array per active array (per buffer: versions of an array updated in place
+//! share it). Values are taken from their slot (and the slot is cleared, inside loops) when the
+//! reverse sweep reaches their definition, so every iteration's values get their own adjoints.
+use super::*;
+use crate::rc;
+use std::collections::HashSet;
+
+pub fn reverse(it: &Interp, flat: &Flat, vjp: bool) -> IResult<Func> {
+    Rev::new(it, flat, vjp)?.run()
+}
+
+struct Rev<'a> {
+    g: Gen<'a>,
+    p: &'a Func,
+    t: &'a Typed,
+    cfg: Cfg,
+    active: Vec<bool>,
+    /// Blocks whose values reverse code may use directly: they run at most once, before the
+    /// function returns.
+    direct: Vec<bool>,
+    /// Adjoint slot of each active scalar whose adjoint crosses blocks.
+    slot: Vec<Option<i64>>,
+    nslots: i64,
+    /// Shadow class of each array value (versions of one buffer share one).
+    class: Vec<Option<usize>>,
+    /// Per class with an active member: a value giving its shape that the turn block can use.
+    reps: Vec<V>,
+    /// Shadow index of each class (`None`: no active member).
+    shadow_of: Vec<Option<usize>>,
+    /// In-place updates that copy (the old version is used afterwards).
+    copying: HashSet<V>,
+    vjp: bool,
+    // state while generating a reverse block
+    adj: V,
+    sh: Vec<V>,
+    local: HashMap<V, V>,
+    cur_c: B,
+    prims: HashMap<V, V>,
+    /// Per primal block: (primal value, its stand-in in the reverse block) saved on the tape.
+    saved: Vec<Vec<(V, V)>>,
+}
+
+fn find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+impl<'a> Rev<'a> {
+    fn new(it: &'a Interp, flat: &'a Flat, vjp: bool) -> IResult<Rev<'a>> {
+        let p = &flat.f;
+        let t = &flat.t;
+        let n = p.nvals as usize;
+        let x = p.blocks[0].params[0];
+        let active = activity(p, &t.tys, &[x]);
+        let cfg = Cfg::of(p);
+        let rets: Vec<B> = p.rpo.iter().copied().filter(|b| matches!(p.term(*b), Term::Ret(..))).collect();
+        let nb = p.blocks.len();
+        let direct: Vec<bool> = (0..nb as B).map(|b| cfg.idom[b as usize] != u32::MAX && !cfg.in_cycle[b as usize] && rets.iter().all(|r| cfg.dominates(b, *r))).collect();
+        let kind = |v: V| match t.tys.get(v as usize) {
+            Some(Ty::K(k)) => Some(*k),
+            _ => None,
+        };
+        // adjoints local to the defining block: an instruction's result used only by
+        // instructions of its own block
+        let mut local_ok = vec![true; n];
+        for &b in &p.rpo {
+            let blk = &p.blocks[b as usize];
+            for pv in &blk.params {
+                local_ok[*pv as usize] = false;
+            }
+            for inst in &blk.insts {
+                for o in inst.op.operands() {
+                    if cfg.def[o as usize] != b {
+                        local_ok[o as usize] = false;
+                    }
+                }
+            }
+            for u in p.term(b).uses() {
+                local_ok[u as usize] = false;
+            }
+            for e in p.term(b).edges() {
+                for a in &e.args {
+                    local_ok[*a as usize] = false;
+                }
+            }
+        }
+        let mut slot = vec![None; n];
+        let mut nslots = 0;
+        for v in 0..n {
+            if active[v] && kind(v as V) == Some(Kind::Float) && !local_ok[v] {
+                slot[v] = Some(nslots);
+                nslots += 1;
+            }
+        }
+        // shadow classes: in-place updates whose old version dies, type assertions, block
+        // arguments
+        let live_in = rc::live_in(p);
+        let mut copying = HashSet::new();
+        let mut parent: Vec<usize> = (0..n).collect();
+        for &b in &p.rpo {
+            let mut live = rc::Set::new(p.nvals);
+            for e in p.term(b).edges() {
+                live.union(&live_in[e.to as usize]);
+                for a in &e.args {
+                    live.add(*a);
+                }
+            }
+            for u in p.term(b).uses() {
+                live.add(u);
+            }
+            for inst in p.blocks[b as usize].insts.iter().rev() {
+                live.del(inst.dst);
+                match &inst.op {
+                    Op::SetIndex(a, ..) | Op::SetElt(a, ..) if is_arr(kind(inst.dst)) => {
+                        if live.has(*a) {
+                            copying.insert(inst.dst);
+                        } else {
+                            let (x, y) = (find(&mut parent, *a as usize), find(&mut parent, inst.dst as usize));
+                            parent[x] = y;
+                        }
+                    }
+                    Op::TypeAssert(a, _) if is_arr(kind(inst.dst)) => {
+                        let (x, y) = (find(&mut parent, *a as usize), find(&mut parent, inst.dst as usize));
+                        parent[x] = y;
+                    }
+                    _ => {}
+                }
+                for o in inst.op.operands() {
+                    live.add(o);
+                }
+            }
+            for e in p.term(b).edges() {
+                for (pv, a) in p.blocks[e.to as usize].params.iter().zip(&e.args) {
+                    if is_arr(kind(*pv)) {
+                        let (x, y) = (find(&mut parent, *pv as usize), find(&mut parent, *a as usize));
+                        parent[x] = y;
+                    }
+                }
+            }
+        }
+        let mut class = vec![None; n];
+        let mut roots: HashMap<usize, usize> = HashMap::new();
+        let mut members: Vec<Vec<V>> = Vec::new();
+        for v in 0..n {
+            if !is_arr(kind(v as V)) || cfg.def[v] == u32::MAX {
+                continue;
+            }
+            let r = find(&mut parent, v);
+            let c = *roots.entry(r).or_insert_with(|| {
+                members.push(Vec::new());
+                members.len() - 1
+            });
+            class[v] = Some(c);
+            members[c].push(v as V);
+        }
+        let mut reps = Vec::new();
+        let mut shadow_of = vec![None; members.len()];
+        for (c, ms) in members.iter().enumerate() {
+            if !ms.iter().any(|v| active[*v as usize]) {
+                continue;
+            }
+            let Some(rep) = ms.iter().copied().find(|v| direct[cfg.def[*v as usize] as usize]) else {
+                let name = ms.iter().find_map(|v| p.var[*v as usize].clone()).map(|s| format!(" `{s}`")).unwrap_or_default();
+                return bail(format!("the array{name} is created inside a loop or a branch and depends on x: not supported yet"));
+            };
+            shadow_of[c] = Some(reps.len());
+            reps.push(rep);
+        }
+        let g = Gen::new(it, p.clone(), &t.tys);
+        Ok(Rev {
+            g,
+            p,
+            t,
+            cfg,
+            active,
+            direct,
+            slot,
+            nslots,
+            class,
+            reps,
+            shadow_of,
+            copying,
+            vjp,
+            adj: 0,
+            sh: Vec::new(),
+            local: HashMap::new(),
+            cur_c: 0,
+            prims: HashMap::new(),
+            saved: vec![Vec::new(); nb],
+        })
+    }
+
+    fn pk(&self, v: V) -> Option<Kind> {
+        match self.t.tys.get(v as usize) {
+            Some(Ty::K(k)) => Some(*k),
+            _ => None,
+        }
+    }
+
+    fn act(&self, v: V) -> bool {
+        self.active[v as usize]
+    }
+
+    fn name(&self, v: V) -> String {
+        match &self.p.var[v as usize] {
+            Some(s) if !s.starts_with('#') => format!(" `{s}`"),
+            _ => String::new(),
+        }
+    }
+
+    // ------------------------------------------------------------------------- adjoint state
+
+    fn state(&self) -> Vec<V> {
+        std::iter::once(self.adj).chain(self.sh.iter().copied()).collect()
+    }
+
+    fn set_state(&mut self, vs: &[V]) {
+        self.adj = vs[0];
+        self.sh = vs[1..].to_vec();
+    }
+
+    /// A block taking the adjoint state as parameters.
+    fn rblock(&mut self) -> B {
+        let b = self.g.block();
+        self.g.param(b, Some(Kind::VecF));
+        for i in 0..self.reps.len() {
+            let k = self.g.kind(self.reps[i]);
+            self.g.param(b, k);
+        }
+        b
+    }
+
+    fn enter(&mut self, b: B) {
+        self.g.cur = b;
+        let ps = self.g.f.blocks[b as usize].params.clone();
+        self.set_state(&ps);
+    }
+
+    fn jump_state(&mut self, to: B) {
+        let s = self.state();
+        self.g.jump(to, s);
+    }
+
+    fn shadow_index(&self, v: V) -> IResult<usize> {
+        match self.class[v as usize].and_then(|c| self.shadow_of[c]) {
+            Some(i) => Ok(i),
+            None => bail(format!("internal: no shadow for{}", self.name(v))),
+        }
+    }
+
+    /// The adjoint of scalar `v` at its definition (`None`: zero); it is cleared for the next
+    /// iteration of a loop.
+    fn take(&mut self, v: V) -> Option<V> {
+        match self.slot[v as usize] {
+            Some(s) => {
+                let i = self.g.ic(s + 1);
+                let a = self.g.emit(Op::Elt(self.adj, vec![i]), Some(Kind::Float));
+                if self.cfg.in_cycle[self.cfg.def[v as usize] as usize] {
+                    let z = self.g.fc(0.0);
+                    self.adj = self.g.emit(Op::SetElt(self.adj, vec![i], z), Some(Kind::VecF));
+                }
+                Some(a)
+            }
+            None => self.local.remove(&v),
+        }
+    }
+
+    /// Accumulate `c` into the adjoint of scalar `v`.
+    fn add(&mut self, v: V, c: V) -> IResult<()> {
+        if !self.act(v) {
+            return Ok(());
+        }
+        if self.pk(v) != Some(Kind::Float) {
+            return bail(format!("internal: scalar adjoint of {:?}", self.pk(v)));
+        }
+        match self.slot[v as usize] {
+            Some(s) => {
+                let i = self.g.ic(s + 1);
+                let a = self.g.emit(Op::Elt(self.adj, vec![i]), Some(Kind::Float));
+                let b = self.g.bin(BinOp::Add, a, c)?;
+                self.adj = self.g.emit(Op::SetElt(self.adj, vec![i], b), Some(Kind::VecF));
+            }
+            None => {
+                let n = match self.local.get(&v) {
+                    Some(l) => self.g.bin(BinOp::Add, *l, c)?,
+                    None => c,
+                };
+                self.local.insert(v, n);
+            }
+        }
+        Ok(())
+    }
+
+    fn shadow(&self, v: V) -> IResult<V> {
+        Ok(self.sh[self.shadow_index(v)?])
+    }
+
+    /// Accumulate the array `c` (shaped like `v`) into the shadow of array `v`.
+    fn add_arr(&mut self, v: V, c: V) -> IResult<()> {
+        if !self.act(v) {
+            return Ok(());
+        }
+        let i = self.shadow_index(v)?;
+        self.sh[i] = self.g.ew(BinOp::Add, self.sh[i], c)?;
+        Ok(())
+    }
+
+    /// Accumulate a contribution to array or scalar `v`: an array contribution to a scalar (a
+    /// scalar broadcast against arrays) is summed.
+    fn contrib(&mut self, v: V, c: V) -> IResult<()> {
+        if !self.act(v) {
+            return Ok(());
+        }
+        match (is_arr(self.pk(v)), is_arr(self.g.kind(c))) {
+            (true, _) => self.add_arr(v, c),
+            (false, true) => {
+                let s = self.g.call("sum", vec![c], Kind::Float)?;
+                self.add(v, s)
+            }
+            (false, false) => self.add(v, c),
+        }
+    }
+
+    /// Accumulate the scalar `c` into element `idx` of the shadow of `v`.
+    fn add_elt(&mut self, v: V, idx: Vec<V>, c: V) -> IResult<()> {
+        if !self.act(v) {
+            return Ok(());
+        }
+        let i = self.shadow_index(v)?;
+        let s = self.sh[i];
+        let k = self.g.kind(s);
+        let e = self.g.emit(Op::Elt(s, idx.clone()), Some(Kind::Float));
+        let e2 = self.g.bin(BinOp::Add, e, c)?;
+        self.sh[i] = self.g.emit(Op::SetElt(s, idx, e2), k);
+        Ok(())
+    }
+
+    /// The primal value `u` in the reverse block being generated: itself if it is computed
+    /// once before the turn, a constant copied, or else a value saved on the tape by the forward
+    /// copy of the block.
+    fn prim(&mut self, u: V) -> IResult<V> {
+        if let Some(v) = self.prims.get(&u) {
+            return Ok(*v);
+        }
+        if let Some(l) = const_of(self.p, &self.cfg, u) {
+            let k = self.pk(u);
+            let v = self.g.emit(Op::Const(l), k);
+            self.prims.insert(u, v);
+            return Ok(v);
+        }
+        let d = self.cfg.def[u as usize];
+        if d != u32::MAX && self.direct[d as usize] {
+            return Ok(u);
+        }
+        let k = self.pk(u);
+        if !matches!(k, Some(Kind::Float | Kind::Int | Kind::Bool)) {
+            let what = k.map_or("value", |k| k.name());
+            return bail(format!("the derivative needs the {what}{} computed inside a loop or a branch: not supported yet", self.name(u)));
+        }
+        let v = self.g.new_val(k);
+        self.saved[self.cur_c as usize].push((u, v));
+        self.prims.insert(u, v);
+        Ok(v)
+    }
+
+    fn prims_of(&mut self, us: &[V]) -> IResult<Vec<V>> {
+        us.iter().map(|u| self.prim(*u)).collect()
+    }
+
+    // ------------------------------------------------------------------------- the function
+
+    fn run(mut self) -> IResult<Func> {
+        let p = self.p;
+        let nb = p.blocks.len();
+        let rets: Vec<(B, V)> = p
+            .rpo
+            .iter()
+            .filter_map(|b| match p.term(*b) {
+                Term::Ret(v, _) => Some((*b, *v)),
+                _ => None,
+            })
+            .collect();
+        let ret_kind = self.t.ret;
+        let ret_k = match ret_kind {
+            Ty::K(k) => k,
+            Ty::Bottom => return bail("the function never returns"),
+        };
+        // forward sweep: tags of blocks with several predecessors
+        for &d in &p.rpo {
+            if self.cfg.preds[d as usize].len() < 2 {
+                continue;
+            }
+            let tp = self.g.param(d, Some(Kind::Int));
+            for (k, &(c, ei)) in self.cfg.preds[d as usize].clone().iter().enumerate() {
+                self.g.cur = c;
+                let kv = self.g.ic(k as i64);
+                let t = self.g.f.blocks[c as usize].term.as_mut().expect("terminator");
+                t.edges_mut()[ei].args.push(kv);
+            }
+            let pv = self.g.new_val(Some(Kind::Nothing));
+            self.g.f.blocks[d as usize].insts.insert(0, Inst::new(pv, Op::Push(tp), p.blocks[d as usize].insts.first().map_or(0, |i| i.line)));
+        }
+        // returns jump to the turn block
+        let turn = self.g.block();
+        let y = self.g.param(turn, Some(ret_k));
+        let rtag = if rets.len() > 1 { Some(self.g.param(turn, Some(Kind::Int))) } else { None };
+        for (k, &(b, v)) in rets.iter().enumerate() {
+            self.g.cur = b;
+            let mut args = vec![v];
+            if rtag.is_some() {
+                args.push(self.g.ic(k as i64));
+            }
+            self.g.jump(turn, args);
+        }
+        let seed = if self.vjp {
+            let w = self.g.new_val(Some(ret_k));
+            self.g.f.blocks[0].params.insert(1, w);
+            Some(w)
+        } else {
+            None
+        };
+        // reverse blocks and edge blocks
+        let mut rb: Vec<Option<B>> = vec![None; nb];
+        for &c in &p.rpo {
+            if !matches!(p.term(c), Term::Unreachable) {
+                rb[c as usize] = Some(self.rblock());
+            }
+        }
+        let mut re: HashMap<(B, usize), B> = HashMap::new();
+        for &d in &p.rpo {
+            if rb[d as usize].is_none() {
+                continue;
+            }
+            for (c, ei) in self.cfg.preds[d as usize].clone() {
+                let b = self.rblock();
+                re.insert((c, ei), b);
+            }
+        }
+        let done = self.rblock();
+        // turn: allocate the adjoint state, seed, go to the reverse of the returning block
+        self.g.cur = turn;
+        self.g.line = p.blocks[0].insts.first().map_or(0, |i| i.line);
+        let ns = self.g.ic(self.nslots);
+        let z = self.g.fc(0.0);
+        self.adj = self.g.emit(Op::Fill(z, vec![ns]), Some(Kind::VecF));
+        self.sh.clear();
+        for i in 0..self.reps.len() {
+            let r = self.reps[i];
+            let z = self.g.fc(0.0);
+            let s = self.g.fill_like(r, z)?;
+            self.sh.push(s);
+        }
+        let start = self.state();
+        for (k, &(b, v)) in rets.iter().enumerate() {
+            if k + 1 < rets.len() {
+                let kv = self.g.ic(k as i64);
+                let c = self.g.bin(BinOp::Eq, rtag.unwrap(), kv)?;
+                let yes = self.g.block();
+                let no = self.g.block();
+                self.g.set_term(Term::Br(c, Edge { to: yes, args: vec![] }, Edge { to: no, args: vec![] }));
+                self.g.cur = yes;
+                self.seed(v, seed)?;
+                self.jump_state(rb[b as usize].unwrap());
+                self.g.cur = no;
+                self.set_state(&start);
+            } else {
+                self.seed(v, seed)?;
+                self.jump_state(rb[b as usize].unwrap());
+            }
+        }
+        // the reverse of each block
+        for &c in &p.rpo {
+            let Some(r) = rb[c as usize] else { continue };
+            self.enter(r);
+            self.local.clear();
+            self.prims.clear();
+            self.cur_c = c;
+            for inst in p.blocks[c as usize].insts.iter().rev() {
+                self.rule(inst)?;
+            }
+            let preds = self.cfg.preds[c as usize].clone();
+            match preds.len() {
+                _ if c == 0 => self.jump_state(done),
+                0 => self.g.set_term(Term::Unreachable),
+                1 => {
+                    let to = re[&preds[0]];
+                    self.jump_state(to);
+                }
+                n => {
+                    let tag = self.g.emit(Op::Pop(Kind::Int), Some(Kind::Int));
+                    for (k, e) in preds.iter().enumerate() {
+                        let to = re[e];
+                        if k + 1 < n {
+                            let kv = self.g.ic(k as i64);
+                            let cnd = self.g.bin(BinOp::Eq, tag, kv)?;
+                            // arrays go along jumps only (`rc.rs` counts references there)
+                            let yes = self.g.block();
+                            let no = self.g.block();
+                            self.g.set_term(Term::Br(cnd, Edge { to: yes, args: vec![] }, Edge { to: no, args: vec![] }));
+                            self.g.cur = yes;
+                            self.jump_state(to);
+                            self.g.cur = no;
+                        } else {
+                            self.jump_state(to);
+                        }
+                    }
+                }
+            }
+        }
+        // edge blocks: block-parameter adjoints flow to the edge's arguments
+        for (&(c, ei), &b) in &re {
+            self.enter(b);
+            let e = p.term(c).edges()[ei].clone();
+            for (pv, a) in p.blocks[e.to as usize].params.iter().zip(&e.args) {
+                if !self.act(*pv) {
+                    continue;
+                }
+                if is_arr(self.pk(*pv)) {
+                    if self.class[*pv as usize] != self.class[*a as usize] {
+                        return bail("internal: block argument in another shadow class");
+                    }
+                    continue;
+                }
+                if let Some(v) = self.take(*pv) {
+                    self.add(*a, v)?;
+                }
+            }
+            self.jump_state(rb[c as usize].unwrap());
+        }
+        // done: (f, ∇f)
+        self.enter(done);
+        let x = p.blocks[0].params[0];
+        let grad = match self.pk(x) {
+            Some(Kind::Float) => match (self.act(x), self.slot[x as usize]) {
+                (true, Some(s)) => {
+                    let i = self.g.ic(s + 1);
+                    self.g.emit(Op::Elt(self.adj, vec![i]), Some(Kind::Float))
+                }
+                _ => self.g.fc(0.0),
+            },
+            _ if self.act(x) => self.shadow(x)?,
+            _ => self.g.zero_like(x)?,
+        };
+        let gk = self.g.kind(grad);
+        let tk = j_vm::tier::tuple_kind(&[ret_k, gk.unwrap_or(Kind::Float)]);
+        let r = self.g.emit(Op::MkTuple(vec![y, grad]), Some(tk));
+        self.g.set_term(Term::Ret(r, None));
+        // the tape: each forward block pushes what its reverse block pops
+        for c in 0..nb {
+            let saved = std::mem::take(&mut self.saved[c]);
+            if saved.is_empty() {
+                continue;
+            }
+            let line = p.blocks[c].insts.last().map_or(0, |i| i.line);
+            for (u, _) in &saved {
+                let pv = self.g.new_val(Some(Kind::Nothing));
+                self.g.f.blocks[c].insts.push(Inst::new(pv, Op::Push(*u), line));
+            }
+            let r = rb[c].expect("reverse block of a block with saved values");
+            let pops: Vec<Inst> = saved.iter().rev().map(|(u, v)| Inst::new(*v, Op::Pop(self.pk(*u).unwrap()), line)).collect();
+            let blk = &mut self.g.f.blocks[r as usize];
+            let rest = std::mem::take(&mut blk.insts);
+            blk.insts = pops;
+            blk.insts.extend(rest);
+        }
+        Ok(self.g.finish())
+    }
+
+    /// Seed the adjoint of the returned value: 1 (gradient) or the cotangent `w` (vjp).
+    fn seed(&mut self, v: V, w: Option<V>) -> IResult<()> {
+        if !self.act(v) {
+            return Ok(());
+        }
+        if is_arr(self.pk(v)) {
+            let w = w.ok_or_else(|| infer::Bail("internal: array result without a cotangent".into()))?;
+            return self.add_arr(v, w);
+        }
+        let s = match w {
+            Some(w) => w,
+            None => self.g.fc(1.0),
+        };
+        self.add(v, s)
+    }
+
+    // ------------------------------------------------------------------------- rules
+
+    fn rule(&mut self, inst: &Inst) -> IResult<()> {
+        let d = inst.dst;
+        if !self.act(d) {
+            return Ok(());
+        }
+        self.g.line = inst.line;
+        let kd = self.pk(d);
+        if is_arr(kd) {
+            return self.rule_arr(inst);
+        }
+        if kd != Some(Kind::Float) {
+            return bail(format!("{} gives a {}{} that depends on x: not supported yet", op_desc(&inst.op), kd.map_or("value", |k| k.name()), self.name(d)));
+        }
+        let Some(gy) = self.take(d) else { return Ok(()) };
+        match &inst.op {
+            Op::Bin(op, a, b) => self.rule_bin(*op, *a, *b, d, gy),
+            Op::Neg(a) => {
+                let n = self.g.neg(gy)?;
+                self.add(*a, n)
+            }
+            Op::TypeAssert(a, _) => self.add(*a, gy),
+            Op::Select(c, a, b) => {
+                let pc = self.prim(*c)?;
+                let z = self.g.fc(0.0);
+                if self.act(*a) {
+                    let s = self.g.emit(Op::Select(pc, gy, z), Some(Kind::Float));
+                    self.add(*a, s)?;
+                }
+                if self.act(*b) {
+                    let s = self.g.emit(Op::Select(pc, z, gy), Some(Kind::Float));
+                    self.add(*b, s)?;
+                }
+                Ok(())
+            }
+            Op::Call { args, .. } => self.rule_call(inst, args, gy),
+            Op::Bcast { f, op, args } => self.rule_bcast(d, f, *op, args, gy),
+            Op::Index(a, idx) | Op::Elt(a, idx) if is_arr(self.pk(*a)) => {
+                let ix = self.prims_of(idx)?;
+                self.add_elt(*a, ix, gy)
+            }
+            op => bail(format!("no derivative rule for {}", op_desc(op))),
+        }
+    }
+
+    fn rule_bin(&mut self, op: BinOp, a: V, b: V, d: V, gy: V) -> IResult<()> {
+        match op {
+            BinOp::Add => {
+                self.add(a, gy)?;
+                self.add(b, gy)
+            }
+            BinOp::Sub => {
+                self.add(a, gy)?;
+                if self.act(b) {
+                    let n = self.g.neg(gy)?;
+                    self.add(b, n)?;
+                }
+                Ok(())
+            }
+            BinOp::Mul => {
+                if self.act(a) {
+                    let pb = self.prim(b)?;
+                    let t = self.g.bin(BinOp::Mul, gy, pb)?;
+                    self.add(a, t)?;
+                }
+                if self.act(b) {
+                    let pa = self.prim(a)?;
+                    let t = self.g.bin(BinOp::Mul, gy, pa)?;
+                    self.add(b, t)?;
+                }
+                Ok(())
+            }
+            BinOp::Div => {
+                let pb = self.prim(b)?;
+                let t = self.g.bin(BinOp::Div, gy, pb)?;
+                self.add(a, t)?;
+                if self.act(b) {
+                    // d(a/b)/db = -y/b
+                    let y = self.prim(d)?;
+                    let u = self.g.bin(BinOp::Mul, t, y)?;
+                    let n = self.g.neg(u)?;
+                    self.add(b, n)?;
+                }
+                Ok(())
+            }
+            BinOp::Pow => {
+                if self.act(a) {
+                    let t = self.dpow_base(a, b)?;
+                    let u = self.g.ew(BinOp::Mul, gy, t)?;
+                    self.add(a, u)?;
+                }
+                if self.act(b) {
+                    let u = self.dpow_exp(a, d, gy)?;
+                    self.add(b, u)?;
+                }
+                Ok(())
+            }
+            op => bail(format!("no derivative rule for the operator {}", op.name())),
+        }
+    }
+
+    /// ∂(a^b)/∂a = b a^(b-1), elementwise (exact for the constant exponents 0, 1 and 2).
+    fn dpow_base(&mut self, a: V, b: V) -> IResult<V> {
+        match const_of(self.p, &self.cfg, b) {
+            Some(Lit::Int(0)) => Ok(self.g.fc(0.0)),
+            Some(Lit::Float(x)) if x == 0.0 => Ok(self.g.fc(0.0)),
+            Some(Lit::Int(1)) => Ok(self.g.fc(1.0)),
+            Some(Lit::Float(x)) if x == 1.0 => Ok(self.g.fc(1.0)),
+            Some(Lit::Int(2)) => {
+                let pa = self.prim(a)?;
+                let two = self.g.fc(2.0);
+                self.g.ew(BinOp::Mul, two, pa)
+            }
+            Some(Lit::Float(x)) if x == 2.0 => {
+                let pa = self.prim(a)?;
+                let two = self.g.fc(2.0);
+                self.g.ew(BinOp::Mul, two, pa)
+            }
+            _ => {
+                let pa = self.prim(a)?;
+                let pb = self.prim(b)?;
+                let one = if self.pk(b) == Some(Kind::Int) { self.g.ic(1) } else { self.g.fc(1.0) };
+                let bm1 = self.g.ew(BinOp::Sub, pb, one)?;
+                let pw = self.g.ew(BinOp::Pow, pa, bm1)?;
+                self.g.ew(BinOp::Mul, pb, pw)
+            }
+        }
+    }
+
+    /// `ȳ ∂(a^b)/∂b = ȳ y log(a)`, elementwise.
+    fn dpow_exp(&mut self, a: V, d: V, gy: V) -> IResult<V> {
+        let pa = self.prim(a)?;
+        let y = self.prim(d)?;
+        let la = self.g.ecall("log", vec![pa])?;
+        let u = self.g.ew(BinOp::Mul, gy, y)?;
+        self.g.ew(BinOp::Mul, u, la)
+    }
+
+    fn rule_call(&mut self, inst: &Inst, args: &[V], gy: V) -> IResult<()> {
+        let d = inst.dst;
+        let Some((name, target)) = builtin_name(self.g.it, self.t, &inst.op) else {
+            return bail("internal: call without a resolved built-in");
+        };
+        match target {
+            Target::Intr(infer::Intr::ToFloat) => self.add(args[0], gy),
+            Target::Intr(infer::Intr::Sqrt | infer::Intr::Math1(_)) => {
+                let name = if matches!(target, Target::Intr(infer::Intr::Sqrt)) { "sqrt".to_string() } else { name };
+                let Some(e) = rules::d1(&name) else { return bail(format!("no derivative rule for `{name}`")) };
+                let x = if e.uses_x() { Some(self.prim(args[0])?) } else { None };
+                let y = if e.uses_y() { Some(self.prim(d)?) } else { None };
+                let dd = self.g.expr(&e, x, y)?;
+                let t = self.g.bin(BinOp::Mul, gy, dd)?;
+                self.add(args[0], t)
+            }
+            Target::Intr(infer::Intr::Abs) => {
+                // zero at zero
+                let px = self.prim(args[0])?;
+                let z = self.g.fc(0.0);
+                let pos = self.g.bin(BinOp::Gt, px, z)?;
+                let neg = self.g.bin(BinOp::Lt, px, z)?;
+                let ng = self.g.neg(gy)?;
+                let s1 = self.g.emit(Op::Select(neg, ng, z), Some(Kind::Float));
+                let s2 = self.g.emit(Op::Select(pos, gy, s1), Some(Kind::Float));
+                self.add(args[0], s2)
+            }
+            Target::Intr(infer::Intr::Abs2) => {
+                let px = self.prim(args[0])?;
+                let two = self.g.fc(2.0);
+                let t = self.g.bin(BinOp::Mul, two, px)?;
+                let u = self.g.bin(BinOp::Mul, gy, t)?;
+                self.add(args[0], u)
+            }
+            Target::Intr(infer::Intr::Math2(_)) => self.rule_math2(&name, args, gy),
+            Target::Intr(infer::Intr::Clamp) => {
+                let (x, lo, hi) = (args[0], args[1], args[2]);
+                let px = self.prim(x)?;
+                let plo = self.prim(lo)?;
+                let phi = self.prim(hi)?;
+                let z = self.g.fc(0.0);
+                if self.act(x) {
+                    let c1 = self.g.bin(BinOp::Ge, px, plo)?;
+                    let c2 = self.g.bin(BinOp::Le, px, phi)?;
+                    let inside = self.g.emit(Op::And(c1, c2), Some(Kind::Bool));
+                    let s = self.g.emit(Op::Select(inside, gy, z), Some(Kind::Float));
+                    self.add(x, s)?;
+                }
+                if self.act(lo) {
+                    let c = self.g.bin(BinOp::Lt, px, plo)?;
+                    let s = self.g.emit(Op::Select(c, gy, z), Some(Kind::Float));
+                    self.add(lo, s)?;
+                }
+                if self.act(hi) {
+                    let c = self.g.bin(BinOp::Gt, px, phi)?;
+                    let s = self.g.emit(Op::Select(c, gy, z), Some(Kind::Float));
+                    self.add(hi, s)?;
+                }
+                Ok(())
+            }
+            Target::Rt(_) => match (name.as_str(), args.len()) {
+                ("min" | "max", 2) => {
+                    let (pa, pb) = (self.prim(args[0])?, self.prim(args[1])?);
+                    let c = self.g.bin(if name == "min" { BinOp::Le } else { BinOp::Ge }, pa, pb)?;
+                    let z = self.g.fc(0.0);
+                    if self.act(args[0]) {
+                        let s = self.g.emit(Op::Select(c, gy, z), Some(Kind::Float));
+                        self.add(args[0], s)?;
+                    }
+                    if self.act(args[1]) {
+                        let s = self.g.emit(Op::Select(c, z, gy), Some(Kind::Float));
+                        self.add(args[1], s)?;
+                    }
+                    Ok(())
+                }
+                ("ifelse", 3) => {
+                    let pc = self.prim(args[0])?;
+                    let z = self.g.fc(0.0);
+                    if self.act(args[1]) {
+                        let s = self.g.emit(Op::Select(pc, gy, z), Some(Kind::Float));
+                        self.add(args[1], s)?;
+                    }
+                    if self.act(args[2]) {
+                        let s = self.g.emit(Op::Select(pc, z, gy), Some(Kind::Float));
+                        self.add(args[2], s)?;
+                    }
+                    Ok(())
+                }
+                ("hypot", 2) => {
+                    let y = self.prim(d)?;
+                    for &a in args {
+                        if self.act(a) {
+                            let pa = self.prim(a)?;
+                            let t = self.g.bin(BinOp::Mul, gy, pa)?;
+                            let u = self.g.bin(BinOp::Div, t, y)?;
+                            self.add(a, u)?;
+                        }
+                    }
+                    Ok(())
+                }
+                ("muladd" | "fma", 3) => {
+                    if self.act(args[0]) {
+                        let pb = self.prim(args[1])?;
+                        let t = self.g.bin(BinOp::Mul, gy, pb)?;
+                        self.add(args[0], t)?;
+                    }
+                    if self.act(args[1]) {
+                        let pa = self.prim(args[0])?;
+                        let t = self.g.bin(BinOp::Mul, gy, pa)?;
+                        self.add(args[1], t)?;
+                    }
+                    self.add(args[2], gy)
+                }
+                ("atan", 2) => {
+                    // atan(y, x)
+                    let (py, px) = (self.prim(args[0])?, self.prim(args[1])?);
+                    let yy = self.g.bin(BinOp::Mul, py, py)?;
+                    let xx = self.g.bin(BinOp::Mul, px, px)?;
+                    let r = self.g.bin(BinOp::Add, yy, xx)?;
+                    let s = self.g.bin(BinOp::Div, gy, r)?;
+                    if self.act(args[0]) {
+                        let t = self.g.bin(BinOp::Mul, s, px)?;
+                        self.add(args[0], t)?;
+                    }
+                    if self.act(args[1]) {
+                        let t = self.g.bin(BinOp::Mul, s, py)?;
+                        let n = self.g.neg(t)?;
+                        self.add(args[1], n)?;
+                    }
+                    Ok(())
+                }
+                ("xlogy" | "xlog1py" | "logbeta", 2) => self.rule_math2(&name, args, gy),
+                ("sum", 1) => self.contrib(args[0], gy),
+                ("mean", 1) => {
+                    let n = self.g.emit(Op::Len(args[0]), Some(Kind::Int));
+                    let nf = self.g.call("float", vec![n], Kind::Float)?;
+                    let t = self.g.bin(BinOp::Div, gy, nf)?;
+                    self.contrib(args[0], t)
+                }
+                ("dot" | "_tmul", 2) if self.pk(args[0]) == Some(Kind::VecF) || self.pk(args[1]) == Some(Kind::VecF) || name == "dot" => {
+                    if self.act(args[0]) {
+                        let pb = self.prim(args[1])?;
+                        let t = self.g.ew(BinOp::Mul, gy, pb)?;
+                        self.add_arr(args[0], t)?;
+                    }
+                    if self.act(args[1]) {
+                        let pa = self.prim(args[0])?;
+                        let t = self.g.ew(BinOp::Mul, gy, pa)?;
+                        self.add_arr(args[1], t)?;
+                    }
+                    Ok(())
+                }
+                ("norm", 1) => {
+                    let y = self.prim(d)?;
+                    let s = self.g.bin(BinOp::Div, gy, y)?;
+                    let pa = self.prim(args[0])?;
+                    let t = self.g.ew(BinOp::Mul, s, pa)?;
+                    self.add_arr(args[0], t)
+                }
+                _ => bail(format!("no derivative rule for `{name}` (with {} argument(s))", args.len())),
+            },
+            _ => bail(format!("no derivative rule for `{name}`")),
+        }
+    }
+
+    fn rule_math2(&mut self, name: &str, args: &[V], gy: V) -> IResult<()> {
+        let (x, y) = (args[0], args[1]);
+        match name {
+            "xlogy" | "xlog1py" => {
+                // x log(y): d/dx = log(y), d/dy = x / y (log1p, 1 + y for xlog1py)
+                if self.act(x) {
+                    let py = self.prim(y)?;
+                    let l = self.g.call(if name == "xlogy" { "log" } else { "log1p" }, vec![py], Kind::Float)?;
+                    let t = self.g.bin(BinOp::Mul, gy, l)?;
+                    self.add(x, t)?;
+                }
+                if self.act(y) {
+                    let (px, py) = (self.prim(x)?, self.prim(y)?);
+                    let den = if name == "xlogy" {
+                        py
+                    } else {
+                        let one = self.g.fc(1.0);
+                        self.g.bin(BinOp::Add, one, py)?
+                    };
+                    let t = self.g.bin(BinOp::Mul, gy, px)?;
+                    let u = self.g.bin(BinOp::Div, t, den)?;
+                    self.add(y, u)?;
+                }
+                Ok(())
+            }
+            "logbeta" => {
+                let (pa, pb) = (self.prim(x)?, self.prim(y)?);
+                let ab = self.g.bin(BinOp::Add, pa, pb)?;
+                let s = self.g.call("digamma", vec![ab], Kind::Float)?;
+                for (v, pv) in [(x, pa), (y, pb)] {
+                    if self.act(v) {
+                        let dg = self.g.call("digamma", vec![pv], Kind::Float)?;
+                        let t = self.g.bin(BinOp::Sub, dg, s)?;
+                        let u = self.g.bin(BinOp::Mul, gy, t)?;
+                        self.add(v, u)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => bail(format!("no derivative rule for `{name}`")),
+        }
+    }
+
+    /// `y = f.(args...)` / `y = a .op b` with adjoint `s` (an array, or a scalar when every
+    /// argument is one).
+    fn rule_bcast(&mut self, d: V, f: &Value, op: Option<BinOp>, args: &[V], s: V) -> IResult<()> {
+        match (op, args.len()) {
+            (Some(BinOp::Add), 2) => {
+                self.contrib(args[0], s)?;
+                self.contrib(args[1], s)
+            }
+            (Some(BinOp::Sub), 2) => {
+                self.contrib(args[0], s)?;
+                if self.act(args[1]) {
+                    let n = self.g.neg(s)?;
+                    self.contrib(args[1], n)?;
+                }
+                Ok(())
+            }
+            (Some(BinOp::Mul), 2) => {
+                if self.act(args[0]) {
+                    let pb = self.prim(args[1])?;
+                    let t = self.g.ew(BinOp::Mul, s, pb)?;
+                    self.contrib(args[0], t)?;
+                }
+                if self.act(args[1]) {
+                    let pa = self.prim(args[0])?;
+                    let t = self.g.ew(BinOp::Mul, s, pa)?;
+                    self.contrib(args[1], t)?;
+                }
+                Ok(())
+            }
+            (Some(BinOp::Div), 2) => {
+                let pb = self.prim(args[1])?;
+                let t = self.g.ew(BinOp::Div, s, pb)?;
+                self.contrib(args[0], t)?;
+                if self.act(args[1]) {
+                    let y = self.prim(d)?;
+                    let u = self.g.ew(BinOp::Mul, t, y)?;
+                    let n = self.g.neg(u)?;
+                    self.contrib(args[1], n)?;
+                }
+                Ok(())
+            }
+            (Some(BinOp::Pow), 2) => {
+                if self.act(args[0]) {
+                    let t = self.dpow_base(args[0], args[1])?;
+                    let u = self.g.ew(BinOp::Mul, s, t)?;
+                    self.contrib(args[0], u)?;
+                }
+                if self.act(args[1]) {
+                    let u = self.dpow_exp(args[0], d, s)?;
+                    self.contrib(args[1], u)?;
+                }
+                Ok(())
+            }
+            (None, 1) => {
+                let Value::Func(fid) = f else { return bail("broadcast of a non-function") };
+                let func = &self.g.it.fns[*fid as usize];
+                let name = func.name.to_string();
+                if !func.methods.is_empty() {
+                    return bail(format!("broadcast of the user function `{name}`: write a loop instead"));
+                }
+                let Some(e) = rules::d1(&name) else {
+                    return bail(format!("no derivative rule for `{name}.`"));
+                };
+                let x = if e.uses_x() { Some(self.prim(args[0])?) } else { None };
+                let y = if e.uses_y() { Some(self.prim(d)?) } else { None };
+                let dd = self.g.expr(&e, x, y)?;
+                let t = self.g.ew(BinOp::Mul, s, dd)?;
+                self.contrib(args[0], t)
+            }
+            (Some(op), _) => bail(format!("no derivative rule for the broadcast operator .{}", op.name())),
+            (None, n) => bail(format!("no derivative rule for a broadcast of a function of {n} arguments")),
+        }
+    }
+
+    /// Adjoint of an instruction whose result is an array, with the result's shadow.
+    fn rule_arr(&mut self, inst: &Inst) -> IResult<()> {
+        let d = inst.dst;
+        let s = self.shadow(d)?;
+        match &inst.op {
+            Op::Bin(op, a, b) => {
+                let (a, b) = (*a, *b);
+                let (ka, kb) = (self.pk(a), self.pk(b));
+                let arr = |k: Option<Kind>| matches!(k, Some(Kind::VecF | Kind::MatF | Kind::VecI));
+                match (op, ka, kb) {
+                    (BinOp::Add, ..) if arr(ka) && arr(kb) => {
+                        self.add_arr(a, s)?;
+                        self.add_arr(b, s)
+                    }
+                    (BinOp::Sub, ..) if arr(ka) && arr(kb) => {
+                        self.add_arr(a, s)?;
+                        if self.act(b) {
+                            let n = self.g.neg(s)?;
+                            self.add_arr(b, n)?;
+                        }
+                        Ok(())
+                    }
+                    (BinOp::Mul, Some(Kind::MatF), Some(Kind::VecF | Kind::MatF)) => {
+                        if self.act(b) {
+                            // A' s
+                            let pa = self.prim(a)?;
+                            let k = kb.unwrap();
+                            let t = self.g.call("_tmul", vec![pa, s], k)?;
+                            self.add_arr(b, t)?;
+                        }
+                        if self.act(a) {
+                            if kb != Some(Kind::VecF) {
+                                return bail("derivative of a matrix product with respect to the left matrix: not supported yet");
+                            }
+                            let pb = self.prim(b)?;
+                            let t = self.g.call("_outer", vec![s, pb], Kind::MatF)?;
+                            self.add_arr(a, t)?;
+                        }
+                        Ok(())
+                    }
+                    (BinOp::Mul, ..) => {
+                        let (sv, av) = if arr(ka) { (b, a) } else { (a, b) };
+                        if self.act(av) {
+                            let ps = self.prim(sv)?;
+                            let t = self.g.ew(BinOp::Mul, ps, s)?;
+                            self.add_arr(av, t)?;
+                        }
+                        if self.act(sv) {
+                            let pa = self.prim(av)?;
+                            let t = self.g.call("dot", vec![s, pa], Kind::Float)?;
+                            self.add(sv, t)?;
+                        }
+                        Ok(())
+                    }
+                    (BinOp::Div, ..) if arr(ka) && !arr(kb) => {
+                        let ps = self.prim(b)?;
+                        if self.act(a) {
+                            let t = self.g.ew(BinOp::Div, s, ps)?;
+                            self.add_arr(a, t)?;
+                        }
+                        if self.act(b) {
+                            let y = self.prim(d)?;
+                            let dt = self.g.call("dot", vec![s, y], Kind::Float)?;
+                            let u = self.g.bin(BinOp::Div, dt, ps)?;
+                            let n = self.g.neg(u)?;
+                            self.add(b, n)?;
+                        }
+                        Ok(())
+                    }
+                    _ => bail(format!("no derivative rule for {} on {} and {}", op.name(), ka.map_or("?", |k| k.name()), kb.map_or("?", |k| k.name()))),
+                }
+            }
+            Op::Bcast { f, op, args } => self.rule_bcast(d, f, *op, args, s),
+            Op::Fill(v, _) => {
+                if self.act(*v) {
+                    let t = self.g.call("sum", vec![s], Kind::Float)?;
+                    self.add(*v, t)?;
+                }
+                Ok(())
+            }
+            Op::NewVec { .. } => Ok(()),
+            Op::VecLit(xs) => {
+                for (i, x) in xs.iter().enumerate() {
+                    if self.act(*x) {
+                        let k = self.g.ic(i as i64 + 1);
+                        let e = self.g.emit(Op::Elt(s, vec![k]), Some(Kind::Float));
+                        self.add(*x, e)?;
+                    }
+                }
+                Ok(())
+            }
+            Op::SetIndex(a, idx, v) | Op::SetElt(a, idx, v) => {
+                // y = a with y[idx] = v: v gets ȳ[idx]; the old element gets nothing
+                let ix = self.prims_of(idx)?;
+                if self.act(*v) {
+                    let e = self.g.emit(Op::Elt(s, ix.clone()), Some(Kind::Float));
+                    self.add(*v, e)?;
+                }
+                let z = self.g.fc(0.0);
+                let k = self.g.kind(s);
+                let s2 = self.g.emit(Op::SetElt(s, ix, z), k);
+                let i = self.shadow_index(d)?;
+                self.sh[i] = s2;
+                if self.copying.contains(&d) && self.act(*a) {
+                    if self.cfg.in_cycle[self.cfg.def[d as usize] as usize] {
+                        return bail(format!("an array{} updated in a loop while an older copy of it is still used: not supported yet", self.name(*a)));
+                    }
+                    self.add_arr(*a, s2)?;
+                }
+                Ok(())
+            }
+            Op::TypeAssert(..) => Ok(()),
+            Op::Call { args, .. } => {
+                let Some((name, _)) = builtin_name(self.g.it, self.t, &inst.op) else { return bail("internal: unresolved call") };
+                match (name.as_str(), args.len()) {
+                    ("copy", 1) => self.add_arr(args[0], s),
+                    ("_tmul", 2) if self.pk(args[0]) == Some(Kind::MatF) && self.pk(args[1]) == Some(Kind::VecF) => {
+                        // y = X'r: r̄ += X s, X̄ += r s'
+                        let (xm, r) = (args[0], args[1]);
+                        if self.act(r) {
+                            let px = self.prim(xm)?;
+                            let t = self.g.bin(BinOp::Mul, px, s)?;
+                            self.add_arr(r, t)?;
+                        }
+                        if self.act(xm) {
+                            let pr = self.prim(r)?;
+                            let t = self.g.call("_outer", vec![pr, s], Kind::MatF)?;
+                            self.add_arr(xm, t)?;
+                        }
+                        Ok(())
+                    }
+                    _ => bail(format!("no derivative rule for `{name}` returning an array")),
+                }
+            }
+            op => bail(format!("no derivative rule for {} of arrays", op_desc(op))),
+        }
+    }
+}
+
+/// A short description of an operation for messages.
+pub fn op_desc(op: &Op) -> String {
+    match op {
+        Op::Call { name, .. } => format!("`{name}`"),
+        Op::GetField(_, f) => format!("the field access .{f}"),
+        Op::NewStruct(..) => "a struct".into(),
+        Op::MkTuple(_) | Op::Part(..) => "a tuple".into(),
+        Op::Final(_) => "an in-out call (`f!`)".into(),
+        Op::Select(..) => "`ifelse`".into(),
+        Op::Bin(op, ..) => format!("the operator {}", op.name()),
+        Op::Index(..) | Op::Elt(..) => "indexing".into(),
+        Op::SetIndex(..) | Op::SetElt(..) => "indexed assignment".into(),
+        Op::Bcast { .. } => "a broadcast".into(),
+        _ => "this operation".into(),
+    }
+}

@@ -93,6 +93,15 @@ pub extern "C" fn jit_div(c: *mut JitCtx, site: u64, a: i64, b: i64) -> i64 {
     a.wrapping_div(b)
 }
 
+/// Derivative code (`ad`): a tape is full; make room (pushes and pops are inline).
+pub extern "C" fn jit_tape_grow_f(c: *mut JitCtx) {
+    ctx(c).tape_f.grow();
+}
+
+pub extern "C" fn jit_tape_grow_i(c: *mut JitCtx) {
+    ctx(c).tape_i.grow();
+}
+
 pub extern "C" fn jit_math1(f: i64, x: f64) -> f64 {
     (MATH1[f as usize].1)(x)
 }
@@ -369,5 +378,7 @@ pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
         ("jit_set_final", jit_set_final as *const u8, "ii", ""),
         ("jit_drop_final", jit_drop_final as *const u8, "i", ""),
         ("jit_call_rt", jit_call_rt as *const u8, "iiiii", ""),
+        ("jit_tape_grow_f", jit_tape_grow_f as *const u8, "i", ""),
+        ("jit_tape_grow_i", jit_tape_grow_i as *const u8, "i", ""),
     ]
 }

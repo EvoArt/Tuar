@@ -4,6 +4,11 @@ use j_vm::Interp;
 use j_vm::tier::JitMode;
 
 fn run(src: &str, mode: JitMode) -> String {
+    run_with(src, mode, mode != JitMode::Off)
+}
+
+/// `jit`: install the JIT even with `mode` off (derivative code always compiles).
+fn run_with(src: &str, mode: JitMode, jit: bool) -> String {
     let src = src.to_string();
     std::thread::Builder::new()
         .stack_size(256 << 20)
@@ -11,7 +16,7 @@ fn run(src: &str, mode: JitMode) -> String {
             let mut it = Interp::new();
             it.capture = true;
             it.jit_mode = mode;
-            if mode != JitMode::Off {
+            if jit {
                 it.jit = Some(Box::new(j_jit::Jit::new()));
             }
             let r = it.run_source(&src);
@@ -27,13 +32,17 @@ fn run(src: &str, mode: JitMode) -> String {
 }
 
 fn check_dir(dir: &str, mode: JitMode) {
+    check_dir_with(dir, mode, mode != JitMode::Off)
+}
+
+fn check_dir_with(dir: &str, mode: JitMode, jit: bool) {
     let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "j")).collect();
     names.sort();
     let mut failed = Vec::new();
     for path in names {
         let src = std::fs::read_to_string(&path).unwrap();
         let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_default().replace("\r\n", "\n");
-        let got = run(&src, mode).replace("\r\n", "\n");
+        let got = run_with(&src, mode, jit).replace("\r\n", "\n");
         if got != expected {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
             eprintln!("=== {name} ({mode:?}): output differs");
@@ -50,6 +59,16 @@ fn check_dir(dir: &str, mode: JitMode) {
 
 const RUN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/run");
 const J_ONLY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/run/j_only");
+
+const AD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/run/ad");
+
+/// Automatic differentiation (derivative code is compiled whatever the JIT mode).
+#[test]
+fn ad_programs() {
+    check_dir_with(AD, JitMode::Off, true);
+    check_dir_with(AD, JitMode::Auto, true);
+    check_dir_with(AD, JitMode::Always, true);
+}
 
 #[test]
 fn programs_jit_always() {

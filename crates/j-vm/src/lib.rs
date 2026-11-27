@@ -1,4 +1,5 @@
 //! J runtime: lowering, values, dispatch and the T0 interpreter.
+pub mod ad;
 pub mod alloc;
 pub mod broadcast;
 pub mod builtins;

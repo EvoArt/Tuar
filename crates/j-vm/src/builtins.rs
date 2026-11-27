@@ -3654,6 +3654,7 @@ pub fn register(it: &mut Interp) {
     // `-` must handle both unary and binary; neg dispatches on arity
     crate::stats::register(it);
     crate::table::register(it);
+    crate::ad::register(it);
 }
 
 fn b_error_exception(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {

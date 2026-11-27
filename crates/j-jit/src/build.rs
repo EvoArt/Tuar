@@ -21,7 +21,15 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
-    if !lam.capture_slots.is_empty() || lam.vararg {
+    build_with(it, lam, false)
+}
+
+/// `data`: build for derivative code (`ad`), which takes as data arguments, after the function's
+/// own parameters, a closure's captured variables and then the non-constant globals it reads
+/// (`Func::globals`). Otherwise closures and such globals are not compiled.
+pub fn build_with(it: &Interp, lam: &Lambda, data: bool) -> IResult<Func> {
+    let captures = data;
+    if (!captures && !lam.capture_slots.is_empty()) || lam.vararg {
         return bail("varargs or captures");
     }
     let mut b = Builder {
@@ -44,6 +52,7 @@ pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
         in_bounds: Vec::new(),
         unchecked: HashSet::new(),
         unrolled: Vec::new(),
+        globals: data.then(Vec::new),
     };
     let entry = b.new_block();
     b.seal(entry);
@@ -51,6 +60,13 @@ pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
         let p = b.new_val(Some(lam.slot_names[i].clone()));
         b.blocks[0].params.push(p);
         b.write(i as u32, entry, p);
+    }
+    if captures {
+        for &s in &lam.capture_slots {
+            let p = b.new_val(Some(b.slot_name(s)));
+            b.blocks[0].params.push(p);
+            b.write(s, entry, p);
+        }
     }
     // keyword parameters: compiled code is entered without keyword arguments (T0 runs calls
     // that pass some), so each takes its default, in order, as T0's `invoke`
@@ -112,6 +128,8 @@ struct Builder<'a> {
     /// bounds (by address: the nodes of the loop body).
     unchecked: HashSet<*const Node>,
     unrolled: Vec<Unrolled>,
+    /// Building for derivative code: non-constant globals read, each an entry parameter.
+    globals: Option<Vec<(u32, V)>>,
 }
 
 impl<'a> Builder<'a> {
@@ -308,6 +326,18 @@ impl<'a> Builder<'a> {
                     (Value::Func(fid), _) => self.lit(Lit::Func(*fid)),
                     // a type passed as a value (`floor(Int, x)`); type bindings are constants
                     (v @ Value::Type(_), _) => self.lit(Lit::Const(j_vm::tier::const_id(v))),
+                    (v, _) if self.globals.is_some() && j_vm::tier::Kind::of(v).is_some() => {
+                        let gs = self.globals.as_ref().unwrap();
+                        match gs.iter().find(|(x, _)| *x == g as u32) {
+                            Some((_, p)) => *p,
+                            None => {
+                                let p = self.new_val(Some(self.it.global_names[g].clone()));
+                                self.blocks[0].params.push(p);
+                                self.globals.as_mut().unwrap().push((g as u32, p));
+                                p
+                            }
+                        }
+                    }
                     _ => return bail(format!("global `{}`", self.it.global_names[g])),
                 }
             }
@@ -973,20 +1003,22 @@ impl<'a> Builder<'a> {
     // ------------------------------------------------------------------------- finishing
 
     fn finish(self) -> IResult<Func> {
-        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, .. } = self;
+        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, globals, .. } = self;
         let nvals = var.len();
+        let nparams = blocks[0].params.len();
         let mut f = Func {
             name: lam.name.clone(),
             blocks: Vec::new(),
             nvals: nvals as u32,
-            nparams: lam.nparams,
+            nparams,
             rpo: Vec::new(),
             var,
             ncalls,
-            updated: vec![false; lam.nparams],
+            updated: vec![false; nparams],
             calls_user,
             inout: lam.inout,
             unrolled,
+            globals: globals.unwrap_or_default().into_iter().map(|(g, _)| g).collect(),
         };
         std::mem::swap(&mut f.blocks, &mut blocks);
         f.compute_rpo();
@@ -1446,7 +1478,7 @@ impl Classes {
 }
 
 /// Parameters whose buffer class is updated in place or passed to an in-out call.
-fn updated_params(f: &Func) -> Vec<bool> {
+pub fn updated_params(f: &Func) -> Vec<bool> {
     let mut c = Classes::of(f);
     let mut upd = std::collections::HashSet::new();
     for &b in &f.rpo {

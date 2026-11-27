@@ -117,13 +117,18 @@ pub enum Op {
     /// Copy-on-write: the result is the operand if its buffer is unique, else a copy (and the
     /// operand's reference is released). Consumes the operand.
     Unique(V),
+    /// Derivative code (`ad`): push a scalar (Float, Int or Bool) onto the tape of the running
+    /// call; the result is `nothing`.
+    Push(V),
+    /// Pop the last scalar pushed (of this kind) off the tape.
+    Pop(j_vm::tier::Kind),
 }
 
 impl Op {
     /// Values the operation reads (`NewVec`'s type witness is not one).
     pub fn operands(&self) -> Vec<V> {
         match self {
-            Op::Undef | Op::Const(_) => vec![],
+            Op::Undef | Op::Const(_) | Op::Pop(_) => vec![],
             Op::Neg(a)
             | Op::Not(a)
             | Op::Len(a)
@@ -134,6 +139,7 @@ impl Op {
             | Op::Dec(a)
             | Op::Unique(a)
             | Op::GetField(a, _)
+            | Op::Push(a)
             | Op::Part(a, _) => vec![*a],
             Op::NewVec { len, .. } => vec![*len],
             Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) => vec![*a, *b],
@@ -147,7 +153,7 @@ impl Op {
 
     pub fn map_operands(&mut self, f: &mut dyn FnMut(V) -> V) {
         match self {
-            Op::Undef | Op::Const(_) => {}
+            Op::Undef | Op::Const(_) | Op::Pop(_) => {}
             Op::Neg(a)
             | Op::Not(a)
             | Op::Len(a)
@@ -158,6 +164,7 @@ impl Op {
             | Op::Dec(a)
             | Op::Unique(a)
             | Op::GetField(a, _)
+            | Op::Push(a)
             | Op::Part(a, _) => *a = f(*a),
             Op::NewVec { len, .. } => *len = f(*len),
             Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) => {
@@ -312,6 +319,9 @@ pub struct Func {
     pub inout: bool,
     /// Unrolled loop bodies (candidates for SIMD code).
     pub unrolled: Vec<Unrolled>,
+    /// Non-constant globals the function reads, passed as its last parameters (only when built
+    /// for derivative code, `build_with`).
+    pub globals: Vec<u32>,
 }
 
 /// A loop body that is one block holding several copies of the same code, one per iteration
@@ -427,9 +437,11 @@ impl Func {
                     Op::Inc(a) => format!("inc {}", name(*a)),
                     Op::Dec(a) => format!("dec {}", name(*a)),
                     Op::Unique(a) => format!("unique {}", name(*a)),
+                    Op::Push(a) => format!("push {}", name(*a)),
+                    Op::Pop(k) => format!("pop {}", k.name()),
                 };
                 let mut line = match &inst.op {
-                    Op::Inc(_) | Op::Dec(_) => format!("    {rhs}"),
+                    Op::Inc(_) | Op::Dec(_) | Op::Push(_) => format!("    {rhs}"),
                     _ => format!("    {} = {rhs}", decl(inst.dst)),
                 };
                 let u = &inst.unwind;
