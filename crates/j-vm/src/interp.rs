@@ -10,6 +10,10 @@ use std::time::Instant;
 
 // ------------------------------------------------------------------------------------- errors
 
+/// Set by the REPL's Ctrl-C handler to stop the running program: loops and calls in the
+/// interpreter poll it and raise `InterruptException`.
+pub static INTERRUPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Debug, Clone)]
 pub struct JError {
     pub msg: String,
@@ -261,6 +265,21 @@ impl Interp {
 
     pub fn err(&self, msg: impl Into<String>) -> Ctrl {
         Ctrl::Err(Box::new(JError::new(msg, self.line)))
+    }
+
+    /// `InterruptException` if Ctrl-C was pressed (see [`INTERRUPT`]).
+    #[inline(always)]
+    fn poll_interrupt(&self) -> Result<(), Ctrl> {
+        if INTERRUPT.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(self.interrupted());
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn interrupted(&self) -> Ctrl {
+        INTERRUPT.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.err("InterruptException:")
     }
 
     pub fn type_name_of(&self, v: &Value) -> String {
@@ -905,6 +924,7 @@ impl Interp {
         if self.depth > MAX_DEPTH {
             return Err(self.err("StackOverflowError: recursion too deep"));
         }
+        self.poll_interrupt()?;
         let base = self.stack.len();
         let np = lam.nparams;
         if lam.vararg {
@@ -1269,6 +1289,7 @@ impl Interp {
     #[inline(never)]
     fn eval_while(&mut self, c: &Node, body: &Node) -> R {
         while self.cond(c)? {
+            self.poll_interrupt()?;
             match self.eval(body) {
                 Ok(_) | Err(Ctrl::Continue) => {}
                 Err(Ctrl::Break) => break,
@@ -1422,6 +1443,7 @@ impl Interp {
                 let items = self.iter_source(it)?;
                 let n = items.len();
                 for i in 0..n {
+                    self.poll_interrupt()?;
                     let x = items.get(i);
                     self.bind_pattern(pat, x)?;
                     match self.eval(body) {
@@ -1727,6 +1749,7 @@ impl Interp {
             let (a, b) = (*a, *b);
             let mut i = a;
             while (step > 0 && i <= b) || (step < 0 && i >= b) {
+                self.poll_interrupt()?;
                 set_scalar(&mut self.stack[self.base + slot], Value::Int(i));
                 match self.eval(body) {
                     Ok(_) | Err(Ctrl::Continue) => {}
@@ -1749,6 +1772,7 @@ impl Interp {
         let r = self.call_fid(fid, &mut args, &[], None)?;
         let items = self.iter_source(r)?;
         for i in 0..items.len() {
+            self.poll_interrupt()?;
             self.stack[self.base + slot] = items.get(i);
             match self.eval(body) {
                 Ok(_) | Err(Ctrl::Continue) => {}

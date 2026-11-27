@@ -12,6 +12,7 @@ use std::io::{BufRead, Write};
 
 mod banner;
 mod install;
+mod sigint;
 mod term;
 
 const STACK: usize = 1 << 30;
@@ -136,18 +137,25 @@ fn repl() -> i32 {
     j_vm::value::DISPLAY_LIMIT.store(true, std::sync::atomic::Ordering::Relaxed);
     banner::print();
     let prompt = banner::prompt();
+    sigint::install(&prompt);
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     loop {
         print!("{prompt}");
         let _ = std::io::stdout().flush();
         let mut buf = String::new();
+        sigint::reading();
+        sigint::take_discard();
         loop {
             // a Windows console or mintty passes Ctrl-D / Ctrl-Z on its own line as a character
             let Some(Ok(line)) = lines.next().filter(|l| !matches!(l, Ok(l) if l.trim() == "\u{4}" || l.trim() == "\u{1a}")) else {
                 println!();
                 return 0;
             };
+            if sigint::take_discard() {
+                // Ctrl-C at the prompt: what was typed before it is dropped
+                buf.clear();
+            }
             buf.push_str(&line);
             buf.push('\n');
             match j_syntax::parse_toplevel(&buf) {
@@ -162,6 +170,7 @@ fn repl() -> i32 {
         if buf.trim().is_empty() {
             continue;
         }
+        sigint::running();
         match it.run_source(&buf) {
             Ok(v) => {
                 if !matches!(v, Value::Nothing) && !buf.trim_end().ends_with(';') {
