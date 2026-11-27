@@ -1,0 +1,19 @@
+[2.0, 8.0, 18.0]
+backwards true
+[3.0, 0.0, 27.0]
+odd_cubes true
+[5.0, 4.0, 3.0]
+pairs true
+shifted true
+rowdots true
+[3.0, 6.0]
+counted_while true
+countdown true
+[2.0, 4.0, 0.0]
+until true
+[4.0, 8.0, 0.0]
+early true
+early_none true
+Float64[]
+[12.0, 8.0, 6.0] [1.0, 0.0, 0.0]
+17.0

@@ -384,6 +384,79 @@ fn remove_trivial_params(f: &mut Func) -> bool {
     true
 }
 
+/// Drop block parameters that only pass one value along (`remove_trivial_params`) or whose
+/// value nothing uses: the reverse sweep threads every adjoint and loop counter through every
+/// block, and this leaves only the ones live there.
+pub fn prune_params(f: &mut Func) {
+    while remove_trivial_params(f) | remove_dead_params(f) {}
+}
+
+/// Drop block parameters (not the entry's) whose value is used by no instruction or
+/// terminator, directly or through other block parameters. Returns whether any went.
+fn remove_dead_params(f: &mut Func) -> bool {
+    let mut need = vec![false; f.nvals as usize];
+    for &b in &f.rpo {
+        let blk = &f.blocks[b as usize];
+        for inst in &blk.insts {
+            for o in inst.op.operands() {
+                need[o as usize] = true;
+            }
+            if let Op::NewVec { like, .. } = &inst.op {
+                need[*like as usize] = true;
+            }
+        }
+        for u in f.term(b).uses() {
+            need[u as usize] = true;
+        }
+    }
+    // the entry's parameters, and those of blocks never reached (left alone)
+    let mut reached = vec![false; f.blocks.len()];
+    for &b in &f.rpo {
+        reached[b as usize] = true;
+    }
+    for (b, blk) in f.blocks.iter().enumerate() {
+        if b == 0 || !reached[b] {
+            for p in &blk.params {
+                need[*p as usize] = true;
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &b in &f.rpo {
+            for e in f.term(b).edges() {
+                for (p, a) in f.blocks[e.to as usize].params.iter().zip(&e.args) {
+                    if need[*p as usize] && !need[*a as usize] {
+                        need[*a as usize] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let keep: Vec<Vec<bool>> = f.blocks.iter().map(|blk| blk.params.iter().map(|p| need[*p as usize]).collect()).collect();
+    if keep.iter().all(|k| k.iter().all(|x| *x)) {
+        return false;
+    }
+    for blk in &mut f.blocks {
+        blk.params.retain(|p| need[*p as usize]);
+        if let Some(t) = &mut blk.term {
+            for e in t.edges_mut() {
+                let k = &keep[e.to as usize];
+                let mut i = 0;
+                e.args.retain(|_| {
+                    i += 1;
+                    k[i - 1]
+                });
+            }
+        }
+    }
+    true
+}
+
 /// Replace uses of values (`subst` may chain).
 pub fn apply_subst(f: &mut Func, subst: &HashMap<V, V>) {
     if subst.is_empty() {

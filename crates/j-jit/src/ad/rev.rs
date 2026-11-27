@@ -25,7 +25,39 @@ use crate::rc;
 use std::collections::HashSet;
 
 pub fn reverse(it: &Interp, flat: &Flat, vjp: bool) -> IResult<Func> {
-    Rev::new(it, flat, vjp)?.run()
+    let f = split_critical_edges(&flat.f);
+    Rev::new(it, &f, &flat.t, vjp)?.run()
+}
+
+/// `f` with an empty block on every edge from a block with several successors to a block with
+/// several predecessors, so every loop exit leads to a block of its own (`Lp`). Adds no values.
+fn split_critical_edges(f: &Func) -> Func {
+    let mut f = f.clone();
+    let mut npreds = vec![0usize; f.blocks.len()];
+    for &b in &f.rpo {
+        for e in f.term(b).edges() {
+            npreds[e.to as usize] += 1;
+        }
+    }
+    let mut any = false;
+    for b in f.rpo.clone() {
+        let Some(Term::Br(..)) = &f.blocks[b as usize].term else { continue };
+        for k in 0..2 {
+            let mut t = f.blocks[b as usize].term.take().unwrap();
+            let e = &mut t.edges_mut()[k];
+            if npreds[e.to as usize] > 1 {
+                let s = f.blocks.len() as B;
+                f.blocks.push(Block { params: vec![], insts: vec![], term: Some(Term::Jump(Edge { to: e.to, args: std::mem::take(&mut e.args) })) });
+                e.to = s;
+                any = true;
+            }
+            f.blocks[b as usize].term = Some(t);
+        }
+    }
+    if any {
+        f.compute_rpo();
+    }
+    f
 }
 
 struct Rev<'a> {
@@ -51,15 +83,51 @@ struct Rev<'a> {
     /// Elements read from arrays whose buffer is never updated (`a[i]` of a parameter or data):
     /// the reverse sweep reads them again instead of saving them.
     reloads: HashMap<V, (V, Vec<V>)>,
+    /// Counted loops, whose counter the reverse sweep recomputes.
+    loops: Vec<Lp>,
+    /// The loop each header block heads.
+    loop_of: Vec<Option<usize>>,
+    /// The loop whose counter each value is.
+    iv_of: HashMap<V, usize>,
+    /// Integer `+`, `-`, `*` and type assertions, which the reverse sweep may recompute.
+    int_defs: HashMap<V, Op>,
+    /// Per exit edge of counted loops: the loops it leaves, outermost first.
+    exits: HashMap<(B, usize), Vec<usize>>,
     vjp: bool,
     // state while generating a reverse block
-    adj: V,
+    /// Adjoints of the scalars whose adjoints cross blocks (`slot`).
+    slots: Vec<V>,
+    /// Per counted loop: its counter in the iteration being reversed, and its start value when
+    /// that is not available otherwise (`Lp::start_free`).
+    riv: Vec<V>,
+    rst: Vec<V>,
     sh: Vec<V>,
     local: HashMap<V, V>,
     cur_c: B,
     prims: HashMap<V, V>,
     /// Per primal block: (primal value, its stand-in in the reverse block) saved on the tape.
     saved: Vec<Vec<(V, V)>>,
+}
+
+/// A counted loop: the header `h` has one entry edge and one back edge, a parameter `iv` that
+/// the back edge advances by the constant `step` and that the entry edge starts at `start`,
+/// every exit edge leads to a block with no other predecessor, and nothing in the loop
+/// returns. The forward sweep records neither the counter nor which edge entered the header:
+/// the reverse sweep pops the counter's final value when it re-enters the loop through an
+/// exit, steps it back on each back edge, and leaves through the entry edge when it equals
+/// `start` again.
+struct Lp {
+    h: B,
+    iv: V,
+    step: i64,
+    start: V,
+    /// Indices of the entry and back edges in `Cfg::preds[h]`.
+    entry: usize,
+    back: usize,
+    body: Vec<bool>,
+    /// `start` can be recomputed at the header in the reverse sweep; otherwise each exit also
+    /// records it.
+    start_free: bool,
 }
 
 fn find(parent: &mut [usize], mut x: usize) -> usize {
@@ -71,9 +139,7 @@ fn find(parent: &mut [usize], mut x: usize) -> usize {
 }
 
 impl<'a> Rev<'a> {
-    fn new(it: &'a Interp, flat: &'a Flat, vjp: bool) -> IResult<Rev<'a>> {
-        let p = &flat.f;
-        let t = &flat.t;
+    fn new(it: &'a Interp, p: &'a Func, t: &'a Typed, vjp: bool) -> IResult<Rev<'a>> {
         let n = p.nvals as usize;
         let x = p.blocks[0].params[0];
         let active = activity(p, &t.tys, &[x]);
@@ -216,6 +282,83 @@ impl<'a> Rev<'a> {
                 }
             }
         }
+        // counted loops (headers in reverse postorder: outer loops first)
+        let mut int_defs = HashMap::new();
+        for &b in &p.rpo {
+            for inst in &p.blocks[b as usize].insts {
+                if kind(inst.dst) == Some(Kind::Int) && matches!(inst.op, Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul, ..) | Op::TypeAssert(..)) {
+                    int_defs.insert(inst.dst, inst.op.clone());
+                }
+            }
+        }
+        let int_const = |v: V| match const_of(p, &cfg, v) {
+            Some(Lit::Int(n)) => Some(n),
+            _ => None,
+        };
+        let mut loops: Vec<Lp> = Vec::new();
+        let mut loop_of = vec![None; nb];
+        let mut iv_of = HashMap::new();
+        let mut exits: HashMap<(B, usize), Vec<usize>> = HashMap::new();
+        'headers: for &h in &p.rpo {
+            let ps = &cfg.preds[h as usize];
+            if ps.len() != 2 {
+                continue;
+            }
+            let backs: Vec<usize> = (0..2).filter(|&k| cfg.dominates(h, ps[k].0)).collect();
+            if backs.len() != 1 {
+                continue;
+            }
+            let (back, entry) = (backs[0], 1 - backs[0]);
+            let mut body = vec![false; nb];
+            body[h as usize] = true;
+            let mut stack = vec![ps[back].0];
+            while let Some(x) = stack.pop() {
+                if !body[x as usize] {
+                    body[x as usize] = true;
+                    stack.extend(cfg.preds[x as usize].iter().map(|e| e.0));
+                }
+            }
+            let mut out = Vec::new();
+            for &b in &p.rpo {
+                if !body[b as usize] {
+                    continue;
+                }
+                if matches!(p.term(b), Term::Ret(..)) {
+                    continue 'headers;
+                }
+                for (ei, e) in p.term(b).edges().iter().enumerate() {
+                    if !body[e.to as usize] {
+                        if cfg.preds[e.to as usize].len() != 1 {
+                            continue 'headers;
+                        }
+                        out.push((b, ei));
+                    }
+                }
+            }
+            let eargs = &p.term(ps[entry].0).edges()[ps[entry].1].args;
+            let bargs = &p.term(ps[back].0).edges()[ps[back].1].args;
+            let counter = p.blocks[h as usize].params.iter().enumerate().find_map(|(k, &iv)| {
+                if kind(iv) != Some(Kind::Int) {
+                    return None;
+                }
+                let step = match int_defs.get(&bargs[k]) {
+                    Some(Op::Bin(BinOp::Add, a, c)) if *a == iv => int_const(*c),
+                    Some(Op::Bin(BinOp::Add, c, a)) if *a == iv => int_const(*c),
+                    Some(Op::Bin(BinOp::Sub, a, c)) if *a == iv => int_const(*c).and_then(|n| n.checked_neg()),
+                    _ => None,
+                }?;
+                (step != 0).then_some((iv, step, eargs[k]))
+            });
+            let Some((iv, step, start)) = counter else { continue };
+            let l = loops.len();
+            loops.push(Lp { h, iv, step, start, entry, back, body, start_free: false });
+            loop_of[h as usize] = Some(l);
+            iv_of.insert(iv, l);
+            for e in out {
+                exits.entry(e).or_default().push(l);
+            }
+        }
+        let nl = loops.len();
         let g = Gen::new(it, p.clone(), &t.tys);
         Ok(Rev {
             g,
@@ -231,8 +374,15 @@ impl<'a> Rev<'a> {
             shadow_of,
             copying,
             reloads,
+            loops,
+            loop_of,
+            iv_of,
+            int_defs,
+            exits,
             vjp,
-            adj: 0,
+            slots: vec![0; nslots as usize],
+            riv: vec![0; nl],
+            rst: vec![0; nl],
             sh: Vec::new(),
             local: HashMap::new(),
             cur_c: 0,
@@ -262,18 +412,27 @@ impl<'a> Rev<'a> {
     // ------------------------------------------------------------------------- adjoint state
 
     fn state(&self) -> Vec<V> {
-        std::iter::once(self.adj).chain(self.sh.iter().copied()).collect()
+        self.slots.iter().chain(&self.riv).chain(&self.rst).chain(&self.sh).copied().collect()
     }
 
     fn set_state(&mut self, vs: &[V]) {
-        self.adj = vs[0];
-        self.sh = vs[1..].to_vec();
+        let (ns, nl) = (self.slots.len(), self.riv.len());
+        self.slots = vs[..ns].to_vec();
+        self.riv = vs[ns..ns + nl].to_vec();
+        self.rst = vs[ns + nl..ns + 2 * nl].to_vec();
+        self.sh = vs[ns + 2 * nl..].to_vec();
     }
 
-    /// A block taking the adjoint state as parameters.
+    /// A block taking the adjoint state as parameters (those it only passes on are removed
+    /// at the end, `prune_params`).
     fn rblock(&mut self) -> B {
         let b = self.g.block();
-        self.g.param(b, Some(Kind::VecF));
+        for _ in 0..self.nslots {
+            self.g.param(b, Some(Kind::Float));
+        }
+        for _ in 0..2 * self.loops.len() {
+            self.g.param(b, Some(Kind::Int));
+        }
         for i in 0..self.reps.len() {
             let k = self.g.kind(self.reps[i]);
             self.g.param(b, k);
@@ -304,11 +463,9 @@ impl<'a> Rev<'a> {
     fn take(&mut self, v: V) -> Option<V> {
         match self.slot[v as usize] {
             Some(s) => {
-                let i = self.g.ic(s + 1);
-                let a = self.g.emit(Op::Elt(self.adj, vec![i]), Some(Kind::Float));
+                let a = self.slots[s as usize];
                 if self.cfg.in_cycle[self.cfg.def[v as usize] as usize] {
-                    let z = self.g.fc(0.0);
-                    self.adj = self.g.emit(Op::SetElt(self.adj, vec![i], z), Some(Kind::VecF));
+                    self.slots[s as usize] = self.g.fc(0.0);
                 }
                 Some(a)
             }
@@ -326,10 +483,8 @@ impl<'a> Rev<'a> {
         }
         match self.slot[v as usize] {
             Some(s) => {
-                let i = self.g.ic(s + 1);
-                let a = self.g.emit(Op::Elt(self.adj, vec![i]), Some(Kind::Float));
-                let b = self.g.bin(BinOp::Add, a, c)?;
-                self.adj = self.g.emit(Op::SetElt(self.adj, vec![i], b), Some(Kind::VecF));
+                let a = self.slots[s as usize];
+                self.slots[s as usize] = self.g.bin(BinOp::Add, a, c)?;
             }
             None => {
                 let n = match self.local.get(&v) {
@@ -410,6 +565,23 @@ impl<'a> Rev<'a> {
         if d != u32::MAX && self.direct[d as usize] {
             return Ok(u);
         }
+        if self.free(u, 0) {
+            // a loop counter, or integer arithmetic on counters and available values
+            let v = match self.iv_of.get(&u) {
+                Some(&l) => self.riv[l],
+                None => match self.int_defs.get(&u).cloned() {
+                    Some(Op::Bin(op, a, b)) => {
+                        let pa = self.prim(a)?;
+                        let pb = self.prim(b)?;
+                        self.g.bin(op, pa, pb)?
+                    }
+                    Some(Op::TypeAssert(a, _)) => self.prim(a)?,
+                    _ => return bail("internal: recomputing a value"),
+                },
+            };
+            self.prims.insert(u, v);
+            return Ok(v);
+        }
         let k = self.pk(u);
         if !matches!(k, Some(Kind::Float | Kind::Int | Kind::Bool)) {
             let what = k.map_or("value", |k| k.name());
@@ -423,6 +595,34 @@ impl<'a> Rev<'a> {
 
     fn prims_of(&mut self, us: &[V]) -> IResult<Vec<V>> {
         us.iter().map(|u| self.prim(*u)).collect()
+    }
+
+    /// Can the reverse block of `cur_c` have the primal value `u` without the tape: a constant, a
+    /// value computed once before the turn, the counter of a loop containing `cur_c`, or integer
+    /// arithmetic on such values? (Its operands' latest values are the ones `u` was computed
+    /// from: `u`'s block dominates `cur_c`, and theirs dominate `u`'s.)
+    fn free(&self, u: V, depth: u32) -> bool {
+        if const_of(self.p, &self.cfg, u).is_some() {
+            return true;
+        }
+        let d = self.cfg.def[u as usize];
+        if d == u32::MAX {
+            return false;
+        }
+        if self.direct[d as usize] {
+            return true;
+        }
+        if let Some(&l) = self.iv_of.get(&u) {
+            return self.loops[l].body[self.cur_c as usize];
+        }
+        if depth >= 8 {
+            return false;
+        }
+        match self.int_defs.get(&u) {
+            Some(Op::Bin(_, a, b)) => self.free(*a, depth + 1) && self.free(*b, depth + 1),
+            Some(Op::TypeAssert(a, _)) => self.free(*a, depth + 1),
+            _ => false,
+        }
     }
 
     // ------------------------------------------------------------------------- the function
@@ -443,9 +643,14 @@ impl<'a> Rev<'a> {
             Ty::K(k) => k,
             Ty::Bottom => return bail("the function never returns"),
         };
-        // forward sweep: tags of blocks with several predecessors
+        // counted loops whose start the reverse sweep can recompute at the header
+        for l in 0..self.loops.len() {
+            self.cur_c = self.loops[l].h;
+            self.loops[l].start_free = self.free(self.loops[l].start, 0);
+        }
+        // forward sweep: tags of blocks with several predecessors (not counted-loop headers)
         for &d in &p.rpo {
-            if self.cfg.preds[d as usize].len() < 2 {
+            if self.cfg.preds[d as usize].len() < 2 || self.loop_of[d as usize].is_some() {
                 continue;
             }
             let tp = self.g.param(d, Some(Kind::Int));
@@ -457,6 +662,24 @@ impl<'a> Rev<'a> {
             }
             let pv = self.g.new_val(Some(Kind::Nothing));
             self.g.f.blocks[d as usize].insts.insert(0, Inst::new(pv, Op::Push(tp), p.blocks[d as usize].insts.first().map_or(0, |i| i.line)));
+        }
+        // the exit of a counted loop records the counter (and the start) for the reverse sweep:
+        // first thing in the exit's target, popped by the edge block after its reverse block
+        for (&(c, ei), ls) in &self.exits {
+            let d = p.term(c).edges()[ei].to;
+            let line = p.blocks[d as usize].insts.first().map_or(0, |i| i.line);
+            let mut pushes = Vec::new();
+            for &l in ls {
+                let lp = &self.loops[l];
+                pushes.push(lp.iv);
+                if !lp.start_free {
+                    pushes.push(lp.start);
+                }
+            }
+            for (k, u) in pushes.into_iter().enumerate() {
+                let pv = self.g.new_val(Some(Kind::Nothing));
+                self.g.f.blocks[d as usize].insts.insert(k, Inst::new(pv, Op::Push(u), line));
+            }
         }
         // returns jump to the turn block
         let turn = self.g.block();
@@ -498,9 +721,11 @@ impl<'a> Rev<'a> {
         // turn: allocate the adjoint state, seed, go to the reverse of the returning block
         self.g.cur = turn;
         self.g.line = p.blocks[0].insts.first().map_or(0, |i| i.line);
-        let ns = self.g.ic(self.nslots);
         let z = self.g.fc(0.0);
-        self.adj = self.g.emit(Op::Fill(z, vec![ns]), Some(Kind::VecF));
+        self.slots = vec![z; self.nslots as usize];
+        let zi = self.g.ic(0);
+        self.riv = vec![zi; self.loops.len()];
+        self.rst = vec![zi; self.loops.len()];
         self.sh.clear();
         for i in 0..self.reps.len() {
             let r = self.reps[i];
@@ -537,6 +762,23 @@ impl<'a> Rev<'a> {
                 self.rule(inst)?;
             }
             let preds = self.cfg.preds[c as usize].clone();
+            if let Some(l) = self.loop_of[c as usize] {
+                // entered through the entry edge iff the counter is back at its start
+                let (start, start_free, entry, back) = {
+                    let lp = &self.loops[l];
+                    (lp.start, lp.start_free, lp.entry, lp.back)
+                };
+                let st = if start_free { self.prim(start)? } else { self.rst[l] };
+                let cnd = self.g.bin(BinOp::Eq, self.riv[l], st)?;
+                let yes = self.g.block();
+                let no = self.g.block();
+                self.g.set_term(Term::Br(cnd, Edge { to: yes, args: vec![] }, Edge { to: no, args: vec![] }));
+                self.g.cur = yes;
+                self.jump_state(re[&preds[entry]]);
+                self.g.cur = no;
+                self.jump_state(re[&preds[back]]);
+                continue;
+            }
             match preds.len() {
                 _ if c == 0 => self.jump_state(done),
                 0 => self.g.set_term(Term::Unreachable),
@@ -583,6 +825,22 @@ impl<'a> Rev<'a> {
                     self.add(*a, v)?;
                 }
             }
+            if let Some(l) = self.loop_of[e.to as usize] {
+                // back edge: the previous iteration's counter
+                if self.cfg.preds[e.to as usize][self.loops[l].back] == (c, ei) {
+                    let s = self.g.ic(self.loops[l].step);
+                    self.riv[l] = self.g.bin(BinOp::Sub, self.riv[l], s)?;
+                }
+            }
+            if let Some(ls) = self.exits.get(&(c, ei)).cloned() {
+                // re-entering counted loops through their exit: the recorded counters
+                for &l in ls.iter().rev() {
+                    if !self.loops[l].start_free {
+                        self.rst[l] = self.g.emit(Op::Pop(Kind::Int), Some(Kind::Int));
+                    }
+                    self.riv[l] = self.g.emit(Op::Pop(Kind::Int), Some(Kind::Int));
+                }
+            }
             self.jump_state(rb[c as usize].unwrap());
         }
         // done: (f, ∇f)
@@ -590,10 +848,7 @@ impl<'a> Rev<'a> {
         let x = p.blocks[0].params[0];
         let grad = match self.pk(x) {
             Some(Kind::Float) => match (self.act(x), self.slot[x as usize]) {
-                (true, Some(s)) => {
-                    let i = self.g.ic(s + 1);
-                    self.g.emit(Op::Elt(self.adj, vec![i]), Some(Kind::Float))
-                }
+                (true, Some(s)) => self.slots[s as usize],
                 _ => self.g.fc(0.0),
             },
             _ if self.act(x) => self.shadow(x)?,
@@ -621,7 +876,10 @@ impl<'a> Rev<'a> {
             blk.insts = pops;
             blk.insts.extend(rest);
         }
-        Ok(self.g.finish())
+        let mut f = self.g.finish();
+        prune_params(&mut f);
+        f.updated = crate::build::updated_params(&f);
+        Ok(f)
     }
 
     /// Seed the adjoint of the returned value: 1 (gradient) or the cotangent `w` (vjp).
