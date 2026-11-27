@@ -832,6 +832,9 @@ impl<'a, 'b> Gen<'a, 'b> {
                     let nd = self.iconst(ds.len() as i64);
                     let d2 = if ds.len() > 1 { ds[1] } else { self.iconst(0) };
                     self.call_helper("jit_fill_f", &[nd, ds[0], d2, x])[0]
+                } else if k == Kind::Bool {
+                    let x = self.b.ins().uextend(types::I64, x);
+                    self.call_helper("jit_fill_b", &[ds[0], x])[0]
                 } else {
                     self.call_helper("jit_fill_i", &[ds[0], x])[0]
                 };

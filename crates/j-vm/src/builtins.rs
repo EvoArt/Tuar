@@ -3049,7 +3049,8 @@ fn b_dot(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if x.len() != y.len() {
         return Err(it.err(format!("DimensionMismatch: first array has length {} which does not match the length of the second, {}.", x.len(), y.len())));
     }
-    Ok(Value::Float(x.iter().zip(&y).map(|(p, q)| p * q).sum()))
+    // from 0.0, as BLAS (`Iterator::sum` starts from -0.0); compiled code (`j-jit` fuse.rs) agrees
+    Ok(Value::Float(x.iter().zip(&y).fold(0.0, |s, (p, q)| s + p * q)))
 }
 
 fn b_norm(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {

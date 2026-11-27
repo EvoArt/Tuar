@@ -12,6 +12,7 @@ pub mod ad;
 pub mod aot;
 pub mod build;
 mod codegen;
+pub mod fuse;
 pub mod infer;
 pub mod ir;
 pub mod rc;
@@ -377,7 +378,17 @@ impl Jit {
         let t_rc = std::time::Instant::now();
         for &sid in group {
             let s = &self.specs[sid];
-            let f = s.ir.clone().expect("compiling a specialisation without IR");
+            let mut f = s.ir.clone().expect("compiling a specialisation without IR");
+            // compiled, fused broadcasts and reductions (`fuse.rs`)
+            let mut tys = None;
+            let ret_of = |fid: u32, m: u32, ks: &[Kind]| self.map.get(&(fid, m, ks.to_vec())).map(|&c| self.specs[c].t.ret);
+            if let Some((nf, ntys, ntargets)) = fuse::fuse(it, &f, &s.t.tys, &s.t.targets, &ret_of) {
+                f = Rc::new(nf);
+                tys = Some(ntys);
+                self.specs[sid].t.targets = ntargets;
+            }
+            let s = &self.specs[sid];
+            let tys = tys.as_deref().unwrap_or(&s.t.tys);
             // owned-parameter mask of each call site's callee
             let mut owned_at: HashMap<u32, Vec<bool>> = HashMap::new();
             for &b in &f.rpo {
@@ -390,7 +401,7 @@ impl Jit {
                         if let Some(infer::Target::User { fid, m }) = s.t.targets[*site as usize] {
                             let kinds: Option<Vec<Kind>> = args
                                 .iter()
-                                .map(|a| match s.t.tys[*a as usize] {
+                                .map(|a| match tys[*a as usize] {
                                     Ty::K(k) => Some(k),
                                     Ty::Bottom => None,
                                 })
@@ -403,7 +414,7 @@ impl Jit {
                 }
             }
             let callee_owned = |site: u32| owned_at.get(&site).cloned().unwrap_or_default();
-            let (code, ctys) = rc::insert_rc(&f, &s.t.tys, &s.params, &callee_owned);
+            let (code, ctys) = rc::insert_rc(&f, tys, &s.params, &callee_owned);
             let s = &mut self.specs[sid];
             s.code = Some(code);
             s.ctys = ctys;

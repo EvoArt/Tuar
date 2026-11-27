@@ -160,6 +160,12 @@ pub extern "C" fn jit_fill_i(n: i64, x: i64) -> *const Array {
     new_array(Array { dims: vec![n], data: ArrData::I64(vec![x; n]) })
 }
 
+/// `fill(x::Bool, n)` (fused broadcasts giving a `Vector{Bool}`).
+pub extern "C" fn jit_fill_b(n: i64, x: i64) -> *const Array {
+    let n = n.max(0) as usize;
+    new_array(Array { dims: vec![n], data: ArrData::Bool(vec![x != 0; n]) })
+}
+
 /// A vector of `n` zeros to be filled (`float`: Float64, else Int64). T0 makes empty
 /// comprehensions `Vector{Any}`, so `n <= 0` with `any_if_empty` gives `Any[]`.
 pub extern "C" fn jit_newvec(float: i64, n: i64, any_if_empty: i64) -> *const Array {
@@ -374,6 +380,7 @@ pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
         ("jit_data", jit_data as *const u8, "i", "i"),
         ("jit_fill_f", jit_fill_f as *const u8, "iiif", "i"),
         ("jit_fill_i", jit_fill_i as *const u8, "ii", "i"),
+        ("jit_fill_b", jit_fill_b as *const u8, "ii", "i"),
         ("jit_newvec", jit_newvec as *const u8, "iii", "i"),
         ("jit_set_final", jit_set_final as *const u8, "ii", ""),
         ("jit_drop_final", jit_drop_final as *const u8, "i", ""),

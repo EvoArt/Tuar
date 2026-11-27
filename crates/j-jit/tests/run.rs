@@ -108,6 +108,18 @@ fn errors_match_interpreter() {
         "g(x) = sqrt(x)\nf(v) = sum(g.(v))\nf([1.0, -1.0])",
         "g(x) = sqrt(x)\nf(v) = sum(g, v)\nf([1.0, -1.0])",
         "function f(v, n)\n    w = zeros(2)\n    for i in 1:n\n        push!(v, i)\n    end\n    v[n + 2] + w[1]\nend\nf([0.5], 3)",
+        // fused broadcasts and reductions (fuse.rs): errors inside the loop, shapes left to the
+        // runtime
+        "f(v) = sum(sqrt.(v) .* 2.0)\nf([4.0, -1.0])",
+        "f(v) = log.(v .- 1.0) .+ 1.0\nf([2.0, 0.5])",
+        "g(x) = sqrt(x)\nf(v) = sum(g.(v) .+ 1.0)\nf([1.0, -1.0])",
+        "function f(v)\n    w = zeros(3)\n    u = exp.(v) .* 2.0\n    w[1] + sum(sqrt.(u .- 3.0))\nend\nf([0.0, 1.0])",
+        "f(a, b) = sum(a .* b)\nf([1.0, 2.0], [1.0, 2.0, 3.0])",
+        "f(a, b) = a .+ b .* 2.0\nf([1.0, 2.0], [1.0, 2.0, 3.0])",
+        "f(a, b) = a + b * 2.0\nf([1.0, 2.0], [1.0, 2.0, 3.0])",
+        "f(a, b) = dot(a, b)\nf([1.0, 2.0], [1.0])",
+        "f(A, B) = A .* B .+ 1.0\nf([1.0 2.0; 3.0 4.0], [1.0 2.0 3.0; 4.0 5.0 6.0])",
+        "f(k, m) = k .^ m .+ 1\nf([2, 3], [1, -1])",
     ];
     for src in cases {
         // recursion depth limits differ between the tiers (frames vs native stack)
