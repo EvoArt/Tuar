@@ -445,6 +445,33 @@ impl<'a> Lowerer<'a> {
         Ok(LValue::Local(s))
     }
 
+    /// The variable that `x[i] = v` rebinds (J arrays are values). Unlike a plain assignment this
+    /// never declares a new local: `x` must be a local, a declared `global`, or a global at top
+    /// level. A captured `x` is the closure's own copy, so writing to it is an error, as for `x = v`.
+    fn index_target(&mut self, name: &str) -> LResult<LValue> {
+        let line = self.line;
+        if self.fns.is_empty() {
+            return Ok(LValue::Global(self.it.global_id(name)));
+        }
+        let f = self.cur();
+        if f.globals.contains(name) {
+            return Ok(LValue::Global(self.it.global_id(name)));
+        }
+        if let Some(s) = f.scopes.iter().rev().find_map(|sc| sc.get(name).copied()) {
+            return Ok(LValue::Local(s));
+        }
+        if f.toplevel {
+            return Ok(LValue::Global(self.it.global_id(name)));
+        }
+        if f.captures.iter().any(|(n, _)| &**n == name) || self.resolve_outer(name).is_some() {
+            return err(
+                line,
+                format!("cannot assign into `{name}[...]` inside a closure: J closures capture variables by value, so this would change only the closure's copy (return the new array instead)"),
+            );
+        }
+        err(line, format!("`{name}[...] = v` inside a function rebinds the global `{name}` (J arrays are values): declare `global {name}` first, or pass `{name}` in and return it"))
+    }
+
     fn set(&mut self, lv: LValue, v: Node) -> Node {
         match lv {
             LValue::Local(s) => Node::SetLocal(s, Box::new(v)),
@@ -927,7 +954,7 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Node(h, a) if h == "ref" => {
                 let target = match &a[0] {
-                    Expr::Sym(s) => self.lvalue(s)?,
+                    Expr::Sym(s) => self.index_target(s)?,
                     _ => return err(line, "indexed assignment needs a variable on the left (J arrays are values: `x[i] = v` rebinds `x`)"),
                 };
                 let base = Self::read_lv(target);
@@ -971,7 +998,7 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Node(h, a) if h == "ref" => {
                 let target = match &a[0] {
-                    Expr::Sym(s) => self.lvalue(s)?,
+                    Expr::Sym(s) => self.index_target(s)?,
                     _ => return err(line, "`.=` into an index needs a variable"),
                 };
                 let base = Self::read_lv(target);

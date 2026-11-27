@@ -405,13 +405,23 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
             }
             convert_to(it, t, v)
         }
-        Type::String => {
-            let mut s = String::new();
-            for a in args.iter() {
-                s.push_str(&print_string(it, a)?);
+        // Julia: String(::String), String(::Symbol), String(::AbstractVector{Char}); anything else
+        // is a MethodError (use `string(x)`).
+        Type::String => match args.as_slice() {
+            [Value::Str(s)] => Ok(Value::Str(s.clone())),
+            [Value::Sym(s)] => Ok(Value::str(s)),
+            [v @ Value::Arr(_)] => {
+                let mut s = String::new();
+                for c in values_of(it, v)? {
+                    match c {
+                        Value::Char(c) => s.push(c),
+                        _ => return Err(no_method(it, "String", args)),
+                    }
+                }
+                Ok(Value::str(&s))
             }
-            Ok(Value::str(&s))
-        }
+            _ => Err(no_method(it, "String", args)),
+        },
         Type::Char => match args.as_slice() {
             [Value::Int(i)] => Ok(Value::Char(char::from_u32(*i as u32).unwrap_or('\u{fffd}'))),
             _ => Err(no_method(it, "Char", args)),
@@ -1669,6 +1679,84 @@ fn b_ncodeunits(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }
 }
 
+fn b_textwidth(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    match a.as_slice() {
+        [Value::Str(s)] => Ok(Value::Int(crate::textwidth::str_width(s) as i64)),
+        [Value::Char(c)] => Ok(Value::Int(crate::textwidth::char_width(*c) as i64)),
+        _ => Err(no_method(it, "textwidth", a)),
+    }
+}
+
+// ----------------------------------------------------------------------------- files
+
+fn path_arg(it: &Interp, name: &str, a: &[Value]) -> Result<Rc<str>, Ctrl> {
+    match a.first() {
+        Some(Value::Str(p)) => Ok(p.clone()),
+        _ => Err(no_method(it, name, a)),
+    }
+}
+
+fn io_err(it: &Interp, what: &str, path: &str, e: std::io::Error) -> Ctrl {
+    it.err(format!("SystemError: {what} \"{path}\": {e}"))
+}
+
+/// `tempname()`: a fresh path in the temporary directory (the file is not created), as Julia's.
+fn b_tempname(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "tempname", a, 0, 0)?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as u64);
+    let tag = (std::process::id() as u64) << 32 ^ nanos ^ COUNT.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let p = std::env::temp_dir().join(format!("jl_{:x}", tag & 0xFFFF_FFFF_FFFF));
+    Ok(Value::str(&p.to_string_lossy()))
+}
+
+fn b_tempdir(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "tempdir", a, 0, 0)?;
+    let d = std::env::temp_dir();
+    Ok(Value::str(d.to_string_lossy().trim_end_matches(['\\', '/'])))
+}
+
+fn b_isfile(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "isfile", a, 1, 1)?;
+    Ok(Value::Bool(std::path::Path::new(&*path_arg(it, "isfile", a)?).is_file()))
+}
+
+fn b_rm(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "rm", a, 1, 1)?;
+    let p = path_arg(it, "rm", a)?;
+    std::fs::remove_file(&*p).map_err(|e| io_err(it, "unlink", &p, e))?;
+    Ok(Value::Nothing)
+}
+
+/// `read(path, String)` (an IOBuffer has no read position in J: use `String(take!(io))`)
+fn b_read(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    match a.as_slice() {
+        [Value::Str(p), Value::Type(t)] if **t == Type::String => std::fs::read_to_string(&**p).map(|s| Value::str(&s)).map_err(|e| io_err(it, "opening file", p, e)),
+        _ => Err(no_method(it, "read", a)),
+    }
+}
+
+/// `readlines(path)`: the lines without their line ends.
+fn b_readlines(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "readlines", a, 1, 1)?;
+    let p = path_arg(it, "readlines", a)?;
+    let s = std::fs::read_to_string(&*p).map_err(|e| io_err(it, "opening file", &p, e))?;
+    let lines: Vec<Value> = s.lines().map(Value::str).collect();
+    Ok(Value::arr(Array { dims: vec![lines.len()], data: ArrData::Any(lines) }))
+}
+
+/// `write(path, s::String)`: the number of bytes written.
+fn b_write(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    match a.as_slice() {
+        [Value::Str(p), Value::Str(s)] => {
+            std::fs::write(&**p, s.as_bytes()).map_err(|e| io_err(it, "opening file", p, e))?;
+            Ok(Value::Int(s.len() as i64))
+        }
+        _ => Err(no_method(it, "write", a)),
+    }
+}
+
 fn b_size(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "size", a, 1, 2)?;
     let d = match &a[0] {
@@ -2456,32 +2544,60 @@ fn b_count(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::Int(t as i64))
 }
 
-fn find_pred(it: &mut Interp, a: &mut Vec<Value>, name: &str) -> Result<Vec<bool>, Ctrl> {
+/// Which elements of the collection match (`findfirst(pred, coll)`, `findfirst(coll)` for Bools,
+/// `findfirst(c::Char, s::String)`), with each element's index: a string's indices are byte
+/// indices, as in Julia (`findfirst('l', "héllo") == 4`).
+fn find_pred(it: &mut Interp, a: &mut Vec<Value>, name: &str) -> Result<(Vec<bool>, Vec<i64>), Ctrl> {
     nargs(it, name, a, 1, 2)?;
     let (f, coll) = if a.len() == 2 { (Some(a[0].clone()), a[1].clone()) } else { (None, a[0].clone()) };
     let vals = values_of(it, &coll)?;
+    let idx: Vec<i64> = match &coll {
+        Value::Str(s) => s.char_indices().map(|(i, _)| i as i64 + 1).collect(),
+        _ => (1..=vals.len() as i64).collect(),
+    };
     let mut out = Vec::with_capacity(vals.len());
     for v in vals {
         let r = match &f {
+            Some(Value::Char(c)) if matches!(coll, Value::Str(_)) => Value::Bool(matches!(v, Value::Char(d) if d == *c)),
             Some(f) => it.call1(f, v)?,
             None => v,
         };
         out.push(matches!(r, Value::Bool(true)));
     }
-    Ok(out)
+    Ok((out, idx))
+}
+
+/// `findfirst(pattern::String, s::String)` / `findlast`: the byte range of the match (its last
+/// index is that of the match's last character), or `nothing`.
+fn find_substring(a: &[Value], last: bool) -> Option<Value> {
+    let [Value::Str(p), Value::Str(s)] = a else { return None };
+    let at = if last { s.rfind(&**p) } else { s.find(&**p) };
+    Some(match at {
+        None => Value::Nothing,
+        Some(i) => {
+            let tail = p.char_indices().last().map_or(-1, |(j, _)| j as i64);
+            Value::Range(Rc::new(Range::int(i as i64 + 1, 1, i as i64 + 1 + tail)))
+        }
+    })
 }
 
 fn b_findfirst(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    let m = find_pred(it, a, "findfirst")?;
-    Ok(m.iter().position(|b| *b).map(|i| Value::Int(i as i64 + 1)).unwrap_or(Value::Nothing))
+    if let Some(r) = find_substring(a, false) {
+        return Ok(r);
+    }
+    let (m, idx) = find_pred(it, a, "findfirst")?;
+    Ok(m.iter().position(|b| *b).map(|i| Value::Int(idx[i])).unwrap_or(Value::Nothing))
 }
 fn b_findlast(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    let m = find_pred(it, a, "findlast")?;
-    Ok(m.iter().rposition(|b| *b).map(|i| Value::Int(i as i64 + 1)).unwrap_or(Value::Nothing))
+    if let Some(r) = find_substring(a, true) {
+        return Ok(r);
+    }
+    let (m, idx) = find_pred(it, a, "findlast")?;
+    Ok(m.iter().rposition(|b| *b).map(|i| Value::Int(idx[i])).unwrap_or(Value::Nothing))
 }
 fn b_findall(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    let m = find_pred(it, a, "findall")?;
-    Ok(Value::arr(Array::vec_i64(m.iter().enumerate().filter(|(_, b)| **b).map(|(i, _)| i as i64 + 1).collect())))
+    let (m, idx) = find_pred(it, a, "findall")?;
+    Ok(Value::arr(Array::vec_i64(m.iter().zip(&idx).filter(|(b, _)| **b).map(|(_, i)| *i).collect())))
 }
 
 fn b_in(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -3409,6 +3525,14 @@ pub fn register(it: &mut Interp) {
         ("exit", b_exit),
         ("length", b_length),
         ("ncodeunits", b_ncodeunits),
+        ("textwidth", b_textwidth),
+        ("tempname", b_tempname),
+        ("tempdir", b_tempdir),
+        ("isfile", b_isfile),
+        ("rm", b_rm),
+        ("read", b_read),
+        ("readlines", b_readlines),
+        ("write", b_write),
         ("size", b_size),
         ("ndims", b_ndims),
         ("lastindex", b_lastindex),

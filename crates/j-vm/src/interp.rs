@@ -2057,10 +2057,24 @@ impl Interp {
             let (name, line) = &frames[i];
             k += 1;
             let rep = if n > 1 { format!(" (repeats {n} times)") } else { String::new() };
-            s.push_str(&format!("\n [{k}] {name}{rep}\n   @ {}:{line}", self.file));
+            let file = self.stdlib_file_of(name, *line).map_or_else(|| self.file.to_string(), |f| format!("stdlib/{f}"));
+            s.push_str(&format!("\n [{k}] {name}{rep}\n   @ {file}:{line}"));
             i += n;
         }
         s
+    }
+
+    /// The standard-library file of a stack frame: one whose loaded statement defines `name` and
+    /// spans `line` (frames carry only a function name and a line).
+    fn stdlib_file_of(&self, name: &str, line: u32) -> Option<&'static str> {
+        STDLIB_STMTS.iter().enumerate().find_map(|(k, &(fi, start, end, first, defines, _))| {
+            if !self.stmt_loaded[k] || line < first || !defines.contains(&name) {
+                return None;
+            }
+            let (file, src, _, _) = STDLIB[fi as usize];
+            let last = first + src[start as usize..end as usize].matches('\n').count() as u32;
+            (line <= last).then_some(file)
+        })
     }
 }
 

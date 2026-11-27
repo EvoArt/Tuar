@@ -258,7 +258,8 @@ fn b_csv_write(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     let masks = items(it, &a[3], "CSV.write")?;
     let d = delim.to_string();
     let mut out = String::new();
-    out.push_str(&names.iter().map(|n| csv_cell(&Value::str(&crate::value::repr_plain(n)), delim)).collect::<Vec<_>>().join(&d));
+    let name_text = |n: &Value| if let Value::Sym(s) = n { s.to_string() } else { crate::value::repr_plain(n) };
+    out.push_str(&names.iter().map(|n| csv_cell(&Value::str(&name_text(n)), delim)).collect::<Vec<_>>().join(&d));
     out.push('\n');
     let cols: Vec<Rc<Array>> = cols.iter().filter_map(|c| if let Value::Arr(a) = c { Some(a.clone()) } else { None }).collect();
     let nrow = cols.first().map_or(0, |c| c.len());
@@ -331,7 +332,13 @@ fn b_df_show(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         let mut col = Vec::with_capacity(nrow);
         for i in 0..nrow {
             if masked(&m, i) {
-                col.push(("missing".to_string(), Align::Left));
+                // as Base's `alignment`: in a number column `missing` is an integer part
+                let a = match c.data {
+                    ArrData::F64(_) => Align::Point(7, 0),
+                    ArrData::I64(_) | ArrData::Bool(_) => Align::Right,
+                    ArrData::Any(_) => Align::Left,
+                };
+                col.push(("missing".to_string(), a));
                 continue;
             }
             col.push(match c.get(i) {

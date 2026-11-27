@@ -1,0 +1,5 @@
+false true true
+39 true
+37 39 "first line\nsecond, with ünïcode\n\nlast"
+["first line", "second, with ünïcode", "", "last"]
+true false

@@ -190,9 +190,12 @@ last(df::DataFrame, n::Integer) = _df_take(df, max(1, nrow(df) - n + 1):nrow(df)
 copy(df::DataFrame) = df
 eachcol(df::DataFrame) = Any[_df_col(df, i) for i in 1:ncol(df)]
 
+# column indices of `cols`: all columns, one name, or a vector of names
+_df_indices(df::DataFrame, cols) = cols === nothing ? (1:ncol(df)) : _df_onecol(cols) ? [_df_index(df, cols)] : [_df_index(df, c) for c in cols]
+
 # Rows without a missing value in columns `cols` (all columns by default).
 function completecases(df::DataFrame, cols = nothing)
-    idx = cols === nothing ? (1:ncol(df)) : [_df_index(df, c) for c in cols]
+    idx = _df_indices(df, cols)
     keep = fill(true, nrow(df))
     for i in idx
         m = df._miss[i]
@@ -208,7 +211,7 @@ end
 function dropmissing(df::DataFrame, cols = nothing)
     keep = completecases(df, cols)
     out = _df_take(df, keep, 1:ncol(df))
-    idx = cols === nothing ? (1:ncol(df)) : [_df_index(df, c) for c in cols]
+    idx = _df_indices(df, cols)
     ms = out._miss
     for i in idx
         ms[i] = nothing

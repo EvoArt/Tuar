@@ -24,6 +24,22 @@ fn j_only_programs() {
     check_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/run/j_only"));
 }
 
+/// `x[i] = v` rebinds `x` (arrays are values), so inside a closure it is an error when `x` is
+/// captured (as `x = v` is), and inside a function a global needs `global x`; never a fresh local.
+#[test]
+fn indexed_assignment_targets() {
+    let in_closure = run_capture("function f()\n g = zeros(3)\n h = (k, c) -> (g[k] = c)\n h(2, 5.0)\n g\nend\nf()\n");
+    assert!(in_closure.contains("cannot assign into `g[...]` inside a closure"), "{in_closure}");
+    let dot = run_capture("function f()\n g = zeros(3)\n h = () -> (g[1:2] .= 1.0)\n h()\nend\nf()\n");
+    assert!(dot.contains("cannot assign into `g[...]` inside a closure"), "{dot}");
+    let global = run_capture("g = zeros(3)\nfunction f(k)\n g[k] = 1.0\nend\nf(2)\n");
+    assert!(global.contains("rebinds the global `g`"), "{global}");
+    let declared = run_capture("g = zeros(3)\nfunction f(k)\n global g\n g[k] = 1.0\nend\nf(2)\nprintln(g)\n");
+    assert_eq!(declared, "[0.0, 1.0, 0.0]\n");
+    let local = run_capture("function f()\n h = k -> (v = zeros(2); v[k] = 1.0; v)\n h(2)\nend\nprintln(f())\nfor i in 1:2\n w = zeros(2)\n w[i] = i\n println(w)\nend\n");
+    assert_eq!(local, "[0.0, 1.0]\n[1.0, 0.0]\n[0.0, 2.0]\n");
+}
+
 fn check_dir(dir: &str) {
     let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "j")).collect();
     names.sort();

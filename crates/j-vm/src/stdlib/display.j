@@ -38,7 +38,7 @@ function _sty(ui::_UI, s; color = 0, bold = false)
     return isempty(pre) ? string(s) : string(pre, s, "\e[0m")
 end
 
-# visible width: escape sequences take no room (every glyph used here is one column wide)
+# visible width in terminal columns: escape sequences take no room, wide (CJK) characters two
 function _vlen(s)
     n = 0
     esc = false
@@ -48,7 +48,7 @@ function _vlen(s)
         elseif c == '\e'
             esc = true
         else
-            n += 1
+            n += textwidth(c)
         end
     end
     return n
@@ -66,7 +66,7 @@ function _glyphs(ui::_UI, g, c)
         while j < n && c[j + 1] == c[k]
             j += 1
         end
-        s = join(g[k:j])
+        s = String(g[k:j])
         print(b, c[k] == 0 ? s : _sty(ui, s; color = c[k]))
         k = j + 1
     end
@@ -104,7 +104,7 @@ end
 function _dalign(plain, shown)
     ip = Int[]
     for s in plain
-        k = findfirst(c -> c == '.', s)
+        k = findfirst('.', s)
         push!(ip, k === nothing ? length(s) : k - 1)
     end
     fp = [length(plain[i]) - ip[i] for i in 1:length(plain)]
@@ -200,7 +200,7 @@ function _axis_caption(ax)
         z = _axpos(0.0, ax, W)
         length(a) + 1 < z && z < W - length(b) && _put!(g, "0", z)
     end
-    return join(g)
+    return String(g)
 end
 
 # write the characters of `s` into `g` from index `at`, clipped to `g`
@@ -246,7 +246,7 @@ _table_width(t) = _vlen(first(split(t, '\n')))
 function _section(ui::_UI, title, width)
     t = " " * title * " "
     return _sty(ui, "──"; color = _UI_RULE) * _sty(ui, t; color = _UI_HEAD, bold = true) *
-           _sty(ui, repeat("─", max(2, width - 2 - length(t))); color = _UI_RULE)
+           _sty(ui, repeat("─", max(2, width - 2 - textwidth(t))); color = _UI_RULE)
 end
 
 # a key of the header block, right-aligned in a fixed column
