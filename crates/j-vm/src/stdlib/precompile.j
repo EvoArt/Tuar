@@ -30,10 +30,12 @@ Poisson(3); Poisson(3.5)
 NegativeBinomial(3, 0.4); NegativeBinomial(3.0, 0.4)
 Geometric(0.2)
 DiscreteUniform(1, 6)
+FDist(3, 7); FDist(3.0, 7.0); InverseGamma(2, 3); InverseGamma(2.0, 3.0); InverseGaussian(1.0, 2.0); BernoulliLogit(0.3)
 
 continuous = (Normal(0.0, 1.0), Uniform(0.0, 1.0), Exponential(1.0), Gamma(2.0, 1.0), Gamma(0.5, 1.0),
               Beta(2.0, 3.0), LogNormal(0.0, 1.0), Cauchy(0.0, 1.0), Chisq(3.0), TDist(4.0),
-              Laplace(0.0, 1.0), Logistic(0.0, 1.0), Weibull(1.5, 1.0))
+              Laplace(0.0, 1.0), Logistic(0.0, 1.0), Weibull(1.5, 1.0), FDist(3.0, 7.0), InverseGamma(2.0, 3.0),
+              InverseGaussian(1.0, 2.0))
 for d in continuous
     pdf(d, xf); logpdf(d, xf); cdf(d, xf); ccdf(d, xf); logcdf(d, xf); logccdf(d, xf)
     pdf(d, xi); logpdf(d, xi); cdf(d, xi); ccdf(d, xi)
@@ -44,7 +46,7 @@ for d in continuous
 end
 
 discrete = (Bernoulli(0.3), Binomial(10, 0.3), Binomial(200, 0.6), Poisson(3.5), Poisson(40.0),
-            NegativeBinomial(3.0, 0.4), Geometric(0.2), DiscreteUniform(1, 6))
+            NegativeBinomial(3.0, 0.4), Geometric(0.2), DiscreteUniform(1, 6), BernoulliLogit(0.3))
 for d in discrete
     pdf(d, xi); logpdf(d, xi); cdf(d, xi); ccdf(d, xi)
     pdf(d, xf); logpdf(d, xf); cdf(d, xf)

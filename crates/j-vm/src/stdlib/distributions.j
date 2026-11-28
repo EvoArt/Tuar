@@ -1156,6 +1156,134 @@ function rand(rng::AbstractRNG, d::InverseGaussian)
     u >= p1 ? μ^2 / x1 : x1
 end
 
+# -------------------------------------------------------------------------------------- FDist
+
+struct FDist <: ContinuousUnivariateDistribution
+    ν1::Float64
+    ν2::Float64
+    function FDist(ν1::Real, ν2::Real)
+        _check_dom(ν1 > 0, "FDist", float(ν1), "ν1 > zero(ν1)")
+        _check_dom(ν2 > 0, "FDist", float(ν2), "ν2 > zero(ν2)")
+        new(ν1, ν2)
+    end
+end
+Base.show(io::IO, d::FDist) = print(io, "FDist{Float64}(ν1=", d.ν1, ", ν2=", d.ν2, ")")
+params(d::FDist) = (d.ν1, d.ν2)
+mean(d::FDist) = d.ν2 > 2 ? d.ν2 / (d.ν2 - 2) : NaN
+mode(d::FDist) = d.ν1 > 2 ? ((d.ν1 - 2) / d.ν1) * (d.ν2 / (d.ν2 + 2)) : 0.0
+function var(d::FDist)
+    ν1, ν2 = d.ν1, d.ν2
+    ν2 > 4 ? 2 * ν2^2 * (ν1 + ν2 - 2) / (ν1 * (ν2 - 2)^2 * (ν2 - 4)) : NaN
+end
+median(d::FDist) = quantile(d, 0.5)
+minimum(d::FDist) = 0.0
+maximum(d::FDist) = Inf
+
+# StatsFuns 2.3's fdistlogpdf: in terms of r = ν1 x / ν2, symmetric in the degrees of freedom
+function fdistlogpdf(ν1::Real, ν2::Real, x::Real)
+    a = ν1 / 2
+    b = ν2 / 2
+    lbeta = logbeta(a, b)
+    ν1ν2 = ν1 / ν2
+    r = ν1ν2 * x
+    invr = inv(r)
+    if x < 0
+        return -Inf
+    elseif isfinite(invr)
+        blog1pr = isinf(r) ? xlogy(b, ν1ν2) + xlogy(b, x) : xlog1py(b, r)
+        return -xlog1py(a, invr) - blog1pr - log(x) - lbeta
+    end
+    xlogy(a, ν1ν2) + xlogy(a - 1, x) - xlog1py(a + b, r) - lbeta
+end
+function _fdist_u(ν1, ν2, x)
+    r = (ν1 * max(0, x)) / ν2
+    r > 1 ? inv(1 + inv(r)) : r / (1 + r)
+end
+fdistcdf(ν1::Real, ν2::Real, x::Real) = betacdf(ν1 / 2, ν2 / 2, _fdist_u(ν1, ν2, x))
+fdistccdf(ν1::Real, ν2::Real, x::Real) = betaccdf(ν1 / 2, ν2 / 2, _fdist_u(ν1, ν2, x))
+function fdistinvcdf(ν1::Real, ν2::Real, p::Real)
+    x = _beta_inv(ν1 / 2, ν2 / 2, p)
+    (ν2 * x) / (ν1 * (1 - x))
+end
+pdf(d::FDist, x::Real) = exp(fdistlogpdf(d.ν1, d.ν2, x))
+logpdf(d::FDist, x::Real) = fdistlogpdf(d.ν1, d.ν2, x)
+cdf(d::FDist, x::Real) = fdistcdf(d.ν1, d.ν2, x)
+ccdf(d::FDist, x::Real) = fdistccdf(d.ν1, d.ν2, x)
+quantile(d::FDist, p::Real) = fdistinvcdf(d.ν1, d.ν2, p)
+rand(rng::AbstractRNG, d::FDist) = (d.ν2 * _rand_gamma(rng, d.ν1 / 2, 2.0)) / (d.ν1 * _rand_gamma(rng, d.ν2 / 2, 2.0))
+
+# ------------------------------------------------------------------------------- InverseGamma
+
+struct InverseGamma <: ContinuousUnivariateDistribution
+    α::Float64
+    θ::Float64
+    function InverseGamma(α::Real, θ::Real)
+        _check_dom(α > 0, "InverseGamma", float(α), "α > zero(α)")
+        _check_dom(θ > 0, "InverseGamma", float(θ), "θ > zero(θ)")
+        new(α, θ)
+    end
+end
+InverseGamma(α::Real) = InverseGamma(α, 1.0)
+InverseGamma() = InverseGamma(1.0, 1.0)
+# Distributions.jl shows the Gamma it wraps
+Base.show(io::IO, d::InverseGamma) = print(io, "InverseGamma{Float64}(invd=", Gamma(d.α, 1 / d.θ), ", θ=", d.θ, ")")
+params(d::InverseGamma) = (d.α, d.θ)
+shape(d::InverseGamma) = d.α
+scale(d::InverseGamma) = d.θ
+rate(d::InverseGamma) = 1 / d.θ
+mean(d::InverseGamma) = d.α > 1 ? d.θ / (d.α - 1) : Inf
+mode(d::InverseGamma) = d.θ / (d.α + 1)
+var(d::InverseGamma) = d.α > 2 ? d.θ^2 / ((d.α - 1)^2 * (d.α - 2)) : Inf
+skewness(d::InverseGamma) = d.α > 3 ? 4 * sqrt(d.α - 2) / (d.α - 3) : NaN
+median(d::InverseGamma) = quantile(d, 0.5)
+minimum(d::InverseGamma) = 0.0
+maximum(d::InverseGamma) = Inf
+logpdf(d::InverseGamma, x::Real) = d.α * log(d.θ) - loggamma(d.α) - (d.α + 1) * log(x) - d.θ / x
+pdf(d::InverseGamma, x::Real) = exp(logpdf(d, x))
+cdf(d::InverseGamma, x::Real) = gammaccdf(d.α, 1 / d.θ, inv(max(x, 0)))
+ccdf(d::InverseGamma, x::Real) = gammacdf(d.α, 1 / d.θ, inv(max(x, 0)))
+logcdf(d::InverseGamma, x::Real) = gammalogccdf(d.α, 1 / d.θ, inv(max(x, 0)))
+logccdf(d::InverseGamma, x::Real) = gammalogcdf(d.α, 1 / d.θ, inv(max(x, 0)))
+quantile(d::InverseGamma, p::Real) = inv(gammainvccdf(d.α, 1 / d.θ, p))
+cquantile(d::InverseGamma, p::Real) = inv(gammainvcdf(d.α, 1 / d.θ, p))
+rand(rng::AbstractRNG, d::InverseGamma) = 1 / _rand_gamma(rng, d.α, 1 / d.θ)
+
+# ----------------------------------------------------------------------------- BernoulliLogit
+
+# A Bernoulli by its log-odds: the log-probabilities stay accurate in the tails
+struct BernoulliLogit <: DiscreteUnivariateDistribution
+    logitp::Float64
+end
+BernoulliLogit() = BernoulliLogit(0.0)
+Base.show(io::IO, d::BernoulliLogit) = print(io, "BernoulliLogit{Float64}(logitp=", d.logitp, ")")
+params(d::BernoulliLogit) = (d.logitp,)
+succprob(d::BernoulliLogit) = logistic(d.logitp)
+failprob(d::BernoulliLogit) = logistic(-d.logitp)
+logsuccprob(d::BernoulliLogit) = -log1pexp(-d.logitp)
+logfailprob(d::BernoulliLogit) = -log1pexp(d.logitp)
+mean(d::BernoulliLogit) = succprob(d)
+var(d::BernoulliLogit) = succprob(d) * failprob(d)
+mode(d::BernoulliLogit) = d.logitp > 0 ? 1 : 0
+median(d::BernoulliLogit) = d.logitp > 0
+minimum(d::BernoulliLogit) = false
+maximum(d::BernoulliLogit) = true
+insupport(d::BernoulliLogit, x::Real) = x == 0 || x == 1
+pdf(d::BernoulliLogit, x::Real) = x == 0 ? failprob(d) : (x == 1 ? succprob(d) : 0.0)
+logpdf(d::BernoulliLogit, x::Real) = x == 0 ? logfailprob(d) : (x == 1 ? logsuccprob(d) : -Inf)
+cdf(d::BernoulliLogit, x::Real) = x < 0 ? 0.0 : (x < 1 ? failprob(d) : 1.0)
+ccdf(d::BernoulliLogit, x::Real) = x < 0 ? 1.0 : (x < 1 ? succprob(d) : 0.0)
+logcdf(d::BernoulliLogit, x::Real) = x < 0 ? -Inf : (x < 1 ? logfailprob(d) : 0.0)
+logccdf(d::BernoulliLogit, x::Real) = x < 0 ? 0.0 : (x < 1 ? logsuccprob(d) : -Inf)
+quantile(d::BernoulliLogit, p::Real) = 0 <= p <= 1 ? (p <= failprob(d) ? 0.0 : 1.0) : NaN
+rand(rng::AbstractRNG, d::BernoulliLogit) = logit(rand(rng)) <= d.logitp
+function rand(rng::AbstractRNG, d::BernoulliLogit, n::Integer)
+    x = falses(n)
+    for i in 1:n
+        x[i] = logit(rand(rng)) <= d.logitp
+    end
+    x
+end
+
 # ---------------------------------------------------------------------------------- Geometric
 
 struct Geometric <: DiscreteUnivariateDistribution
