@@ -36,6 +36,7 @@ fn check(dir: &str, mode: &str) {
 fn programs_auto() {
     check("../../tests/run", "auto");
     check("../../tests/run/j_only", "auto");
+    check("../../tests/run/pkgs", "auto");
     check("../../tests/run/ad", "auto");
 }
 
@@ -49,6 +50,7 @@ fn ad_programs_jit_off() {
 fn programs_always() {
     check("../../tests/run", "always");
     check("../../tests/run/j_only", "always");
+    check("../../tests/run/pkgs", "always");
     check("../../tests/run/ad", "always");
 }
 

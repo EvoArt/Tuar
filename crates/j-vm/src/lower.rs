@@ -368,7 +368,8 @@ impl<'a> Lowerer<'a> {
             kwrest,
             nslots: sc.slot_names.len(),
             body,
-            inout: name.ends_with('!'),
+            // `f!(x, ...)` writes its first argument back (there is none in `f!()`)
+            inout: name.ends_with('!') && !params.is_empty(),
             slot_names: sc.slot_names,
             line,
         };
@@ -396,13 +397,13 @@ impl<'a> Lowerer<'a> {
     fn read_var(&mut self, name: &str) -> LResult<Node> {
         let depth = self.fns.len();
         if depth == 0 {
-            return Ok(Node::Global(self.it.global_id(name)));
+            return Ok(Node::Global(self.it.global_ref(name)));
         }
         if let Some(s) = self.fns[depth - 1].lookup(name) {
             return Ok(Node::Local(s));
         }
         if self.fns[depth - 1].globals.contains(name) || self.fns[depth - 1].toplevel {
-            return Ok(Node::Global(self.it.global_id(name)));
+            return Ok(Node::Global(self.it.global_ref(name)));
         }
         // search enclosing functions
         let mut found = None;
@@ -416,7 +417,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         match found {
-            None => Ok(Node::Global(self.it.global_id(name))),
+            None => Ok(Node::Global(self.it.global_ref(name))),
             Some(_) => {
                 let slot = self.cur().new_slot(name);
                 self.cur().captures.push((Rc::from(name), slot));
@@ -429,7 +430,7 @@ impl<'a> Lowerer<'a> {
         let line = self.line;
         let f = self.cur();
         if f.globals.contains(name) {
-            return Ok(LValue::Global(self.it.global_id(name)));
+            return Ok(LValue::Global(self.it.global_def(name)));
         }
         if let Some(s) = f.scopes.iter().rev().find_map(|sc| sc.get(name).copied()) {
             return Ok(LValue::Local(s));
@@ -438,7 +439,7 @@ impl<'a> Lowerer<'a> {
             return err(line, format!("cannot assign to captured variable `{name}` (closures capture by value)"));
         }
         if f.toplevel {
-            return Ok(LValue::Global(self.it.global_id(name)));
+            return Ok(LValue::Global(self.it.global_def(name)));
         }
         // not pre-declared (e.g. inside a nested construct): declare now
         let s = self.cur().declare_fn_level(name);
@@ -451,17 +452,17 @@ impl<'a> Lowerer<'a> {
     fn index_target(&mut self, name: &str) -> LResult<LValue> {
         let line = self.line;
         if self.fns.is_empty() {
-            return Ok(LValue::Global(self.it.global_id(name)));
+            return Ok(LValue::Global(self.it.global_ref(name)));
         }
         let f = self.cur();
         if f.globals.contains(name) {
-            return Ok(LValue::Global(self.it.global_id(name)));
+            return Ok(LValue::Global(self.it.global_ref(name)));
         }
         if let Some(s) = f.scopes.iter().rev().find_map(|sc| sc.get(name).copied()) {
             return Ok(LValue::Local(s));
         }
         if f.toplevel {
-            return Ok(LValue::Global(self.it.global_id(name)));
+            return Ok(LValue::Global(self.it.global_ref(name)));
         }
         if f.captures.iter().any(|(n, _)| &**n == name) || self.resolve_outer(name).is_some() {
             return err(
@@ -878,12 +879,16 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_callee(&mut self, f: &Expr) -> LResult<Node> {
-        // `Base.sum(x)` / `Statistics.mean(x)`: modules are flat in J
+        // `Base.sum(x)` / `Statistics.mean(x)`: the standard library's names are plain;
+        // `M.f(x)`: module M's `f`
         if f.is_head(".") {
+            if let Some(n) = self.module_member(f) {
+                return Ok(n);
+            }
             if let (Some(Expr::Sym(m)), Some(Expr::Node(ih, n))) = (f.args().first(), f.args().get(1)) {
                 if ih == "inert" && KNOWN_MODULES.contains(&m.as_str()) {
                     if let Some(name) = n[0].as_sym() {
-                        return self.read_var(qualified_name(m, name).unwrap_or(name));
+                        return Ok(Node::Global(self.it.global_id(qualified_name(m, name).unwrap_or(name))));
                     }
                 }
             }
@@ -893,6 +898,27 @@ impl<'a> Lowerer<'a> {
             return Ok(Node::TypeVal(t));
         }
         self.lower(f)
+    }
+
+    /// `M.x` / `A.B.x` where `M` names a user module or package (and is not a local variable).
+    fn module_member(&mut self, e: &Expr) -> Option<Node> {
+        let a = e.args();
+        let (Some(obj), Some(Expr::Node(ih, n))) = (a.first(), a.get(1)) else { return None };
+        if ih != "inert" || self.it.modules.len() == 1 {
+            return None;
+        }
+        let name = n.first()?.as_sym()?;
+        let mut root = obj;
+        while root.is_head(".") {
+            root = root.args().first()?;
+        }
+        let r = root.as_sym()?;
+        if KNOWN_MODULES.contains(&r) || self.fns.last().is_some_and(|sc| sc.lookup(r).is_some()) {
+            return None;
+        }
+        let m = self.it.module_of_expr(obj)?;
+        let key = self.it.member_key(m, name);
+        Some(Node::Global(self.it.global_id(&key)))
     }
 
     fn lower_broadcast_op(&mut self, base: &str, args: &[Expr]) -> LResult<Node> {
@@ -906,9 +932,12 @@ impl<'a> Lowerer<'a> {
         match &a[1] {
             Expr::Node(h, n) if h == "inert" => {
                 let field = n[0].as_sym().unwrap_or("?");
+                if let Some(node) = self.module_member(&Expr::node(".", a.to_vec())) {
+                    return Ok(node);
+                }
                 if let Expr::Sym(m) = &a[0] {
                     if KNOWN_MODULES.contains(&m.as_str()) && self.fns.last().is_none_or(|sc| sc.lookup(m).is_none()) {
-                        return self.read_var(qualified_name(m, field).unwrap_or(field));
+                        return Ok(Node::Global(self.it.global_id(qualified_name(m, field).unwrap_or(field))));
                     }
                 }
                 let obj = self.lower(&a[0])?;
@@ -1014,7 +1043,7 @@ impl<'a> Lowerer<'a> {
         let line = self.line;
         // typed array literal: Float64[1, 2]
         if let Expr::Sym(s) = &a[0] {
-            if let Some(Value::Type(_)) = self.it.global_value(s) {
+            if let Some(Value::Type(_)) = self.it.global_value_in(s) {
                 if self.fns.last().is_none_or(|sc| sc.lookup(s).is_none()) {
                     let t = self.read_var(s)?;
                     let elts = a[1..].iter().map(|x| self.lower(x)).collect::<LResult<Vec<_>>>()?;
@@ -1302,7 +1331,8 @@ pub struct ParamSpec {
 
 pub struct Signature {
     pub name: String,
-    /// qualifying module (e.g. `Base` in `Base.show`), ignored in J's flat namespace
+    /// qualifying module (e.g. `Base` in `Base.show`, `M` in `M.f`)
+    pub qual: Option<Expr>,
     pub params: Vec<ParamSpec>,
     pub kwparams: Vec<(Sym, Option<Expr>)>,
     pub where_vars: Vec<(String, Option<Expr>)>,
@@ -1378,6 +1408,10 @@ pub fn parse_signature(sig: &Expr, line: u32) -> LResult<Signature> {
         Expr::Node(h, a) if h == "call" => a,
         _ => return err(line, "invalid function signature"),
     };
+    let qual = match &a[0] {
+        Expr::Node(h, x) if h == "." => x.first().cloned(),
+        _ => None,
+    };
     let name = match &a[0] {
         Expr::Sym(n) => n.clone(),
         Expr::Node(h, x) if h == "." => match x.get(1) {
@@ -1398,7 +1432,7 @@ pub fn parse_signature(sig: &Expr, line: u32) -> LResult<Signature> {
         }
         params.push(parse_param(p, line)?);
     }
-    Ok(Signature { name, params, kwparams, where_vars })
+    Ok(Signature { name, qual, params, kwparams, where_vars })
 }
 
 // ------------------------------------------------------------------------------------- helpers

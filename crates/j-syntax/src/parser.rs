@@ -1115,6 +1115,15 @@ impl Parser {
                             self.next();
                             return Ok(Expr::node("inert", vec![Expr::Sym(s.clone())]));
                         }
+                        // `:(::)`, `:(+)`: a quoted operator (`::` cannot stand alone in parentheses)
+                        Tok::LParen
+                            if matches!(&self.toks[self.pos + 1].tok, Tok::Op(_))
+                                && matches!(self.toks.get(self.pos + 2).map(|t| &t.tok), Some(Tok::RParen)) =>
+                        {
+                            let Tok::Op(op) = self.toks[self.pos + 1].tok.clone() else { unreachable!() };
+                            self.pos += 3;
+                            return Ok(Expr::node("inert", vec![Expr::Sym(op)]));
+                        }
                         Tok::LParen => {
                             self.next();
                             let inner = self.parse_paren()?;

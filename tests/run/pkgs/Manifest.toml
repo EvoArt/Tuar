@@ -1,0 +1,16 @@
+# This file is machine-generated - editing it directly is not advised
+
+julia_version = "1.11.3"
+manifest_format = "2.0"
+project_hash = "b76a40ad8df9c903cb2dd6f687a21d20116a554a"
+
+[[deps.Greet]]
+path = "dev/Greet"
+uuid = "57b474d6-ab82-4be7-8345-fad01c2f5201"
+version = "0.1.0"
+
+[[deps.Tally]]
+deps = ["Greet"]
+path = "dev/Tally"
+uuid = "9ff578a7-39ac-480e-abc4-bfeee8e95961"
+version = "0.1.0"

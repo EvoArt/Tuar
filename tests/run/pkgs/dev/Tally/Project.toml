@@ -1,0 +1,6 @@
+name = "Tally"
+uuid = "9ff578a7-39ac-480e-abc4-bfeee8e95961"
+version = "0.1.0"
+
+[deps]
+Greet = "57b474d6-ab82-4be7-8345-fad01c2f5201"

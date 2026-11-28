@@ -117,6 +117,14 @@ pub struct Interp {
     stmt_loaded: Vec<bool>,
     /// Nesting depth of standard-library loading (for `J_STDLIB_TIMES`).
     load_depth: u32,
+    /// Modules (`modules.rs`); index 0 is Main. `cur_module` is the one whose code runs or is
+    /// being lowered.
+    pub modules: Vec<crate::modules::Module>,
+    pub cur_module: usize,
+    /// Packages loaded by `using`/`import`, by name.
+    pub packages: HashMap<String, usize>,
+    pub(crate) loading_packages: Vec<String>,
+    pub(crate) pkg_start: Option<std::path::PathBuf>,
 }
 
 mod stdlib_index {
@@ -165,6 +173,11 @@ impl Interp {
             lazy: HashMap::new(),
             stmt_loaded: vec![false; STDLIB_STMTS.len()],
             load_depth: 0,
+            modules: vec![crate::modules::Module::main()],
+            cur_module: crate::modules::MAIN,
+            packages: HashMap::new(),
+            loading_packages: Vec::new(),
+            pkg_start: None,
         };
         crate::tier::clear_struct_layouts();
         crate::builtins::register(&mut it);
@@ -311,6 +324,7 @@ impl Interp {
     }
 
     pub fn run_toplevel(&mut self, ast: &Expr) -> Result<Value, JError> {
+        self.prescan_toplevel(ast);
         let mut last = Value::Nothing;
         let mut line = 0;
         for s in ast.args() {
@@ -321,6 +335,18 @@ impl Interp {
             last = self.run_stmt(s, line)?;
         }
         Ok(last)
+    }
+
+    pub(crate) fn run_stmt_pub(&mut self, s: &Expr, line: u32) -> Result<Value, JError> {
+        self.run_stmt(s, line)
+    }
+
+    pub(crate) fn ctrl_to_error(&self, c: Ctrl) -> JError {
+        match c {
+            Ctrl::Err(e) => *e,
+            Ctrl::Return(_) => JError::new("`return` outside of a function", self.line),
+            _ => JError::new("break/continue outside of a loop", self.line),
+        }
     }
 
     fn run_stmt(&mut self, s: &Expr, line: u32) -> Result<Value, JError> {
@@ -341,7 +367,8 @@ impl Interp {
             Expr::Node(h, a) if h == "function" => {
                 if a.len() == 1 {
                     let name = a[0].as_sym().unwrap_or("?").to_string();
-                    let fid = self.user_fid(&name, line)?;
+                    let key = self.def_key(&name);
+                    let fid = self.user_fid(&key, &name, line)?;
                     return Ok(Value::Func(fid));
                 }
                 self.define_method(&a[0], &a[1], line)
@@ -369,36 +396,20 @@ impl Interp {
                 let v = self.run_stmt(&a[0], line)?;
                 if let Expr::Node(_, b) = &a[0] {
                     if let Some(n) = b[0].as_sym() {
-                        let id = self.global_id(n);
+                        let k = self.key_of(n);
+                        let id = self.global_id(&k);
                         self.global_const[id as usize] = true;
                     }
                 }
                 Ok(v)
             }
-            Expr::Node(h, a) if h == "module" => {
-                // flat namespace for now: run the body at top level
-                let mut last = Value::Nothing;
-                let mut l = line;
-                for x in a[2].args() {
-                    if let Expr::Line(n) = x {
-                        l = *n;
-                        continue;
-                    }
-                    last = self.run_stmt(x, l)?;
-                }
-                Ok(last)
-            }
-            Expr::Node(h, a) if h == "using" || h == "import" => {
-                for p in a {
-                    let p = if p.is_head(":") { &p.args()[0] } else { p };
-                    let name = p.args().first().and_then(|x| x.as_sym()).unwrap_or("");
-                    if !crate::lower::KNOWN_MODULES.contains(&name) {
-                        return Err(JError::new(format!("package `{name}` not found (J has a built-in standard library; packages are not supported yet)"), line));
-                    }
-                    // the standard library loads on first use of each name: nothing to do
-                }
+            Expr::Node(h, a) if h == "module" => self.run_module(a, line),
+            Expr::Node(h, a) if h == "using" || h == "import" => self.run_using(h, a, line),
+            Expr::Node(h, a) if h == "export" => {
+                self.run_export(a);
                 Ok(Value::Nothing)
             }
+            Expr::Node(h, _) if h == "public" => Ok(Value::Nothing),
             _ => {
                 let lam = {
                     let mut lw = Lowerer::new(self);
@@ -415,8 +426,9 @@ impl Interp {
         }
     }
 
-    fn user_fid(&mut self, name: &str, line: u32) -> Result<u32, JError> {
-        match self.global_value(name).cloned() {
+    /// The function bound to global `key` (displayed as `name`), creating it if needed.
+    fn user_fid(&mut self, key: &str, name: &str, line: u32) -> Result<u32, JError> {
+        match self.global_value(key).cloned() {
             Some(Value::Func(f)) => Ok(f),
             Some(Value::Type(t)) => match *t {
                 Type::Struct(id) => Ok(self.types.structs[id as usize].ctor),
@@ -426,7 +438,7 @@ impl Interp {
             None => {
                 let fid = self.fns.len() as u32;
                 self.fns.push(Function { name: Rc::from(name), methods: Vec::new(), builtin: None, base: self.base_mode });
-                self.set_global(name, Value::Func(fid));
+                self.set_global(key, Value::Func(fid));
                 Ok(fid)
             }
         }
@@ -434,9 +446,18 @@ impl Interp {
 
     fn define_method(&mut self, sig_e: &Expr, body: &Expr, line: u32) -> Result<Value, JError> {
         let sig = crate::lower::parse_signature(sig_e, line)?;
+        // `Base.f(...)` extends the standard library's `f`; `M.f(...)` module M's; plain `f(...)`
+        // the current module's own `f` (or one it imported)
+        let key = match &sig.qual {
+            Some(q) => match self.module_of_expr(q) {
+                Some(m) if !q.as_sym().is_some_and(|s| crate::lower::KNOWN_MODULES.contains(&s)) => self.member_key(m, &sig.name),
+                _ => sig.name.clone(),
+            },
+            None => self.def_key(&sig.name),
+        };
         // A standard-library function that is not loaded yet: a method for one of the user's own
         // types extends it (load it first); otherwise the user's definition owns the name.
-        if !self.base_mode && self.lazy.contains_key(sig.name.as_str()) {
+        if !self.base_mode && key == sig.name && self.lazy.contains_key(sig.name.as_str()) {
             let mut owns = false;
             for p in &sig.params {
                 if let Some(t) = &p.ty {
@@ -451,7 +472,7 @@ impl Interp {
                 self.lazy.remove(sig.name.as_str());
             }
         }
-        let fid = self.user_fid(&sig.name, line)?;
+        let fid = self.user_fid(&key, &sig.name, line)?;
         let mut where_vars = Vec::new();
         for (v, bound) in &sig.where_vars {
             let b = match bound {
@@ -579,6 +600,7 @@ impl Interp {
             name_e = &name_e.args()[0];
         }
         let name = name_e.as_sym().ok_or_else(|| JError::new("invalid struct name", line))?.to_string();
+        let key = self.def_key(&name);
         let mut fields = Vec::new();
         let mut ftypes = Vec::new();
         let mut inner: Vec<Expr> = Vec::new();
@@ -603,7 +625,7 @@ impl Interp {
             }
         }
         // identical redefinition (e.g. re-running a file in the REPL) is a no-op
-        if let Some(Value::Type(t)) = self.global_value(&name).cloned() {
+        if let Some(Value::Type(t)) = self.global_value(&key).cloned() {
             if let Type::Struct(id) = *t {
                 let d = &self.types.structs[id as usize];
                 if d.fields == fields && d.types == ftypes && d.mutable == mutable {
@@ -631,7 +653,7 @@ impl Interp {
         };
         // With inner constructors there is no default constructor: `new(...)` in their bodies
         // calls a hidden field-wise constructor instead.
-        let new_name = format!("#new#{name}");
+        let new_name = format!("#new#{key}");
         if inner.is_empty() {
             self.fns[ctor as usize].methods.push(Method::new(vec![Type::Any; n], false, Rc::new(lam)));
         } else {
@@ -655,7 +677,7 @@ impl Interp {
         };
         crate::tier::set_struct_layout(sid, layout);
         self.types.structs.push(StructDef { name: Rc::from(name.as_str()), fields, types: ftypes, mutable, supertype, ctor });
-        self.set_global(&name, Value::Type(Rc::new(Type::Struct(sid))));
+        self.set_global(&key, Value::Type(Rc::new(Type::Struct(sid))));
         self.epoch += 1;
         for f in &inner {
             let f = rename_new(f, &new_name);
@@ -669,6 +691,7 @@ impl Interp {
         let (name_e, sup) = if e.is_head("<:") { (&e.args()[0], Some(&e.args()[1])) } else { (e, None) };
         let name_e = if name_e.is_head("curly") { &name_e.args()[0] } else { name_e };
         let name = name_e.as_sym().ok_or_else(|| JError::new("invalid abstract type name", line))?.to_string();
+        let key = self.def_key(&name);
         let supertype = match sup {
             Some(s) => match self.resolve_type(s, &[], line)? {
                 Type::Abstract(id) => Some(id),
@@ -676,12 +699,12 @@ impl Interp {
             },
             None => None,
         };
-        if let Some(Value::Type(_)) = self.global_value(&name) {
+        if let Some(Value::Type(_)) = self.global_value(&key) {
             return Ok(Value::Nothing);
         }
         let id = self.types.abstracts.len() as u32;
         self.types.abstracts.push(AbstractDef { name: Rc::from(name.as_str()), supertype });
-        self.set_global(&name, Value::Type(Rc::new(Type::Abstract(id))));
+        self.set_global(&key, Value::Type(Rc::new(Type::Abstract(id))));
         Ok(Value::Nothing)
     }
 
@@ -724,8 +747,11 @@ impl Interp {
                         return Err(JError::new(format!("`{s}` is not part of J's numeric tower (Bool, Int64, Float64)"), line))
                     }
                     _ => {
-                        self.load_stdlib_name(s)?;
-                        match self.global_value(s) {
+                        let k = self.key_of(s);
+                        if k == *s {
+                            self.load_stdlib_name(s)?;
+                        }
+                        match self.global_value(&k) {
                             Some(Value::Type(t)) => (**t).clone(),
                             _ => return Err(JError::new(format!("UndefVarError: type `{s}` not defined"), line)),
                         }
@@ -759,8 +785,11 @@ impl Interp {
                     "Type" => Type::DataType,
                     "Union" => Type::Any,
                     _ => {
-                        self.load_stdlib_name(base)?;
-                        match self.global_value(base) {
+                        let k = self.key_of(base);
+                        if k == base {
+                            self.load_stdlib_name(base)?;
+                        }
+                        match self.global_value(&k) {
                             Some(Value::Type(t)) => (**t).clone(),
                             _ => return Err(JError::new(format!("UndefVarError: type `{base}` not defined"), line)),
                         }
@@ -768,9 +797,22 @@ impl Interp {
                 }))
             }
             Expr::Node(h, a) if h == "." => {
-                // Base.Float64 etc.
+                // Base.Float64 etc.; `M.T` is module M's T
                 match a.get(1) {
-                    Some(Expr::Node(ih, n)) if ih == "inert" => self.resolve_type_inner(&n[0], vars, line, param),
+                    Some(Expr::Node(ih, n)) if ih == "inert" => {
+                        if let (Some(m), Some(tn)) = (self.module_of_expr(&a[0]), n[0].as_sym()) {
+                            if !a[0].as_sym().is_some_and(|s| crate::lower::KNOWN_MODULES.contains(&s)) {
+                                let k = self.member_key(m, tn);
+                                if k != tn {
+                                    return match self.global_value(&k) {
+                                        Some(Value::Type(t)) => Ok(Some((**t).clone())),
+                                        _ => Err(JError::new(format!("UndefVarError: type `{tn}` not defined in `{}`", self.modules[m].name), line)),
+                                    };
+                                }
+                            }
+                        }
+                        self.resolve_type_inner(&n[0], vars, line, param)
+                    }
                     _ => Err(JError::new("invalid type expression", line)),
                 }
             }
@@ -1144,7 +1186,9 @@ impl Interp {
         let (file, src, _, _) = STDLIB[fi as usize];
         let text = &src[start as usize..end as usize];
         let (base, cur) = (std::mem::replace(&mut self.base_mode, true), self.line);
+        let module = std::mem::replace(&mut self.cur_module, crate::modules::MAIN);
         let r = j_syntax::parse_toplevel_at(text, line).map_err(|e| JError::new(format!("syntax: {}", e.msg), e.line)).and_then(|ast| self.run_toplevel(&ast));
+        self.cur_module = module;
         self.base_mode = base;
         self.line = cur;
         self.epoch += 1;
