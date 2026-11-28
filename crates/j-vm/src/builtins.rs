@@ -222,6 +222,7 @@ pub fn egal(a: &Value, b: &Value) -> bool {
         (Value::Func(x), Value::Func(y)) => x == y,
         (Value::Type(x), Value::Type(y)) => x == y,
         (Value::Range(x), Value::Range(y)) => x == y,
+        (Value::Foreign(x), Value::Foreign(y)) => Rc::ptr_eq(x, y) || (x.rt == y.rt && x.id == y.id),
         _ => false,
     }
 }

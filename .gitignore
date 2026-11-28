@@ -7,3 +7,8 @@
 /tests/syntax/corpus/
 /bench/out/
 *.svg.tmp
+# R package build products
+/interop/R/JCall/src/*.o
+/interop/R/JCall/src/*.so
+/interop/R/JCall/src/*.dll
+/interop/JCall.jl/Manifest.toml

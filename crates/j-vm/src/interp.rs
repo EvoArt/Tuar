@@ -102,6 +102,10 @@ pub struct Interp {
     pub prof: Option<Box<crate::prof::Profiler>>,
     /// Total time spent compiling (JIT), in nanoseconds (`@time`).
     pub compile_ns: u64,
+    /// Where `flush_out` sends output instead of stdout (an embedder: R's console, Julia's
+    /// `stdout`), and whether to flush at every newline (so output appears as it is printed).
+    pub out_sink: Option<Box<dyn FnMut(&[u8])>>,
+    pub flush_lines: bool,
     /// Recycled argument vectors for calls from T0.
     argpool: Vec<Vec<Value>>,
     /// Set by `tier_call` when the specialisation stays in T0 for good.
@@ -154,6 +158,8 @@ impl Interp {
             native_words: Vec::new(),
             prof: None,
             compile_ns: 0,
+            out_sink: None,
+            flush_lines: false,
             argpool: Vec::new(),
             tier_failed: false,
             lazy: HashMap::new(),
@@ -251,6 +257,13 @@ impl Interp {
     }
 
     pub fn flush_out(&mut self) {
+        if !self.capture && !self.out.is_empty() && self.out_sink.is_some() {
+            let out = std::mem::take(&mut self.out);
+            (self.out_sink.as_mut().unwrap())(&out);
+            self.out = out;
+            self.out.clear();
+            return;
+        }
         if !self.capture && !self.out.is_empty() {
             let mut so = std::io::stdout().lock();
             let _ = so.write_all(&self.out);
@@ -261,7 +274,7 @@ impl Interp {
 
     pub fn write_out(&mut self, s: &str) {
         self.out.extend_from_slice(s.as_bytes());
-        if self.out.len() > (1 << 16) {
+        if self.out.len() > (1 << 16) || (self.flush_lines && s.contains('\n')) {
             self.flush_out();
         }
     }
@@ -799,6 +812,10 @@ impl Interp {
                 let t = t.clone();
                 crate::builtins::construct(self, &t, args, kw)
             }
+            Value::Foreign(o) => match crate::foreign::hooks() {
+                Some(h) => h.call(self, o, args, kw),
+                None => Err(self.err("cannot call a foreign object: no interop runtime is loaded")),
+            },
             other => {
                 let t = self.type_name_of(other);
                 Err(self.err(format!("MethodError: objects of type {t} are not callable")))
@@ -810,6 +827,9 @@ impl Interp {
         let f = &self.fns[fid as usize];
         if f.methods.is_empty() {
             if let Some(b) = f.builtin {
+                if has_foreign(args, kw) {
+                    return self.call_builtin_foreign(fid, b, args, kw);
+                }
                 if self.prof.is_some() {
                     return self.call_builtin_profiled(fid, b, args, kw);
                 }
@@ -841,10 +861,19 @@ impl Interp {
         };
         if m == NO_METHOD {
             if let Some(b) = self.fns[fid as usize].builtin {
+                if has_foreign(args, kw) {
+                    return self.call_builtin_foreign(fid, b, args, kw);
+                }
                 if self.prof.is_some() {
                     return self.call_builtin_profiled(fid, b, args, kw);
                 }
                 return b(self, args, kw);
+            }
+            if has_foreign(args, kw) {
+                let name = self.fns[fid as usize].name.clone();
+                if let Some(r) = crate::foreign::fallback(self, &name, args, kw) {
+                    return r;
+                }
             }
             return Err(self.method_error(fid, args));
         }
@@ -861,6 +890,23 @@ impl Interp {
         }
         let lam = self.fns[fid as usize].methods[m as usize].lambda.clone();
         self.invoke(&lam, args, kw, &[])
+    }
+
+    /// A builtin called with a foreign argument: if it fails, the object's owner gets a go
+    /// (`length(x)`, `x + 1`, `sum(x)` on a Julia object call Julia's).
+    #[inline(never)]
+    fn call_builtin_foreign(&mut self, fid: u32, b: Builtin, args: &mut Vec<Value>, kw: &[(Sym, Value)]) -> R {
+        let saved = args.clone();
+        match b(self, args, kw) {
+            Err(Ctrl::Err(e)) => {
+                let name = self.fns[fid as usize].name.clone();
+                match crate::foreign::fallback(self, &name, &saved, kw) {
+                    Some(r) => r,
+                    None => Err(Ctrl::Err(e)),
+                }
+            }
+            r => r,
+        }
     }
 
     #[inline(never)]
@@ -1377,7 +1423,7 @@ impl Interp {
 
     #[inline(never)]
     fn eval_index(&mut self, base: &Node, idx: &[Node]) -> R {
-        let is_struct = |it: &Self, s: u32| matches!(it.stack[it.base + s as usize], Value::Struct(_) | Value::MStruct(_));
+        let is_struct = |it: &Self, s: u32| matches!(it.stack[it.base + s as usize], Value::Struct(_) | Value::MStruct(_) | Value::Foreign(_));
         if let Node::Local(s) = *base
             && !is_struct(self, s)
         {
@@ -1402,6 +1448,11 @@ impl Interp {
         let mut iv = Vec::with_capacity(idx.len());
         for x in idx {
             iv.push(self.eval(x)?);
+        }
+        if let Value::Foreign(_) = b {
+            let mut args = vec![b];
+            args.extend(iv);
+            return crate::foreign::fallback(self, "getindex", &args, &[]).unwrap_or_else(|| Err(self.err("cannot index a foreign object: no interop runtime is loaded")));
         }
         if let Value::Struct(_) | Value::MStruct(_) = b {
             let fid = self.builtin_fid("getindex");
@@ -1857,6 +1908,14 @@ impl Interp {
             Value::NamedTuple(nt) => IterSource::Vals(Rc::new(nt.1.clone())),
             Value::Str(s) => IterSource::Vals(Rc::new(s.chars().map(Value::Char).collect())),
             Value::Int(_) | Value::Float(_) | Value::Bool(_) => IterSource::Vals(Rc::new(vec![v])),
+            Value::Foreign(_) => {
+                // iterate over the owner's `collect(x)`, converted to J values
+                let c = crate::foreign::fallback(self, "collect", std::slice::from_ref(&v), &[]).unwrap_or_else(|| Err(self.err("cannot iterate a foreign object: no interop runtime is loaded")))?;
+                if let Value::Foreign(_) = c {
+                    return Err(self.err("cannot iterate over a foreign object whose `collect` is not convertible to J values"));
+                }
+                return self.iter_source(c);
+            }
             Value::Struct(_) if self.has_method("_components", &[type_of_simple(&v)]) => {
                 match self.call_global("_components", &mut vec![v])? {
                     Value::Tuple(t) => IterSource::Vals(t),
@@ -1989,6 +2048,10 @@ impl Interp {
             Value::NamedTuple(nt) => match nt.0.iter().position(|f| &**f == field) {
                 Some(i) => Ok(nt.1[i].clone()),
                 None => Err(self.err(format!("type NamedTuple has no field {field}"))),
+            },
+            Value::Foreign(f) => match crate::foreign::hooks() {
+                Some(h) => h.getproperty(self, f, field),
+                None => Err(self.err("cannot access a foreign object: no interop runtime is loaded")),
             },
             Value::Range(r) => match (field, &**r) {
                 ("start", Range::Int { start, .. }) => Ok(Value::Int(*start)),
@@ -2335,4 +2398,10 @@ impl IterSource {
             IterSource::Vals(v) => v[i].clone(),
         }
     }
+}
+
+/// Does any argument refer to another runtime's object?
+#[inline]
+fn has_foreign(args: &[Value], kw: &[(Sym, Value)]) -> bool {
+    args.iter().any(|v| matches!(v, Value::Foreign(_))) || kw.iter().any(|(_, v)| matches!(v, Value::Foreign(_)))
 }

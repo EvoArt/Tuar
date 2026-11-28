@@ -20,15 +20,12 @@ const STACK: usize = 1 << 30;
 #[global_allocator]
 static ALLOC: j_vm::alloc::Counting = j_vm::alloc::Counting;
 
-/// The precompiled standard library (built by build.rs; empty with `J_NO_AOT=1`).
-static STDLIB_OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stdlib.o"));
-static STDLIB_MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/stdlib.manifest"));
 
 fn main() {
     if let Some(code) = install::refresh() {
         std::process::exit(code);
     }
-    j_jit::aot::install_image(STDLIB_OBJ, STDLIB_MANIFEST);
+    j_jit::aot::install_image(j_image::OBJ, j_image::MANIFEST);
     let args: Vec<String> = std::env::args().skip(1).collect();
     // run on a thread with a large stack: the tree-walking interpreter recurses deeply
     let child = std::thread::Builder::new().stack_size(STACK).spawn(move || real_main(args)).expect("spawn interpreter thread");
@@ -101,6 +98,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
 fn run(src: &str, file: &str, show_last: bool, profile: bool) -> i32 {
     let mut it = Interp::new();
     j_jit::install(&mut it);
+    j_interop::install(&mut it);
     it.file = file.to_string();
     if profile {
         it.prof = Some(Box::default());
@@ -127,12 +125,15 @@ fn run(src: &str, file: &str, show_last: bool, profile: bool) -> i32 {
         let passes = it.jit.as_ref().map(|j| j.pass_times()).unwrap_or_default();
         eprint!("{}", p.report(&passes));
     }
+    drop(it);
+    j_interop::shutdown();
     code
 }
 
 fn repl() -> i32 {
     let mut it = Interp::new();
     j_jit::install(&mut it);
+    j_interop::install(&mut it);
     it.file = "REPL".into();
     j_vm::value::DISPLAY_LIMIT.store(true, std::sync::atomic::Ordering::Relaxed);
     banner::print();
@@ -150,6 +151,8 @@ fn repl() -> i32 {
             // a Windows console or mintty passes Ctrl-D / Ctrl-Z on its own line as a character
             let Some(Ok(line)) = lines.next().filter(|l| !matches!(l, Ok(l) if l.trim() == "\u{4}" || l.trim() == "\u{1a}")) else {
                 println!();
+                drop(it);
+                j_interop::shutdown();
                 return 0;
             };
             if sigint::take_discard() {

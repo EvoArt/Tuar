@@ -27,6 +27,8 @@ pub enum Value {
     Func(u32),
     Closure(Rc<Closure>),
     Type(Rc<Type>),
+    /// An object owned by another runtime (Julia, R, a host program): see `foreign.rs`.
+    Foreign(Rc<crate::foreign::Foreign>),
 }
 
 #[derive(Clone)]
@@ -232,6 +234,8 @@ pub enum Type {
     DataType,
     Struct(u32),
     Abstract(u32),
+    /// `Value::Foreign` (any runtime, any type there)
+    Foreign,
 }
 
 pub fn type_of_simple(v: &Value) -> Type {
@@ -251,6 +255,7 @@ pub fn type_of_simple(v: &Value) -> Type {
         Value::MStruct(s) => Type::Struct(s.borrow().def),
         Value::Func(_) | Value::Closure(_) => Type::Function,
         Value::Type(_) => Type::DataType,
+        Value::Foreign(_) => Type::Foreign,
     }
 }
 
@@ -310,6 +315,7 @@ impl TypeRegistry {
             Type::DataType => "DataType".into(),
             Type::Struct(i) => self.structs[*i as usize].name.to_string(),
             Type::Abstract(i) => self.abstracts[*i as usize].name.to_string(),
+            Type::Foreign => "ForeignObject".into(),
         }
     }
 
@@ -328,6 +334,7 @@ impl TypeRegistry {
             Value::Func(_) => "Function".into(),
             Value::Closure(_) => "Function".into(),
             Value::Type(_) => "DataType".into(),
+            Value::Foreign(f) => format!("{}Object", crate::foreign::runtime_name(f.rt)),
             _ => self.type_name(&type_of_simple(v)),
         }
     }
@@ -495,6 +502,7 @@ impl TypeRegistry {
             Value::MStruct(s) => self.show_struct(&s.borrow(), out),
             Value::Func(_) | Value::Closure(_) => out.push_str("#<function>"),
             Value::Type(t) => out.push_str(&self.type_name(t)),
+            Value::Foreign(f) => out.push_str(&crate::foreign::show(f, false)),
         }
         let _ = in_container;
     }
@@ -562,6 +570,7 @@ impl TypeRegistry {
             Value::Arr(a) => self.display_array(a),
             Value::Range(_) => self.show(v),
             Value::Func(_) | Value::Closure(_) => self.show(v),
+            Value::Foreign(f) => crate::foreign::show(f, true),
             _ => self.show(v),
         }
     }

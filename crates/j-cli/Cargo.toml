@@ -12,6 +12,5 @@ path = "src/main.rs"
 j-syntax = { path = "../j-syntax" }
 j-vm = { path = "../j-vm" }
 j-jit = { path = "../j-jit" }
-
-[build-dependencies]
-j-jit = { path = "../j-jit" }
+j-image = { path = "../j-image" }
+j-interop = { path = "../j-interop" }

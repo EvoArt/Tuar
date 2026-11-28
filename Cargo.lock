@@ -606,7 +606,34 @@ dependencies = [
 name = "j-cli"
 version = "0.1.0"
 dependencies = [
+ "j-image",
+ "j-interop",
  "j-jit",
+ "j-syntax",
+ "j-vm",
+]
+
+[[package]]
+name = "j-embed"
+version = "0.1.0"
+dependencies = [
+ "j-image",
+ "j-interop",
+ "j-jit",
+ "j-vm",
+]
+
+[[package]]
+name = "j-image"
+version = "0.1.0"
+dependencies = [
+ "j-jit",
+]
+
+[[package]]
+name = "j-interop"
+version = "0.1.0"
+dependencies = [
  "j-syntax",
  "j-vm",
 ]

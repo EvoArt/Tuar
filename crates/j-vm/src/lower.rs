@@ -190,7 +190,7 @@ pub struct Lambda {
 
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
-    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression",
+    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall",
 ];
 
 /// Module-qualified names that are not the plain name in J's flat namespace (`CSV.read` is not
@@ -1256,6 +1256,12 @@ impl<'a> Lowerer<'a> {
             "@printf" => {
                 let (fargs, _) = self.lower_args(args)?;
                 let fid = self.it.builtin_fid("@printf");
+                Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args: fargs, kw: vec![], cache: CallCache::default() })
+            }
+            "@jl_str" => {
+                // jl"code": Julia code, run by Julia (crates/j-interop)
+                let (fargs, _) = self.lower_args(&args[args.len().saturating_sub(1)..])?;
+                let fid = self.it.builtin_fid("julia_eval");
                 Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args: fargs, kw: vec![], cache: CallCache::default() })
             }
             "@sprintf" => {

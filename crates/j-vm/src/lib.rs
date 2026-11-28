@@ -3,6 +3,7 @@ pub mod ad;
 pub mod bayes;
 pub mod alloc;
 pub mod broadcast;
+pub mod foreign;
 pub mod builtins;
 pub mod index;
 pub mod interp;
