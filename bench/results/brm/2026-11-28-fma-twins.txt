@@ -1,0 +1,15 @@
+cluster-node (Xeon Gold 6138), srun -c2, 2026-11-28. C = commit 426a83a + fma_twin! on digamma, trigamma,
+logbeta, lstirling_asym, loggammadiv, log1pmx, erfinv, erfcinv (portable build); B = 426a83a built with
+-C target-cpu=skylake-avx512 (native-ab.txt). ns per log density + gradient, two rounds:
+GRAD C gauss_ri 9199 9212    GRAD B gauss_ri 7891 8577
+GRAD C bern_ri 53217 56641   GRAD B bern_ri 57430 58156
+GRAD C negbin 65782 66052    GRAD B negbin 68900 68871
+GRAD C beta_ri 169196 169371 GRAD B beta_ri 124036 124285   (portable 426a83a: 187015 187154)
+
+ns per call over x in 0.5..20 (cargo test specfun_speed / bench/brm/specfun.jl, Julia 1.11.1):
+             J (portable)  Julia SpecialFunctions
+loggamma     28.1          16.1
+digamma      18.7          16.7
+trigamma     10.5          10.2
+log           9.6           8.4
+j-vm tests (incl. special functions vs Julia) pass with C.

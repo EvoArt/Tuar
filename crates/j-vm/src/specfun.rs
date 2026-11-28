@@ -21,6 +21,33 @@ fn horner(x: f64, c: &[f64]) -> f64 {
     r
 }
 
+/// `fma_twin! { fn f(x: f64) -> f64 { ... } }`: `f` plus a copy compiled with the `fma` target
+/// feature, chosen at run time. In code compiled for baseline x86-64, each `jmath::fma` (every
+/// `horner` step) is a call behind a CPU check; in the copy it inlines to one instruction. The
+/// results are identical (`jmath::fma` is correctly rounded either way). Users never choose: the
+/// one `j` binary picks the faster copy on their machine.
+macro_rules! fma_twin {
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($a:ident: $t:ty),*) -> $r:ty $body:block) => {
+        $(#[$m])*
+        $vis fn $name($($a: $t),*) -> $r {
+            #[inline(always)]
+            fn body($($a: $t),*) -> $r $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "fma")]
+                unsafe fn twin($($a: $t),*) -> $r {
+                    body($($a),*)
+                }
+                if crate::jmath::has_fma() {
+                    // SAFETY: the CPU has FMA (checked at run time).
+                    return unsafe { twin($($a),*) };
+                }
+            }
+            body($($a),*)
+        }
+    };
+}
+
 const LOG2PI: f64 = 1.8378770664093456;
 const INV2PI: f64 = 0.15915494309189535;
 
@@ -156,6 +183,7 @@ static LSTIRLING: [f64; 64] = [
     0.0013020727376910496,
 ];
 
+fma_twin! {
 /// `lstirling_asym(x) = loggamma(x) - (x - 1/2) log(x) + x - log(2π)/2`
 pub fn lstirling_asym(x: f64) -> f64 {
     if x.fract() == 0.0 && x > 0.0 && x <= 64.0 {
@@ -177,7 +205,9 @@ pub fn lstirling_asym(x: f64) -> f64 {
         ],
     ) / x
 }
+}
 
+fma_twin! {
 pub fn digamma(x: f64) -> f64 {
     let mut z = x;
     let mut psi = 0.0;
@@ -198,7 +228,9 @@ pub fn digamma(x: f64) -> f64 {
     t *= t;
     psi - t * horner(t, &[0.08333333333333333, -0.008333333333333333, 0.003968253968253968, -0.004166666666666667, 0.007575757575757576, -0.021092796092796094, 0.08333333333333333, -0.4432598039215686])
 }
+}
 
+fma_twin! {
 pub fn trigamma(x: f64) -> f64 {
     if x <= 0.0 {
         let s = std::f64::consts::PI / sinpi(x);
@@ -220,6 +252,7 @@ pub fn trigamma(x: f64) -> f64 {
     psi += t + 0.5 * w;
     psi + t * w * horner(w, &[0.16666666666666666, -0.03333333333333333, 0.023809523809523808, -0.03333333333333333, 0.07575757575757576, -0.2531135531135531, 1.1666666666666667, -7.092156862745098])
 }
+}
 
 fn sinpi(x: f64) -> f64 {
     let r = x - 2.0 * (x / 2.0).round();
@@ -237,6 +270,7 @@ fn tanpi(x: f64) -> f64 {
     (std::f64::consts::PI * r).tan()
 }
 
+fma_twin! {
 /// SpecialFunctions' `loggammadiv(a, b) = log(Γ(b)/Γ(a+b))` for b ≥ 8.
 fn loggammadiv(a: f64, b: f64) -> f64 {
     let (c, x, d) = if a > b {
@@ -259,7 +293,9 @@ fn loggammadiv(a: f64, b: f64) -> f64 {
     let v = a * (log(b) - 1.0);
     if u <= v { w - u - v } else { w - v - u }
 }
+}
 
+fma_twin! {
 /// log|B(a, b)| (SpecialFunctions' `logabsbeta`, first component); NaN where B(a, b) < 0.
 pub fn logbeta(a: f64, b: f64) -> f64 {
     let (a, b) = if a > b { (b, a) } else { (a, b) };
@@ -277,6 +313,7 @@ pub fn logbeta(a: f64, b: f64) -> f64 {
     let (yab, _) = logabsgamma(a + b);
     ya + yb - yab
 }
+}
 
 // --------------------------------------------------------------------------- log/exp helpers
 
@@ -290,6 +327,7 @@ pub fn xlog1py(x: f64, y: f64) -> f64 {
     if x == 0.0 && !y.is_nan() { 0.0 } else { r }
 }
 
+fma_twin! {
 fn log1pmx_ker(x: f64) -> f64 {
     let r = x / (x + 2.0);
     let t = r * r;
@@ -299,6 +337,7 @@ fn log1pmx_ker(x: f64) -> f64 {
     );
     let hxsq = 0.5 * x * x;
     r * (hxsq + w * t) - hxsq
+}
 }
 
 /// `log(1 + x) - x`
@@ -371,6 +410,7 @@ pub fn logistic(x: f64) -> f64 {
 
 // ------------------------------------------------------------------------------- error function
 
+fma_twin! {
 pub fn erfinv(x: f64) -> f64 {
     let a = x.abs();
     if a > 1.0 {
@@ -397,6 +437,7 @@ pub fn erfinv(x: f64) -> f64 {
         horner(t, &ERFINV57_P) / (t.copysign(x) * horner(t, &ERFINV57_Q))
     }
 }
+}
 
 const ERFINV57_P: [f64; 9] = [
     0.10501311523733438116e-3,
@@ -422,6 +463,7 @@ const ERFINV57_Q: [f64; 10] = [
     0.1e1,
 ];
 
+fma_twin! {
 pub fn erfcinv(y: f64) -> f64 {
     if y > 0.0625 {
         return erfinv(1.0 - y);
@@ -441,6 +483,7 @@ pub fn erfcinv(y: f64) -> f64 {
             &[0.34654295673159511156e-9, 0.2508469079758802711487e-6, 0.47379531295974913536339e-4, 0.313206353646177688480813e-2, 0.78073489062764897214733e-1, 0.70715044799533758619993e0, 0.19998515434911215105214e1, 0.150729026927316800085e1, 0.1e1],
         ))
     }
+}
 }
 
 /// Scaled complementary error function `exp(x²) erfc(x)`.
@@ -770,5 +813,31 @@ mod tests {
         assert!(close(x, 0.4, 1e-13));
         let x = gamma_inc_inv(2.5, 0.15085496391539033, 1.0 - 0.15085496391539033);
         assert!(close(x, 1.0, 1e-12));
+    }
+}
+
+#[cfg(test)]
+mod speed {
+    /// ns per call over arguments typical of the beta/negbin families (0.5..20):
+    /// `cargo test --release -p j-vm --lib specfun_speed -- --ignored --nocapture`
+    /// (bench/brm/specfun.jl is the same loop in Julia)
+    #[test]
+    #[ignore]
+    fn specfun_speed() {
+        let xs: Vec<f64> = (0..1000).map(|i| 0.5 + 19.5 * (i as f64 + 0.5) / 1000.0).collect();
+        let fs: [(&str, fn(f64) -> f64); 4] = [("loggamma", super::loggamma), ("digamma", super::digamma), ("trigamma", super::trigamma), ("log", crate::jmath::log)];
+        for (name, f) in fs {
+            let mut best = f64::INFINITY;
+            let mut s = 0.0;
+            for _ in 0..20 {
+                let t = std::time::Instant::now();
+                for &x in &xs {
+                    s += f(std::hint::black_box(x));
+                }
+                best = best.min(t.elapsed().as_nanos() as f64 / xs.len() as f64);
+            }
+            std::hint::black_box(s);
+            println!("SPECFUN J {name} {best:.1} ns");
+        }
     }
 }
