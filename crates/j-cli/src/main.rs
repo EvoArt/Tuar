@@ -6,6 +6,7 @@
 //!   j                   REPL
 //!   j parse file.j      print the parsed S-expression (Julia-comparable)
 //!   j parse-check cases.jl expected.txt [--summary]
+//!   j build ...         compile exported functions to C (`j build --help`)
 use j_syntax::conformance;
 use j_vm::{Interp, Value};
 use std::io::{BufRead, Write};
@@ -47,7 +48,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
             0
         }
         Some("-h") | Some("--help") => {
-            println!("usage: j [--profile] [file.j | -e code] | j parse file | j parse-check cases expected [--summary]");
+            println!("usage: j [--profile] [file.j | -e code] | j build ... (compile to C; j build --help) | j parse file | j parse-check cases expected [--summary]");
             println!("environment: J_JIT=off|auto|always, J_JIT_LOG=1|ir, J_COLOR=1|0 (NO_COLOR is honoured)");
             0
         }
@@ -82,6 +83,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
             }
         }
         Some("parse-check") => parse_check(&args[1..]),
+        Some("build") => build(&args[1..]),
         Some(path) => {
             let src = match std::fs::read_to_string(path) {
                 Ok(s) => s,
@@ -194,6 +196,145 @@ fn repl() -> i32 {
         }
         println!();
     }
+}
+
+const BUILD_HELP: &str = "usage:
+  j build --r <package dir> [files.j...]   compile the package's J code (default: inst/j/*.j)
+                                           into src/ (C) and R/j_exports.R (the R functions)
+  j build -o <dir> [--name lib] files.j... a standalone C library (jrt.c, j_<lib>.c, j_<lib>.h)
+  j build --check files.j...               only report what cannot be compiled ahead of time
+
+Exported functions are marked `Base.@ccallable function f(x::Float64, ...)::Float64` and need
+concrete argument and return types: Float64, Int, Bool, Vector{Float64}, Vector{Int},
+Vector{Bool}, Matrix{Float64}, structs of Float64/Int/Bool fields, or tuples of these.";
+
+/// `j build`: J code to C (j-jit `cgen`, docs/aot-packages.md).
+fn build(args: &[String]) -> i32 {
+    let mut rpkg: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut check = false;
+    let mut files: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--r" | "-o" | "--name" if i + 1 >= args.len() => {
+                eprintln!("j build: {} needs an argument", args[i]);
+                return 2;
+            }
+            "--r" => {
+                rpkg = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "-o" => {
+                out = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--name" => {
+                name = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--check" => check = true,
+            "-h" | "--help" => {
+                println!("{BUILD_HELP}");
+                return 0;
+            }
+            f => files.push(f.to_string()),
+        }
+        i += 1;
+    }
+    let pkg_name = match &rpkg {
+        Some(dir) => {
+            let desc = std::fs::read_to_string(std::path::Path::new(dir).join("DESCRIPTION")).unwrap_or_default();
+            match desc.lines().find_map(|l| l.strip_prefix("Package:")).map(|s| s.trim().to_string()) {
+                Some(p) => Some(p),
+                None => {
+                    eprintln!("j build: {dir}/DESCRIPTION has no `Package:` field");
+                    return 1;
+                }
+            }
+        }
+        None => None,
+    };
+    if files.is_empty() {
+        if let Some(dir) = &rpkg {
+            let jdir = std::path::Path::new(dir).join("inst").join("j");
+            let mut fs: Vec<String> = std::fs::read_dir(&jdir)
+                .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "j" || x == "jl")).map(|p| p.to_string_lossy().to_string()).collect())
+                .unwrap_or_default();
+            fs.sort();
+            files = fs;
+        }
+    }
+    if files.is_empty() {
+        eprintln!("{BUILD_HELP}");
+        return 2;
+    }
+    if rpkg.is_none() && out.is_none() && !check {
+        eprintln!("j build: give --r <package dir>, -o <dir> or --check");
+        return 2;
+    }
+    let mut srcs = Vec::new();
+    for f in &files {
+        match std::fs::read_to_string(f) {
+            Ok(s) => srcs.push((f.clone(), s)),
+            Err(e) => {
+                eprintln!("j build: cannot read {f}: {e}");
+                return 1;
+            }
+        }
+    }
+    let lib_name = j_jit::cgen::c_ident(&name.or(pkg_name.clone()).unwrap_or_else(|| {
+        std::path::Path::new(&files[0]).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "lib".into())
+    }));
+    let lib = match j_jit::cgen::build(&srcs, &lib_name) {
+        Ok(l) => l,
+        Err(errs) => {
+            for e in &errs {
+                eprintln!("{e}");
+            }
+            eprintln!("j build: {} problem(s); nothing written", errs.len());
+            return 1;
+        }
+    };
+    if check {
+        println!("ok: {} exported function(s) compile ahead of time", lib.exports.len());
+        return 0;
+    }
+    let dir = rpkg.clone().or(out).unwrap();
+    for (path, text) in j_jit::cgen::files(&lib, pkg_name.as_deref()) {
+        let p = std::path::Path::new(&dir).join(&path);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&p, text) {
+            eprintln!("j build: cannot write {}: {e}", p.display());
+            return 1;
+        }
+    }
+    if let (Some(dir), Some(pkg)) = (&rpkg, &pkg_name) {
+        let src = std::path::Path::new(dir).join("src");
+        for mk in ["Makevars", "Makevars.win"] {
+            let p = src.join(mk);
+            match std::fs::read_to_string(&p) {
+                Ok(t) if !t.contains("BLAS_LIBS") => eprintln!("j build: note: add `PKG_LIBS = $(BLAS_LIBS) $(FLIBS)` to src/{mk} (J's matrix products call R's BLAS)"),
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = std::fs::write(&p, "# J compiled code (j build) calls R's BLAS for matrix products
+PKG_LIBS = $(BLAS_LIBS) $(FLIBS)
+");
+                }
+            }
+        }
+        let ns = std::fs::read_to_string(std::path::Path::new(dir).join("NAMESPACE")).unwrap_or_default();
+        if !ns.contains("useDynLib") {
+            eprintln!("j build: note: NAMESPACE needs (or use roxygen with R/j_exports.R):
+{}", j_jit::cgen::rglue::namespace(&lib, pkg));
+        }
+    }
+    let names: Vec<&str> = lib.exports.iter().map(|e| e.name.as_str()).collect();
+    println!("j build: {} exported function(s) ({}) written to {dir}", lib.exports.len(), names.join(", "));
+    0
 }
 
 fn parse_check(args: &[String]) -> i32 {

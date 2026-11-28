@@ -1,0 +1,17 @@
+# J compiled into an R package (examples/rpkg/jkernels, `j build --r`) vs idiomatic R vs J's JIT.
+# bench/aot/run.sh as one SLURM job (srun -c2 --mem=4G), node cluster-node, 2026-11-28T21:02Z,
+# working tree of the session 16 commit. Conda R 4.6.2 (reference BLAS), conda gcc 16 -O2.
+# Seconds per call; data: n = 100000, p = 10 (logistic), 200 normal values (rwmh).
+RESULT logistic_ll jkernels 0.00442
+RESULT logistic_ll R 0.02166
+RESULT logistic_grad jkernels 0.01946
+RESULT logistic_grad R 0.01146
+RESULT rwmh_20000 jkernels 0.0108
+RESULT rwmh_20000 R 0.1215
+RESULT logistic_ll J 0.0043820255
+RESULT logistic_grad J 0.01254530202
+RESULT rwmh_20000 J 0.0072209425999999995
+# Notes: logistic_grad recomputes logistic(eta[i]) once per column (p exps per row) in both J
+# versions; R computes it once and calls BLAS. Compiled C is slower than the JIT there
+# (each logistic -> jrt_exp goes through the FMA dispatch, an out-of-line call) and in rwmh
+# (R's unif_rand/norm_rand vs J's ziggurat).

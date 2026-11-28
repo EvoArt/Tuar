@@ -350,6 +350,12 @@ impl Interp {
             Expr::Node(h, a) if h == "struct" => self.define_struct(a, line),
             Expr::Node(h, a) if h == "abstract" => self.define_abstract(&a[0], line),
             Expr::Node(h, a) if h == "macrocall" && a[0].as_sym() == Some("Core.@doc") => self.run_stmt(&a[2], line),
+            // `Base.@ccallable function f(...)::R`: an export of a library compiled ahead of time
+            // (`j build`); here, the plain definition
+            Expr::Node(h, a) if h == "macrocall" && is_ccallable(&a[0]) => match a[1..].iter().find(|x| !matches!(x, Expr::Line(_))) {
+                Some(def) => self.run_stmt(def, line),
+                None => Ok(Value::Nothing),
+            },
             Expr::Node(h, a) if h == "const" => {
                 if self.base_mode {
                     if let Expr::Node(_, b) = &a[0] {
@@ -2271,6 +2277,15 @@ fn float_fast(op: BinOp, a: f64, b: f64) -> Option<Value> {
 /// Julia's `x^n` for integer n (compensated power by squaring).
 pub fn pow_int(x: f64, n: i64) -> f64 {
     crate::jmath::pow_int(x, n)
+}
+
+/// `@ccallable` or `Base.@ccallable` (parsed as `(. Base (inert @ccallable))`).
+fn is_ccallable(m: &Expr) -> bool {
+    match m {
+        Expr::Sym(s) => s == "@ccallable",
+        Expr::Node(h, a) if h == "." => matches!(a.last(), Some(Expr::Node(q, y)) if (q == "inert" || q == "quote") && y.first().and_then(|e| e.as_sym()) == Some("@ccallable")),
+        _ => false,
+    }
 }
 
 fn is_method_def(lhs: &Expr) -> bool {

@@ -1185,11 +1185,19 @@ impl<'a> Lowerer<'a> {
         let line = self.line;
         let name = match &a[0] {
             Expr::Sym(s) => s.clone(),
-            Expr::Node(h, x) if h == "." => x.last().and_then(|e| e.as_sym()).unwrap_or("").to_string(),
+            // `Base.@ccallable` parses as `(. Base (inert @ccallable))`
+            Expr::Node(h, x) if h == "." => match x.last() {
+                Some(Expr::Node(q, y)) if (q == "inert" || q == "quote") && y.len() == 1 => y[0].as_sym().unwrap_or("").to_string(),
+                Some(e) => e.as_sym().unwrap_or("").to_string(),
+                None => String::new(),
+            },
             _ => String::new(),
         };
         let args = &a[1..];
         match name.as_str() {
+            // exported entry point of a library compiled ahead of time (`j build`, j-jit cgen.rs);
+            // when the file just runs, it is the plain definition
+            "@ccallable" => self.lower_block(args),
             "@time" => Ok(Node::Measure(Measure::Time, Box::new(self.lower_block(args)?))),
             "@elapsed" => Ok(Node::Measure(Measure::Elapsed, Box::new(self.lower_block(args)?))),
             "@allocated" => Ok(Node::Measure(Measure::Allocated, Box::new(self.lower_block(args)?))),

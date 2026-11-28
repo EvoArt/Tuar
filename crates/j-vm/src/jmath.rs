@@ -6,7 +6,7 @@
 
 /// `(log(1 + j/128) hi, lo)` for j = 0..=128.
 #[rustfmt::skip]
-static T_LOG: [(f64, f64); 129] = [
+pub static T_LOG: [(f64, f64); 129] = [
     (0.0, 0.0),
     (0.007782140442941454, -8.865052917267247e-13),
     (0.015504186536418274, -4.530198941364935e-13),
@@ -336,7 +336,7 @@ pub fn log10(x: f64) -> f64 {
 // 2^(j/256) in extended precision (upper part with the exponent bits stripped, plus 8 bits of the
 // lower part).
 #[rustfmt::skip]
-static J_TABLE: [u64; 256] = [
+pub static J_TABLE: [u64; 256] = [
     0x0000000000000000, 0xaac00b1afa5abcbe, 0x9b60163da9fb3335, 0xab502168143b0280,
     0xadc02c9a3e778060, 0x656037d42e11bbcc, 0xa7a04315e86e7f84, 0x84c04e5f72f654b1,
     0x8d7059b0d3158574, 0xa510650a0e3c1f88, 0xa8d0706b29ddf6dd, 0x83207bd42b72a836,
@@ -668,7 +668,7 @@ fn pow_int_impl<F: Fma>(x: f64, n: i64) -> f64 {
     if x.is_finite() && err.is_finite() { F::fma(x, y, err) } else { x * y }
 }
 
-static T_LOG_COMPACT: [(u64, u64); 128] = crate::log_ext_table::T_LOG_COMPACT;
+pub static T_LOG_COMPACT: [(u64, u64); 128] = crate::log_ext_table::T_LOG_COMPACT;
 
 #[inline(always)]
 fn log_ext<F: Fma>(xu: u64) -> (f64, f64) {

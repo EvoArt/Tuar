@@ -11,6 +11,7 @@
 pub mod ad;
 pub mod aot;
 pub mod build;
+pub mod cgen;
 mod codegen;
 pub mod fuse;
 pub mod infer;
@@ -93,6 +94,10 @@ pub struct Jit {
     dump: bool,
     /// Cumulative compile time per pass (seconds): build, infer, rc, codegen, cranelift.
     pub times: [f64; 5],
+    /// Ahead-of-time C (`cgen`): infer and lower every specialisation (fusion, reference
+    /// counting) but generate no machine code, and never use the precompiled image (C needs the
+    /// IR of standard-library functions too).
+    pub c_only: bool,
 }
 
 pub const PASSES: [&str; 5] = ["build", "infer", "rc", "codegen", "cranelift"];
@@ -155,6 +160,7 @@ impl Jit {
             log: std::env::var("J_JIT_LOG").is_ok_and(|v| !v.is_empty() && v != "0"),
             dump: std::env::var("J_JIT_LOG").is_ok_and(|v| v == "ir"),
             times: [0.0; 5],
+            c_only: false,
         }
     }
 
@@ -165,7 +171,7 @@ impl Jit {
         }
         let method = &it.fns[fid as usize].methods[m as usize];
         let lam = method.lambda.clone();
-        if self.aot.is_none() {
+        if self.aot.is_none() && !self.c_only {
             if let Some(sid) = self.spec_precompiled(it, fid, m, &params, &lam) {
                 return Ok(sid);
             }
@@ -267,6 +273,12 @@ impl Jit {
     fn sig_desc(&self, sid: usize) -> String {
         let s = &self.specs[sid];
         format!("{}({})", s.name, s.params.iter().map(|k| format!("::{}", k.name())).collect::<Vec<_>>().join(", "))
+    }
+
+    /// `c_only`: infer and lower method `m` of `fid` for `kinds` and everything it calls.
+    pub fn ensure_c(&mut self, it: &mut Interp, fid: u32, m: u32, kinds: Vec<Kind>) -> Result<usize, String> {
+        self.check_epoch(it);
+        self.ensure(it, fid, m, kinds).map_err(|Bail(why)| why)
     }
 
     /// Infer and compile the root specialisation and everything it calls.
@@ -420,6 +432,12 @@ impl Jit {
             s.ctys = ctys;
         }
         self.times[2] += t_rc.elapsed().as_secs_f64();
+        if self.c_only {
+            for &sid in group {
+                self.specs[sid].state = SpecState::Compiled;
+            }
+            return Ok(());
+        }
         let t_gen = std::time::Instant::now();
         // declare everything first so the group can call itself
         let mut entries = Vec::new();
