@@ -2238,11 +2238,37 @@ fn clone_params(p: &[crate::lower::ParamSpec]) -> Vec<crate::lower::ParamSpec> {
         .collect()
 }
 
-/// Cheap type key of up to 4 arguments for inline caches; 0 means "don't cache".
+/// Cheap type key of the arguments for inline caches and tier slots; 0 means "don't cache".
+/// Up to 4 arguments are packed (16 bits each, the count in the top bits); 5 to 16 arguments get
+/// an interned id with 15 in the top bits (functions with many parameters compile too).
 fn arg_key(args: &[Value]) -> u64 {
-    if args.len() > 4 {
+    if args.len() <= 4 {
+        return arg_key_packed(args);
+    }
+    if args.len() > 16 {
         return 0;
     }
+    thread_local! {
+        static LONG_KEYS: std::cell::RefCell<std::collections::HashMap<(u8, [u16; 16]), u64>> = Default::default();
+    }
+    let mut codes = [0u16; 16];
+    for (i, chunk) in args.chunks(4).enumerate() {
+        let k = arg_key_packed(chunk);
+        if k == 0 {
+            return 0;
+        }
+        for j in 0..chunk.len() {
+            codes[4 * i + j] = ((k >> (16 * j)) & 0xffff) as u16;
+        }
+    }
+    LONG_KEYS.with(|m| {
+        let mut m = m.borrow_mut();
+        let n = m.len() as u64;
+        *m.entry((args.len() as u8, codes)).or_insert((15u64 << 60) | (n + 1))
+    })
+}
+
+fn arg_key_packed(args: &[Value]) -> u64 {
     let mut key = 0u64;
     for (i, a) in args.iter().enumerate() {
         let t: u64 = match a {

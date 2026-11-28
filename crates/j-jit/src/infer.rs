@@ -54,6 +54,14 @@ pub enum Intr {
     /// index into `MATH3`
     Math3(usize),
     IsInteger,
+    /// `iszero`, `isone`, `isnan`, `isinf`, `isfinite` (mode 0-4) of an Int or Float
+    Pred(u8),
+    /// `isempty(a)` of an array
+    IsEmpty,
+    /// `min(x, y)` / `max(x, y)` of two Int or Float scalars
+    MinMax(bool),
+    /// `eps(x)` of a Float64
+    Eps,
     Clamp,
     /// `_check_dom` / `_check_arg` (builtin fid): a branch, the runtime is called only to raise
     Check(u32),
@@ -207,6 +215,9 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
         ("abs", [Kind::Int | Kind::Float]) => Intr::Abs,
         ("abs2", [Kind::Int | Kind::Float]) => Intr::Abs2,
         ("length" | "lastindex", [k]) if k.is_array() => Intr::Length,
+        ("isempty", [k]) if k.is_array() => Intr::IsEmpty,
+        ("min" | "max", [x, y]) if scalar(*x) && scalar(*y) => Intr::MinMax(name == "max"),
+        ("eps", [Kind::Float]) => Intr::Eps,
         ("size" | "lastindex", [k, Kind::Int]) if k.is_array() => Intr::Size,
         ("float", [k]) if scalar(*k) => Intr::ToFloat,
         ("iseven", [Kind::Int]) => Intr::IsEven,
@@ -219,6 +230,9 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
             Intr::Math3(j_vm::builtins::MATH3.iter().position(|m| m.0 == name).unwrap())
         }
         ("isinteger", [k]) if scalar(*k) => Intr::IsInteger,
+        ("iszero" | "isone" | "isnan" | "isinf" | "isfinite", [k]) if scalar(*k) => {
+            Intr::Pred(["iszero", "isone", "isnan", "isinf", "isfinite"].iter().position(|n| *n == name).unwrap() as u8)
+        }
         ("clamp", [x, l, h]) if scalar(*x) && scalar(*l) && scalar(*h) => Intr::Clamp,
         ("_check_dom", [Kind::Bool, Kind::Const(_), v, Kind::Const(_)]) if scalar(*v) => Intr::Check(fid),
         ("_check_arg", [Kind::Bool, Kind::Const(_), Kind::Const(_)]) => Intr::Check(fid),
@@ -233,12 +247,12 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
 
 pub fn intr_kind(i: Intr, args: &[Kind]) -> Kind {
     match i {
-        Intr::Math1(_) | Intr::Sqrt | Intr::ToFloat => Kind::Float,
+        Intr::Math1(_) | Intr::Sqrt | Intr::ToFloat | Intr::Eps => Kind::Float,
         Intr::Abs | Intr::Abs2 => args[0],
         Intr::Length | Intr::Size => Kind::Int,
-        Intr::IsEven | Intr::IsOdd | Intr::IsInteger => Kind::Bool,
+        Intr::IsEven | Intr::IsOdd | Intr::IsInteger | Intr::Pred(_) | Intr::IsEmpty => Kind::Bool,
         Intr::Math2(_) | Intr::Math3(_) => Kind::Float,
-        Intr::Clamp => {
+        Intr::Clamp | Intr::MinMax(_) => {
             if args.iter().all(|k| *k == Kind::Int) {
                 Kind::Int
             } else {

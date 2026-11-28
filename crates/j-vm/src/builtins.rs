@@ -1009,6 +1009,14 @@ fn minmax_impl(it: &mut Interp, name: &str, a: &mut Vec<Value>, want_max: bool) 
             if p.is_nan() {
                 continue;
             }
+            // Julia orders -0.0 below 0.0 in min/max
+            if p == q && matches!((&best, x), (Value::Float(_), Value::Float(_))) {
+                let take = if want_max { p.is_sign_negative() && !q.is_sign_negative() } else { q.is_sign_negative() && !p.is_sign_negative() };
+                if take {
+                    best = x.clone();
+                }
+                continue;
+            }
         }
         let better = if want_max { isless(it, &best, x)? } else { isless(it, x, &best)? };
         if better {
@@ -1213,9 +1221,16 @@ fn b_eps(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     match a.first() {
         None | Some(Value::Type(_)) => Ok(Value::Float(f64::EPSILON)),
         Some(v) => {
-            let x = to_f64(it, v)?.abs();
-            let next = f64::from_bits(x.to_bits() + 1);
-            Ok(Value::Float(next - x))
+            // Julia: 2^(exponent(x) - 52) for finite |x| >= floatmin, nextfloat(0.0) below that,
+            // NaN for Inf and NaN (as the JIT's native eps)
+            let e = (to_f64(it, v)?.to_bits() >> 52) & 0x7ff;
+            Ok(Value::Float(if e == 0x7ff {
+                f64::NAN
+            } else if e >= 53 {
+                f64::from_bits((e - 52) << 52)
+            } else {
+                f64::from_bits(1 << e.saturating_sub(1))
+            }))
         }
     }
 }
@@ -2678,6 +2693,41 @@ fn b_unique(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::arr(Array::from_values(out, vec![n])))
 }
 
+/// `_levelcodes(v, levels)`: for each element of `v`, its 1-based position in `levels` (0 when
+/// absent), for coding categorical columns (one pass with a hash map when the levels are strings).
+fn b_levelcodes(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "_levelcodes", a, 2, 2)?;
+    let vals = values_of(it, &a[0])?;
+    let lv = values_of(it, &a[1])?;
+    let all_str = lv.iter().all(|v| matches!(v, Value::Str(_)));
+    let mut map: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
+    if all_str {
+        for (j, v) in lv.iter().enumerate() {
+            if let Value::Str(s) = v {
+                map.entry(&**s).or_insert(j as i64 + 1);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(vals.len());
+    for v in &vals {
+        let code = match v {
+            Value::Str(s) if all_str => *map.get(&**s).unwrap_or(&0),
+            _ => {
+                let mut c = 0;
+                for (j, l) in lv.iter().enumerate() {
+                    if values_equal(it, l, v)? {
+                        c = j as i64 + 1;
+                        break;
+                    }
+                }
+                c
+            }
+        };
+        out.push(code);
+    }
+    Ok(Value::arr(Array { dims: vec![out.len()], data: ArrData::I64(out) }))
+}
+
 fn b_reverse(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "reverse", a, 1, 1)?;
     if let Value::Str(s) = &a[0] {
@@ -3609,6 +3659,7 @@ pub fn register(it: &mut Interp) {
         ("first", b_first),
         ("last", b_last),
         ("unique", b_unique),
+        ("_levelcodes", b_levelcodes),
         ("reverse", b_reverse),
         ("reverse!", b_reverse_inplace),
         ("sort", b_sort),

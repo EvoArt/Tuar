@@ -182,17 +182,21 @@ function _fcols(fac::_Factor, df, rows)
     fac.levels === nothing && return reshape(Float64.(v), n, 1)
     lv = fac.levels
     off = fac.full ? 0 : 1
-    M = zeros(n, length(lv) - off)
+    codes = _levelcodes(v, lv)
+    k = n == 0 || minimum(codes) > 0 ? nothing : findfirst(c -> c == 0, codes)
+    k === nothing || throw(ArgumentError("$(fac.key): value $(repr(v[k])) is not one of the levels the model was fitted with ($(join([repr(l) for l in lv], ", ")))"))
+    _dummy_cols(codes, length(lv) - off, off)
+end
+
+# indicator columns from level codes: column c - off is 1 where the code is c
+function _dummy_cols(codes::Vector{Int}, k::Int, off::Int)
+    n = length(codes)
+    M = zeros(n, k)
     for i in 1:n
-        k = 0
-        for j in eachindex(lv)
-            if v[i] == lv[j]
-                k = j
-                break
-            end
+        c = codes[i] - off
+        if c > 0
+            M[i, c] = 1.0
         end
-        k == 0 && throw(ArgumentError("$(fac.key): value $(repr(v[i])) is not one of the levels the model was fitted with ($(join([repr(l) for l in lv], ", ")))"))
-        k > off && (M[i, k - off] = 1.0)
     end
     M
 end
@@ -262,13 +266,20 @@ end
 
 function _modelmatrix(sch::_Schema, df, rows)
     n = length(rows)
-    blocks = Any[]
-    sch.formula.intercept && push!(blocks, ones(n, 1))
-    for facs in sch.terms
-        push!(blocks, _kron_cols([_fcols(fac, df, rows) for fac in facs]))
+    X = zeros(n, length(sch.names))
+    k = 0
+    if sch.formula.intercept
+        X[:, 1] = ones(n)
+        k = 1
     end
-    isempty(blocks) && return zeros(n, 0)
-    return hcat(blocks...)
+    for facs in sch.terms
+        B = _kron_cols([_fcols(fac, df, rows) for fac in facs])
+        for j in 1:size(B, 2)
+            X[:, k + j] = B[:, j]
+        end
+        k += size(B, 2)
+    end
+    X
 end
 
 function _response(f::FormulaTerm, df, rows)
@@ -450,17 +461,51 @@ function _pred_inv(U, piv, rank::Int)
     M[ip, ip]
 end
 
+# X'WX and X'Wr for diagonal weights w
+function _xtwx(X::Matrix{Float64}, w::Vector{Float64}, r::Vector{Float64})
+    n, p = size(X)
+    A = zeros(p, p)
+    b = zeros(p)
+    for j in 1:p
+        sb = 0.0
+        for i in 1:n
+            sb += X[i, j] * w[i] * r[i]
+        end
+        b[j] = sb
+        for k in j:p
+            s = 0.0
+            for i in 1:n
+                s += X[i, j] * w[i] * X[i, k]
+            end
+            A[j, k] = s
+            A[k, j] = s
+        end
+    end
+    (A, b)
+end
+
 # one weighted least-squares solve with a fixed pivot order (GLM.jl's delbeta! with weights)
 function _wls(X, w, r, piv, rank)
-    WX = X .* w
-    A = WX' * X
-    b = WX' * r
+    A, b = _xtwx(X, w, r)
     U, info = _chol_upper(A[piv, piv], rank)
     info == 0 || throw(PosDefException(info))
     (U, _pred_solve(U, piv, rank, b))
 end
 
-_hasintercept(X) = any(j -> all(x -> x == 1.0, X[:, j]), 1:size(X, 2))
+function _hasintercept(X::Matrix{Float64})
+    n, p = size(X)
+    for j in 1:p
+        ones_ = true
+        for i in 1:n
+            if X[i, j] != 1.0
+                ones_ = false
+                break
+            end
+        end
+        ones_ && return true
+    end
+    false
+end
 
 function _weightsvec(w, n)
     w === nothing && return Float64[]
@@ -490,13 +535,13 @@ function _lm(sch, X::Matrix{Float64}, y::Vector{Float64}, wts, dropcollinear)
     n, p = size(X)
     length(y) == n || throw(DimensionMismatch("number of rows in X and y must match"))
     w = _weightsvec(wts, n)
-    WX = isempty(w) ? X : X .* w
-    U, piv, rank = _pchol(WX' * X, -1.0)
+    A, Xty = _xtwx(X, isempty(w) ? ones(n) : w, y)
+    U, piv, rank = _pchol(A, -1.0)
     if !dropcollinear && rank < p
         throw(PosDefException(rank + 1))
     end
     # installed into a zero start as GLM.jl does (a dropped column's -0.0 step becomes 0.0)
-    beta = zeros(p) .+ _pred_solve(U, piv, rank, WX' * y)
+    beta = zeros(p) .+ _pred_solve(U, piv, rank, Xty)
     mu = X * beta
     r = y - mu
     rss = isempty(w) ? sum(abs2, r) : sum(abs2.(r) .* w)
@@ -717,11 +762,11 @@ dispersion_parameter(::Union{Bernoulli, Binomial, Poisson}) = false
 function _safe_int(x)
     r = round(Int, x)
     abs(x - r) <= eps(x) && return r
-    error("InexactError: Int64($x)")
+    error("InexactError: Int64 (a Binomial count times its weight must be a whole number)")
 end
 
 loglik_obs(::Bernoulli, y, μ, wt, ϕ) = wt * logpdf(Bernoulli(μ), y)
-loglik_obs(::Binomial, y, μ, wt, ϕ) = logpdf(Binomial(Int(wt), μ), _safe_int(y * wt))
+loglik_obs(::Binomial, y, μ, wt, ϕ) = logpdf(Binomial(_safe_int(wt), μ), _safe_int(y * wt))
 loglik_obs(::Gamma, y, μ, wt, ϕ) = wt * logpdf(Gamma(inv(ϕ), μ * ϕ), y)
 loglik_obs(::Geometric, y, μ, wt, ϕ) = wt * logpdf(Geometric(1 / (μ + 1)), y)
 loglik_obs(::InverseGaussian, y, μ, wt, ϕ) = wt * logpdf(InverseGaussian(μ, inv(ϕ)), y)
@@ -830,9 +875,9 @@ function _initialeta(d, l, y::Vector{Float64}, wts::Vector{Float64}, off::Vector
     n = length(y)
     eta = zeros(n)
     for i in 1:n
-        eta[i] = linkfun(l, mustart(d, y[i], isempty(wts) ? 1.0 : wts[i]))
+        eta[i] = linkfun(l, mustart(d, y[i], length(wts) == 0 ? 1.0 : wts[i]))
     end
-    isempty(off) ? eta : eta .- off
+    length(off) == 0 ? eta : eta .- off
 end
 
 # the state of the response at linear predictor `lp` (GlmResp after updateμ!)
@@ -1009,22 +1054,30 @@ end
 
 vcov(m::GeneralizedLinearModel) = _pred_inv(m.U, m.piv, m.rank) .* dispersion(m, true)
 
-function loglikelihood(m::GeneralizedLinearModel)
-    y = m.y
-    mu = m.st.mu
+# Σ loglik_obs over the observations (μ[i], or one mean μ0 for every observation when μ is empty)
+function _loglik_sum(d, y::Vector{Float64}, mu::Vector{Float64}, μ0::Float64, wts::Vector{Float64}, ϕ::Float64)
     ll = 0.0
-    if !isempty(m.wts)
-        ϕ = deviance(m) / sum(m.wts)
-        for i in eachindex(y)
-            ll += loglik_obs(m.d, y[i], mu[i], m.wts[i], ϕ)
-        end
-    else
-        ϕ = deviance(m) / length(y)
-        for i in eachindex(y)
-            ll += loglik_obs(m.d, y[i], mu[i], 1, ϕ)
-        end
+    unit = length(wts) == 0
+    one_mean = length(mu) == 0
+    for i in eachindex(y)
+        ll += loglik_obs(d, y[i], one_mean ? μ0 : mu[i], unit ? 1.0 : wts[i], ϕ)
     end
     ll
+end
+
+# Σ wᵢ devresid(yᵢ, μ0) for one mean μ0
+function _devresid_sum(d, y::Vector{Float64}, μ0::Float64, wts::Vector{Float64})
+    dev = 0.0
+    unit = length(wts) == 0
+    for i in eachindex(y)
+        dev += (unit ? 1.0 : wts[i]) * devresid(d, y[i], μ0)
+    end
+    dev
+end
+
+function loglikelihood(m::GeneralizedLinearModel)
+    ϕ = deviance(m) / (isempty(m.wts) ? length(m.y) : sum(m.wts))
+    _loglik_sum(m.d, m.y, m.st.mu, 0.0, m.wts, ϕ)
 end
 
 # the null model: intercept only (or nothing at all), with the same offset and weights
@@ -1039,27 +1092,15 @@ function _nullmean(m::GeneralizedLinearModel)
 end
 
 function nulldeviance(m::GeneralizedLinearModel)
-    if isempty(m.offset)
-        mu = _nullmean(m)
-        dev = 0.0
-        for i in eachindex(m.y)
-            dev += (isempty(m.wts) ? 1.0 : m.wts[i]) * devresid(m.d, m.y[i], mu)
-        end
-        return dev
-    end
+    isempty(m.offset) && return _devresid_sum(m.d, m.y, _nullmean(m), m.wts)
     m.intercept && return deviance(_nullmodel(m))
     return sum(_glm_state(m.d, m.link, m.y, zeros(length(m.y)), m.wts, m.offset).devres)
 end
 
 function nullloglikelihood(m::GeneralizedLinearModel)
     if isempty(m.offset)
-        mu = _nullmean(m)
         ϕ = nulldeviance(m) / (isempty(m.wts) ? length(m.y) : sum(m.wts))
-        ll = 0.0
-        for i in eachindex(m.y)
-            ll += loglik_obs(m.d, m.y[i], mu, isempty(m.wts) ? 1 : m.wts[i], ϕ)
-        end
-        return ll
+        return _loglik_sum(m.d, m.y, Float64[], _nullmean(m), m.wts, ϕ)
     end
     m.intercept && return loglikelihood(_nullmodel(m))
     error("nullloglikelihood: a model with an offset and no intercept has no null model to fit")
@@ -1124,7 +1165,7 @@ predict(m::GeneralizedLinearModel, X::AbstractMatrix; offset = nothing, interval
 
 # maximum-likelihood θ of a negative binomial with means μ (GLM.jl's Newton iteration)
 function _mle_for_θ(y::Vector{Float64}, μ::Vector{Float64}, wts::Vector{Float64}, maxiter, tol)
-    unit = isempty(wts)
+    unit = length(wts) == 0
     n = unit ? length(y) : sum(wts)
     s = 0.0
     for i in eachindex(y)

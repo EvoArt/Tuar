@@ -193,7 +193,7 @@ impl<'a> Fz<'a> {
         };
         let t = infer::resolve(self.it, f, elts).ok()?;
         let pure = match t {
-            Target::Intr(Intr::Check(_) | Intr::ToInt(..) | Intr::Length | Intr::Size) => return None,
+            Target::Intr(Intr::Check(_) | Intr::ToInt(..) | Intr::Length | Intr::Size | Intr::IsEmpty) => return None,
             Target::Intr(i) => {
                 if infer::intr_kind(i, elts) != elt {
                     return None;

@@ -1173,7 +1173,7 @@ impl<'a> Rev<'a> {
                 }
                 Ok(())
             }
-            Target::Rt(_) => match (name.as_str(), args.len()) {
+            Target::Rt(_) | Target::Intr(infer::Intr::MinMax(_)) => match (name.as_str(), args.len()) {
                 ("min" | "max", 2) => {
                     let (pa, pb) = (self.prim(args[0])?, self.prim(args[1])?);
                     let c = self.g.bin(if name == "min" { BinOp::Le } else { BinOp::Ge }, pa, pb)?;

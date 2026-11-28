@@ -339,7 +339,7 @@ impl<'a> Fwd<'a> {
                 self.sum(ts)
             }
             Target::Intr(infer::Intr::Math2(_)) => self.rule_math2(&name, args),
-            Target::Rt(_) => match (name.as_str(), args.len()) {
+            Target::Rt(_) | Target::Intr(infer::Intr::MinMax(_)) => match (name.as_str(), args.len()) {
                 ("min" | "max", 2) => {
                     let c = self.g.bin(if name == "min" { BinOp::Le } else { BinOp::Ge }, args[0], args[1])?;
                     let (ta, tb) = (self.tz(args[0])?, self.tz(args[1])?);

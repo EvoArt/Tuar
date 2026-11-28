@@ -1115,6 +1115,34 @@ impl<'a, 'b> Gen<'a, 'b> {
                     self.b.ins().fcmp(FloatCC::Equal, d, zero)
                 }
             },
+            Intr::Pred(mode) => match k0 {
+                Kind::Int => match mode {
+                    0 => self.b.ins().icmp_imm(IntCC::Equal, args[0], 0),
+                    1 => self.b.ins().icmp_imm(IntCC::Equal, args[0], 1),
+                    2 | 3 => self.b.ins().iconst(types::I8, 0),
+                    _ => self.b.ins().iconst(types::I8, 1),
+                },
+                _ => {
+                    let x = args[0];
+                    match mode {
+                        0 | 1 => {
+                            let c = self.b.ins().f64const(mode as f64);
+                            self.b.ins().fcmp(FloatCC::Equal, x, c)
+                        }
+                        2 => self.b.ins().fcmp(FloatCC::Unordered, x, x),
+                        3 => {
+                            let a = self.b.ins().fabs(x);
+                            let inf = self.b.ins().f64const(f64::INFINITY);
+                            self.b.ins().fcmp(FloatCC::Equal, a, inf)
+                        }
+                        // Julia: !isnan(x - x)
+                        _ => {
+                            let d = self.b.ins().fsub(x, x);
+                            self.b.ins().fcmp(FloatCC::Ordered, d, d)
+                        }
+                    }
+                }
+            },
             Intr::Check(_) | Intr::ToInt(..) => unreachable!("handled at the call"),
             Intr::Abs => match k0 {
                 Kind::Int => self.b.ins().iabs(args[0]),
@@ -1125,6 +1153,41 @@ impl<'a, 'b> Gen<'a, 'b> {
                 _ => self.b.ins().fmul(args[0], args[0]),
             },
             Intr::Length => self.arr_len(k0, args),
+            // Cranelift's fmin/fmax propagate NaN and order -0.0 below 0.0, as Julia's min/max
+            Intr::MinMax(is_max) => {
+                if kinds.iter().all(|k| *k == Kind::Int) {
+                    if is_max { self.b.ins().smax(args[0], args[1]) } else { self.b.ins().smin(args[0], args[1]) }
+                } else {
+                    let x = self.to_f64(k0, args[0]);
+                    let y = self.to_f64(kinds[1], args[1]);
+                    if is_max { self.b.ins().fmax(x, y) } else { self.b.ins().fmin(x, y) }
+                }
+            }
+            // Julia: finite |x| >= floatmin gives 2^(exponent(x) - 52), smaller |x| nextfloat(0.0),
+            // Inf and NaN give NaN; from the exponent bits e: e >= 53 -> bits (e - 52) << 52,
+            // else the subnormal 1 << max(e - 1, 0)
+            Intr::Eps => {
+                let bits = self.b.ins().bitcast(types::I64, MemFlagsData::new(), args[0]);
+                let sh = self.b.ins().ushr_imm(bits, 52);
+                let e = self.b.ins().band_imm(sh, 0x7ff);
+                let big = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, e, 53);
+                let em = self.b.ins().iadd_imm(e, -52);
+                let nb = self.b.ins().ishl_imm(em, 52);
+                let e1 = self.b.ins().iadd_imm(e, -1);
+                let zero = self.iconst(0);
+                let e1 = self.b.ins().smax(e1, zero);
+                let one = self.iconst(1);
+                let sb = self.b.ins().ishl(one, e1);
+                let rb = self.b.ins().select(big, nb, sb);
+                let r = self.b.ins().bitcast(types::F64, MemFlagsData::new(), rb);
+                let special = self.b.ins().icmp_imm(IntCC::Equal, e, 0x7ff);
+                let nan = self.b.ins().f64const(f64::NAN);
+                self.b.ins().select(special, nan, r)
+            }
+            Intr::IsEmpty => {
+                let n = self.arr_len(k0, args);
+                self.b.ins().icmp_imm(IntCC::Equal, n, 0)
+            }
             Intr::Size => {
                 // T0's `size(a, d)`: d < 1 is an error, dimensions past ndims are 1
                 let nw = k0.words();
