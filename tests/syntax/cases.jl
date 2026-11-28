@@ -522,3 +522,23 @@ a -(x)^2
 -()
 #---
 -(x)
+#---
+export
+    a,
+    b
+#---
+module M
+export
+    f, g,
+    h
+end
+#---
+quote Base.$f(x) end
+#---
+quote Base.$(f)[1] end
+#---
+quote f(::$T, x::$S) = 1 end
+#---
+Λ▔ = [1]
+#---
+a█b = ─ + 1

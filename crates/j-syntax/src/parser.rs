@@ -785,11 +785,21 @@ impl Parser {
         self.parse_factor()
     }
 
+    /// The type after `::`; in a quote it may be interpolated, `x::$T` → (:: x ($ T)).
+    fn parse_type_after_colons(&mut self) -> PResult<Expr> {
+        if self.is_op("$") {
+            self.next();
+            let a = self.parse_atom()?;
+            return Ok(Expr::node("$", vec![a]));
+        }
+        self.parse_call()
+    }
+
     fn parse_decl(&mut self) -> PResult<Expr> {
         let mut e = self.parse_call()?;
         while self.is_op("::") {
             self.next();
-            let t = self.parse_call()?;
+            let t = self.parse_type_after_colons()?;
             e = Expr::node("::", vec![e, t]);
         }
         Ok(e)
@@ -870,6 +880,12 @@ impl Parser {
                         Tok::Ident(name) => {
                             self.pos += 2;
                             e = Expr::node(".", vec![e, Expr::node("inert", vec![Expr::Sym(name.clone())])]);
+                        }
+                        Tok::Op(o2) if o2 == "$" => {
+                            // `Base.$f` in a quote → (. Base (inert ($ f)))
+                            self.pos += 2;
+                            let a = self.parse_atom()?;
+                            e = Expr::node(".", vec![e, Expr::node("inert", vec![Expr::node("$", vec![a])])]);
                         }
                         Tok::Op(o2) if o2 == ":" => {
                             // `Base.:+`, `Base.:(==)`
@@ -1116,7 +1132,7 @@ impl Parser {
             Tok::Op(o) if o == "::" => {
                 // unnamed typed parameter: f(::Int)
                 self.next();
-                let t = self.parse_call()?;
+                let t = self.parse_type_after_colons()?;
                 Ok(Expr::node("::", vec![t]))
             }
             Tok::Cmd(c) => {
@@ -1528,6 +1544,10 @@ impl Parser {
             }
             "export" | "public" if s == "export" || matches!(self.peek2().tok, Tok::Ident(_)) => {
                 self.next();
+                // `export` alone on its line, names on the lines below (common in packages)
+                if s == "export" {
+                    self.skip_newlines();
+                }
                 let mut names = Vec::new();
                 loop {
                     match self.next().tok {

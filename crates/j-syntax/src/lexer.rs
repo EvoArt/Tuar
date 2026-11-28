@@ -65,6 +65,8 @@ fn is_ident_start(c: char) -> bool {
 fn is_unicode_ident_extra(c: char) -> bool {
     matches!(c, '∇' | '∂' | 'ℯ' | '℘' | '℮' | '∞' | '∑' | '∏' | '∐' | '∅' | 'ℏ' | '°')
         || ('\u{2100}'..='\u{214F}').contains(&c)
+        // box drawing and block elements: `Λ▔` (Combinatorics.jl)
+        || ('\u{2500}'..='\u{259F}').contains(&c)
         || ('\u{1D400}'..='\u{1D7FF}').contains(&c)
         || ('\u{1F300}'..='\u{1FAFF}').contains(&c)
 }
