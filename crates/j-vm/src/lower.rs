@@ -190,7 +190,7 @@ pub struct Lambda {
 
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
-    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI",
+    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression",
 ];
 
 /// Module-qualified names that are not the plain name in J's flat namespace (`CSV.read` is not
@@ -1230,7 +1230,7 @@ impl<'a> Lowerer<'a> {
                 };
                 Ok(Node::Assert(Box::new(self.lower(&args[0])?), msg))
             }
-            "@formula" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
+            "@formula" | "@bf" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
                 Some(ex) => match formula_expr(ex) {
                     Ok(f) => self.lower(&f),
                     Err(m) => err(line, m),
@@ -1601,6 +1601,14 @@ fn formula_expr(e: &Expr) -> Result<Expr, String> {
             },
             Expr::Node(h, x) if h == "call" && x[0].as_sym() == Some("&") => Ok(Expr::node("tuple", x[1..].iter().map(term).collect::<Result<_, _>>()?)),
             Expr::Node(h, x) if h == "call" && x[0].as_sym() == Some("*") => Ok(Expr::call("_star", x[1..].iter().map(term).collect::<Result<_, _>>()?)),
+            // brms group-level terms: `(1 + x | g)` correlated, `(1 + x || g)` uncorrelated, and
+            // `(terms | g1:g2)` (which Julia parses as `(terms | g1):g2`)
+            Expr::Node(h, x) if h == "call" && x.len() == 3 && x[0].as_sym() == Some("|") => group_term(&x[1], &x[2], true),
+            Expr::Node(h, x) if h == "||" && x.len() == 2 => group_term(&x[0], &x[1], false),
+            Expr::Node(h, x) if h == "call" && x.len() == 3 && x[0].as_sym() == Some(":") && matches!(&x[1], Expr::Node(h2, y) if h2 == "call" && y.len() == 3 && y[0].as_sym() == Some("|")) => {
+                let Expr::Node(_, y) = &x[1] else { unreachable!() };
+                group_term(&y[1], &Expr::call(":", vec![y[2].clone(), x[2].clone()]), true)
+            }
             Expr::Node(h, x) if h == "call" && x[0].as_sym() == Some("+") => {
                 Err(format!("formula term `{}`: a sum is only allowed at the top level of a formula (use `({})` inside a function, e.g. `identity(...)`)", julia_text(e), julia_text(e)))
             }
@@ -1615,6 +1623,52 @@ fn formula_expr(e: &Expr) -> Result<Expr, String> {
             _ => Err(format!("formula term `{}` is not supported (columns, `&`, `*`, 0/1/-1 and function calls are)", julia_text(e))),
         }
     }
+    fn group_term(lhs: &Expr, g: &Expr, correlated: bool) -> Result<Expr, String> {
+        let mut ts = Vec::new();
+        terms(lhs, &mut ts)?;
+        fn gsyms(g: &Expr, out: &mut Vec<Expr>) -> Result<(), String> {
+            match g {
+                Expr::Sym(s) => Ok(out.push(Expr::node("inert", vec![Expr::sym(s)]))),
+                Expr::Node(h, x) if h == "call" && x.len() == 3 && x[0].as_sym() == Some(":") => {
+                    gsyms(&x[1], out)?;
+                    gsyms(&x[2], out)
+                }
+                _ => Err(format!("grouping factor `{}` is not supported (a column, or columns joined by `:`)", julia_text(g))),
+            }
+        }
+        let mut gs = Vec::new();
+        gsyms(g, &mut gs)?;
+        Ok(Expr::call("_reterm", vec![Expr::node("tuple", ts), Expr::node("tuple", gs), Expr::Bool(correlated)]))
+    }
+    // `y | trials(n) + weights(w)`: brms addition terms on the response
+    fn response(e: &Expr) -> Result<Expr, String> {
+        match e {
+            Expr::Node(h, x) if h == "call" && x.len() == 3 && x[0].as_sym() == Some("|") => {
+                let mut adds = Vec::new();
+                fn add(a: &Expr, out: &mut Vec<Expr>) -> Result<(), String> {
+                    match a {
+                        Expr::Node(h, x) if h == "call" && x[0].as_sym() == Some("+") => x[1..].iter().try_for_each(|t| add(t, out)),
+                        Expr::Node(h, x) if h == "call" && matches!(x[0], Expr::Sym(_)) => {
+                            let args = x[1..]
+                                .iter()
+                                .map(|v| match v {
+                                    Expr::Sym(s) => Ok(Expr::node("inert", vec![Expr::sym(s)])),
+                                    Expr::Int(_) | Expr::Float(_) | Expr::Str(_) => Ok(v.clone()),
+                                    _ => Err(format!("addition term `{}`: arguments must be columns or numbers", julia_text(a))),
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            out.push(Expr::call("_addition", vec![Expr::Str(x[0].as_sym().unwrap().to_string()), Expr::node("tuple", args)]));
+                            Ok(())
+                        }
+                        _ => Err(format!("addition term `{}` is not supported (e.g. `trials(n)`, `weights(w)`)", julia_text(a))),
+                    }
+                }
+                add(&x[2], &mut adds)?;
+                Ok(Expr::call("_resp", vec![term(&x[1])?, Expr::node("tuple", adds)]))
+            }
+            _ => term(e),
+        }
+    }
     fn terms(e: &Expr, out: &mut Vec<Expr>) -> Result<(), String> {
         match e {
             Expr::Node(h, x) if h == "call" && x[0].as_sym() == Some("+") => x[1..].iter().try_for_each(|t| terms(t, out)),
@@ -1625,7 +1679,7 @@ fn formula_expr(e: &Expr) -> Result<Expr, String> {
         Expr::Node(h, x) if h == "call" && x.len() == 3 && x[0].as_sym() == Some("~") => {
             let mut rhs = Vec::new();
             terms(&x[2], &mut rhs)?;
-            Ok(Expr::call("_formula", vec![term(&x[1])?, Expr::node("tuple", rhs)]))
+            Ok(Expr::call("_formula", vec![response(&x[1])?, Expr::node("tuple", rhs)]))
         }
         _ => Err("@formula needs an expression `y ~ terms`".into()),
     }

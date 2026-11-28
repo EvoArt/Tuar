@@ -32,7 +32,26 @@ pub fn loggamma(x: f64) -> f64 {
 
 /// (log|Γ(x)|, sign Γ(x)): SpecialFunctions' `_logabsgamma(::Float64)` (its Julia translation
 /// of openlibm's e_lgamma_r.c, which differs from musl's for x ≥ 8).
+///
+/// With hardware FMA, a copy compiled for it: there `jmath::fma` inlines to one instruction,
+/// whereas in baseline x86-64 code each of its nine FMAs is a call (same results either way).
 pub fn logabsgamma(x: f64) -> (f64, i32) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::jmath::has_fma() {
+        // SAFETY: the CPU has FMA (checked at run time).
+        return unsafe { logabsgamma_fma(x) };
+    }
+    logabsgamma_body(x)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+unsafe fn logabsgamma_fma(x: f64) -> (f64, i32) {
+    logabsgamma_body(x)
+}
+
+#[inline(always)]
+fn logabsgamma_body(x: f64) -> (f64, i32) {
     use crate::jmath::fma;
     let ux = x.to_bits();
     let hx = (ux >> 32) as u32 as i32;

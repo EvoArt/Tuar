@@ -1,0 +1,15 @@
+bench/brm/jit.j on cluster-node (Xeon Gold 6138), srun -c2, 2026-11-28, J at the session-14 tree
+(before the AVX2 copy of the gradient). gauss_ri: brm's compiled density vs the same density in
+J (closed form, JIT) vs J + reverse-mode AD; all sampled by the same NUTS, one chain at a time.
+CHAIN = mean seconds per chain (1000 warm-up + 1000 draws); GRAD = ns per log density + gradient.
+
+CHECK value diff 4.547473508864641e-13 max grad diff 2.5011104298755527e-12
+GRAD brm 8367
+GRAD hand 10069
+GRAD ad 24542
+CHAIN brm 0.39155834824999997 wall 1.5790855884552002
+CHAIN hand 0.470242587 wall 1.890512228012085
+CHAIN ad 0.98320145275 wall 3.9456751346588135
+MEAN b: brm 0.47409965868527626 hand 0.4746200273258646 ad 0.4745996224864912
+MEAN sd: brm 0.8182650396358757 hand 0.8151094828341409 ad 0.818884642782943
+LEAPFROG per draw: brm 18.676 hand 21.336 ad 15.836

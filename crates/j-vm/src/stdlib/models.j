@@ -233,8 +233,10 @@ function _kron_names(facs)
 end
 
 # The model frame of formula `f` on `df`: how every term is coded, and the rows used.
-function _schema(f::FormulaTerm, df::DataFrame)
-    rows = _mf_rows(df, _formula_syms(f))
+# `rows`: the rows to use (default: those with a value in every column the formula reads); brm
+# passes one row set for the population- and group-level designs
+function _schema(f::FormulaTerm, df::DataFrame; rows = nothing)
+    rows === nothing && (rows = _mf_rows(df, _formula_syms(f)))
     already = []
     f.intercept && push!(already, ["1"])
     terms = []

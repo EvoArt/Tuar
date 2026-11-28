@@ -167,7 +167,8 @@ impl Fma for HardFma {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn has_fma() -> bool {
+#[inline]
+pub(crate) fn has_fma() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
     static S: AtomicU8 = AtomicU8::new(0);
     match S.load(Ordering::Relaxed) {
@@ -270,6 +271,7 @@ pub fn log_base(x: f64, base: LogBase) -> f64 {
     log_impl::<SoftFma>(x, base)
 }
 
+#[inline]
 pub fn log(x: f64) -> f64 {
     log_base(x, LogBase::E)
 }
@@ -415,6 +417,7 @@ pub fn exp_base(x: f64, base: LogBase) -> f64 {
     exp_impl::<SoftFma>(x, base)
 }
 
+#[inline]
 pub fn exp(x: f64) -> f64 {
     exp_base(x, LogBase::E)
 }
@@ -526,6 +529,7 @@ fn expm1_hard(x: f64) -> f64 {
 }
 
 /// `log1p(x)`; NaN for x < -1 (callers raise the DomainError).
+#[inline]
 pub fn log1p(x: f64) -> f64 {
     #[cfg(target_arch = "x86_64")]
     if has_fma() {
@@ -535,6 +539,7 @@ pub fn log1p(x: f64) -> f64 {
     log1p_impl::<SoftFma>(x)
 }
 
+#[inline]
 pub fn expm1(x: f64) -> f64 {
     #[cfg(target_arch = "x86_64")]
     if has_fma() {
@@ -546,6 +551,7 @@ pub fn expm1(x: f64) -> f64 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
+#[inline]
 fn fma_hard(a: f64, b: f64, c: f64) -> f64 {
     HardFma::fma(a, b, c)
 }

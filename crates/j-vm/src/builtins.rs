@@ -2338,7 +2338,11 @@ fn extreme(it: &mut Interp, a: &mut Vec<Value>, kw: Kw, name: &str, want_max: bo
         };
         return reduce_dims(it, &a[0].clone(), d, f);
     }
-    let (vals, _) = mapped(it, a, name)?;
+    let (mut vals, _) = mapped(it, a, name)?;
+    // `init` (Julia: the reduction starts from it, so it is also the result for an empty collection)
+    if let Some(init) = kwarg(kw, "init") {
+        vals.insert(0, init.clone());
+    }
     if vals.is_empty() {
         return Err(it.err(format!("ArgumentError: reducing over an empty collection is not allowed; consider supplying `init` to the reducer")));
     }
@@ -3714,6 +3718,7 @@ pub fn register(it: &mut Interp) {
     // `-` must handle both unary and binary; neg dispatches on arity
     crate::stats::register(it);
     crate::table::register(it);
+    crate::bayes::register(it);
     crate::ad::register(it);
 }
 

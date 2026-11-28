@@ -1,0 +1,99 @@
+   Model  Bayesian poisson regression · mu = log
+ Formula  y ~ 1 + x + (1 | g)
+    Data  300 observations · g: 12 levels
+   Draws  2 chains × 300 = 600 post-warm-up draws · warm-up 300 · seed 11
+
+── Multilevel hyperparameters ────────────────────────────────────────────────────────────────────────
+ ~g (12 levels)
+╭───────────────┬────────────────────────────────────────────────────────────────────╮
+│               │ Estimate  Est.Error  l-95% CI  u-95% CI  R-hat  Bulk ESS  Tail ESS │
+├───────────────┼────────────────────────────────────────────────────────────────────┤
+│ sd(Intercept) │    0.255      0.087     0.122     0.455   1.01       186       187 │
+╰───────────────┴────────────────────────────────────────────────────────────────────╯
+── Regression coefficients ───────────────────────────────────────────────────────────────────────────
+╭───────────┬────────────────────────────────────────────────────────────────────────────────────────╮
+│           │ Estimate  Est.Error  l-95% CI  u-95% CI  R-hat  Bulk ESS  Tail ESS  95% CI per SD of x │
+│           │                                                                     0            0.69  │
+├───────────┼────────────────────────────────────────────────────────────────────────────────────────┤
+│ Intercept │    0.373      0.094     0.172     0.539   1.00       383       365                     │
+│ x         │    0.605      0.042     0.523     0.686   1.02       614       319  ┊           ─━●━─  │
+╰───────────┴────────────────────────────────────────────────────────────────────────────────────────╯
+ 0 divergent transitions · step size 0.30 · mean tree depth 3.8
+
+3×5 DataFrame
+ Row │ prior                 class      coef       group   source
+     │ String                String     String     String  String
+─────┼─────────────────────────────────────────────────────────────
+   1 │ student_t(3, 0, 2.5)  Intercept                     default
+   2 │ (flat)                b          x                  default
+   3 │ student_t(3, 0, 2.5)  sd         Intercept  g       default
+2×5 DataFrame
+ Row │ parameter  Estimate  Est.Error  Q2.5      Q97.5
+     │ String     Float64   Float64    Float64   Float64
+─────┼────────────────────────────────────────────────────
+   1 │ Intercept  0.372742  0.0941451  0.171901  0.538692
+   2 │ x          0.605241  0.0420029  0.523091  0.686211
+(600, 15) 15 ["b_Intercept", "b_x", "sd_g__Intercept", "r_g[g01,Intercept]"]
+(600, 300) (600, 300) (600, 300)
+300 1.81
+(600, 2)
+600 0.61
+12 ["lp__", ".chain", ".iteration", ".draw"]
+3×5 DataFrame
+ Row │ prior                 class      coef       group   source
+     │ String                String     String     String  String
+─────┼─────────────────────────────────────────────────────────────
+   1 │ student_t(3, 0, 2.5)  Intercept                     default
+   2 │ normal(0, 1)          b          x                  user
+   3 │ exponential(1)        sd         Intercept  g       user
+3×5 DataFrame
+ Row │ prior           class      coef       group   source
+     │ String          String     String     String  String
+─────┼──────────────────────────────────────────────────────
+   1 │ normal(0, 2)    Intercept                     user
+   2 │ normal(0, 0.5)  b          x                  user
+   3 │ exponential(2)  sd         Intercept  g       user
+   Model  Bayesian gaussian regression · mu = identity; sigma = log
+ Formula  y ~ 1 + x + (1 + x | g)
+    Data  300 observations · g: 12 levels
+   Draws  2 chains × 300 = 600 post-warm-up draws · warm-up 300 · seed 4
+
+── Multilevel hyperparameters ────────────────────────────────────────────────────────────────────────
+ ~g (12 levels)
+╭──────────────────┬────────────────────────────────────────────────────────────────────╮
+│                  │ Estimate  Est.Error  l-95% CI  u-95% CI  R-hat  Bulk ESS  Tail ESS │
+├──────────────────┼────────────────────────────────────────────────────────────────────┤
+│ sd(Intercept)    │     0.61       0.17      0.35      1.03   1.00       208       289 │
+│ sd(x)            │     0.29       0.13      0.03      0.57   1.02       112        89 │
+│ cor(Intercept,x) │     0.12       0.39     -0.69      0.79   1.01       316       233 │
+╰──────────────────┴────────────────────────────────────────────────────────────────────╯
+── Regression coefficients ───────────────────────────────────────────────────────────────────────────
+╭───────────┬────────────────────────────────────────────────────────────────────────────────────────╮
+│           │ Estimate  Est.Error  l-95% CI  u-95% CI  R-hat  Bulk ESS  Tail ESS  95% CI per SD of x │
+│           │                                                                     0            0.97  │
+├───────────┼────────────────────────────────────────────────────────────────────────────────────────┤
+│ Intercept │     0.70       0.19      0.33      1.06   1.00       186       337                     │
+│ x         │     0.67       0.11      0.45      0.92   1.00       284       323  ┊       ──━━●━───  │
+╰───────────┴────────────────────────────────────────────────────────────────────────────────────────╯
+── Further distributional parameters ─────────────────────────────────────────────────────────────────
+╭───────┬────────────────────────────────────────────────────────────────────╮
+│       │ Estimate  Est.Error  l-95% CI  u-95% CI  R-hat  Bulk ESS  Tail ESS │
+├───────┼────────────────────────────────────────────────────────────────────┤
+│ sigma │    1.071      0.043     0.991     1.160   1.00       575       413 │
+╰───────┴────────────────────────────────────────────────────────────────────╯
+ 0 divergent transitions · step size 0.24 · mean tree depth 4.1
+
+["b_Intercept", "b_x", "sd_g__Intercept", "sd_g__x", "r_g[g01,Intercept]"]
+0.73
+ Sampler  NUTS · 2 chains × 500 draws
+
+╭────┬────────────────────────────────────────────────────────────────────╮
+│    │ Estimate  Est.Error  l-95% CI  u-95% CI  R-hat  Bulk ESS  Tail ESS │
+├────┼────────────────────────────────────────────────────────────────────┤
+│ mu │     1.04       0.99     -0.80      2.89   1.00       894       722 │
+│ nu │    -2.0        2.0      -5.7       1.7    1.01       580       605 │
+╰────┴────────────────────────────────────────────────────────────────────╯
+ArgumentError("brm: family poisson with link identity is not supported yet (supported: gaussian identity, student identity, lognormal identity, bernoulli logit, bernoulli probit, binomial logit, poisson log, negbinomial log, gamma log, exponential log, beta logit, weibull log)")
+ArgumentError("brm: no parameters of class :sigma in this model (classes: Intercept, b, sd, cor)")
+ArgumentError("prior family \"wobble\" is not supported (supported: normal, student_t, cauchy, exponential, gamma, inv_gamma, lognormal, beta, uniform, logistic, double_exponential, lkj)")
+ArgumentError("newdata: level zz of g was not in the data the model was fitted to")
