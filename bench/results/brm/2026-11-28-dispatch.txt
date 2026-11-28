@@ -1,0 +1,62 @@
+bench/brm/dispatch_ab.sh, srun -c2, 2026-11-28. A = 4df590a; B = A + special functions generic over the
+FMA strategy (one CPU check per public call; none inside FMA copies or the gradient's AVX2 copy).
+GRAD: ns per log density + gradient (AVX2 copy, and baseline = forced non-AVX2 copy). SPECFUN: ns
+per call over x in 0.5..20; B: dispatch = public function in an inlinable loop, region = HardFma
+copy inside an FMA region, fnptr = through a function pointer (A's test measured only this).
+
+node: cluster-node Model name: Intel(R) Xeon(R) Gold 6138 CPU @ 2.00GHz
+A: 4df590a  B: dev tree
+GRAD A gauss_fe dim 5 n 1000 ns 3215 baseline 3473
+GRAD A gauss_ri dim 54 n 2000 ns 11741 baseline 8468
+GRAD A gauss_rs dim 106 n 2000 ns 26434 baseline 25593
+GRAD A crossed dim 70 n 2000 ns 12671 baseline 12028
+GRAD A bern_ri dim 44 n 2000 ns 53016 baseline 51273
+GRAD A pois_ri dim 33 n 1000 ns 9764 baseline 12291
+GRAD A binom_ri dim 33 n 1000 ns 26964 baseline 26407
+GRAD A negbin dim 4 n 1000 ns 68733 baseline 71786
+GRAD A beta_ri dim 24 n 1000 ns 189909 baseline 190885
+GRAD A bigK dim 52 n 5000 ns 186122 baseline 190860
+GRAD B gauss_fe dim 5 n 1000 ns 3233 baseline 3493
+GRAD B gauss_ri dim 54 n 2000 ns 8836 baseline 8922
+GRAD B gauss_rs dim 106 n 2000 ns 25891 baseline 25095
+GRAD B crossed dim 70 n 2000 ns 13449 baseline 12722
+GRAD B bern_ri dim 44 n 2000 ns 50544 baseline 54573
+GRAD B pois_ri dim 33 n 1000 ns 8433 baseline 10297
+GRAD B binom_ri dim 33 n 1000 ns 26226 baseline 27759
+GRAD B negbin dim 4 n 1000 ns 54111 baseline 71459
+GRAD B beta_ri dim 24 n 1000 ns 94626 baseline 91105
+GRAD B bigK dim 52 n 5000 ns 187614 baseline 190595
+GRAD A gauss_fe dim 5 n 1000 ns 3384 baseline 3762
+GRAD A gauss_ri dim 54 n 2000 ns 8494 baseline 9192
+GRAD A gauss_rs dim 106 n 2000 ns 23804 baseline 23493
+GRAD A crossed dim 70 n 2000 ns 12822 baseline 12509
+GRAD A bern_ri dim 44 n 2000 ns 55822 baseline 51723
+GRAD A pois_ri dim 33 n 1000 ns 9926 baseline 10385
+GRAD A binom_ri dim 33 n 1000 ns 28927 baseline 28499
+GRAD A negbin dim 4 n 1000 ns 72022 baseline 64076
+GRAD A beta_ri dim 24 n 1000 ns 212855 baseline 171089
+GRAD A bigK dim 52 n 5000 ns 173484 baseline 185161
+GRAD B gauss_fe dim 5 n 1000 ns 3231 baseline 3632
+GRAD B gauss_ri dim 54 n 2000 ns 8994 baseline 8740
+GRAD B gauss_rs dim 106 n 2000 ns 26220 baseline 25176
+GRAD B crossed dim 70 n 2000 ns 12380 baseline 12237
+GRAD B bern_ri dim 44 n 2000 ns 49782 baseline 53766
+GRAD B pois_ri dim 33 n 1000 ns 7966 baseline 9699
+GRAD B binom_ri dim 33 n 1000 ns 23704 baseline 25369
+GRAD B negbin dim 4 n 1000 ns 53717 baseline 64189
+GRAD B beta_ri dim 24 n 1000 ns 90789 baseline 106481
+GRAD B bigK dim 52 n 5000 ns 172945 baseline 183197
+SPECFUN A loggamma 34.1 ns
+SPECFUN A digamma 22.4 ns
+SPECFUN A trigamma 12.6 ns
+SPECFUN A log 11.5 ns
+SPECFUN B loggamma dispatch 17.8 region 14.2 fnptr 18.0 ns
+SPECFUN B digamma dispatch 17.7 region 16.6 fnptr 18.0 ns
+SPECFUN B trigamma dispatch 9.3 region 9.5 fnptr 9.5 ns
+SPECFUN B log dispatch 11.2 region 9.9 fnptr 11.7 ns
+SPECFUN Julia loggamma 20.6 ns
+SPECFUN Julia digamma 17.7 ns
+SPECFUN Julia trigamma 13.0 ns
+SPECFUN Julia log 10.7 ns
+TEST tests/run/j_only/brm.j identical
+TEST tests/run/j_only/specfun.j identical

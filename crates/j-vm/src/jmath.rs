@@ -141,11 +141,35 @@ static T_LOG: [(f64, f64); 129] = [
 /// Fused multiply-add strategy: hardware FMA when the CPU has it, else correctly rounded software
 /// FMA (`libm::fma`). Both give identical results; Julia's `fma` and its `muladd` (which LLVM fuses
 /// on FMA-capable targets) are matched by `fma`.
-trait Fma {
+///
+/// Code generic over the strategy (`F::log(x)`, `F::exp(x)`, and `specfun::Special`'s
+/// `F::loggamma(x)`, ...) checks the CPU once, at its entry, instead of in every call:
+/// - `HardFma`: hardware FMA, no checks. Use it only inside a function compiled with the `fma`
+///   target feature (a "FMA region", such as the gradient's AVX2 copy), where it inlines to one
+///   instruction; elsewhere each FMA is an out-of-line call.
+/// - `SoftFma`: software FMA, for CPUs without FMA.
+/// - `Auto`: the public functions, each checking the CPU per call (code that isn't hot).
+pub(crate) trait Fma: Sized {
     fn fma(a: f64, b: f64, c: f64) -> f64;
+    #[inline(always)]
+    fn log(x: f64) -> f64 {
+        log_impl::<Self>(x, LogBase::E)
+    }
+    #[inline(always)]
+    fn exp(x: f64) -> f64 {
+        exp_impl::<Self>(x, LogBase::E)
+    }
+    #[inline(always)]
+    fn log1p(x: f64) -> f64 {
+        log1p_impl::<Self>(x)
+    }
+    #[inline(always)]
+    fn expm1(x: f64) -> f64 {
+        expm1_impl::<Self>(x)
+    }
 }
 
-struct SoftFma;
+pub(crate) struct SoftFma;
 impl Fma for SoftFma {
     #[inline(always)]
     fn fma(a: f64, b: f64, c: f64) -> f64 {
@@ -154,7 +178,7 @@ impl Fma for SoftFma {
 }
 
 #[cfg(target_arch = "x86_64")]
-struct HardFma;
+pub(crate) struct HardFma;
 #[cfg(target_arch = "x86_64")]
 impl Fma for HardFma {
     #[inline(always)]
@@ -163,6 +187,31 @@ impl Fma for HardFma {
         // SAFETY: only used inside functions compiled with the `fma` target feature, which are
         // only called after runtime detection.
         unsafe { _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c))) }
+    }
+}
+
+/// The public functions (a CPU check per call).
+pub(crate) struct Auto;
+impl Fma for Auto {
+    #[inline(always)]
+    fn fma(a: f64, b: f64, c: f64) -> f64 {
+        fma(a, b, c)
+    }
+    #[inline(always)]
+    fn log(x: f64) -> f64 {
+        log(x)
+    }
+    #[inline(always)]
+    fn exp(x: f64) -> f64 {
+        exp(x)
+    }
+    #[inline(always)]
+    fn log1p(x: f64) -> f64 {
+        log1p(x)
+    }
+    #[inline(always)]
+    fn expm1(x: f64) -> f64 {
+        expm1(x)
     }
 }
 

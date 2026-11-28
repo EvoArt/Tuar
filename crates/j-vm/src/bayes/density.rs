@@ -22,7 +22,10 @@
 //! [z (q × J, column-major)]`, then the auxiliary parameters `u` (natural value `lb + exp(u)`).
 use super::family::{self, Fam, Kernel};
 use super::prior::Prior;
-use crate::jmath::{exp, log, log1p};
+use crate::jmath::{exp, log, log1p, Auto};
+#[cfg(target_arch = "x86_64")]
+use crate::jmath::HardFma;
+use crate::specfun::Special;
 
 pub struct Group {
     /// level of each observation (0-based)
@@ -185,9 +188,10 @@ impl Model {
     /// The log density (up to a constant) at θ, its gradient written into `g`.
     ///
     /// Compiled twice: for the baseline x86-64 that `j` targets, and with AVX2 and FMA, chosen at
-    /// run time. The second copy vectorises the observation loops and inlines the hardware FMA
-    /// of the special functions (in the baseline copy each `fma` is a call behind a CPU check).
-    /// Both give identical results: no operation is reordered or contracted (LLVM fuses `a*b+c`
+    /// run time. The second copy vectorises the observation loops and runs the kernels with
+    /// `HardFma`: their exp, log, loggamma, digamma, ... are the FMA copies, called (or inlined)
+    /// with no CPU check per call (the baseline copy uses `Auto`, the public functions, each of
+    /// which checks). All copies give identical results: no operation is reordered or contracted (LLVM fuses `a*b+c`
     /// only when asked), the explicit accumulators fix the summation order, and `jmath::fma` is
     /// correctly rounded either way.
     pub fn logdensity_grad(&self, ws: &mut Work, th: &[f64], g: &mut [f64]) -> f64 {
@@ -196,17 +200,17 @@ impl Model {
             // SAFETY: the CPU has AVX2 and FMA (checked at run time).
             return unsafe { self.lg_avx2(ws, th, g) };
         }
-        self.lg_body(ws, th, g)
+        self.lg_body::<Auto>(ws, th, g)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn lg_avx2(&self, ws: &mut Work, th: &[f64], g: &mut [f64]) -> f64 {
-        self.lg_body(ws, th, g)
+        self.lg_body::<HardFma>(ws, th, g)
     }
 
     #[inline(always)]
-    fn lg_body(&self, ws: &mut Work, th: &[f64], g: &mut [f64]) -> f64 {
+    fn lg_body<F: Special>(&self, ws: &mut Work, th: &[f64], g: &mut [f64]) -> f64 {
         g.fill(0.0);
         self.eta(ws, th);
         let naux = self.fam.naux();
@@ -215,7 +219,7 @@ impl Model {
             ws.w.fill(0.0);
             (0.0, 0.0, [0.0, 0.0])
         } else {
-            self.obs_loop(ws, aux)
+            self.obs_loop::<F>(ws, aux)
         };
         let mut lp = ll;
         let w = &ws.w;
@@ -239,7 +243,7 @@ impl Model {
         for k in 0..naux {
             let i = self.aux0 + k;
             let u = th[i];
-            let e = exp(u);
+            let e = F::exp(u);
             let x = self.fam.aux_lb(k) + e;
             let (v, d) = self.aux_priors[k].kernel_grad(x);
             g[i] += ga[k] + d * e + 1.0; // +1: log-Jacobian of exp
@@ -253,31 +257,31 @@ impl Model {
     }
 
     #[inline(always)]
-    fn obs_loop(&self, ws: &mut Work, aux: &[f64]) -> (f64, f64, [f64; 2]) {
+    fn obs_loop<F: Special>(&self, ws: &mut Work, aux: &[f64]) -> (f64, f64, [f64; 2]) {
         if self.weighted {
-            self.obs_loop_w::<true>(ws, aux)
+            self.obs_loop_w::<F, true>(ws, aux)
         } else {
-            self.obs_loop_w::<false>(ws, aux)
+            self.obs_loop_w::<F, false>(ws, aux)
         }
     }
 
     #[inline(always)]
-    fn obs_loop_w<const W: bool>(&self, ws: &mut Work, aux: &[f64]) -> (f64, f64, [f64; 2]) {
+    fn obs_loop_w<F: Special, const W: bool>(&self, ws: &mut Work, aux: &[f64]) -> (f64, f64, [f64; 2]) {
         use family::*;
         let (y, x1, x2, wt, eta, w) = (&self.y[..], &self.x1[..], &self.x2[..], &self.wts[..], &ws.eta[..], &mut ws.w[..]);
         match self.fam {
-            Fam::Gaussian => obs::<Gauss, W>(y, x1, x2, wt, eta, w, aux),
-            Fam::Student => obs::<StudentT, W>(y, x1, x2, wt, eta, w, aux),
-            Fam::Lognormal => obs::<LogNorm, W>(y, x1, x2, wt, eta, w, aux),
-            Fam::BernoulliLogit => obs::<BernLogit, W>(y, x1, x2, wt, eta, w, aux),
-            Fam::BernoulliProbit => obs::<BernProbit, W>(y, x1, x2, wt, eta, w, aux),
-            Fam::BinomialLogit => obs::<BinomLogit, W>(y, x1, x2, wt, eta, w, aux),
-            Fam::PoissonLog => obs::<PoisLog, W>(y, x1, x2, wt, eta, w, aux),
-            Fam::NegBinomialLog => obs::<NegBinLog, W>(y, x1, x2, wt, eta, w, aux),
-            Fam::GammaLog => obs::<GamLog, W>(y, x1, x2, wt, eta, w, aux),
-            Fam::ExponentialLog => obs::<ExpLog, W>(y, x1, x2, wt, eta, w, aux),
-            Fam::BetaLogit => obs::<BetaLgt, W>(y, x1, x2, wt, eta, w, aux),
-            Fam::WeibullLog => obs::<WeibLog, W>(y, x1, x2, wt, eta, w, aux),
+            Fam::Gaussian => obs::<Gauss, F, W>(y, x1, x2, wt, eta, w, aux),
+            Fam::Student => obs::<StudentT, F, W>(y, x1, x2, wt, eta, w, aux),
+            Fam::Lognormal => obs::<LogNorm, F, W>(y, x1, x2, wt, eta, w, aux),
+            Fam::BernoulliLogit => obs::<BernLogit, F, W>(y, x1, x2, wt, eta, w, aux),
+            Fam::BernoulliProbit => obs::<BernProbit, F, W>(y, x1, x2, wt, eta, w, aux),
+            Fam::BinomialLogit => obs::<BinomLogit, F, W>(y, x1, x2, wt, eta, w, aux),
+            Fam::PoissonLog => obs::<PoisLog, F, W>(y, x1, x2, wt, eta, w, aux),
+            Fam::NegBinomialLog => obs::<NegBinLog, F, W>(y, x1, x2, wt, eta, w, aux),
+            Fam::GammaLog => obs::<GamLog, F, W>(y, x1, x2, wt, eta, w, aux),
+            Fam::ExponentialLog => obs::<ExpLog, F, W>(y, x1, x2, wt, eta, w, aux),
+            Fam::BetaLogit => obs::<BetaLgt, F, W>(y, x1, x2, wt, eta, w, aux),
+            Fam::WeibullLog => obs::<WeibLog, F, W>(y, x1, x2, wt, eta, w, aux),
         }
     }
 
@@ -359,8 +363,8 @@ impl Model {
 /// cycles), which made this loop, `sum(w)` and `X'w` several times slower than they need be.
 /// `W = false`: unweighted, the weights are the constant 1 (the multiplications fold away).
 #[inline(always)]
-fn obs<K: Kernel, const W: bool>(y: &[f64], x1: &[f64], x2: &[f64], wts: &[f64], eta: &[f64], w: &mut [f64], aux: &[f64]) -> (f64, f64, [f64; 2]) {
-    let p = K::pre(aux);
+fn obs<K: Kernel, F: Special, const W: bool>(y: &[f64], x1: &[f64], x2: &[f64], wts: &[f64], eta: &[f64], w: &mut [f64], aux: &[f64]) -> (f64, f64, [f64; 2]) {
+    let p = K::pre::<F>(aux);
     let n = y.len();
     let (y, x1, x2, wts, eta, w) = (&y[..n], &x1[..n], &x2[..n], &wts[..n], &eta[..n], &mut w[..n]);
     let mut acc = [[0.0f64; 4]; 4]; // ll, sum w, aux1, aux2
@@ -368,7 +372,7 @@ fn obs<K: Kernel, const W: bool>(y: &[f64], x1: &[f64], x2: &[f64], wts: &[f64],
     let mut i = 0;
     while i < m {
         for j in 0..4 {
-            let (v, gm, g1, g2) = K::ll_grad(y[i + j], x1[i + j], x2[i + j], eta[i + j], &p);
+            let (v, gm, g1, g2) = K::ll_grad::<F>(y[i + j], x1[i + j], x2[i + j], eta[i + j], &p);
             let wt = if W { wts[i + j] } else { 1.0 };
             let wg = if W { wt * gm } else { gm };
             w[i + j] = wg;
@@ -384,7 +388,7 @@ fn obs<K: Kernel, const W: bool>(y: &[f64], x1: &[f64], x2: &[f64], wts: &[f64],
         i += 4;
     }
     for i in m..n {
-        let (v, gm, g1, g2) = K::ll_grad(y[i], x1[i], x2[i], eta[i], &p);
+        let (v, gm, g1, g2) = K::ll_grad::<F>(y[i], x1[i], x2[i], eta[i], &p);
         let wt = if W { wts[i] } else { 1.0 };
         let wg = if W { wt * gm } else { gm };
         w[i] = wg;
@@ -418,9 +422,9 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 fn vals<K: Kernel>(y: &[f64], x1: &[f64], x2: &[f64], eta: &[f64], aux: &[f64], out: &mut [f64]) {
-    let p = K::pre(aux);
+    let p = K::pre::<Auto>(aux);
     for i in 0..y.len() {
-        out[i] = K::ll_grad(y[i], x1[i], x2[i], eta[i], &p).0;
+        out[i] = K::ll_grad::<Auto>(y[i], x1[i], x2[i], eta[i], &p).0;
     }
 }
 

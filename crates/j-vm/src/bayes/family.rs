@@ -10,19 +10,21 @@
 //!
 //! `x1`, `x2` are per-observation data computed once when the model is built: binomial trials,
 //! `log y` for the positive families, `(log(1 - y), logit y)` for beta.
-use crate::jmath::{exp, log, log1p};
-use crate::specfun::{digamma, erfcx, loggamma, logistic};
+use crate::jmath::{exp, log, log1p, Fma};
+use crate::specfun::{erfcx, loggamma, logistic, Special};
 
 pub const HALF_LOG_2PI: f64 = 0.918_938_533_204_672_8;
 
 /// The value and derivatives at one observation: (log-lik, d/d e, d/d aux1, d/d aux2).
 pub type Out = (f64, f64, f64, f64);
 
-pub trait Kernel {
+/// `F`: the FMA strategy for exp, log, loggamma, ... (`jmath::Fma`); the gradient's AVX2 copy
+/// runs the kernels with `HardFma`, so they call the FMA copies of those functions directly.
+pub(crate) trait Kernel {
     /// number of auxiliary parameters (sigma, shape, nu, ...)
     const NAUX: usize;
-    fn pre(aux: &[f64]) -> [f64; 6];
-    fn ll_grad(y: f64, x1: f64, x2: f64, e: f64, p: &[f64; 6]) -> Out;
+    fn pre<F: Special>(aux: &[f64]) -> [f64; 6];
+    fn ll_grad<F: Special>(y: f64, x1: f64, x2: f64, e: f64, p: &[f64; 6]) -> Out;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,28 +116,28 @@ impl Fam {
 }
 
 #[inline(always)]
-fn logaddexp(a: f64, b: f64) -> f64 {
+fn logaddexp<F: Fma>(a: f64, b: f64) -> f64 {
     let m = a.max(b);
-    m + log1p(exp(-(a - b).abs()))
+    m + F::log1p(F::exp(-(a - b).abs()))
 }
 
 // log1pexp(e) and logistic(e) sharing one exp(-|e|)
 #[inline(always)]
-fn log1pexp_logistic(e: f64) -> (f64, f64) {
-    let x = exp(-e.abs());
-    let l = e.max(0.0) + log1p(x);
+fn log1pexp_logistic<F: Fma>(e: f64) -> (f64, f64) {
+    let x = F::exp(-e.abs());
+    let l = e.max(0.0) + F::log1p(x);
     let s = if e >= 0.0 { 1.0 / (1.0 + x) } else { x / (1.0 + x) };
     (l, s)
 }
 
 /// log Φ(z), as `normlogcdf` in distributions.j
 #[inline]
-pub fn normlogcdf(z: f64) -> f64 {
+pub(crate) fn normlogcdf<F: Fma>(z: f64) -> f64 {
     const INVSQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
     if z < -1.0 {
-        log(erfcx(-z * INVSQRT2) / 2.0) - z * z / 2.0
+        F::log(erfcx(-z * INVSQRT2) / 2.0) - z * z / 2.0
     } else {
-        log1p(-libm::erfc(z * INVSQRT2) / 2.0)
+        F::log1p(-libm::erfc(z * INVSQRT2) / 2.0)
     }
 }
 
@@ -143,11 +145,11 @@ pub struct Gauss;
 impl Kernel for Gauss {
     const NAUX: usize = 1;
     #[inline(always)]
-    fn pre(a: &[f64]) -> [f64; 6] {
-        [a[0], exp(-a[0]), 0.0, 0.0, 0.0, 0.0]
+    fn pre<F: Special>(a: &[f64]) -> [f64; 6] {
+        [a[0], F::exp(-a[0]), 0.0, 0.0, 0.0, 0.0]
     }
     #[inline(always)]
-    fn ll_grad(y: f64, _: f64, _: f64, e: f64, p: &[f64; 6]) -> Out {
+    fn ll_grad<F: Special>(y: f64, _: f64, _: f64, e: f64, p: &[f64; 6]) -> Out {
         let is = p[1];
         let r = (y - e) * is;
         let r2 = r * r;
@@ -159,12 +161,12 @@ pub struct LogNorm;
 impl Kernel for LogNorm {
     const NAUX: usize = 1;
     #[inline(always)]
-    fn pre(a: &[f64]) -> [f64; 6] {
-        Gauss::pre(a)
+    fn pre<F: Special>(a: &[f64]) -> [f64; 6] {
+        Gauss::pre::<F>(a)
     }
     #[inline(always)]
-    fn ll_grad(_: f64, ly: f64, _: f64, e: f64, p: &[f64; 6]) -> Out {
-        Gauss::ll_grad(ly, 0.0, 0.0, e, p)
+    fn ll_grad<F: Special>(_: f64, ly: f64, _: f64, e: f64, p: &[f64; 6]) -> Out {
+        Gauss::ll_grad::<F>(ly, 0.0, 0.0, e, p)
     }
 }
 
@@ -173,21 +175,21 @@ pub struct StudentT;
 impl Kernel for StudentT {
     const NAUX: usize = 2;
     #[inline(always)]
-    fn pre(a: &[f64]) -> [f64; 6] {
+    fn pre<F: Special>(a: &[f64]) -> [f64; 6] {
         let (ls, ln) = (a[0], a[1]);
-        let en = exp(ln);
+        let en = F::exp(ln);
         let nu = 1.0 + en;
-        let c0 = loggamma((nu + 1.0) / 2.0) - loggamma(nu / 2.0) - log(nu) / 2.0 - ls;
-        let d0 = (digamma((nu + 1.0) / 2.0) - digamma(nu / 2.0)) / 2.0 - 1.0 / (2.0 * nu);
-        [exp(-ls), nu, en, c0, d0, 0.0]
+        let c0 = F::loggamma((nu + 1.0) / 2.0) - F::loggamma(nu / 2.0) - F::log(nu) / 2.0 - ls;
+        let d0 = (F::digamma((nu + 1.0) / 2.0) - F::digamma(nu / 2.0)) / 2.0 - 1.0 / (2.0 * nu);
+        [F::exp(-ls), nu, en, c0, d0, 0.0]
     }
     #[inline(always)]
-    fn ll_grad(y: f64, _: f64, _: f64, mu: f64, p: &[f64; 6]) -> Out {
+    fn ll_grad<F: Special>(y: f64, _: f64, _: f64, mu: f64, p: &[f64; 6]) -> Out {
         let (is, nu, en, c0, d0) = (p[0], p[1], p[2], p[3], p[4]);
         let e = y - mu;
         let r2 = (e * is) * (e * is);
         let q = nu + r2;
-        let l1 = log1p(r2 / nu);
+        let l1 = F::log1p(r2 / nu);
         let v = c0 - (nu + 1.0) / 2.0 * l1;
         let g_mu = (nu + 1.0) * e * is * is / q;
         let g_ls = -1.0 + (nu + 1.0) * r2 / q;
@@ -200,12 +202,12 @@ pub struct BernLogit;
 impl Kernel for BernLogit {
     const NAUX: usize = 0;
     #[inline(always)]
-    fn pre(_: &[f64]) -> [f64; 6] {
+    fn pre<F: Special>(_: &[f64]) -> [f64; 6] {
         [0.0; 6]
     }
     #[inline(always)]
-    fn ll_grad(y: f64, _: f64, _: f64, e: f64, _: &[f64; 6]) -> Out {
-        let (l, s) = log1pexp_logistic(e);
+    fn ll_grad<F: Special>(y: f64, _: f64, _: f64, e: f64, _: &[f64; 6]) -> Out {
+        let (l, s) = log1pexp_logistic::<F>(e);
         (y * e - l, y - s, 0.0, 0.0)
     }
 }
@@ -215,14 +217,14 @@ pub struct BernProbit;
 impl Kernel for BernProbit {
     const NAUX: usize = 0;
     #[inline(always)]
-    fn pre(_: &[f64]) -> [f64; 6] {
+    fn pre<F: Special>(_: &[f64]) -> [f64; 6] {
         [0.0; 6]
     }
     #[inline(always)]
-    fn ll_grad(y: f64, _: f64, _: f64, e: f64, _: &[f64; 6]) -> Out {
+    fn ll_grad<F: Special>(y: f64, _: f64, _: f64, e: f64, _: &[f64; 6]) -> Out {
         let s = if y > 0.0 { e } else { -e };
-        let lc = normlogcdf(s);
-        let r = exp(-s * s / 2.0 - HALF_LOG_2PI - lc);
+        let lc = normlogcdf::<F>(s);
+        let r = F::exp(-s * s / 2.0 - HALF_LOG_2PI - lc);
         (lc, if y > 0.0 { r } else { -r }, 0.0, 0.0)
     }
 }
@@ -232,12 +234,12 @@ pub struct BinomLogit;
 impl Kernel for BinomLogit {
     const NAUX: usize = 0;
     #[inline(always)]
-    fn pre(_: &[f64]) -> [f64; 6] {
+    fn pre<F: Special>(_: &[f64]) -> [f64; 6] {
         [0.0; 6]
     }
     #[inline(always)]
-    fn ll_grad(y: f64, t: f64, _: f64, e: f64, _: &[f64; 6]) -> Out {
-        let (l, s) = log1pexp_logistic(e);
+    fn ll_grad<F: Special>(y: f64, t: f64, _: f64, e: f64, _: &[f64; 6]) -> Out {
+        let (l, s) = log1pexp_logistic::<F>(e);
         (y * e - t * l, y - t * s, 0.0, 0.0)
     }
 }
@@ -246,12 +248,12 @@ pub struct PoisLog;
 impl Kernel for PoisLog {
     const NAUX: usize = 0;
     #[inline(always)]
-    fn pre(_: &[f64]) -> [f64; 6] {
+    fn pre<F: Special>(_: &[f64]) -> [f64; 6] {
         [0.0; 6]
     }
     #[inline(always)]
-    fn ll_grad(y: f64, _: f64, _: f64, e: f64, _: &[f64; 6]) -> Out {
-        let m = exp(e);
+    fn ll_grad<F: Special>(y: f64, _: f64, _: f64, e: f64, _: &[f64; 6]) -> Out {
+        let m = F::exp(e);
         (y * e - m, y - m, 0.0, 0.0)
     }
 }
@@ -261,28 +263,28 @@ pub struct NegBinLog;
 impl Kernel for NegBinLog {
     const NAUX: usize = 1;
     #[inline(always)]
-    fn pre(a: &[f64]) -> [f64; 6] {
-        let phi = exp(a[0]);
-        [a[0], phi, loggamma(phi), digamma(phi), 0.0, 0.0]
+    fn pre<F: Special>(a: &[f64]) -> [f64; 6] {
+        let phi = F::exp(a[0]);
+        [a[0], phi, F::loggamma(phi), F::digamma(phi), 0.0, 0.0]
     }
     #[inline(always)]
-    fn ll_grad(y: f64, _: f64, _: f64, e: f64, p: &[f64; 6]) -> Out {
+    fn ll_grad<F: Special>(y: f64, _: f64, _: f64, e: f64, p: &[f64; 6]) -> Out {
         let (lp, phi, lg, dg) = (p[0], p[1], p[2], p[3]);
-        let lmp = logaddexp(e, lp); // log(mu + phi)
-        let mu = exp(e);
+        let lmp = logaddexp::<F>(e, lp); // log(mu + phi)
+        let mu = F::exp(e);
         // loggamma(y + phi) - loggamma(phi) and the digamma difference: for small counts the
         // finite sums beat two special-function calls
         let (lgd, dgd) = if y < 8.0 {
             let (mut a, mut b) = (0.0, 0.0);
             let mut k = 0.0;
             while k < y {
-                a += log(phi + k);
+                a += F::log(phi + k);
                 b += 1.0 / (phi + k);
                 k += 1.0;
             }
             (a, b)
         } else {
-            (loggamma(y + phi) - lg, digamma(y + phi) - dg)
+            (F::loggamma(y + phi) - lg, F::digamma(y + phi) - dg)
         };
         let v = lgd + phi * (lp - lmp) + y * (e - lmp);
         let g_e = phi * (y - mu) / (mu + phi);
@@ -296,14 +298,14 @@ pub struct GamLog;
 impl Kernel for GamLog {
     const NAUX: usize = 1;
     #[inline(always)]
-    fn pre(a: &[f64]) -> [f64; 6] {
-        let al = exp(a[0]);
-        [a[0], al, loggamma(al), digamma(al), 0.0, 0.0]
+    fn pre<F: Special>(a: &[f64]) -> [f64; 6] {
+        let al = F::exp(a[0]);
+        [a[0], al, F::loggamma(al), F::digamma(al), 0.0, 0.0]
     }
     #[inline(always)]
-    fn ll_grad(y: f64, ly: f64, _: f64, e: f64, p: &[f64; 6]) -> Out {
+    fn ll_grad<F: Special>(y: f64, ly: f64, _: f64, e: f64, p: &[f64; 6]) -> Out {
         let (la, a, lg, dg) = (p[0], p[1], p[2], p[3]);
-        let q = y * exp(-e);
+        let q = y * F::exp(-e);
         let v = a * (la - e) - lg + (a - 1.0) * ly - a * q;
         (v, a * (q - 1.0), a * (la + 1.0 - e - dg + ly - q), 0.0)
     }
@@ -313,12 +315,12 @@ pub struct ExpLog;
 impl Kernel for ExpLog {
     const NAUX: usize = 0;
     #[inline(always)]
-    fn pre(_: &[f64]) -> [f64; 6] {
+    fn pre<F: Special>(_: &[f64]) -> [f64; 6] {
         [0.0; 6]
     }
     #[inline(always)]
-    fn ll_grad(y: f64, _: f64, _: f64, e: f64, _: &[f64; 6]) -> Out {
-        let q = y * exp(-e);
+    fn ll_grad<F: Special>(y: f64, _: f64, _: f64, e: f64, _: &[f64; 6]) -> Out {
+        let q = y * F::exp(-e);
         (-e - q, q - 1.0, 0.0, 0.0)
     }
 }
@@ -328,18 +330,18 @@ pub struct BetaLgt;
 impl Kernel for BetaLgt {
     const NAUX: usize = 1;
     #[inline(always)]
-    fn pre(a: &[f64]) -> [f64; 6] {
-        let phi = exp(a[0]);
-        [phi, loggamma(phi), digamma(phi), 0.0, 0.0, 0.0]
+    fn pre<F: Special>(a: &[f64]) -> [f64; 6] {
+        let phi = F::exp(a[0]);
+        [phi, F::loggamma(phi), F::digamma(phi), 0.0, 0.0, 0.0]
     }
     #[inline(always)]
-    fn ll_grad(_: f64, l1y: f64, lgt: f64, e: f64, p: &[f64; 6]) -> Out {
+    fn ll_grad<F: Special>(_: f64, l1y: f64, lgt: f64, e: f64, p: &[f64; 6]) -> Out {
         let (phi, lg, dg) = (p[0], p[1], p[2]);
-        let mu = logistic(e);
+        let mu = F::logistic(e);
         let a = mu * phi;
         let b = phi - a;
-        let v = lg - loggamma(a) - loggamma(b) + phi * (l1y + mu * lgt);
-        let (da, db) = (digamma(a), digamma(b));
+        let v = lg - F::loggamma(a) - F::loggamma(b) + phi * (l1y + mu * lgt);
+        let (da, db) = (F::digamma(a), F::digamma(b));
         let dmu = phi * (db - da + lgt);
         let dphi = dg - mu * da - (1.0 - mu) * db + l1y + mu * lgt;
         (v, dmu * mu * (1.0 - mu), dphi * phi, 0.0)
@@ -351,16 +353,16 @@ pub struct WeibLog;
 impl Kernel for WeibLog {
     const NAUX: usize = 1;
     #[inline(always)]
-    fn pre(a: &[f64]) -> [f64; 6] {
-        let k = exp(a[0]);
-        [a[0], k, loggamma(1.0 + 1.0 / k), digamma(1.0 + 1.0 / k), 0.0, 0.0]
+    fn pre<F: Special>(a: &[f64]) -> [f64; 6] {
+        let k = F::exp(a[0]);
+        [a[0], k, F::loggamma(1.0 + 1.0 / k), F::digamma(1.0 + 1.0 / k), 0.0, 0.0]
     }
     #[inline(always)]
-    fn ll_grad(_: f64, ly: f64, _: f64, e: f64, p: &[f64; 6]) -> Out {
+    fn ll_grad<F: Special>(_: f64, ly: f64, _: f64, e: f64, p: &[f64; 6]) -> Out {
         let (lk, k, lg1, dg1) = (p[0], p[1], p[2], p[3]);
         let llam = e - lg1;
         let d = ly - llam;
-        let z = exp(k * d);
+        let z = F::exp(k * d);
         let v = lk - k * llam + (k - 1.0) * ly - z;
         let dllam = k * (z - 1.0);
         let dk = 1.0 / k + d - z * d + dllam * dg1 / (k * k);
@@ -384,11 +386,12 @@ pub fn mean(fam: Fam, e: f64, aux: &[f64], t: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jmath::Auto;
     fn check<K: Kernel>(y: f64, x1: f64, x2: f64, e: f64, aux: &[f64]) {
-        let p = K::pre(aux);
-        let (_, ge, g1, g2) = K::ll_grad(y, x1, x2, e, &p);
+        let p = K::pre::<Auto>(aux);
+        let (_, ge, g1, g2) = K::ll_grad::<Auto>(y, x1, x2, e, &p);
         let h = 1e-6;
-        let f = |e: f64, aux: &[f64]| K::ll_grad(y, x1, x2, e, &K::pre(aux)).0;
+        let f = |e: f64, aux: &[f64]| K::ll_grad::<Auto>(y, x1, x2, e, &K::pre::<Auto>(aux)).0;
         let fe = (f(e + h, aux) - f(e - h, aux)) / (2.0 * h);
         assert!((ge - fe).abs() < 1e-5 * (1.0 + fe.abs()), "d/de {ge} vs {fe}");
         for (k, g) in [g1, g2].into_iter().enumerate().take(K::NAUX) {
