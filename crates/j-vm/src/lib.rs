@@ -14,6 +14,7 @@ pub mod lower;
 pub mod modules;
 pub mod pkg;
 pub mod prof;
+pub mod plot;
 pub mod rng;
 pub mod specfun;
 pub mod stats;

@@ -3564,6 +3564,7 @@ pub fn register(it: &mut Interp) {
         ("println", b_println),
         ("show", b_show),
         ("display", b_display),
+        ("_plot_svg", crate::plot::b_svg),
         ("string", b_string),
         ("repr", b_repr),
         ("take!", b_take),

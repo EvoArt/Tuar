@@ -339,6 +339,8 @@ pub struct JitCtx {
 /// Byte offsets in `JitCtx` of the two tapes (each `ptr, len, cap` words).
 pub const TAPE_F: i32 = 24;
 pub const TAPE_I: i32 = 48;
+// Native code reads these offsets; a 32-bit target (wasm32) has no JIT and a different layout.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::offset_of!(JitCtx, tape_f) == TAPE_F as usize && std::mem::offset_of!(JitCtx, tape_i) == TAPE_I as usize);
 
 /// A growable stack of words that native code pushes onto and pops from directly.
