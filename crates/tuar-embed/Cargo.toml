@@ -1,0 +1,18 @@
+[package]
+name = "tuar-embed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Tuar as a shared library for other programs (TuarCall.jl, the R package TuarCall): `tuarembed.dll`,
+# `libtuarembed.so`, `libtuarembed.dylib`. C API: include/tuarembed.h; protocol: docs/interop.md.
+
+[lib]
+name = "tuarembed"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tuar-vm = { path = "../tuar-vm" }
+tuar-jit = { path = "../tuar-jit" }
+tuar-image = { path = "../tuar-image" }
+tuar-interop = { path = "../tuar-interop" }

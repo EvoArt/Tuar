@@ -1,0 +1,4 @@
+# Tuar side of the gradient benchmarks (see workloads.jl):  tuar bench/ad/run_tuar.tuar
+const BACKEND = "j"
+prepare_grad(f, x, data...) = () -> gradient(f, x, data...)
+include("workloads.jl")

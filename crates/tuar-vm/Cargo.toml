@@ -1,0 +1,13 @@
+[package]
+name = "tuar-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tuar-syntax = { path = "../tuar-syntax" }
+libm = "0.2"
+faer = { version = "0.24", default-features = false, features = ["std", "linalg"] }
+
+[build-dependencies]
+tuar-syntax = { path = "../tuar-syntax" }

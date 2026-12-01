@@ -1,7 +1,7 @@
-# Gradient benchmarks shared by J (bench/ad/run_j.j) and Julia (bench/ad/run_julia.jl). Valid
-# J and Julia: the driver defines `BACKEND` and `prepare_grad(f, x, data...)`, which returns a
+# Gradient benchmarks shared by Tuar (bench/ad/run_tuar.tuar) and Julia (bench/ad/run_julia.jl). Valid
+# Tuar and Julia: the driver defines `BACKEND` and `prepare_grad(f, x, data...)`, which returns a
 # zero-argument function computing ∇ₓ f(x, data...) (Julia: a prepared DifferentiationInterface
-# gradient; J: `gradient`). Data come from formulas, not random streams, so every language sees
+# gradient; Tuar: `gradient`). Data come from formulas, not random streams, so every language sees
 # the same inputs. Each line printed is
 #     RESULT_AD <backend> <workload> <n> <p> <metric> <seconds> <checksum>
 # metric: first (first gradient in this process for the workload, including compilation or
@@ -39,7 +39,7 @@ function report(workload, n, p, metric, t, check)
 end
 
 # ---------------------------------------------------------------- Poisson regression, a loop
-# over observations with Distributions' densities (examples/mcmc.j)
+# over observations with Distributions' densities (examples/mcmc.tuar)
 function poisson_logpost(θ, x, counts)
     a = θ[1]
     b = θ[2]
@@ -63,7 +63,7 @@ function poisson_score(θ, x, counts)
 end
 
 # ---------------------------------------------------------------- logistic regression, matrix
-# formulation (examples/logistic.j)
+# formulation (examples/logistic.tuar)
 function logistic_loglik(β, X, y)
     η = X * β
     sum(y .* η .- log1pexp.(η))

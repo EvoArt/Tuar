@@ -1,0 +1,77 @@
+<p align="center"><img src="assets/logo.svg" width="140" alt="Tuar logo: two dice"></p>
+
+# Tuar
+
+*Tuar* (Irish): an omen, a sign of what is to come.
+
+Tuar is a programming language for statistics. It uses Julia's syntax, starts quickly like R, and
+compiles your functions to native code as they run. Distributions, linear algebra, data frames,
+regression models and Bayesian sampling are built in. It is written in Rust, with a
+[Cranelift](https://cranelift.dev/) JIT.
+
+**Status: experimental.** The language and its library are incomplete and will change.
+
+```julia
+using DataFrames, GLM
+
+df = DataFrame(x = [1.0, 2, 3, 4, 5], y = [2.1, 3.9, 6.2, 7.8, 10.1])
+fit = lm(@formula(y ~ x), df)
+println(round.(coef(fit), digits = 3))      # [0.05, 1.99]
+
+# functions are compiled when called; gradients come from the compiler
+loss(b, x, y) = sum((y .- b[1] .- b[2] .* x) .^ 2)
+println(round.(gradient(loss, [0.0, 1.0], df.x, df.y), digits = 3))      # [-30.2, -110.4]
+```
+
+## Install
+
+You need a recent Rust toolchain (edition 2024).
+
+```sh
+cargo build --release
+./target/release/tuar                       # REPL
+./target/release/tuar file.tuar             # run a script
+./target/release/tuar -e 'println(1 + 1)'   # run code
+```
+
+The build also compiles the common parts of the standard library, so they run natively from the
+first call. `TUAR_NO_AOT=1 cargo build --release` skips that and builds faster.
+
+## What is in it
+
+- **Models:** `lm` and `glm` with formulas, and `brm` (Bayesian regression in the style of brms,
+  sampled with NUTS).
+- **Distributions and random numbers** following Distributions.jl and Julia's generators.
+- **Automatic differentiation:** `gradient`, `jacobian`, `hessian`, `jvp`, `vjp`.
+- **Data frames, CSV and SVG plots.**
+- **Modules and packages:** `using X` finds packages installed by Julia's package manager. Many
+  packages use features Tuar does not have yet.
+- **Interop:** `interop/TuarCall.jl` (call Tuar from Julia), `interop/R/TuarCall` (call Tuar from
+  R), and `jl"..."` (call Julia from Tuar).
+- **R packages:** `tuar build --r` compiles Tuar code to portable C that an R package builds with
+  no Tuar or Julia needed to install it (`examples/rpkg/tuarkernels`).
+- **WebAssembly:** the interpreter builds for `wasm32-wasip1` (`crates/tuar-wasm`).
+
+There are complete scripts in `examples/`.
+
+## How it differs from Julia
+
+- **Arrays are values.** `y = x` is an independent copy (made lazily). A function whose name ends
+  in `!` writes its first argument back to the caller's variable.
+- **Closures capture by value.**
+- **Closed dispatch.** You can add methods to standard-library functions only for your own types.
+- **Not there yet:** user macros, `Dict`, `Ref`, a real `missing`, views, and number types other
+  than `Int64`, `Float64` and `Bool`.
+
+## Tests
+
+```sh
+cargo build --release && cargo test --release
+```
+
+Programs in `tests/run` must print exactly what Julia 1.11 prints.
+
+## Licence
+
+[MIT](LICENSE). Tuar includes code ported from other projects: see
+[THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).

@@ -1,2 +1,0 @@
-# J compiled code (j build) calls R's BLAS for matrix products
-PKG_LIBS = $(BLAS_LIBS) $(FLIBS)

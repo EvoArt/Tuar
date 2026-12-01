@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/j-syntax", "crates/j-vm", "crates/j-jit", "crates/j-image", "crates/j-interop", "crates/j-embed", "crates/j-cli", "crates/j-wasm"]
+members = ["crates/tuar-syntax", "crates/tuar-vm", "crates/tuar-jit", "crates/tuar-image", "crates/tuar-interop", "crates/tuar-embed", "crates/tuar-cli", "crates/tuar-wasm"]
 
 [workspace.package]
 version = "0.1.0"

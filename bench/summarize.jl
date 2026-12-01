@@ -1,4 +1,4 @@
-# Summarise a bench results CSV: medians per (bench, lang) and J/Julia ratios.
+# Summarise a bench results CSV: medians per (bench, lang) and Tuar/Julia ratios.
 #     julia bench/summarize.jl bench/results/<file>.csv
 # Columns are looked up by header name, so older result files (without j_t0, first_s or
 # peak_kb) are summarised too; missing values print as "-".
@@ -23,8 +23,8 @@ function match(b)
     pj, pl = tryparse(Float64, rj), tryparse(Float64, rl)
     rj == rl ? "exact" : (pj !== nothing && pl !== nothing && isapprox(pj, pl; rtol = 1e-9)) ? "≈" : "DIFF $rj vs $rl"
 end
-println("kernel time (s, median) and ratio to Julia; T0 = J with the JIT off")
-println(rpad("bench", 18), lpad("J", 9), lpad("J T0", 9), lpad("Julia", 9), lpad("J/Jl", 7), lpad("T0/Jl", 7), "   result")
+println("kernel time (s, median) and ratio to Julia; T0 = Tuar with the JIT off")
+println(rpad("bench", 18), lpad("Tuar", 9), lpad("Tuar T0", 9), lpad("Julia", 9), lpad("Tuar/Jl", 7), lpad("T0/Jl", 7), "   result")
 for b in benches
     b == "startup" && continue
     jk, tk, lk = med(b, "j", "kernel_s"), med(b, "j_t0", "kernel_s"), med(b, "julia", "kernel_s")
@@ -32,7 +32,7 @@ for b in benches
 end
 println()
 println("cold process wall time (s), first call of the kernel on a small input (s, incl. compilation), peak memory (MB)")
-println(rpad("bench", 18), lpad("J cold", 9), lpad("Jl cold", 9), lpad("J 1st", 9), lpad("Jl 1st", 9), lpad("J MB", 9), lpad("Jl MB", 9))
+println(rpad("bench", 18), lpad("Tuar cold", 9), lpad("Jl cold", 9), lpad("Tuar 1st", 9), lpad("Jl 1st", 9), lpad("Tuar MB", 9), lpad("Jl MB", 9))
 for b in benches
     mb(l) = med(b, l, "peak_kb") / 1024
     println(rpad(b, 18), f(med(b, "j", "cold_wall_s")), f(med(b, "julia", "cold_wall_s")), f(med(b, "j", "first_s")), f(med(b, "julia", "first_s")), f(mb("j")), f(mb("julia")))

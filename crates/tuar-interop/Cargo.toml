@@ -1,0 +1,12 @@
+[package]
+name = "tuar-interop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Tuar <-> other runtimes: the wire format, Tuar's side of the bridges, and Julia embedded in Tuar.
+# See docs/interop.md.
+
+[dependencies]
+tuar-vm = { path = "../tuar-vm" }
+tuar-syntax = { path = "../tuar-syntax" }

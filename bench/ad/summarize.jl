@@ -1,5 +1,5 @@
 # Summarise a gradient-benchmark CSV (bench/ad/cluster.sbatch): per workload, the median warm
-# gradient time of each backend, gradient/primal and gradient/hand-written-score ratios, J's
+# gradient time of each backend, gradient/primal and gradient/hand-written-score ratios, Tuar's
 # time relative to the faster of Enzyme and Mooncake, and the first-gradient latency.
 #     julia bench/ad/summarize.jl bench/results/<rev>-ad-<job>.csv
 using Printf
@@ -17,7 +17,7 @@ for (w, n, p) in keys_
     @printf("%-9s %6s %4s | %7.1f %7.1f %7.1f %7.1f | %8.2f %8.2f %8.2f | %14.2f | %.3f %.2f %.2f\n", w, n, p, g..., g[1] / pr[1], g[2] / pr[2], g[3] / pr[3], g[1] / best, f[1], f[2], f[3])
 end
 if any(r -> r[1] == "j_a", rows)
-    # A/B run (tools/cluster/run_ad_ab.sh): J at revision A (`j_a`) against revision B (`j`)
+    # A/B run (tools/cluster/run_ad_ab.sh): Tuar at revision A (`j_a`) against revision B (`tuar`)
     println("\nJ at revision A (j_a) -> revision B (j), same job and node:")
     @printf("%-9s %6s %4s | %-29s | %-29s | %s\n", "workload", "n", "p", "primal µs (A  B  B/A)", "grad µs (A  B  B/A)", "j/best(e,m) A -> B")
     for (w, n, p) in keys_

@@ -1,10 +1,10 @@
-# Normalised S-expression form of Julia `Expr` trees. J's parser prints the same format
-# (crates/j-syntax/src/sexpr.rs), so parses can be compared textually.
+# Normalised S-expression form of Julia `Expr` trees. Tuar's parser prints the same format
+# (crates/tuar-syntax/src/sexpr.rs), so parses can be compared textually.
 #
 #   Expr(head, args...)  -> (head arg ...)        LineNumberNodes dropped
 #   Symbol               -> name
 #   QuoteNode(x)         -> (inert x)
-#   Integer              -> decimal Int64 (J's numeric tower has no unsigned types)
+#   Integer              -> decimal Int64 (Tuar's numeric tower has no unsigned types)
 #   AbstractFloat        -> Julia repr of the Float64 value
 #   String / Char        -> Julia repr
 #   Bool / nothing       -> true / false / nothing

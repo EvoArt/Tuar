@@ -1,0 +1,16 @@
+[package]
+name = "tuar-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tuar"
+path = "src/main.rs"
+
+[dependencies]
+tuar-syntax = { path = "../tuar-syntax" }
+tuar-vm = { path = "../tuar-vm" }
+tuar-jit = { path = "../tuar-jit" }
+tuar-image = { path = "../tuar-image" }
+tuar-interop = { path = "../tuar-interop" }

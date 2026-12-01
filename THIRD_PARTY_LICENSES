@@ -1,0 +1,102 @@
+Tuar contains code ported or adapted from the projects below (not their source files, except where
+noted). Each entry gives the licence and copyright notice of the original.
+
+================================================================================
+MIT licence (text at the end of this section)
+================================================================================
+
+Julia (elementary functions, random number generation, float and array printing, parser structure)
+    Copyright (c) 2009-2023: Jeff Bezanson, Stefan Karpinski, Viral B. Shah, and other
+    contributors: https://github.com/JuliaLang/julia/contributors
+
+SpecialFunctions.jl (crates/tuar-vm/src/specfun.rs)
+    Copyright (c) 2017 Jeff Bezanson, Stefan Karpinski, Viral B. Shah, and others:
+    https://github.com/JuliaMath/SpecialFunctions.jl/graphs/contributors
+
+LogExpFunctions.jl (crates/tuar-vm/src/specfun.rs)
+    Original work Copyright (c) 2015: Dahua Lin, StatsFuns.jl contributors.
+    Modified version Copyright (c) 2019: Tamas K. Papp.
+
+StatsFuns.jl (crates/tuar-vm/src/specfun.rs, stdlib/distributions.tuar)
+    Copyright (c) 2015: Dahua Lin.
+
+Distributions.jl (crates/tuar-vm/src/stdlib/distributions.tuar)
+    Copyright (c) 2012-2013: Douglas Bates, John Myles White, Jeff Bezanson, Stefan Karpinski,
+    Viral B. Shah, and other contributors:
+    https://github.com/JuliaStats/Distributions.jl/contributors
+
+GLM.jl (crates/tuar-vm/src/stdlib/models.tuar)
+    Copyright (c) 2012: Douglas Bates and other contributors.
+    https://github.com/JuliaStats/GLM.jl/contributors
+
+StatsModels.jl (crates/tuar-vm/src/stdlib/models.tuar)
+    Copyright (c) 2016: Dave Kleinschmidt.
+
+DataFrames.jl (API and display conventions: stdlib/dataframes.tuar, crates/tuar-vm/src/table.rs)
+    Copyright (c) 2012-2022: Harlan Harris, EPRI (Tom Short's code), Chris DuBois, John Myles
+    White, Milan Bouchet-Valat, Bogumił Kamiński and other DataFrames.jl contributors.
+
+CSV.jl (API conventions: stdlib/dataframes.tuar)
+    Copyright (c) 2015: Jacob Quinn, JuliaData contributors, Julia Computing.
+
+musl (software fma: crates/tuar-jit/src/cgen/jrt.c)
+    Copyright (c) 2005-2020 Rich Felker, et al.
+
+PracticalBayesianRegression.jl, PracticalBayesPlot.jl (crates/tuar-vm/src/bayes,
+stdlib/plotting.tuar)
+    Copyright (c) 2026 Arthur Newbury
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+FreeBSD msun / openlibm (log-gamma: crates/tuar-vm/src/specfun.rs)
+================================================================================
+
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this software is freely granted, provided that this
+notice is preserved.
+
+================================================================================
+Stan (the No-U-Turn sampler and windowed adaptation follow its algorithm:
+crates/tuar-vm/src/bayes/nuts.rs). BSD 3-clause.
+================================================================================
+
+Copyright (c) Stan Developers and their Assignees. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted
+provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this list of conditions and
+  the following disclaimer.
+* Redistributions in binary form must reproduce the above copyright notice, this list of conditions
+  and the following disclaimer in the documentation and/or other materials provided with the
+  distribution.
+* Neither the name of the copyright holder nor the names of its contributors may be used to endorse
+  or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER
+IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
+THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

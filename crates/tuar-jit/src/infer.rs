@@ -1,0 +1,873 @@
+//! Type inference for one specialisation (a method plus concrete argument kinds), over the SSA IR
+//! (`ir.rs`). Flow-sensitive by construction: every SSA value has one type, so a variable may hold
+//! different types at different points as long as no block parameter joins two of them. Anything
+//! outside the supported subset makes the whole specialisation stay in T0 ("bail").
+use crate::ir::{Check, Func, Lit, Op, Term, V};
+use crate::{Jit, SpecState};
+use tuar_vm::builtins::MATH1;
+use tuar_vm::interp::Interp;
+use tuar_vm::lower::{BinOp, Node};
+use tuar_vm::tier::Kind;
+use tuar_vm::value::{Type, Value};
+use std::collections::HashMap;
+
+/// Lattice: `Bottom` (no value yet / never returns) below the concrete kinds. Conflicts bail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ty {
+    Bottom,
+    K(Kind),
+}
+
+#[derive(Debug, Clone)]
+pub struct Bail(pub String);
+
+pub type IResult<T> = Result<T, Bail>;
+
+pub fn bail<T>(msg: impl Into<String>) -> IResult<T> {
+    Err(Bail(msg.into()))
+}
+
+pub fn join(a: Ty, b: Ty) -> Option<Ty> {
+    match (a, b) {
+        (Ty::Bottom, x) | (x, Ty::Bottom) => Some(x),
+        (Ty::K(x), Ty::K(y)) if x == y => Some(a),
+        _ => None,
+    }
+}
+
+/// Built-in functions compiled inline (or to a runtime call).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intr {
+    /// index into `MATH1`
+    Math1(usize),
+    Sqrt,
+    Abs,
+    Length,
+    /// `size(a, d)`
+    Size,
+    ToFloat,
+    IsEven,
+    IsOdd,
+    Abs2,
+    /// index into `MATH2`
+    Math2(usize),
+    /// index into `MATH3`
+    Math3(usize),
+    IsInteger,
+    /// `iszero`, `isone`, `isnan`, `isinf`, `isfinite` (mode 0-4) of an Int or Float
+    Pred(u8),
+    /// `isempty(a)` of an array
+    IsEmpty,
+    /// `min(x, y)` / `max(x, y)` of two Int or Float scalars
+    MinMax(bool),
+    /// `eps(x)` of a Float64
+    Eps,
+    Clamp,
+    /// `_check_dom` / `_check_arg` (builtin fid): a branch, the runtime is called only to raise
+    Check(u32),
+    /// `floor(Int, x)` and friends (mode: floor, ceil, round, trunc; builtin fid, called only to
+    /// raise the InexactError)
+    ToInt(u8, u32),
+}
+
+/// The type a `Kind::Const` stands for, if it is one.
+pub fn const_type(id: u32) -> Option<Type> {
+    match tuar_vm::tier::const_value(id) {
+        Value::Type(t) => Some((*t).clone()),
+        _ => None,
+    }
+}
+
+/// Kind of the values of a (constant) scalar type.
+fn scalar_type_kind(id: u32) -> Option<Kind> {
+    match const_type(id)? {
+        Type::Int64 => Some(Kind::Int),
+        Type::Float64 => Some(Kind::Float),
+        Type::Bool => Some(Kind::Bool),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    User {
+        fid: u32,
+        m: u32,
+    },
+    Intr(Intr),
+    /// A builtin called through the runtime (arguments boxed, result unboxed); the result kind
+    /// comes from `rt_kind`.
+    Rt(u32),
+}
+
+/// Builtins compiled code may call through the runtime (see `rt_kind` for their signatures).
+const RT_NAMES: &[&str] = &[
+    "sum",
+    "prod",
+    "maximum",
+    "minimum",
+    "mean",
+    "var",
+    "std",
+    "median",
+    "dot",
+    "norm",
+    "map",
+    "count",
+    "any",
+    "all",
+    "sort",
+    "reverse",
+    "copy",
+    "cumsum",
+    "cumprod",
+    "sort!",
+    "reverse!",
+    "push!",
+    "append!",
+    "fill!",
+    "rand",
+    "randn",
+    "min",
+    "max",
+    "round",
+    "floor",
+    "ceil",
+    "trunc",
+    "isnan",
+    "isinf",
+    "isfinite",
+    "hypot",
+    "atan",
+    "print",
+    "println",
+    "xlogy",
+    "xlog1py",
+    "logbeta",
+    "beta",
+    "muladd",
+    "fma",
+    "iszero",
+    "isone",
+    "isinteger",
+    "_check_dom",
+    "_check_arg",
+    "copysign",
+    "ifelse",
+    "default_rng",
+    "randexp",
+    "size",
+    "extrema",
+    "findmax",
+    "findmin",
+    "zero",
+    "one",
+    "typemax",
+    "typemin",
+    "eps",
+    "factorial",
+    "falses",
+    "trues",
+    "error",
+    "_tmul",
+];
+
+/// Function or type a callee node refers to, if it is a compile-time constant.
+pub fn callee_value(it: &Interp, f: &Node) -> Option<Value> {
+    match f {
+        Node::Const(v @ (Value::Func(_) | Value::Type(_))) => Some(v.clone()),
+        Node::Global(g) => match &it.globals[*g as usize] {
+            v @ (Value::Func(_) | Value::Type(_)) => Some(v.clone()),
+            _ => None,
+        },
+        Node::TypeVal(t) => Some(Value::Type(std::rc::Rc::new(t.clone()))),
+        _ => None,
+    }
+}
+
+/// Resolve a call statically from the argument kinds.
+pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
+    let fid = match fv {
+        Value::Func(fid) => *fid,
+        Value::Type(t) => {
+            return match (&**t, args) {
+                (Type::Float64, [Kind::Int | Kind::Float]) => Ok(Target::Intr(Intr::ToFloat)),
+                (Type::Struct(id), _) if tuar_vm::tier::struct_layout(*id).is_some() => Ok(Target::User { fid: it.types.structs[*id as usize].ctor, m: 0 }),
+                _ => bail(format!("constructor call {}", it.types.type_name(t))),
+            };
+        }
+        _ => unreachable!(),
+    };
+    let func = &it.fns[fid as usize];
+    if !func.methods.is_empty() {
+        let tys: Vec<Type> = args.iter().map(|k| k.jtype()).collect();
+        if let Some(m) = it.dispatch_types(fid, &tys) {
+            return Ok(Target::User { fid, m });
+        }
+    }
+    if func.builtin.is_none() {
+        return bail(format!("no method for {}", func.name));
+    }
+    let name = &*func.name;
+    let scalar = |k: Kind| matches!(k, Kind::Int | Kind::Float);
+    let intr = match (name, args) {
+        ("sqrt" | "√", [k]) if scalar(*k) => Intr::Sqrt,
+        ("abs", [Kind::Int | Kind::Float]) => Intr::Abs,
+        ("abs2", [Kind::Int | Kind::Float]) => Intr::Abs2,
+        ("length" | "lastindex", [k]) if k.is_array() => Intr::Length,
+        ("isempty", [k]) if k.is_array() => Intr::IsEmpty,
+        ("min" | "max", [x, y]) if scalar(*x) && scalar(*y) => Intr::MinMax(name == "max"),
+        ("eps", [Kind::Float]) => Intr::Eps,
+        ("size" | "lastindex", [k, Kind::Int]) if k.is_array() => Intr::Size,
+        ("float", [k]) if scalar(*k) => Intr::ToFloat,
+        ("iseven", [Kind::Int]) => Intr::IsEven,
+        ("isodd", [Kind::Int]) => Intr::IsOdd,
+        (_, [k]) if scalar(*k) && MATH1.iter().any(|m| m.0 == name) => Intr::Math1(MATH1.iter().position(|m| m.0 == name).unwrap()),
+        (_, [x, y]) if scalar(*x) && scalar(*y) && tuar_vm::builtins::MATH2.iter().any(|m| m.0 == name) => {
+            Intr::Math2(tuar_vm::builtins::MATH2.iter().position(|m| m.0 == name).unwrap())
+        }
+        (_, [x, y, z]) if scalar(*x) && scalar(*y) && scalar(*z) && tuar_vm::builtins::MATH3.iter().any(|m| m.0 == name) => {
+            Intr::Math3(tuar_vm::builtins::MATH3.iter().position(|m| m.0 == name).unwrap())
+        }
+        ("isinteger", [k]) if scalar(*k) => Intr::IsInteger,
+        ("iszero" | "isone" | "isnan" | "isinf" | "isfinite", [k]) if scalar(*k) => {
+            Intr::Pred(["iszero", "isone", "isnan", "isinf", "isfinite"].iter().position(|n| *n == name).unwrap() as u8)
+        }
+        ("clamp", [x, l, h]) if scalar(*x) && scalar(*l) && scalar(*h) => Intr::Clamp,
+        ("_check_dom", [Kind::Bool, Kind::Const(_), v, Kind::Const(_)]) if scalar(*v) => Intr::Check(fid),
+        ("_check_arg", [Kind::Bool, Kind::Const(_), Kind::Const(_)]) => Intr::Check(fid),
+        ("floor" | "ceil" | "round" | "trunc", [Kind::Const(c), x]) if scalar(*x) && scalar_type_kind(*c) == Some(Kind::Int) => {
+            Intr::ToInt(["floor", "ceil", "round", "trunc"].iter().position(|n| *n == name).unwrap() as u8, fid)
+        }
+        _ if RT_NAMES.contains(&name) => return Ok(Target::Rt(fid)),
+        _ => return bail(format!("builtin {name}")),
+    };
+    Ok(Target::Intr(intr))
+}
+
+pub fn intr_kind(i: Intr, args: &[Kind]) -> Kind {
+    match i {
+        Intr::Math1(_) | Intr::Sqrt | Intr::ToFloat | Intr::Eps => Kind::Float,
+        Intr::Abs | Intr::Abs2 => args[0],
+        Intr::Length | Intr::Size => Kind::Int,
+        Intr::IsEven | Intr::IsOdd | Intr::IsInteger | Intr::Pred(_) | Intr::IsEmpty => Kind::Bool,
+        Intr::Math2(_) | Intr::Math3(_) => Kind::Float,
+        Intr::Clamp | Intr::MinMax(_) => {
+            if args.iter().all(|k| *k == Kind::Int) {
+                Kind::Int
+            } else {
+                Kind::Float
+            }
+        }
+        Intr::Check(_) => Kind::Nothing,
+        Intr::ToInt(..) => Kind::Int,
+    }
+}
+
+/// Result kind of a built-in binary operator on unboxed operands.
+pub fn bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
+    use BinOp::*;
+    use Kind::*;
+    let cmp = matches!(op, Lt | Le | Gt | Ge | Eq | Ne | Egal | NotEgal);
+    match (a, b) {
+        (Int, Int) => Some(if cmp {
+            Bool
+        } else if op == Div {
+            Float
+        } else {
+            Int
+        }),
+        (Int | Float, Int | Float) => Some(if cmp { Bool } else { Float }),
+        _ => None,
+    }
+}
+
+/// Result kind of a built-in operator on arrays (computed by the runtime): linear algebra and
+/// elementwise `+`/`-` of equal shapes, scaling by scalars.
+pub fn arr_bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
+    use BinOp::*;
+    use Kind::*;
+    let num = |k: Kind| matches!(k, Int | Float);
+    Some(match (op, a, b) {
+        (Mul, MatF, VecF) => VecF,
+        (Mul, MatF, MatF) => MatF,
+        (Mul, s, VecF) | (Mul, VecF, s) if num(s) => VecF,
+        (Mul, s, MatF) | (Mul, MatF, s) if num(s) => MatF,
+        (Mul, Int, VecI) | (Mul, VecI, Int) => VecI,
+        (Mul, Float, VecI) | (Mul, VecI, Float) => VecF,
+        (Div, VecF | VecI, s) if num(s) => VecF,
+        (Div, MatF, s) if num(s) => MatF,
+        (Add | Sub, VecI, VecI) => VecI,
+        (Add | Sub, VecF | VecI, VecF | VecI) => VecF,
+        (Add | Sub, MatF, MatF) => MatF,
+        _ => return None,
+    })
+}
+
+/// Element kind of an array kind.
+fn elt_kind(k: Kind) -> Option<Kind> {
+    match k {
+        Kind::VecF | Kind::MatF => Some(Kind::Float),
+        Kind::VecI => Some(Kind::Int),
+        Kind::VecB => Some(Kind::Bool),
+        _ => None,
+    }
+}
+
+/// Result type of calling the constant function `f` on scalars of kinds `elts` (the function a
+/// broadcast, `map` or `sum(f, x)` applies to each element).
+fn elt_call(it: &Interp, jit: &mut Jit, f: &Value, elts: &[Kind]) -> IResult<Ty> {
+    match resolve(it, f, elts)? {
+        Target::Intr(i) => Ok(Ty::K(intr_kind(i, elts))),
+        Target::Rt(g) => rt_kind(it, jit, g, elts, false),
+        Target::User { fid, m } => {
+            let sid = jit.spec(it, fid, m, elts.to_vec())?;
+            let sp = &jit.specs[sid];
+            if let SpecState::Failed(why) = &sp.state {
+                return bail(format!("callee {}: {why}", sp.name));
+            }
+            Ok(sp.t.ret)
+        }
+    }
+}
+
+/// Result kind of a builtin called through the runtime. Must agree with what the builtin
+/// returns (the runtime checks, and raises an internal error if it does not).
+fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IResult<Ty> {
+    use Kind::*;
+    let name = &*it.fns[fid as usize].name;
+    let num = |k: Kind| matches!(k, Int | Float);
+    let arr = |k: Kind| elt_kind(k).is_some();
+    let k = match (name, ks) {
+        _ if inout != name.ends_with('!') => return bail(format!("in-out call of builtin {name}")),
+        // Julia sums Bools with `+`, which gives an Int
+        ("sum", [VecB]) => Int,
+        ("sum" | "prod" | "maximum" | "minimum", [a]) if arr(*a) => elt_kind(*a).unwrap(),
+        ("mean" | "var" | "std" | "median" | "norm", [a]) if arr(*a) => Float,
+        ("dot", [a, b]) if arr(*a) && arr(*b) && *a != VecB && *b != VecB => {
+            if elt_kind(*a) == Some(Int) && elt_kind(*b) == Some(Int) {
+                Int
+            } else {
+                Float
+            }
+        }
+        ("sum" | "prod" | "maximum" | "minimum" | "mean" | "map" | "count" | "any" | "all", [Func(g), a]) if arr(*a) => {
+            let y = match elt_call(it, jit, &Value::Func(*g), &[elt_kind(*a).unwrap()])? {
+                Ty::Bottom => return Ok(Ty::Bottom),
+                Ty::K(y) => y,
+            };
+            match (name, y) {
+                ("sum", Bool) => Int,
+                ("sum" | "prod" | "maximum" | "minimum", Int | Float) => y,
+                ("mean", Int | Float) => Float,
+                ("map", Float) if *a == MatF => MatF,
+                ("map", Float) => VecF,
+                ("map", Int) if *a != MatF => VecI,
+                ("count", Bool) => Int,
+                ("any" | "all", Bool) => Bool,
+                _ => return bail(format!("{name} of a function returning {}", y.name())),
+            }
+        }
+        ("sort" | "reverse" | "copy" | "cumsum" | "cumprod", [a @ (VecF | VecI)]) => *a,
+        ("copy", [MatF]) => MatF,
+        ("sort!" | "reverse!", [a @ (VecF | VecI)]) => *a,
+        ("push!", [VecF, Int | Float]) | ("append!", [VecF, VecF | VecI]) => VecF,
+        ("push!", [VecI, Int]) | ("append!", [VecI, VecI]) => VecI,
+        ("fill!", [a @ (VecF | MatF), Int | Float]) => *a,
+        ("fill!", [VecI, Int]) => VecI,
+        ("default_rng", []) => match it.global_value("TaskLocalRNG") {
+            Some(Value::Type(t)) => match **t {
+                tuar_vm::value::Type::Struct(def) => Struct(def),
+                _ => return bail("TaskLocalRNG"),
+            },
+            _ => return bail("TaskLocalRNG"),
+        },
+        ("rand" | "randn" | "randexp", [Struct(def)]) if is_task_rng(it, *def) => Float,
+        ("rand" | "randn" | "randexp", [Struct(def), Int]) if is_task_rng(it, *def) => VecF,
+        ("rand", [Struct(def), Const(c)]) if is_task_rng(it, *def) && scalar_type_kind(*c).is_some() => scalar_type_kind(*c).unwrap(),
+        ("rand", [Const(c)]) if scalar_type_kind(*c).is_some() => scalar_type_kind(*c).unwrap(),
+        ("zero" | "one" | "typemax" | "typemin", [Const(c)]) if matches!(scalar_type_kind(*c), Some(Int | Float)) => scalar_type_kind(*c).unwrap(),
+        ("zero" | "one", [x]) if num(*x) => *x,
+        ("eps", [Const(c)]) if scalar_type_kind(*c) == Some(Float) => Float,
+        ("eps", [Float]) => Float,
+        ("rand" | "randn" | "randexp", []) => Float,
+        ("randexp", [Int]) => VecF,
+        ("rand" | "randn", [Int]) => VecF,
+        ("rand" | "randn", [Int, Int]) => MatF,
+        ("min" | "max", [Int, Int]) => Int,
+        ("min" | "max", [x, y]) if num(*x) && num(*y) => Float,
+        ("round" | "floor" | "ceil" | "trunc", [Float]) => Float,
+        ("isnan" | "isinf" | "isfinite", [Float]) => Bool,
+        ("hypot" | "atan" | "xlogy" | "xlog1py" | "logbeta" | "beta", [x, y]) if num(*x) && num(*y) => Float,
+        ("muladd" | "fma", [x, y, z]) if num(*x) && num(*y) && num(*z) => Float,
+        ("iszero" | "isone" | "isinteger", [x]) if num(*x) => Bool,
+        ("copysign", [Float, y]) if num(*y) => Float,
+        ("copysign", [Int, Int]) => Int,
+        ("ifelse", [Bool, x, y]) if x == y && matches!(x, Int | Float | Bool) => *x,
+        ("_check_dom", [Bool, Const(_), v, Const(_)]) if num(*v) => Nothing,
+        ("_check_arg", [Bool, Const(_), Const(_)]) => Nothing,
+        ("size", [VecF | VecI]) => tuar_vm::tier::tuple_kind(&[Int]),
+        ("size", [MatF]) => tuar_vm::tier::tuple_kind(&[Int, Int]),
+        ("extrema", [a @ (VecF | VecI)]) => tuar_vm::tier::tuple_kind(&[elt_kind(*a).unwrap(); 2]),
+        ("findmax" | "findmin", [a @ (VecF | VecI)]) => tuar_vm::tier::tuple_kind(&[elt_kind(*a).unwrap(), Int]),
+        ("_tmul", [VecF, VecF]) | ("_tmul", [VecF, MatF, VecF]) => Float,
+        ("_tmul", [MatF, VecF]) => VecF,
+        ("_tmul", [MatF | VecF, MatF]) => MatF,
+        ("factorial", [Int]) => Int,
+        ("falses" | "trues", [Int]) => VecB,
+        // raises: the call never returns
+        ("error", [Const(_)]) => return Ok(Ty::Bottom),
+        ("print" | "println", _) => Nothing,
+        _ => return bail(format!("builtin {name}({})", ks.iter().map(|k| k.name()).collect::<Vec<_>>().join(", "))),
+    };
+    Ok(Ty::K(k))
+}
+
+fn is_task_rng(it: &Interp, def: u32) -> bool {
+    matches!(it.global_value("TaskLocalRNG"), Some(Value::Type(t)) if **t == tuar_vm::value::Type::Struct(def))
+}
+
+/// Result type of a broadcast: elementwise over arrays (vectors and matrices), scalars repeat.
+fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Kind]) -> IResult<Ty> {
+    use Kind::*;
+    let mut nd = 0;
+    let mut elts = Vec::with_capacity(ks.len());
+    for k in ks {
+        let (d, e) = match k {
+            Int | Float | Bool => (0, *k),
+            VecF => (1, Float),
+            VecI => (1, Int),
+            VecB => (1, Bool),
+            MatF => (2, Float),
+            _ => return bail(format!("broadcast over {}", k.name())),
+        };
+        nd = nd.max(d);
+        elts.push(e);
+    }
+    // arithmetic and comparisons promote Bool to Int (Julia: `true + true == 2`), except `^`
+    let promoted: Vec<Kind> = elts.iter().map(|k| if *k == Bool { Int } else { *k }).collect();
+    let y = match op {
+        Some(BinOp::Pow) if elts.contains(&Bool) => return bail("broadcast ^ of Bool"),
+        Some(op) if elts.len() == 2 => match bin_kind(op, promoted[0], promoted[1]) {
+            Some(k) => k,
+            None => return bail(format!("broadcast {} on {} and {}", op.name(), elts[0].name(), elts[1].name())),
+        },
+        _ => match elt_call(it, jit, f, &elts)? {
+            Ty::Bottom => return Ok(Ty::Bottom),
+            Ty::K(k) => k,
+        },
+    };
+    Ok(Ty::K(match (nd, y) {
+        (0, k) => k,
+        (1, Float) => VecF,
+        (1, Int) => VecI,
+        (1, Bool) => VecB,
+        (2, Float) => MatF,
+        (_, k) => return bail(format!("broadcast giving an array of {}", k.name())),
+    }))
+}
+
+/// Kind of a `TypeAssert` target, if it is a kind.
+fn type_kind(t: &Type) -> Option<Kind> {
+    Some(match t {
+        Type::Int64 => Kind::Int,
+        Type::Float64 => Kind::Float,
+        Type::Bool => Kind::Bool,
+        Type::Nothing => Kind::Nothing,
+        _ => return None,
+    })
+}
+
+/// Is `iter` the call `eachindex(x)`? Returns the array node.
+pub fn eachindex_arg<'n>(it: &Interp, iter: &'n Node) -> Option<&'n Node> {
+    if let Node::Call { f, args, kw, .. } = iter {
+        if kw.is_empty() && args.len() == 1 && !args[0].splat {
+            if let Some(Value::Func(fid)) = callee_value(it, f) {
+                let func = &it.fns[fid as usize];
+                if &*func.name == "eachindex" && func.methods.is_empty() {
+                    return Some(&args[0].node);
+                }
+            }
+        }
+    }
+    None
+}
+/// Types and call resolutions of one specialisation.
+#[derive(Clone, PartialEq)]
+pub struct Typed {
+    /// Type of every SSA value.
+    pub tys: Vec<Ty>,
+    pub ret: Ty,
+    /// Resolution of every call site (`Op::Call::site`); `None` while an argument type is unknown.
+    pub targets: Vec<Option<Target>>,
+}
+
+/// Infer a type for every value of `f` given the parameter kinds: a forward dataflow over the
+/// blocks in reverse postorder, repeated to a fixpoint. Block parameters join the types of their
+/// arguments; a conflict makes the specialisation stay in T0. Calls to user functions create callee
+/// specialisations; recursion is solved by the fixpoint in `lib.rs` (callees still being inferred
+/// contribute their current return-type guess).
+pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<Typed> {
+    if f.inout && params.first().is_some_and(|k| !k.is_array()) {
+        // `f!(x)` hands its final `x` back; only supported when `x` is an array updated in place
+        return bail("in-out function with a scalar first argument");
+    }
+    let mut t = Typed { tys: vec![Ty::Bottom; f.nvals as usize], ret: Ty::Bottom, targets: vec![None; f.ncalls as usize] };
+    for (p, k) in f.blocks[0].params.iter().zip(params) {
+        t.tys[*p as usize] = Ty::K(*k);
+    }
+    // in-out calls: call value -> its in-out argument; integer constants (tuple indices)
+    let mut finals = HashMap::new();
+    let mut ints = HashMap::new();
+    for &b in &f.rpo {
+        for inst in &f.blocks[b as usize].insts {
+            match &inst.op {
+                Op::Call { args, inout: true, .. } => {
+                    finals.insert(inst.dst, args[0]);
+                }
+                Op::Const(Lit::Int(i)) => {
+                    ints.insert(inst.dst, *i);
+                }
+                _ => {}
+            }
+        }
+    }
+    for _ in 0..100 {
+        let mut changed = false;
+        for &b in &f.rpo {
+            let blk = &f.blocks[b as usize];
+            for inst in &blk.insts {
+                let ty = op_ty(it, jit, &inst.op, &mut t, &finals, &ints)?;
+                let d = inst.dst as usize;
+                if ty != t.tys[d] {
+                    t.tys[d] = join(t.tys[d], ty).ok_or_else(|| Bail("expression changes type".into()))?;
+                    changed = true;
+                }
+            }
+            match f.term(b) {
+                Term::Br(c, ..) => match t.tys[*c as usize] {
+                    Ty::Bottom | Ty::K(Kind::Bool) => {}
+                    Ty::K(k) => return bail(format!("non-boolean ({}) condition", k.name())),
+                },
+                Term::Ret(v, _) => {
+                    t.ret = join(t.ret, t.tys[*v as usize]).ok_or_else(|| Bail("returns values of different types".into()))?;
+                    if let Ty::K(Kind::Func(_) | Kind::Const(_)) = t.ret {
+                        return bail("returns a function or string constant");
+                    }
+                }
+                _ => {}
+            }
+            for e in f.term(b).edges() {
+                for (p, a) in f.blocks[e.to as usize].params.iter().zip(&e.args) {
+                    let (p, a) = (*p as usize, *a as usize);
+                    match join(t.tys[p], t.tys[a]) {
+                        Some(j) if j == t.tys[p] => {}
+                        Some(j) => {
+                            t.tys[p] = j;
+                            changed = true;
+                        }
+                        None => {
+                            return bail(match f.var[p].as_deref() {
+                                Some(name) if !name.starts_with('#') => {
+                                    format!("variable `{name}` changes type")
+                                }
+                                _ => "branches of different types".into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            return Ok(t);
+        }
+    }
+    bail("type inference did not converge")
+}
+
+fn kinds(t: &Typed, vs: &[V]) -> Option<Vec<Kind>> {
+    vs.iter()
+        .map(|v| match t.tys[*v as usize] {
+            Ty::K(k) => Some(k),
+            Ty::Bottom => None,
+        })
+        .collect()
+}
+
+/// Element `i` (0-based) of a tuple of kind `k`.
+pub fn tuple_elt(k: Kind, i: i64) -> IResult<Kind> {
+    let Kind::Tuple(id) = k else { return bail(format!("destructuring or indexing {} as a tuple", k.name())) };
+    let elts = tuar_vm::tier::tuple_elts(id);
+    match usize::try_from(i).ok().and_then(|i| elts.get(i)) {
+        Some(e) => Ok(*e),
+        // T0 raises the BoundsError
+        None => bail("tuple index out of range"),
+    }
+}
+
+fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V, V>, consts: &HashMap<V, i64>) -> IResult<Ty> {
+    let tys = &t.tys;
+    let ty = |v: &V| tys[*v as usize];
+    let need_bool = |x: Ty| match x {
+        Ty::Bottom | Ty::K(Kind::Bool) => Ok(()),
+        Ty::K(k) => bail(format!("non-boolean ({}) condition", k.name())),
+    };
+    let ints = |xs: &[V]| -> IResult<()> {
+        match xs.iter().all(|x| matches!(ty(x), Ty::K(Kind::Int) | Ty::Bottom)) {
+            true => Ok(()),
+            false => bail("non-integer index"),
+        }
+    };
+    Ok(match op {
+        Op::Undef => Ty::Bottom,
+        Op::Const(l) => Ty::K(match l {
+            Lit::Nothing => Kind::Nothing,
+            Lit::Bool(_) => Kind::Bool,
+            Lit::Int(_) => Kind::Int,
+            Lit::Float(_) => Kind::Float,
+            Lit::Func(fid) => Kind::Func(*fid),
+            Lit::Const(id) => Kind::Const(*id),
+        }),
+        Op::Bin(op, a, b) => match (ty(a), ty(b)) {
+            (Ty::K(x), Ty::K(y)) => match bin_kind(*op, x, y).or_else(|| arr_bin_kind(*op, x, y)) {
+                Some(k) => Ty::K(k),
+                None => {
+                    return bail(format!("operator {} on {} and {}", op.name(), x.name(), y.name()));
+                }
+            },
+            _ => Ty::Bottom,
+        },
+        Op::Neg(a) => match ty(a) {
+            Ty::K(k @ (Kind::Int | Kind::Float)) => Ty::K(k),
+            Ty::Bottom => Ty::Bottom,
+            Ty::K(k) => return bail(format!("negation of {}", k.name())),
+        },
+        Op::Not(a) => {
+            need_bool(ty(a))?;
+            Ty::K(Kind::Bool)
+        }
+        Op::And(a, b) | Op::Or(a, b) => {
+            need_bool(ty(a))?;
+            need_bool(ty(b))?;
+            Ty::K(Kind::Bool)
+        }
+        Op::Call { f, args, site, inout, .. } => {
+            let Some(ks) = kinds(t, args) else {
+                return Ok(Ty::Bottom);
+            };
+            let target = resolve(it, f, &ks)?;
+            if *inout && !matches!(target, Target::User { .. } | Target::Rt(_)) {
+                return bail("in-out call of a built-in function");
+            }
+            if matches!(target, Target::User { .. }) && ks.iter().any(|k| matches!(k, Kind::Func(_) | Kind::Const(_))) {
+                return bail("function or string passed to a user function");
+            }
+            t.targets[*site as usize] = Some(target);
+            match target {
+                Target::Intr(i) => Ty::K(intr_kind(i, &ks)),
+                Target::Rt(fid) => rt_kind(it, jit, fid, &ks, *inout)?,
+                Target::User { fid, m } => {
+                    let sid = jit.spec(it, fid, m, ks)?;
+                    let sp = &jit.specs[sid];
+                    if let SpecState::Failed(why) = &sp.state {
+                        return bail(format!("callee {}: {why}", sp.name));
+                    }
+                    sp.t.ret
+                }
+            }
+        }
+        Op::Final(c) => match (finals.get(c), ty(c)) {
+            (_, Ty::Bottom) => Ty::Bottom,
+            (Some(a), _) => ty(a),
+            (None, _) => return bail("final value of a non-in-out call"),
+        },
+        Op::Select(c, a, b) => {
+            need_bool(ty(c))?;
+            match join(ty(a), ty(b)) {
+                Some(x) => x,
+                None => return bail("select of different types"),
+            }
+        }
+        Op::SetElt(a, idx, v) => {
+            ints(idx)?;
+            match (ty(a), idx.len(), ty(v)) {
+                (Ty::Bottom, ..) | (_, _, Ty::Bottom) => ty(a),
+                (Ty::K(Kind::VecF), 1, Ty::K(Kind::Float | Kind::Int))
+                | (Ty::K(Kind::MatF), 1 | 2, Ty::K(Kind::Float | Kind::Int))
+                | (Ty::K(Kind::VecI), 1, Ty::K(Kind::Int))
+                | (Ty::K(Kind::VecB), 1, Ty::K(Kind::Bool)) => ty(a),
+                _ => return bail("unsupported indexed assignment"),
+            }
+        }
+        Op::InBounds(a, rs) => {
+            for (l, h) in rs {
+                ints(&[*l, *h])?;
+            }
+            match (ty(a), rs.len()) {
+                (Ty::Bottom, _) => Ty::Bottom,
+                (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Bool),
+                _ => return bail("unsupported indexing"),
+            }
+        }
+        Op::Fill(v, dims) => {
+            for d in dims {
+                match ty(d) {
+                    Ty::K(Kind::Int) | Ty::Bottom => {}
+                    _ => return bail("non-integer array dimension"),
+                }
+            }
+            match (ty(v), dims.len()) {
+                (Ty::Bottom, _) => Ty::Bottom,
+                (Ty::K(Kind::Float), 1) => Ty::K(Kind::VecF),
+                (Ty::K(Kind::Int), 1) => Ty::K(Kind::VecI),
+                (Ty::K(Kind::Float), 2) => Ty::K(Kind::MatF),
+                (Ty::K(k), n) => return bail(format!("{n}-d array of {}", k.name())),
+            }
+        }
+        Op::NewVec { like, .. } => match ty(like) {
+            Ty::Bottom => Ty::Bottom,
+            Ty::K(Kind::Float) => Ty::K(Kind::VecF),
+            Ty::K(Kind::Int) => Ty::K(Kind::VecI),
+            Ty::K(k) => return bail(format!("comprehension of {}", k.name())),
+        },
+        Op::VecLit(xs) => {
+            let mut all_int = true;
+            for x in xs {
+                match ty(x) {
+                    Ty::Bottom => return Ok(Ty::Bottom),
+                    Ty::K(Kind::Int) => {}
+                    Ty::K(Kind::Float) => all_int = false,
+                    Ty::K(k) => return bail(format!("vector literal of {}", k.name())),
+                }
+            }
+            Ty::K(if all_int { Kind::VecI } else { Kind::VecF })
+        }
+        Op::NewStruct(def, xs) => {
+            let Some(layout) = tuar_vm::tier::struct_layout(*def) else {
+                return bail(format!("struct {} (fields must be declared Float64, Int64 or Bool, and immutable)", it.types.structs[*def as usize].name));
+            };
+            for (x, fk) in xs.iter().zip(layout.iter()) {
+                match (ty(x), fk) {
+                    (Ty::Bottom, _) => return Ok(Ty::Bottom),
+                    (Ty::K(Kind::Int | Kind::Float), Kind::Float) | (Ty::K(Kind::Int), Kind::Int) | (Ty::K(Kind::Bool), Kind::Bool) => {}
+                    (Ty::K(k), _) => return bail(format!("struct field of type {} from {}", fk.name(), k.name())),
+                }
+            }
+            Ty::K(Kind::Struct(*def))
+        }
+        Op::GetField(o, field) => match ty(o) {
+            Ty::Bottom => Ty::Bottom,
+            Ty::K(Kind::Struct(def)) => {
+                let d = &it.types.structs[def as usize];
+                let Some(i) = d.fields.iter().position(|f| f == field) else {
+                    return bail(format!("type {} has no field {field}", d.name));
+                };
+                Ty::K(tuar_vm::tier::struct_layout(def).expect("layout")[i])
+            }
+            Ty::K(k) => return bail(format!("field access on {}", k.name())),
+        },
+        Op::Bcast { f, op, args } => {
+            let Some(ks) = kinds(t, args) else {
+                return Ok(Ty::Bottom);
+            };
+            bcast_kind(it, jit, f, *op, &ks)?
+        }
+        Op::MkTuple(xs) => {
+            let Some(ks) = kinds(t, xs) else {
+                return Ok(Ty::Bottom);
+            };
+            if ks.iter().any(|k| matches!(k, Kind::Func(_) | Kind::Const(_))) {
+                return bail("tuple of functions or strings");
+            }
+            Ty::K(tuar_vm::tier::tuple_kind(&ks))
+        }
+        Op::Part(a, i) => match ty(a) {
+            Ty::Bottom => Ty::Bottom,
+            Ty::K(k) => Ty::K(tuple_elt(k, *i as i64)?),
+        },
+        Op::Inc(_) | Op::Dec(_) => Ty::K(Kind::Nothing),
+        Op::Push(a) => match ty(a) {
+            Ty::Bottom | Ty::K(Kind::Float | Kind::Int | Kind::Bool) => Ty::K(Kind::Nothing),
+            Ty::K(k) => return bail(format!("tape push of {}", k.name())),
+        },
+        Op::Pop(k) => Ty::K(*k),
+        Op::Unique(a) => ty(a),
+        Op::Len(a) => match ty(a) {
+            Ty::K(k) if k.is_array() => Ty::K(Kind::Int),
+            Ty::Bottom => Ty::Bottom,
+            Ty::K(k) => return bail(format!("loop over {}", k.name())),
+        },
+        Op::Index(a, idx) | Op::Elt(a, idx) => {
+            ints(idx)?;
+            match (ty(a), idx.len()) {
+                (Ty::K(k @ Kind::Tuple(_)), 1) => match consts.get(&idx[0]) {
+                    Some(i) => Ty::K(tuple_elt(k, i - 1)?),
+                    None => return bail("tuple index that is not a constant"),
+                },
+                (Ty::K(Kind::VecF), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Float),
+                (Ty::K(Kind::VecI), 1) => Ty::K(Kind::Int),
+                (Ty::K(Kind::VecB), 1) => Ty::K(Kind::Bool),
+                (Ty::Bottom, _) => Ty::Bottom,
+                _ => return bail("unsupported indexing"),
+            }
+        }
+        Op::SetIndex(a, idx, v) => {
+            ints(idx)?;
+            let ok = match (ty(a), idx.len(), ty(v)) {
+                (Ty::Bottom, ..) | (_, _, Ty::Bottom) => true,
+                (Ty::K(Kind::VecF), 1, Ty::K(Kind::Float | Kind::Int)) => true,
+                (Ty::K(Kind::MatF), 1 | 2, Ty::K(Kind::Float | Kind::Int)) => true,
+                (Ty::K(Kind::VecI), 1, Ty::K(Kind::Int)) => true,
+                (Ty::K(Kind::VecB), 1, Ty::K(Kind::Bool)) => true,
+                _ => false,
+            };
+            if !ok {
+                return bail("unsupported indexed assignment");
+            }
+            ty(a)
+        }
+        Op::TypeAssert(a, want) => match (ty(a), type_kind(want)) {
+            (Ty::Bottom, _) => Ty::Bottom,
+            (Ty::K(k), Some(k2)) if k == k2 => Ty::K(k),
+            (Ty::K(k), _) => return bail(format!("{} where {want:?} is required", k.name())),
+        },
+        Op::Check(Check::StepNonzero, _) => Ty::K(Kind::Nothing),
+    })
+}
+
+pub fn node_name(n: &Node) -> &'static str {
+    use Node::*;
+    match n {
+        Const(_) => "constant",
+        Local(_) | SetLocal(..) => "local",
+        Global(_) | SetGlobal(..) => "global variable",
+        Line(_) => "line",
+        Block(_) => "block",
+        If(..) => "if",
+        And(..) | Or(..) | Not(_) => "boolean operator",
+        While(..) | ForRange { .. } | ForIter { .. } => "loop",
+        Return(_) | Break | Continue => "jump",
+        Bin(..) | Neg(..) => "operator",
+        Call { .. } => "call",
+        CallInout { .. } => "in-out call",
+        Tuple(_) => "tuple",
+        NamedTuple(..) => "named tuple",
+        Vect(_) | HCat(_) | VCat(_) | TypedVect(..) => "array literal",
+        Comprehension { .. } => "comprehension",
+        Index(..) => "indexing",
+        SetIndex { .. } => "indexed assignment",
+        GetField(..) | SetField { .. } => "field access",
+        MakeClosure { .. } => "closure",
+        StrCat(_) => "string interpolation",
+        Broadcast { .. } | BroadcastAssign { .. } => "broadcast",
+        Destructure { .. } => "destructuring",
+        TypeAssert(..) => "type assertion",
+        Try { .. } => "try",
+        Measure(..) | Bench { .. } => "timing macro",
+        CodeIr { .. } => "@code_ir",
+        Assert(..) => "@assert",
+        Show(..) => "@show",
+        NewStruct(..) => "struct constructor",
+        TypeVal(_) => "type",
+    }
+}

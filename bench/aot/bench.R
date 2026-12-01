@@ -1,6 +1,6 @@
-# J compiled into an R package (examples/rpkg/jkernels) vs the same kernels in idiomatic R.
+# Tuar compiled into an R package (examples/rpkg/tuarkernels) vs the same kernels in idiomatic R.
 # Prints `RESULT <kernel> <impl> <seconds per call>`; run by bench/aot/run.sh.
-suppressMessages(library(jkernels, lib.loc = Sys.getenv("RLIB")))
+suppressMessages(library(tuarkernels, lib.loc = Sys.getenv("RLIB")))
 set.seed(1)
 n <- 100000; p <- 10
 X <- cbind(1, matrix(rnorm(n * (p - 1)), n))
@@ -26,9 +26,9 @@ stopifnot(max(abs(logistic_grad(y, X, beta) - grad_r(y, X, beta))) < 1e-6)
 
 timeit <- function(f, reps) { f(); t <- system.time(for (i in seq_len(reps)) f())[["elapsed"]]; t / reps }
 out <- function(k, impl, s) cat(sprintf("RESULT %s %s %.6g\n", k, impl, s))
-out("logistic_ll", "jkernels", timeit(function() logistic_ll(y, X, beta), 50))
+out("logistic_ll", "tuarkernels", timeit(function() logistic_ll(y, X, beta), 50))
 out("logistic_ll", "R", timeit(function() ll_r(y, X, beta), 50))
-out("logistic_grad", "jkernels", timeit(function() logistic_grad(y, X, beta), 50))
+out("logistic_grad", "tuarkernels", timeit(function() logistic_grad(y, X, beta), 50))
 out("logistic_grad", "R", timeit(function() grad_r(y, X, beta), 50))
-out("rwmh_20000", "jkernels", timeit(function() rwmh_normal(z, 20000L, 0.3), 5))
+out("rwmh_20000", "tuarkernels", timeit(function() rwmh_normal(z, 20000L, 0.3), 5))
 out("rwmh_20000", "R", timeit(function() rwmh_r(z, 20000L, 0.3), 2))

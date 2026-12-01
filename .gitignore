@@ -8,12 +8,13 @@
 /bench/out/
 *.svg.tmp
 # R package build products
-/interop/R/JCall/src/*.o
-/interop/R/JCall/src/*.so
-/interop/R/JCall/src/*.dll
-/interop/JCall.jl/Manifest.toml
+/interop/R/TuarCall/src/*.o
+/interop/R/TuarCall/src/*.so
+/interop/R/TuarCall/src/*.dll
+/interop/TuarCall.jl/Manifest.toml
 # notes and documentation are kept out of the repository
 *.md
 *.MD
 /docs/
 /deliverables/
+!/README.md

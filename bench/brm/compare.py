@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Summarise a compare.sh output file (RESULT / PAR lines of J and PBR) against brms's recorded
+"""Summarise a compare.sh output file (RESULT / PAR lines of Tuar and PBR) against brms's recorded
 posteriors (PBR's results/v1/brms.json on the cluster).
 
     python3 bench/brm/compare.py OUT.txt [BRMS.json] > table.md
 
-Per model: mean seconds per chain (warm-up + sampling), J / PBR, the smallest bulk ESS over the
+Per model: mean seconds per chain (warm-up + sampling), Tuar / PBR, the smallest bulk ESS over the
 reported parameters per chain-second (ESS/s) for each, mean leapfrog steps per draw, and the
-largest |z| of J's posterior means against PBR's and brms's, z = difference / combined Monte Carlo
+largest |z| of Tuar's posterior means against PBR's and brms's, z = difference / combined Monte Carlo
 standard error (sd / sqrt(ESS) each); |z| > 4 is a real disagreement.
 """
 import json
@@ -58,12 +58,12 @@ def ess_s(p, chain_s, chains=4):
 
 print(node)
 print()
-print("| model | J s/chain | PBR s/chain | J/PBR | brms s/chain | J ESS/s | PBR ESS/s | ESS/s J/PBR | leapfrog J / PBR | max z vs PBR | max z vs brms |")
+print("| model | Tuar s/chain | PBR s/chain | Tuar/PBR | brms s/chain | Tuar ESS/s | PBR ESS/s | ESS/s Tuar/PBR | leapfrog Tuar / PBR | max z vs PBR | max z vs brms |")
 print("|---|---|---|---|---|---|---|---|---|---|---|")
 for (who, name), v in res.items():
-    if who != "J":
+    if who != "Tuar":
         continue
-    pj = par[("J", name)]
+    pj = par[("Tuar", name)]
     jt = v[2]
     row = [name, f"{jt:.3f}"]
     pb = res.get(("PBR", name))

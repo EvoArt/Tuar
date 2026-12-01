@@ -1,0 +1,13 @@
+Package: tuarkernels
+Type: Package
+Title: Example of Tuar Code Compiled into an R Package
+Version: 0.1.0
+Authors@R: person("Tuar", "Authors", role = c("aut", "cre"), email = "arn203@exeter.ac.uk")
+Description: Shows Tuar code (Julia syntax) used the way 'Rcpp' code is used in R packages:
+    the Tuar source in 'inst/tuar' is compiled ahead of time to portable C by 'tuar build --r', and
+    the package builds with R's own C compiler. Neither Tuar nor Julia is needed to install
+    or use it. Contains a logistic regression log-likelihood and gradient, a random-walk
+    Metropolis sampler that uses R's random number generator, and summary statistics.
+License: MIT + file LICENSE
+Encoding: UTF-8
+NeedsCompilation: yes

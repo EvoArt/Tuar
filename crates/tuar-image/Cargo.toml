@@ -1,0 +1,11 @@
+[package]
+name = "tuar-image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The precompiled standard library (native code for the stdlib's common specialisations), built
+# once by build.rs and linked into both the `tuar` binary and the embedding library (`tuarembed`).
+
+[build-dependencies]
+tuar-jit = { path = "../tuar-jit" }

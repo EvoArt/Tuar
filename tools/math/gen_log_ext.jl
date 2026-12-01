@@ -1,7 +1,7 @@
 # Write Base.Math.t_log_table_compact (used by Julia's Float64 ^) as Rust source.
 #
 #     julia --startup-file=no tools/math/gen_log_ext.jl
-out = joinpath(@__DIR__, "..", "..", "crates", "j-vm", "src", "log_ext_table.rs")
+out = joinpath(@__DIR__, "..", "..", "crates", "tuar-vm", "src", "log_ext_table.rs")
 t = Base.Math.t_log_table_compact
 open(out, "w") do io
     println(io, "//! `Base.Math.t_log_table_compact` from Julia $(VERSION) (used by `^`).")

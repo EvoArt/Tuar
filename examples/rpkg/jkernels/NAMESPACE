@@ -1,6 +1,0 @@
-useDynLib(jkernels, .registration = TRUE)
-export(logistic_ll)
-export(logistic_grad)
-export(rwmh_normal)
-export(summary_stats)
-export(fit_logistic)

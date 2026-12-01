@@ -1,10 +1,10 @@
-# Build a syntax-coverage corpus from real Julia code and score J's parser against it.
+# Build a syntax-coverage corpus from real Julia code and score Tuar's parser against it.
 #
 #     julia --startup-file=no tools/syntax/corpus.jl ~/.julia/dev/SomePkg/src [more dirs...]
 #
 # Every top-level statement of every .jl file becomes one case. Writes
 # tests/syntax/corpus/{cases.jl,expected.txt} (untracked), then runs
-# `j parse-check` on them if a J binary is found, printing the % parsed identically.
+# `tuar parse-check` on them if a Tuar binary is found, printing the % parsed identically.
 include("sexpr.jl")
 
 root = normpath(joinpath(@__DIR__, "..", ".."))
@@ -49,9 +49,9 @@ open(joinpath(outdir, "cases.jl"), "w") do cio
 end
 println(ncase, " top-level statements from ", length(files), " files → ", outdir)
 
-exe = joinpath(root, "target", "release", Sys.iswindows() ? "j.exe" : "j")
+exe = joinpath(root, "target", "release", Sys.iswindows() ? "tuar.exe" : "tuar")
 if isfile(exe)
     run(ignorestatus(`$exe parse-check $(joinpath(outdir, "cases.jl")) $(joinpath(outdir, "expected.txt")) --summary`))
 else
-    println("build J (cargo build --release) and run:\n  j parse-check tests/syntax/corpus/cases.jl tests/syntax/corpus/expected.txt --summary")
+    println("build Tuar (cargo build --release) and run:\n  tuar parse-check tests/syntax/corpus/cases.jl tests/syntax/corpus/expected.txt --summary")
 end

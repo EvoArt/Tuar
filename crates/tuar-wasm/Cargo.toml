@@ -1,0 +1,12 @@
+[package]
+name = "tuar-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tuar's T0 interpreter as a WebAssembly module (wasm32-wasip1), with a C ABI for hosts"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tuar-vm = { path = "../tuar-vm" }

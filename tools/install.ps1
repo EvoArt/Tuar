@@ -1,16 +1,16 @@
-# Put `j` on your PATH (Windows), tracking this checkout's release build.
+# Put `tuar` on your PATH (Windows), tracking this checkout's release build.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\install.ps1 [-Dir <install dir>]
 #
-# Copies target\release\j.exe to <Dir> (default %LOCALAPPDATA%\Programs\J\bin), records the
-# build's path in <Dir>\j.source, and adds <Dir> to the user PATH. From then on `j` updates
-# itself on launch whenever the build has changed (see crates/j-cli/src/install.rs), so a new
-# `cargo build --release` is picked up by the next `j` you start. Terminals already open keep
+# Copies target\release\tuar.exe to <Dir> (default %LOCALAPPDATA%\Programs\Tuar\bin), records the
+# build's path in <Dir>\tuar.source, and adds <Dir> to the user PATH. From then on `tuar` updates
+# itself on launch whenever the build has changed (see crates/tuar-cli/src/install.rs), so a new
+# `cargo build --release` is picked up by the next `tuar` you start. Terminals already open keep
 # their old PATH: open a new one (in VS Code, restart VS Code).
 #
 # Run it again to repair; `-Uninstall` removes <Dir> and the PATH entry.
 param(
-    [string]$Dir = (Join-Path $env:LOCALAPPDATA "Programs\J\bin"),
+    [string]$Dir = (Join-Path $env:LOCALAPPDATA "Programs\Tuar\bin"),
     [switch]$Uninstall
 )
 $ErrorActionPreference = "Stop"
@@ -28,8 +28,8 @@ function Set-UserPath([string[]]$entries) {
     [IO.File]::WriteAllText($backup, $raw)
     $key.SetValue("Path", ($entries -join ";"), [Microsoft.Win32.RegistryValueKind]::ExpandString)
     # tell Explorer (and so new terminals) that the environment changed
-    [Environment]::SetEnvironmentVariable("J_INSTALL_NOTIFY", "1", "User")
-    [Environment]::SetEnvironmentVariable("J_INSTALL_NOTIFY", $null, "User")
+    [Environment]::SetEnvironmentVariable("TUAR_INSTALL_NOTIFY", "1", "User")
+    [Environment]::SetEnvironmentVariable("TUAR_INSTALL_NOTIFY", $null, "User")
     Write-Host "Previous user PATH saved to $backup"
 }
 
@@ -41,17 +41,17 @@ if ($Uninstall) {
 }
 
 $repo = Split-Path -Parent $PSScriptRoot
-$build = Join-Path $repo "target\release\j.exe"
+$build = Join-Path $repo "target\release\tuar.exe"
 if (-not (Test-Path $build)) {
     Write-Error "No build at $build. Run 'cargo build --release' first."
 }
 
 New-Item -ItemType Directory -Force $Dir | Out-Null
-Copy-Item -Force $build (Join-Path $Dir "j.exe")
-[IO.File]::WriteAllText((Join-Path $Dir "j.source"), $build)
+Copy-Item -Force $build (Join-Path $Dir "tuar.exe")
+[IO.File]::WriteAllText((Join-Path $Dir "tuar.source"), $build)
 
 if (-not $onPath) {
     Set-UserPath ($parts + $Dir)
     Write-Host "Added $Dir to your user PATH. Open a new terminal to use it."
 }
-Write-Host "Installed $Dir\j.exe, following $build"
+Write-Host "Installed $Dir\tuar.exe, following $build"

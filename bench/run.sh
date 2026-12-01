@@ -1,9 +1,9 @@
 #!/bin/bash
 # Usage: bench/run.sh <j-binary> <julia-binary> <out.csv> [reps]
-# Runs every bench/*.j with J (automatic tiering), J with the JIT off (lang j_t0: the interpreter
+# Runs every bench/*.tuar with Tuar (automatic tiering), Tuar with the JIT off (lang j_t0: the interpreter
 # alone) and Julia; records cold wall time, kernel time, first-call time and peak memory.
 set -u
-J=${1:?j binary}; JL=${2:?julia binary}; OUT=${3:?output csv}; REPS=${4:-3}
+J=${1:?tuar binary}; JL=${2:?julia binary}; OUT=${3:?output csv}; REPS=${4:-3}
 DIR=$(cd "$(dirname "$0")" && pwd)
 now() { date +%s.%N; }
 host=$(hostname); jlv=$("$JL" --version | awk '{print $3}'); jv=$("$J" --version | awk '{print $3}')
@@ -29,10 +29,10 @@ run_one() { # name lang rep cmd...
 for rep in $(seq 1 "$REPS"); do
     run_one startup j "$rep" "$J" -e 'nothing'
     run_one startup julia "$rep" "$JL" --startup-file=no -e 'nothing'
-    for f in "$DIR"/*.j; do
-        name=$(basename "$f" .j)
+    for f in "$DIR"/*.tuar; do
+        name=$(basename "$f" .tuar)
         run_one "$name" j "$rep" "$J" "$f"
-        run_one "$name" j_t0 "$rep" env J_JIT=off "$J" "$f"
+        run_one "$name" j_t0 "$rep" env TUAR_JIT=off "$J" "$f"
         run_one "$name" julia "$rep" "$JL" --startup-file=no "$f"
     done
 done

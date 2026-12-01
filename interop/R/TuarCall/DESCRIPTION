@@ -1,0 +1,13 @@
+Package: TuarCall
+Type: Package
+Title: Call the Tuar Language from R
+Version: 0.1.0
+Authors@R: person("Arthur", role = c("aut", "cre"), email = "arn203@exeter.ac.uk")
+Description: Run Tuar code from R in the same process: evaluate code, call Tuar functions, and pass
+    values both ways (vectors, matrices, lists, data frames). Objects without an R
+    counterpart (fitted models, Tuar functions) are kept in Tuar and used through handles; R
+    functions passed to Tuar are callable from Tuar code. Modelled on 'JuliaCall'.
+License: MIT + file LICENSE
+Encoding: UTF-8
+SystemRequirements: the Tuar shared library (tuarembed), built from the Tuar repository
+NeedsCompilation: yes

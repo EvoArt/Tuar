@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="t">
+  <title id="t">Tuar: two dice</title>
+  <g transform="rotate(-14 46 50)">
+    <rect x="12" y="16" width="66" height="66" rx="15" fill="#5f5fff"/>
+    <g fill="#fff">
+      <circle cx="29" cy="33" r="6.5"/><circle cx="61" cy="33" r="6.5"/>
+      <circle cx="45" cy="49" r="6.5"/>
+      <circle cx="29" cy="65" r="6.5"/><circle cx="61" cy="65" r="6.5"/>
+    </g>
+  </g>
+  <g transform="rotate(12 86 84)">
+    <rect x="56" y="54" width="62" height="62" rx="14" fill="#5fafff" stroke="#fff" stroke-width="4"/>
+    <g fill="#12224a">
+      <circle cx="73" cy="71" r="6.5"/><circle cx="87" cy="85" r="6.5"/><circle cx="101" cy="99" r="6.5"/>
+    </g>
+  </g>
+</svg>

@@ -1,6 +1,6 @@
 # PracticalBayesianRegression side of the brm benchmark (Julia, env_pbr on the cluster):
 #   julia -t 4 --project=ENV run_pbr.jl DATADIR [model ...]
-# Same models, data, defaults and settings as run_j.j; prints the same RESULT / PAR lines. Each
+# Same models, data, defaults and settings as run_tuar.tuar; prints the same RESULT / PAR lines. Each
 # model is first fitted once with a short run (JIT compilation, printed as COMPILE), then timed.
 using PracticalBayesianRegression, Random, JSON3, DelimitedFiles, Statistics, LinearAlgebra
 import MCMCDiagnosticTools
@@ -23,7 +23,7 @@ for m in index
     f = bf(strip.(split(m.formula, ";"))...)
     lk = get(m, :link, "")
     fam = lk == "" ? brmsfamily(m.family) : brmsfamily(m.family; link=lk)
-    # ns per log density + gradient at a random point (as J's _brm_grad_ns)
+    # ns per log density + gradient at a random point (as Tuar's _brm_grad_ns)
     ld, _ = build_model(f, d; family=fam)
     ws = fresh_workspace(ld)
     dim = PracticalBayesianRegression.LogDensityProblems.dimension(ld)

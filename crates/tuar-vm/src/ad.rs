@@ -1,0 +1,426 @@
+//! Automatic differentiation: the user-facing functions. The derivative code itself is a compiler
+//! transform in the JIT (`tuar_jit::ad`, see docs/autodiff.md); these builtins select the method,
+//! ask the JIT for compiled derivative code (cached per method and argument types) and call it.
+//!
+//! Every function differentiates `f(x, data...)` with respect to its first argument `x` (a
+//! `Float64`, `Vector{Float64}` or `Matrix{Float64}`); the trailing arguments are fixed data.
+//! `f` may be a generic function or a closure (its captured values are data too).
+use crate::interp::{Ctrl, Interp, R};
+use crate::lower::Lambda;
+use crate::tier::{AdMode, Kind, NativeEntry};
+use crate::value::*;
+use std::rc::Rc;
+
+type Kw<'a> = &'a [(Sym, Value)];
+
+pub fn register(it: &mut Interp) {
+    let table: &[(&str, crate::interp::Builtin)] = &[
+        ("gradient", b_gradient),
+        ("value_and_gradient", b_value_and_gradient),
+        ("derivative", b_derivative),
+        ("jvp", b_jvp),
+        ("vjp", b_vjp),
+        ("jacobian", b_jacobian),
+        ("hessian", b_hessian),
+        ("hvp", b_hvp),
+        ("_outer", b_outer),
+    ];
+    for (name, f) in table {
+        it.def_builtin(name, *f);
+    }
+}
+
+/// The method `f(args...)` runs, and the arguments its derivative code takes after `x` and the
+/// seed (data, then a closure's captured values).
+fn target(it: &mut Interp, name: &str, f: &Value, args: &[Value]) -> Result<(Rc<Lambda>, bool, Vec<Value>), Ctrl> {
+    match f {
+        Value::Func(fid) => {
+            let fid = *fid;
+            if it.fns[fid as usize].methods.is_empty() {
+                // a builtin: differentiate `(args...) -> f(args...)`
+                return Ok((builtin_lambda(it, fid, args.len()), false, args.to_vec()));
+            }
+            let m = it.dispatch(fid, args);
+            if m == crate::interp::NO_METHOD {
+                return Err(it.method_error(fid, args));
+            }
+            Ok((it.fns[fid as usize].methods[m as usize].lambda.clone(), false, args.to_vec()))
+        }
+        Value::Closure(c) => {
+            let c = c.clone();
+            if c.lambda.nparams != args.len() {
+                return Err(it.err(format!("MethodError: {} takes {} arguments, got {}", c.lambda.name, c.lambda.nparams, args.len())));
+            }
+            let mut all = args.to_vec();
+            all.extend(c.captures.iter().cloned());
+            Ok((c.lambda.clone(), true, all))
+        }
+        other => {
+            let t = it.type_name_of(other);
+            Err(it.err(format!("{name}: expected a function, got a value of type {t}")))
+        }
+    }
+}
+
+thread_local! {
+    /// `(x...) -> f(x...)` for builtins `f` passed to `gradient` & co (by function and arity, so
+    /// their derivative code is cached like a method's).
+    static WRAPPERS: std::cell::RefCell<std::collections::HashMap<(u32, usize), Rc<Lambda>>> = Default::default();
+}
+
+fn builtin_lambda(it: &Interp, fid: u32, n: usize) -> Rc<Lambda> {
+    use crate::lower::{Arg, CallCache, Node};
+    WRAPPERS.with(|w| {
+        w.borrow_mut()
+            .entry((fid, n))
+            .or_insert_with(|| {
+                let args = (0..n).map(|i| Arg { node: Node::Local(i as u32), splat: false }).collect();
+                Rc::new(Lambda {
+                    name: it.fns[fid as usize].name.clone(),
+                    nparams: n,
+                    vararg: false,
+                    capture_slots: vec![],
+                    kwparams: vec![],
+                    kwrest: None,
+                    nslots: n,
+                    body: Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args, kw: vec![], cache: CallCache::default() },
+                    inout: false,
+                    slot_names: (0..n).map(|i| Rc::from(format!("x{}", i + 1))).collect(),
+                    line: 0,
+                    file: Rc::from(""),
+                })
+            })
+            .clone()
+    })
+}
+
+/// `x` must be differentiable: Float64 or an array of them.
+fn check_x(it: &Interp, name: &str, x: &Value) -> Result<(), Ctrl> {
+    match x {
+        Value::Float(_) => Ok(()),
+        Value::Arr(a) if matches!(a.data, ArrData::F64(_)) && a.dims.len() <= 2 => Ok(()),
+        Value::Int(_) => Err(it.err(format!("{name}: cannot differentiate with respect to an Int64 (use a Float64, e.g. 2.0 instead of 2)"))),
+        Value::Arr(a) if matches!(a.data, ArrData::I64(_)) => Err(it.err(format!("{name}: cannot differentiate with respect to a Vector{{Int64}} (use float.(x))"))),
+        other => {
+            let t = it.type_name_of(other);
+            Err(it.err(format!("{name}: cannot differentiate with respect to a {t} (expected Float64, Vector{{Float64}} or Matrix{{Float64}})")))
+        }
+    }
+}
+
+/// A compiled derivative recently used, found again without method selection, the JIT's cache
+/// or allocation (`lookup`): the same function (or closure body), mode and argument kinds,
+/// in the same epoch (no method or type defined since), with globals of the same kinds.
+struct Hit {
+    mode: AdMode,
+    key: usize,
+    epoch: u32,
+    /// Kinds of the primal arguments, then of a closure's captured values.
+    kinds: Vec<Kind>,
+    ne: Rc<NativeEntry>,
+    globals: Vec<u32>,
+    gkinds: Vec<Kind>,
+}
+
+const HITS_MAX: usize = 16;
+
+thread_local! {
+    static HITS: std::cell::RefCell<Vec<Hit>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Identity of `f` for `Hit`: a generic function (its method follows from the argument kinds)
+/// or a closure body.
+fn fkey(f: &Value) -> Option<usize> {
+    match f {
+        Value::Func(fid) => Some(((*fid as usize) << 1) | 1),
+        Value::Closure(c) => Some(Rc::as_ptr(&c.lambda) as usize),
+        _ => None,
+    }
+}
+
+fn captures(f: &Value) -> &[Value] {
+    match f {
+        Value::Closure(c) => &c.captures,
+        _ => &[],
+    }
+}
+
+fn lookup(it: &Interp, mode: AdMode, f: &Value, primal: &[Value]) -> Option<(Rc<NativeEntry>, Vec<u32>)> {
+    let key = fkey(f)?;
+    let caps = captures(f);
+    HITS.with(|h| {
+        let h = h.borrow();
+        let hit = h.iter().find(|h| {
+            h.key == key
+                && h.mode == mode
+                && h.epoch == it.epoch
+                && h.kinds.len() == primal.len() + caps.len()
+                && primal.iter().chain(caps).zip(&h.kinds).all(|(a, k)| Kind::of(a) == Some(*k))
+                && h.globals.iter().zip(&h.gkinds).all(|(g, k)| Kind::of(&it.globals[*g as usize]) == Some(*k))
+        })?;
+        Some((hit.ne.clone(), hit.globals.clone()))
+    })
+}
+
+fn remember(it: &Interp, mode: AdMode, f: &Value, primal: &[Value], ne: &Rc<NativeEntry>, globals: &[u32]) {
+    let Some(key) = fkey(f) else { return };
+    let kinds: Option<Vec<Kind>> = primal.iter().chain(captures(f)).map(Kind::of).collect();
+    let gkinds: Option<Vec<Kind>> = globals.iter().map(|g| Kind::of(&it.globals[*g as usize])).collect();
+    let (Some(kinds), Some(gkinds)) = (kinds, gkinds) else { return };
+    HITS.with(|h| {
+        let mut h = h.borrow_mut();
+        h.retain(|x| x.epoch == it.epoch);
+        if h.len() >= HITS_MAX {
+            h.remove(0);
+        }
+        h.push(Hit { mode, key, epoch: it.epoch, kinds, ne: ne.clone(), globals: globals.to_vec(), gkinds });
+    });
+}
+
+/// Derivative code of `f` at `primal` (`x`, data...), called with `seed` after `x`: the common
+/// path of the builtins, which finds code used before without recompiling anything.
+fn call(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value], seed: Option<Value>) -> R {
+    let (ne, globals) = match lookup(it, mode, f, primal) {
+        Some(hit) => hit,
+        None => {
+            check_x(it, name, &primal[0])?;
+            let (lam, closure, all) = target(it, name, f, primal)?;
+            let (ne, globals) = derive(it, name, mode, &lam, closure, &all)?;
+            remember(it, mode, f, primal, &ne, &globals);
+            (ne, globals)
+        }
+    };
+    let caps = captures(f);
+    let mut args = Vec::with_capacity(primal.len() + 1 + caps.len() + globals.len());
+    args.push(primal[0].clone());
+    args.extend(seed);
+    args.extend(primal[1..].iter().cloned());
+    args.extend(caps.iter().cloned());
+    args.extend(globals.iter().map(|g| it.globals[*g as usize].clone()));
+    run_args(it, &ne, &mut args)
+}
+
+fn derive(it: &mut Interp, name: &str, mode: AdMode, lam: &Rc<Lambda>, closure: bool, all: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), Ctrl> {
+    let Some(mut jit) = it.jit.take() else { return Err(it.err(format!("{name}: automatic differentiation needs the JIT"))) };
+    let r = jit.derivative(it, lam, closure, mode, all);
+    it.jit = Some(jit);
+    r.map_err(|why| {
+        let what = if lam.name.starts_with('#') { "the anonymous function".to_string() } else { format!("`{}`", lam.name) };
+        it.err(format!("{name}: cannot differentiate {what}: {why}"))
+    })
+}
+
+/// Compiled derivative code of `f` for these primal arguments (`x`, data...).
+fn compile(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value]) -> Result<(Rc<NativeEntry>, Vec<Value>), Ctrl> {
+    check_x(it, name, &primal[0])?;
+    let (lam, closure, mut all) = target(it, name, f, primal)?;
+    let (ne, globals) = derive(it, name, mode, &lam, closure, &all)?;
+    // non-constant globals the function reads: data, read now
+    all.extend(globals.iter().map(|g| it.globals[*g as usize].clone()));
+    Ok((ne, all))
+}
+
+/// Call derivative code; `seed` (if any) goes after `x`.
+fn run(it: &mut Interp, ne: &NativeEntry, all: &[Value], seed: Option<Value>) -> R {
+    let mut args = Vec::with_capacity(all.len() + 1);
+    args.push(all[0].clone());
+    args.extend(seed);
+    args.extend(all[1..].iter().cloned());
+    run_args(it, ne, &mut args)
+}
+
+/// Call derivative code with its full argument list. The tapes are reset even if it raises.
+fn run_args(it: &mut Interp, ne: &NativeEntry, args: &mut Vec<Value>) -> R {
+    let (nf, ni) = (it.jit_ctx.tape_f.len(), it.jit_ctx.tape_i.len());
+    let r = it.call_native(ne, args);
+    it.jit_ctx.tape_f.truncate(nf);
+    it.jit_ctx.tape_i.truncate(ni);
+    r
+}
+
+fn pair(it: &Interp, v: Value) -> Result<(Value, Value), Ctrl> {
+    match v {
+        Value::Tuple(t) if t.len() == 2 => Ok((t[0].clone(), t[1].clone())),
+        _ => Err(it.err("internal error: derivative code returned no pair")),
+    }
+}
+
+fn split<'a>(it: &Interp, name: &str, a: &'a [Value], min: usize) -> Result<(&'a Value, &'a [Value]), Ctrl> {
+    if a.len() < min {
+        return Err(it.err(format!("MethodError: {name} needs at least {min} arguments")));
+    }
+    Ok((&a[0], &a[1..]))
+}
+
+/// `gradient(f, x, data...)`: ∇ₓ f(x, data...) for a Float64-valued `f`, shaped like `x`.
+fn b_gradient(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (f, primal) = split(it, "gradient", a, 2)?;
+    let r = call(it, "gradient", AdMode::Gradient, f, primal, None)?;
+    Ok(pair(it, r)?.1)
+}
+
+/// `value_and_gradient(f, x, data...)`: `(f(x, data...), ∇ₓ f)` from one forward and one
+/// reverse sweep.
+fn b_value_and_gradient(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (f, primal) = split(it, "value_and_gradient", a, 2)?;
+    call(it, "value_and_gradient", AdMode::Gradient, f, primal, None)
+}
+
+/// `derivative(f, x, data...)` for a Float64 `x`: d/dx f (forward mode; `f` may return a Float64
+/// or an array).
+fn b_derivative(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (f, primal) = split(it, "derivative", a, 2)?;
+    if !matches!(primal[0], Value::Float(_)) {
+        check_x(it, "derivative", &primal[0])?;
+        return Err(it.err("derivative: x must be a Float64 (use gradient or jacobian for arrays)"));
+    }
+    let r = call(it, "derivative", AdMode::Jvp, f, primal, Some(Value::Float(1.0)))?;
+    Ok(pair(it, r)?.1)
+}
+
+/// The seed must have the shape of `like`.
+fn check_seed(it: &Interp, name: &str, what: &str, seed: &Value, like: &Value) -> Result<(), Ctrl> {
+    let ok = match (seed, like) {
+        (Value::Float(_), Value::Float(_)) => true,
+        (Value::Arr(s), Value::Arr(x)) => matches!(s.data, ArrData::F64(_)) && s.dims == x.dims,
+        _ => false,
+    };
+    if ok {
+        return Ok(());
+    }
+    let (ts, tx) = (it.type_name_of(seed), it.type_name_of(like));
+    Err(it.err(format!("{name}: the {what} must have the type and size of {} ({tx}), got {ts}", if what == "tangent" { "x" } else { "f's result" })))
+}
+
+/// `jvp(f, x, v, data...)`: `(f(x, data...), Tuar v)`, one forward-mode sweep.
+fn b_jvp(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.len() < 3 {
+        return Err(it.err("MethodError: jvp needs at least 3 arguments: jvp(f, x, v, data...)"));
+    }
+    let (f, x, v) = (a[0].clone(), a[1].clone(), a[2].clone());
+    check_x(it, "jvp", &x)?;
+    check_seed(it, "jvp", "tangent", &v, &x)?;
+    let mut primal = vec![x];
+    primal.extend(a[3..].iter().cloned());
+    call(it, "jvp", AdMode::Jvp, &f, &primal, Some(v))
+}
+
+/// `vjp(f, x, w, data...)`: `(f(x, data...), J'w)`, one reverse-mode sweep seeded with `w`.
+fn b_vjp(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.len() < 3 {
+        return Err(it.err("MethodError: vjp needs at least 3 arguments: vjp(f, x, w, data...)"));
+    }
+    let (f, x, w) = (a[0].clone(), a[1].clone(), a[2].clone());
+    let mut primal = vec![x];
+    primal.extend(a[3..].iter().cloned());
+    let (ne, all) = compile(it, "vjp", AdMode::Vjp, &f, &primal)?;
+    let ok = match (&w, ne.ret) {
+        (Value::Float(_), crate::tier::Kind::Tuple(_)) => true,
+        (Value::Arr(s), _) => matches!(s.data, ArrData::F64(_)),
+        _ => false,
+    };
+    if !ok {
+        let t = it.type_name_of(&w);
+        return Err(it.err(format!("vjp: the cotangent w must be shaped like f's result, got {t}")));
+    }
+    let r = run(it, &ne, &all, Some(w.clone()))?;
+    let (y, _) = pair(it, r.clone())?;
+    check_seed(it, "vjp", "cotangent", &w, &y)?;
+    Ok(r)
+}
+
+/// Basis vector `e_j` shaped like `x` (column-major for matrices).
+fn basis(x: &Array, j: usize) -> Value {
+    let mut d = vec![0.0; x.dims.iter().product()];
+    d[j] = 1.0;
+    Value::arr(Array { dims: x.dims.clone(), data: ArrData::F64(d) })
+}
+
+fn floats(v: &Value) -> Option<Vec<f64>> {
+    match v {
+        Value::Float(x) => Some(vec![*x]),
+        Value::Arr(a) => match &a.data {
+            ArrData::F64(d) => Some(d.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `jacobian(f, x, data...)` for array `x` and array-valued `f`: the `length(f(x))` × `length(x)`
+/// matrix (both flattened column-major), one forward-mode sweep per column.
+fn b_jacobian(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (f, primal) = split(it, "jacobian", a, 2)?;
+    let (f, primal) = (f.clone(), primal.to_vec());
+    let Value::Arr(x) = primal[0].clone() else {
+        check_x(it, "jacobian", &primal[0])?;
+        return Err(it.err("jacobian: x must be an array (use derivative for a Float64 x)"));
+    };
+    let (ne, all) = compile(it, "jacobian", AdMode::Jvp, &f, &primal)?;
+    let n: usize = x.dims.iter().product();
+    let mut cols: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for j in 0..n {
+        let r = run(it, &ne, &all, Some(basis(&x, j)))?;
+        let (y, dy) = pair(it, r)?;
+        if matches!(y, Value::Float(_)) {
+            return Err(it.err("jacobian: f returns a Float64; use gradient"));
+        }
+        cols.push(floats(&dy).ok_or_else(|| it.err("jacobian: f must return a Float64 array"))?);
+    }
+    let m = cols.first().map_or(0, |c| c.len());
+    Ok(Value::arr(Array { dims: vec![m, n], data: ArrData::F64(cols.concat()) }))
+}
+
+/// `hvp(f, x, v, data...)`: the Hessian-vector product H v of a Float64-valued `f`, without
+/// forming H (reverse mode over forward mode).
+fn b_hvp(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.len() < 3 {
+        return Err(it.err("MethodError: hvp needs at least 3 arguments: hvp(f, x, v, data...)"));
+    }
+    let (f, x, v) = (a[0].clone(), a[1].clone(), a[2].clone());
+    check_x(it, "hvp", &x)?;
+    check_seed(it, "hvp", "tangent", &v, &x)?;
+    let mut primal = vec![x];
+    primal.extend(a[3..].iter().cloned());
+    let r = call(it, "hvp", AdMode::Hvp, &f, &primal, Some(v))?;
+    Ok(pair(it, r)?.1)
+}
+
+/// `hessian(f, x, data...)`: the matrix of second derivatives of a Float64-valued `f` (a
+/// Float64 for a Float64 `x`), one Hessian-vector product per column.
+fn b_hessian(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (f, primal) = split(it, "hessian", a, 2)?;
+    let (f, primal) = (f.clone(), primal.to_vec());
+    check_x(it, "hessian", &primal[0])?;
+    let (ne, all) = compile(it, "hessian", AdMode::Hvp, &f, &primal)?;
+    let x = match &primal[0] {
+        Value::Float(_) => {
+            let r = run(it, &ne, &all, Some(Value::Float(1.0)))?;
+            return Ok(pair(it, r)?.1);
+        }
+        Value::Arr(x) => x.clone(),
+        _ => unreachable!(),
+    };
+    let n: usize = x.dims.iter().product();
+    let mut h = Vec::with_capacity(n * n);
+    for j in 0..n {
+        let r = run(it, &ne, &all, Some(basis(&x, j)))?;
+        let (_, hv) = pair(it, r)?;
+        h.extend(floats(&hv).ok_or_else(|| it.err("internal error: Hessian column"))?);
+    }
+    Ok(Value::arr(Array { dims: vec![n, n], data: ArrData::F64(h) }))
+}
+
+/// `_outer(u, v)` = u * v' (pullback of a matrix-vector product with respect to the matrix).
+fn b_outer(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.len() != 2 {
+        return Err(it.err("MethodError: _outer takes 2 arguments"));
+    }
+    let u = crate::builtins::f64s(it, &a[0])?;
+    let v = crate::builtins::f64s(it, &a[1])?;
+    let mut d = Vec::with_capacity(u.len() * v.len());
+    for vj in &v {
+        d.extend(u.iter().map(|ui| ui * vj));
+    }
+    Ok(Value::arr(Array { dims: vec![u.len(), v.len()], data: ArrData::F64(d) }))
+}

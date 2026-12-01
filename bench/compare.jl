@@ -1,7 +1,7 @@
 # Compare two bench results CSVs (e.g. before and after a change):
 #     julia bench/compare.jl bench/results/<old>.csv bench/results/<new>.csv
-# Compares J/Julia kernel ratios (robust to the two runs landing on different nodes) and flags
-# changes beyond 10%. Absolute J kernel times are shown too.
+# Compares Tuar/Julia kernel ratios (robust to the two runs landing on different nodes) and flags
+# changes beyond 10%. Absolute Tuar kernel times are shown too.
 using Statistics
 function load(path)
     lines = readlines(path)
@@ -19,7 +19,7 @@ function load(path)
 end
 old, new = load(ARGS[1]), load(ARGS[2])
 f(x) = isnan(x) ? lpad("-", 9) : lpad(string(round(x; sigdigits = 3)), 9)
-println(rpad("bench", 18), lpad("old J/Jl", 9), lpad("new J/Jl", 9), lpad("change", 9), lpad("old J s", 9), lpad("new J s", 9), lpad("old T0 s", 9), lpad("new T0 s", 9), "  flag")
+println(rpad("bench", 18), lpad("old Tuar/Jl", 9), lpad("new Tuar/Jl", 9), lpad("change", 9), lpad("old Tuar s", 9), lpad("new Tuar s", 9), lpad("old T0 s", 9), lpad("new T0 s", 9), "  flag")
 for b in sort(collect(union(keys(old), keys(new))))
     o = get(old, b, (j = NaN, t0 = NaN, jl = NaN, first = NaN))
     n = get(new, b, (j = NaN, t0 = NaN, jl = NaN, first = NaN))

@@ -1,1 +1,1 @@
-# Cases where J intentionally parses differently from Julia. One case name per line, then a reason.
+# Cases where Tuar intentionally parses differently from Julia. One case name per line, then a reason.
