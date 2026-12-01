@@ -205,6 +205,15 @@ pub fn getindex(b: &Value, idx: &[Value]) -> Result<Value, String> {
                 }
                 return Err(format!("BoundsError: attempt to access {}-element range at index [{i}]", r.len()));
             }
+            // a range of a range is a range
+            if let (Range::Int { start, step, .. }, [Value::Range(q)]) = (&**r, idx) {
+                if let Range::Int { start: qa, step: qs, stop: qb } = **q {
+                    let n = r.len() as i64;
+                    if q.len() == 0 || (qa >= 1 && qb >= 1 && qa <= n && qb <= n) {
+                        return Ok(Value::Range(Rc::new(Range::int(start + step * (qa - 1), step * qs, start + step * (qb - 1)))));
+                    }
+                }
+            }
             let a = Array::from_values((0..r.len()).map(|i| r.get(i)).collect(), vec![r.len()]);
             getindex(&Value::arr(a), idx)
         }

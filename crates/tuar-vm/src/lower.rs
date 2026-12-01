@@ -149,7 +149,8 @@ pub enum Node {
     Broadcast { f: Box<Node>, op: Option<BinOp>, args: Vec<Node>, kw: Vec<(Sym, Node)> },
     BroadcastAssign { target: LValue, val: Box<Node> },
     Destructure { targets: Vec<LValue>, val: Box<Node> },
-    TypeAssert(Box<Node>, Type),
+    /// `x::T`; convert instead of raising (`x::T = v`, a function's return type)?
+    TypeAssert(Box<Node>, Type, bool),
     Try { body: Box<Node>, var: Option<LValue>, catch: Box<Node>, finally: Option<Box<Node>> },
     /// `@time`, `@elapsed`, `@allocated`, `@allocations`
     Measure(Measure, Box<Node>),
@@ -239,7 +240,7 @@ pub struct Lambda {
 
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
-    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators",
+    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys",
 ];
 
 /// Module-qualified names that are not the plain name in Tuar's flat namespace (`CSV.read` is not
@@ -259,6 +260,12 @@ pub fn qualified_name(module: &str, name: &str) -> Option<&'static str> {
         ("Iterators", "countfrom") => "_iter_countfrom",
         ("Iterators", "takewhile") => "_iter_takewhile",
         ("Iterators", "dropwhile") => "_iter_dropwhile",
+        ("Meta", "parse") => "_meta_parse",
+        ("Meta", "isexpr") => "_meta_isexpr",
+        ("Sys", "iswindows") => "_iswindows",
+        ("Sys", "islinux") => "_islinux",
+        ("Sys", "isapple") => "_isapple",
+        ("Sys", "isunix") => "_isunix",
         ("Iterators", "reverse") => "reverse",
         ("Iterators", "accumulate") => "accumulate",
         _ => return None,
@@ -303,6 +310,15 @@ pub fn static_params(params: &mut [ParamSpec], where_vars: &[(String, Option<Exp
                     Some("Vector" | "Matrix" | "Array" | "AbstractVector" | "AbstractMatrix" | "AbstractArray" | "Set" | "AbstractSet") if a.len() > 1 && is_v(&a[1]) => Some("eltype"),
                     Some("Dict" | "AbstractDict") if a.len() > 1 && is_v(&a[1]) => Some("keytype"),
                     Some("Dict" | "AbstractDict") if a.len() > 2 && is_v(&a[2]) => Some("valtype"),
+                    // a parametric struct's own parameter
+                    Some(base) if !matches!(base, "Union" | "Tuple" | "Type") => match a[1..].iter().position(is_v) {
+                        Some(i) => {
+                            let name = p.name.get_or_insert_with(|| format!("#type{k}")).clone();
+                            out.push(Expr::node("=", vec![Expr::Sym(v.clone()), Expr::call("#typeparam", vec![Expr::Sym(name), Expr::Int(i as i64)])]));
+                            break;
+                        }
+                        None => None,
+                    },
                     _ => None,
                 },
                 _ => None,
@@ -339,11 +355,15 @@ struct FnScope {
     captures: Vec<(Sym, u32)>,
     globals: HashSet<Sym>,
     toplevel: bool,
+    /// The declared return type: `return` converts to it.
+    ret: Option<Expr>,
+    /// The `kwargs...` parameter, which iterates as pairs.
+    kwrest: Option<String>,
 }
 
 impl FnScope {
     fn new(toplevel: bool) -> Self {
-        FnScope { slot_names: Vec::new(), scopes: vec![HashMap::new()], captures: Vec::new(), globals: HashSet::new(), toplevel }
+        FnScope { slot_names: Vec::new(), scopes: vec![HashMap::new()], captures: Vec::new(), globals: HashSet::new(), toplevel, ret: None, kwrest: None }
     }
     fn new_slot(&mut self, name: &str) -> u32 {
         self.slot_names.push(Rc::from(name));
@@ -430,8 +450,15 @@ impl<'a> Lowerer<'a> {
     /// Lower a function body given its parameter list. Returns the lambda and, for closures, the
     /// list of captured names with how to read them in the enclosing function.
     pub fn lower_lambda(&mut self, name: &str, params: &[ParamSpec], kwparams: &[(Sym, Option<Expr>)], body: &Expr, line: u32) -> LResult<(Lambda, Vec<Node>)> {
+        self.lower_lambda_ret(name, params, kwparams, body, None, line)
+    }
+
+    /// The same, for a function with a declared return type.
+    pub fn lower_lambda_ret(&mut self, name: &str, params: &[ParamSpec], kwparams: &[(Sym, Option<Expr>)], body: &Expr, ret: Option<&Expr>, line: u32) -> LResult<(Lambda, Vec<Node>)> {
         let toplevel_parent = self.fns.is_empty();
         let mut sc = FnScope::new(false);
+        sc.ret = ret.cloned();
+        sc.kwrest = kwparams.iter().find_map(|(k, _)| k.strip_suffix("...").map(String::from));
         for p in params {
             match &p.name {
                 Some(n) => {
@@ -499,7 +526,7 @@ impl<'a> Lowerer<'a> {
             };
             kw.push(KwParam { name: k.clone(), slot, default });
         }
-        let body = if res.is_ok() { self.lower(body) } else { Err(res.unwrap_err()) };
+        let body = if res.is_ok() { self.lower(body).and_then(|b| self.convert_return(b)) } else { Err(res.unwrap_err()) };
         self.line = saved_line;
         let sc = self.fns.pop().unwrap();
         let body = body?;
@@ -1020,7 +1047,10 @@ impl<'a> Lowerer<'a> {
                 self.cur().scopes.pop();
                 r
             }
-            "return" => Ok(Node::Return(Box::new(if a.is_empty() { Node::Const(Value::Nothing) } else { self.lower(&a[0])? }))),
+            "return" => {
+                let v = if a.is_empty() { Node::Const(Value::Nothing) } else { self.lower(&a[0])? };
+                Ok(Node::Return(Box::new(self.convert_return(v)?)))
+            }
             "break" => Ok(Node::Break),
             "continue" => Ok(Node::Continue),
             "tuple" => {
@@ -1114,7 +1144,7 @@ impl<'a> Lowerer<'a> {
                     return Ok(self.call_builtin("#typeassert", vec![v, t]));
                 }
                 let t = self.it.resolve_type(&a[1], &[], line)?;
-                Ok(Node::TypeAssert(Box::new(v), t))
+                Ok(Node::TypeAssert(Box::new(v), t, false))
             }
             "<:" | ">:" if a.len() == 2 => {
                 let (mut x, mut y) = (self.lower(&a[0])?, self.lower(&a[1])?);
@@ -1156,8 +1186,12 @@ impl<'a> Lowerer<'a> {
             }
             "inert" => match &a[0] {
                 Expr::Sym(s) => Ok(Node::Const(Value::Sym(Rc::from(s.as_str())))),
-                _ => err(line, "unsupported quoted expression"),
+                e => self.lower_quote(e),
             },
+            "quote" => self.lower_quote(&a[0]),
+            "escape" => self.lower(&a[0]),
+            "$" => err(line, "`$` is only allowed in a quoted expression"),
+            "toplevel_unused" => err(line, ""),
             "curly" => {
                 if a[1..].iter().any(|x| self.mentions_local(x)) {
                     // `Vector{T}` where `T` is a variable
@@ -1173,10 +1207,53 @@ impl<'a> Lowerer<'a> {
             }
             "using" | "import" => Ok(Node::Const(Value::Nothing)),
             "struct" | "abstract" | "module" => err(line, format!("`{h}` definitions are only allowed at top level")),
-            "quote" => err(line, "quoting / metaprogramming is not supported in Tuar (yet)"),
+            "macro" => err(line, "`macro` definitions are only allowed at top level"),
             "..." => err(line, "splatting `...` is only allowed in calls and tuples"),
             _ => err(line, format!("unsupported syntax `{h}`")),
         }
+    }
+
+    /// A function's result converted to its declared return type.
+    fn convert_return(&mut self, v: Node) -> LResult<Node> {
+        let Some(t) = self.fns.last().and_then(|f| f.ret.clone()) else { return Ok(v) };
+        if self.mentions_local(&t) {
+            let t = self.lower(&t)?;
+            return Ok(self.call_builtin("convert", vec![t, v]));
+        }
+        // (a type variable the body does not use: nothing to check)
+        match self.it.resolve_type(&t, &[], self.line) {
+            Ok(Type::Any) | Err(_) => Ok(v),
+            Ok(t) => Ok(Node::TypeAssert(Box::new(v), t, true)),
+        }
+    }
+
+    /// The thing a loop iterates over: `kwargs` gives pairs.
+    fn lower_iter(&mut self, e: &Expr) -> LResult<Node> {
+        let n = self.lower(e)?;
+        if let (Some(s), Some(k)) = (e.as_sym(), self.fns.last().and_then(|f| f.kwrest.as_deref())) {
+            if s == k {
+                return Ok(self.call_builtin("pairs", vec![n]));
+            }
+        }
+        Ok(n)
+    }
+
+    /// `:(...)` / `quote ... end`: an `Expr` value with its interpolations filled in.
+    fn lower_quote(&mut self, e: &Expr) -> LResult<Node> {
+        match e {
+            Expr::Sym(s) => return Ok(Node::Const(Value::Sym(Rc::from(s.as_str())))),
+            Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Nothing => return self.lower(e),
+            _ => {}
+        }
+        let mut xs = Vec::new();
+        crate::meta::interpolations(e, 1, &mut xs);
+        let k = self.it.quotes.len();
+        let mut args = vec![Node::Const(Value::Int(k as i64))];
+        for x in xs {
+            args.push(self.lower(x)?);
+        }
+        self.it.quotes.push(Rc::new(e.clone()));
+        Ok(self.call_builtin("#quote", args))
     }
 
     fn is_local(&self, name: &str) -> bool {
@@ -1346,6 +1423,34 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // `eval(x)` runs in the module this code is in; `M.eval(x)`, `Core.eval(M, x)`
+        let eval_of = match f {
+            Expr::Sym(s) if s == "eval" && !self.is_local("eval") && self.it.global_value_in("eval").is_none() => Some(None),
+            Expr::Node(h, p) if h == "." && p.len() == 2 && matches!(&p[1], Expr::Node(ih, n) if ih == "inert" && n[0].as_sym() == Some("eval")) => Some(Some(&p[0])),
+            _ => None,
+        };
+        if let Some(m) = eval_of {
+            let here = Node::Const(Value::Int(self.it.cur_module as i64));
+            let module = match m {
+                Some(e) if known_module(e).is_none() => match self.it.module_of_expr(e) {
+                    Some(k) => Node::Const(Value::Int(k as i64)),
+                    None => here,
+                },
+                _ => here,
+            };
+            match args {
+                [x] => {
+                    let x = self.lower(x)?;
+                    return Ok(self.call_builtin("#eval", vec![module, x]));
+                }
+                [m, x] => {
+                    let m = self.lower(m)?;
+                    let x = self.lower(x)?;
+                    return Ok(self.call_builtin("#eval", vec![m, x]));
+                }
+                _ => {}
+            }
+        }
         // `NamedTuple{(:a, :b)}((x, y))`
         if let (Expr::Node(h, t), [x]) = (f, args) {
             if h == "curly" && t.len() == 2 && t[0].as_sym() == Some("NamedTuple") {
@@ -1477,7 +1582,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let t = self.it.resolve_type(&a[1], &[], line)?;
                 let lv = self.lvalue(name)?;
-                Ok(self.set(lv, Node::TypeAssert(Box::new(v), t)))
+                Ok(self.set(lv, Node::TypeAssert(Box::new(v), t, true)))
             }
             Expr::Node(h, a) if h == "tuple" => {
                 self.lower_destructure(a, rhs)
@@ -1513,7 +1618,7 @@ impl<'a> Lowerer<'a> {
                 let name = sig.name.clone();
                 let prelude = static_params(&mut sig.params, &sig.where_vars, rhs);
                 let body = with_prelude(prelude, rhs);
-                let (lam, caps) = self.lower_lambda(&name, &sig.params, &sig.kwparams, &body, line)?;
+                let (lam, caps) = self.lower_lambda_ret(&name, &sig.params, &sig.kwparams, &body, sig.ret.as_ref(), line)?;
                 let lv = self.lvalue(&name)?;
                 let node = Node::MakeClosure { lam: Rc::new(lam), captures: caps };
                 Ok(self.set(lv, node))
@@ -1542,6 +1647,10 @@ impl<'a> Lowerer<'a> {
         // typed array literal: Float64[1, 2]
         if self.is_typed_literal(&a[0])? {
             let t = self.lower(&a[0])?;
+            if a[1..].iter().any(|x| x.is_head("...")) {
+                let (args, _) = self.lower_args(&a[1..])?;
+                return Ok(self.call_builtin("#typed_array", vec![t, Node::Vect(args)]));
+            }
             let elts = a[1..].iter().map(|x| self.lower(x)).collect::<LResult<Vec<_>>>()?;
             return Ok(Node::TypedVect(Box::new(t), elts));
         }
@@ -1631,7 +1740,7 @@ impl<'a> Lowerer<'a> {
             Expr::Node(h, a) if h == "=" => (&a[0], &a[1]),
             _ => return err(line, "invalid for-loop specification"),
         };
-        let iter_node = self.lower(iter)?;
+        let iter_node = self.lower_iter(iter)?;
         let pat = self.declare_pattern(var)?;
         let inner = if specs.len() > 1 { self.lower_for_specs(&specs[1..], body)? } else { self.lower(body)? };
         // fast path for integer ranges a:b / a:s:b
@@ -1684,7 +1793,7 @@ impl<'a> Lowerer<'a> {
                     Expr::Node(h, x) if h == "=" => (&x[0], &x[1]),
                     _ => return err(line, "invalid comprehension specification"),
                 };
-                let it = self.lower(iter)?;
+                let it = self.lower_iter(iter)?;
                 let pat = self.declare_pattern(var)?;
                 lspecs.push((pat, it));
             }
@@ -1736,7 +1845,7 @@ impl<'a> Lowerer<'a> {
         for x in xs {
             let (name, val) = match x {
                 Expr::Node(h, kv) if (h == "=" || h == "kw") && kv.len() == 2 => (kv[0].as_sym().unwrap_or("?").to_string(), &kv[1]),
-                e => (expr_text(e), e),
+                e => (crate::meta::code_of(self.it, e), e),
             };
             nodes.push(Node::Const(Value::str(&name)));
             nodes.push(self.lower(val)?);
@@ -1759,7 +1868,52 @@ impl<'a> Lowerer<'a> {
             _ => String::new(),
         };
         let args = &a[1..];
+        if let Some((f, m)) = crate::meta::find_macro(self.it, &a[0]) {
+            let e = crate::meta::expand(self.it, f, m, args, line)?;
+            return self.lower(&e);
+        }
         match name.as_str() {
+            "@eval" => {
+                let xs: Vec<&Expr> = args.iter().filter(|e| !matches!(e, Expr::Line(_))).collect();
+                let (m, e) = match xs[..] {
+                    [e] => (Node::Const(Value::Int(self.it.cur_module as i64)), e),
+                    [m, e] => (self.lower(m)?, e),
+                    _ => return err(line, "@eval needs an expression"),
+                };
+                let q = self.lower_quote(e)?;
+                Ok(self.call_builtin("#eval", vec![m, q]))
+            }
+            "@macroexpand" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
+                Some(e) => {
+                    let m = Node::Const(Value::Int(self.it.cur_module as i64));
+                    let q = self.lower_quote(e)?;
+                    Ok(self.call_builtin("macroexpand", vec![m, q]))
+                }
+                None => err(line, "@macroexpand needs an expression"),
+            },
+            "@gensym" => {
+                let mut out = Vec::new();
+                for x in args {
+                    if let Expr::Sym(s) = x {
+                        let call = Expr::call("gensym", vec![Expr::node("inert", vec![x.clone()])]);
+                        out.push(self.lower_assign(&Expr::sym(s), &call)?);
+                    }
+                }
+                Ok(Node::Block(out))
+            }
+            "@doc" => Ok(Node::Const(Value::Nothing)),
+            "@raw_str" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
+                Some(e) => self.lower(e),
+                None => err(line, "invalid raw string"),
+            },
+            "@MIME_str" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
+                Some(e) => {
+                    let t = self.it.resolve_type(&Expr::node("macrocall", vec![Expr::sym("@MIME_str"), e.clone()]), &[], line)?;
+                    Ok(Node::TypeVal(t))
+                }
+                None => err(line, "invalid MIME string"),
+            },
+            "@enum" => err(line, "`@enum` is only allowed at top level"),
             // exported entry point of a library compiled ahead of time (`tuar build`, tuar-jit cgen.rs);
             // when the file just runs, it is the plain definition
             "@ccallable" => self.lower_block(args),
@@ -1799,7 +1953,7 @@ impl<'a> Lowerer<'a> {
             "@assert" => {
                 let msg = match args.get(1) {
                     Some(Expr::Str(s)) => s.clone(),
-                    _ => format!("AssertionError: {}", tuar_syntax::sexpr::sexpr(&args[0])),
+                    _ => format!("AssertionError: {}", crate::meta::code_of(self.it, &args[0])),
                 };
                 Ok(Node::Assert(Box::new(self.lower(&args[0])?), msg))
             }
@@ -1813,7 +1967,7 @@ impl<'a> Lowerer<'a> {
             "@show" => {
                 let mut out = Vec::new();
                 for x in args {
-                    out.push(Node::Show(expr_text(x), Box::new(self.lower(x)?)));
+                    out.push(Node::Show(crate::meta::code_of(self.it, x), Box::new(self.lower(x)?)));
                 }
                 Ok(if out.len() == 1 { out.pop().unwrap() } else { Node::Block(out) })
             }
@@ -1828,7 +1982,7 @@ impl<'a> Lowerer<'a> {
                 Some(Expr::Node(h, r)) if h == "ref" => self.lower_ref(r),
                 _ => err(line, "@view needs an indexing expression `x[...]`"),
             },
-            "@inbounds" | "@simd" | "@inline" | "@noinline" | "@fastmath" | "@interpret" | "@propagate_inbounds" | "@nospecialize" | "@static" => {
+            "@pure" | "@boundscheck" | "@inbounds" | "@simd" | "@inline" | "@noinline" | "@fastmath" | "@interpret" | "@propagate_inbounds" | "@nospecialize" | "@static" => {
                 // performance annotations are not needed in Tuar (the compiler decides)
                 self.lower_block(args)
             }
@@ -1919,11 +2073,19 @@ pub struct Signature {
     pub params: Vec<ParamSpec>,
     pub kwparams: Vec<(Sym, Option<Expr>)>,
     pub where_vars: Vec<(String, Option<Expr>)>,
+    /// declared return type
+    pub ret: Option<Expr>,
+    /// type parameters of the name (`P{T}(x) where T`)
+    pub curly: Vec<Expr>,
 }
 
 pub fn parse_param(p: &Expr, line: u32) -> LResult<ParamSpec> {
     match p {
         Expr::Sym(s) => Ok(ParamSpec { name: Some(s.clone()), ty: None, default: None, vararg: false, pattern: None }),
+        Expr::Node(h, a) if h == "macrocall" && crate::interp::macro_is(&a[0], "@nospecialize") => match a[1..].iter().find(|x| !matches!(x, Expr::Line(_))) {
+            Some(x) => parse_param(x, line),
+            None => err(line, "invalid @nospecialize"),
+        },
         Expr::Node(h, _) if h == "tuple" => {
             thread_local! { static N: Cell<u32> = const { Cell::new(0) }; }
             let n = N.with(|n| n.replace(n.get() + 1));
@@ -1974,6 +2136,7 @@ fn parse_kwparam(k: &Expr, line: u32) -> LResult<(Sym, Option<Expr>)> {
 
 pub fn parse_signature(sig: &Expr, line: u32) -> LResult<Signature> {
     let mut where_vars = Vec::new();
+    let mut ret = None;
     let mut s = sig;
     // strip `where` clauses and return-type annotations
     loop {
@@ -1988,7 +2151,10 @@ pub fn parse_signature(sig: &Expr, line: u32) -> LResult<Signature> {
                 }
                 s = &a[0];
             }
-            Expr::Node(h, a) if h == "::" && a.len() == 2 && a[0].is_head("call") => s = &a[0],
+            Expr::Node(h, a) if h == "::" && a.len() == 2 && (a[0].is_head("call") || a[0].is_head("where")) => {
+                ret = Some(a[1].clone());
+                s = &a[0]
+            }
             _ => break,
         }
     }
@@ -2020,7 +2186,11 @@ pub fn parse_signature(sig: &Expr, line: u32) -> LResult<Signature> {
         }
         params.push(parse_param(p, line)?);
     }
-    Ok(Signature { name, qual, params, kwparams, where_vars })
+    let curly = match &a[0] {
+        Expr::Node(h, x) if h == "curly" => x[1..].to_vec(),
+        _ => Vec::new(),
+    };
+    Ok(Signature { name, qual, params, kwparams, where_vars, ret, curly })
 }
 
 // ------------------------------------------------------------------------------------- helpers
@@ -2032,7 +2202,7 @@ fn scan_assigned(e: &Expr, out: &mut Vec<String>, globals: &mut HashSet<Sym>) {
             collect_lhs(&a[0], out);
             scan_assigned(&a[1], out, globals);
         }
-        "->" | "function" => {}
+        "->" | "function" | "quote" | "inert" | "macro" => {}
         "do" => scan_assigned(&a[0], out, globals),
         "global" => {
             for x in a {
@@ -2177,24 +2347,6 @@ fn dotify(e: &Expr) -> Expr {
         Expr::Node(h, a) if h == "ref" => Expr::node("ref", a.to_vec()),
         Expr::Node(h, a) => Expr::Node(h.clone(), a.iter().map(dotify).collect()),
         _ => e.clone(),
-    }
-}
-
-fn expr_text(e: &Expr) -> String {
-    // reconstruct a readable source form for @show (approximation)
-    match e {
-        Expr::Sym(s) => s.clone(),
-        Expr::Int(i) => i.to_string(),
-        Expr::Node(h, a) if h == "call" && a.len() == 3 && a[0].as_sym().is_some_and(|s| tuar_syntax::parser::op_prec(s).is_some()) => {
-            format!("{} {} {}", expr_text(&a[1]), a[0].as_sym().unwrap(), expr_text(&a[2]))
-        }
-        Expr::Node(h, a) if h == "call" => {
-            format!("{}({})", expr_text(&a[0]), a[1..].iter().map(expr_text).collect::<Vec<_>>().join(", "))
-        }
-        Expr::Node(h, a) if h == "ref" => {
-            format!("{}[{}]", expr_text(&a[0]), a[1..].iter().map(expr_text).collect::<Vec<_>>().join(", "))
-        }
-        _ => tuar_syntax::sexpr::sexpr(e),
     }
 }
 

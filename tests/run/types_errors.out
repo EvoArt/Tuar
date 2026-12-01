@@ -1,0 +1,28 @@
+VV2 pretty 3
+
+VV2(3)
+red 1 blue
+trueColor
+x is big 5
+a	b\a\bcα
+2.0
+negpos
+BoundsError
+UndefVarError undefd
+DomainError
+MethodError
+MyErr: z
+a1
+b2
+2
+1(:x,)
+1.0-2.0
+[1.0, 2.0]
+1.0
+1.0
+1.0
+true
+DivideError()
+true true
+Any[Int64[], 1.0, 2.0] [1, 2, 3] 1, 2 and 3 bab 2:3 3:-1:1
+(2, 1)(-3, 2)2[3, 2, 1]2[3, 1, 2]44[2, 3]

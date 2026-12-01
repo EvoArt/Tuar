@@ -58,101 +58,32 @@ fn mutation_warnings() {
         let w = warnings(src);
         assert!(w.len() == 1 && w[0].contains(part), "{src}: {w:?}");
     };
-    one("function fill_it(a)
- a[1] = 99
- nothing
-end
-", "`fill_it` changes its argument `a`");
-    one("f(a) = (a .= 0; nothing)
-", "Rename it `f!`");
-    one("f(a::Vector{Float64}) = (push!(a, 1.0); 3)
-", "argument `a`");
-    one("function f!(x, y)
- y[1] = x[1]
- x
-end
-", "`f!` changes its argument `y`");
-    one("g(x) = foreach(v -> v[1] = 0, x)
-", "this function changes its argument `v`");
-    one("function f(x)
- y = @view x[1:2]
- y[1] = 0
- x
-end
-", "`y` is a view");
-    one("f(d::Dict) = (d[1] = 2; length(d))
-", "argument `d`");
+    one("function fill_it(a)\n a[1] = 99\n nothing\nend\n", "`fill_it` changes its argument `a`");
+    one("f(a) = (a .= 0; nothing)\n", "Rename it `f!`");
+    one("f(a::Vector{Float64}) = (push!(a, 1.0); 3)\n", "argument `a`");
+    one("function f!(x, y)\n y[1] = x[1]\n x\nend\n", "`f!` changes its argument `y`");
+    one("g(x) = foreach(v -> v[1] = 0, x)\n", "this function changes its argument `v`");
+    one("function f(x)\n y = @view x[1:2]\n y[1] = 0\n x\nend\n", "`y` is a view");
+    one("f(d::Dict) = (d[1] = 2; length(d))\n", "argument `d`");
     for quiet in [
-        "function f(a)
- a[1] = 99
- a
-end
-",
-        "function f(a)
- a[1] = 99
- return (a, 1)
-end
-",
-        "function f!(a, n)
- a[1] = n
-end
-",
-        "mutable struct P
- n::Int
-end
-function step(p)
- p.n += 1
- nothing
-end
-",
-        "function f(a)
- b = copy(a)
- b[1] = 0
- b
-end
-",
-        "function f(a)
- a = copy(a)
- a[1] = 0
- sum(a)
-end
-",
-        "f(r) = (r[] += 1; nothing)
-",
-        "struct W
- v
-end
-function W(n::Int, v)
- v[1] = n
- W(v)
-end
-",
-        "function f(x)
- y = @view x[1:2]
- sum(y)
-end
-",
-        "update!(m, x) = (m.a = x)
-f(m) = (update!(m, 1); nothing)
-",
+        "function f(a)\n a[1] = 99\n a\nend\n",
+        "function f(a)\n a[1] = 99\n return (a, 1)\nend\n",
+        "function f!(a, n)\n a[1] = n\nend\n",
+        "mutable struct P\n n::Int\nend\nfunction step(p)\n p.n += 1\n nothing\nend\n",
+        "function f(a)\n b = copy(a)\n b[1] = 0\n b\nend\n",
+        "function f(a)\n a = copy(a)\n a[1] = 0\n sum(a)\nend\n",
+        "f(r) = (r[] += 1; nothing)\n",
+        "struct W\n v\nend\nfunction W(n::Int, v)\n v[1] = n\n W(v)\nend\n",
+        "function f(x)\n y = @view x[1:2]\n sum(y)\nend\n",
+        "update!(m, x) = (m.a = x)\nf(m) = (update!(m, 1); nothing)\n",
     ] {
         let w = warnings(quiet);
         assert!(w.is_empty(), "{quiet}: {w:?}");
     }
     // in-out writes to a captured variable are an error, unless it is shared
-    let s = run_capture("function f()
- v = Int[]
- foreach(x -> push!(v, x), 1:3)
- v
-end
-f()
-");
+    let s = run_capture("function f()\n v = Int[]\n foreach(x -> push!(v, x), 1:3)\n v\nend\nf()\n");
     assert!(s.contains("cannot modify `v` inside a closure"), "{s}");
-    let s = run_capture("f() = begin
- [1][1].x[1] = 2
-end
-f()
-");
+    let s = run_capture("f() = begin\n [1][1].x[1] = 2\nend\nf()\n");
     assert!(s.contains("has no field x"), "{s}");
 }
 

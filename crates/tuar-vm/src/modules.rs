@@ -142,6 +142,10 @@ impl Interp {
 
     /// Global slot for reading `name` in the current module (the lowerer's lookup).
     pub fn global_ref(&mut self, name: &str) -> u32 {
+        if let Some(k) = name.strip_prefix(crate::meta::GREF) {
+            let k = k.to_string();
+            return self.global_id(&k);
+        }
         if self.plain_module() {
             return self.global_id(name);
         }
@@ -153,6 +157,9 @@ impl Interp {
 
     /// The key `name` refers to in the current module (plain name when it is not a module's).
     pub(crate) fn key_of(&self, name: &str) -> String {
+        if let Some(k) = name.strip_prefix(crate::meta::GREF) {
+            return k.to_string();
+        }
         if self.plain_module() {
             return name.to_string();
         }
@@ -602,6 +609,13 @@ fn prescan_one(s: &Expr, out: &mut Vec<String>) {
             if let Some(n) = type_name(&a[0]) {
                 out.push(n);
             }
+        }
+        Expr::Node(h, a) if h == "macro" => {
+            let n = match &a[0] {
+                Expr::Node(_, c) => c.first().and_then(|x| x.as_sym()),
+                e => e.as_sym(),
+            };
+            out.extend(n.map(|n| format!("@{n}")));
         }
         Expr::Node(h, a) if h == "macrocall" && a[0].as_sym() == Some("Core.@doc") && a.len() > 2 => prescan_one(&a[2], out),
         Expr::Node(h, a) if h == "macrocall" && crate::interp::macro_is(&a[0], "@kwdef") => {

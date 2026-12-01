@@ -152,6 +152,8 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
     Some(match (&*func.name, ks) {
         ("typeof", [k]) => match k {
             Kind::Func(_) | Kind::Closure(_) => return None,
+            // (the parameters of a parametric struct follow from its fields)
+            Kind::Struct(d) if tuar_vm::value::struct_params(*d).is_some() => return None,
             Kind::Const(_) if ty_of(*k).is_some() => type_lit(Type::DataType),
             k => type_lit(k.jtype()),
         },
@@ -435,7 +437,7 @@ impl Eval<'_> {
 fn replaceable(op: &Op) -> bool {
     matches!(
         op,
-        Op::Bin(..) | Op::Neg(_) | Op::Not(_) | Op::And(..) | Op::Or(..) | Op::Select(..) | Op::Len(_) | Op::Elt(..) | Op::Index(..) | Op::TypeAssert(..) | Op::Part(..) | Op::GetField(..)
+        Op::Bin(..) | Op::Neg(_) | Op::Not(_) | Op::And(..) | Op::Or(..) | Op::Select(..) | Op::Len(_) | Op::InBounds(..) | Op::Elt(..) | Op::Index(..) | Op::TypeAssert(..) | Op::Part(..) | Op::GetField(..)
     )
 }
 

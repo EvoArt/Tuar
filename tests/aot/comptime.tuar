@@ -34,8 +34,8 @@ Base.@ccallable function look(n::Int)::Float64
 end
 # call: look(11)
 
-Base.@ccallable all_weights()::Vector{Float64} = WEIGHTS
-# call: all_weights()
+Base.@ccallable all_weights(n::Int)::Vector{Float64} = WEIGHTS
+# call: all_weights(1)
 
 Base.@ccallable function changed(x::Float64)::Vector{Float64}
     v = copy(WEIGHTS)
@@ -43,7 +43,7 @@ Base.@ccallable function changed(x::Float64)::Vector{Float64}
     v
 end
 # call: changed(9.0)
-# call: all_weights()
+# call: all_weights(1)
 
 Base.@ccallable past(i::Int)::Float64 = WEIGHTS[i]
 # call: past(4)

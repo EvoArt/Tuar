@@ -51,6 +51,7 @@ pub fn build_with(it: &Interp, lam: &Lambda, data: bool) -> IResult<Func> {
         in_bounds: Vec::new(),
         unchecked: HashSet::new(),
         unrolled: Vec::new(),
+        asserts: Vec::new(),
         globals: data.then(Vec::new),
         prelude: Vec::new(),
         const_arrays: HashMap::new(),
@@ -127,6 +128,7 @@ struct Builder<'a> {
     /// bounds (by address: the nodes of the loop body).
     unchecked: HashSet<*const Node>,
     unrolled: Vec<Unrolled>,
+    asserts: Vec<(V, Type)>,
     /// Building for derivative code: non-constant globals read, each an entry parameter.
     globals: Option<Vec<(u32, V)>>,
     /// Constant arrays, defined at the start of the entry block (one value per global, so bounds
@@ -504,9 +506,15 @@ impl<'a> Builder<'a> {
                 self.write(*s, self.cur, a2);
                 v
             }
-            TypeAssert(v, t) => {
+            TypeAssert(v, t, _) => {
                 let Some(x) = self.emit(v, want)? else { return Ok(None) };
-                self.push(Op::TypeAssert(x, t.clone()))
+                if crate::infer::type_kind(t).is_none() {
+                    // (an array or tuple passes through: its ownership does not change hands)
+                    self.asserts.push((x, t.clone()));
+                    x
+                } else {
+                    self.push(Op::TypeAssert(x, t.clone()))
+                }
             }
             NewStruct(def, n) => {
                 // the constructor's body: its parameters are the fields
@@ -1147,7 +1155,7 @@ impl<'a> Builder<'a> {
     // ------------------------------------------------------------------------- finishing
 
     fn finish(self) -> IResult<Func> {
-        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, globals, prelude, .. } = self;
+        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, globals, prelude, asserts, .. } = self;
         blocks[0].insts.splice(0..0, prelude);
         let nvals = var.len();
         let nparams = blocks[0].params.len();
@@ -1163,6 +1171,7 @@ impl<'a> Builder<'a> {
             calls_user,
             inout: lam.inout,
             unrolled,
+            asserts,
             globals: globals.unwrap_or_default().into_iter().map(|(g, _)| g).collect(),
         };
         std::mem::swap(&mut f.blocks, &mut blocks);
@@ -1264,6 +1273,9 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        for (v, _) in &mut f.asserts {
+            *v = res(&alias, *v);
+        }
         check_defined(&f, &undefs)?;
         // `a[i]` with `i` counting over `1:length(a)` (the same array value): no bounds check
         let mut len_of: HashMap<V, V> = HashMap::new();
@@ -1363,7 +1375,7 @@ fn scan<'n>(n: &'n Node, s: &mut Scan<'n>) {
             s.assigned.insert(*v);
             scan(x, s);
         }
-        SetGlobal(_, x) | Not(x) | Return(x) | Neg(_, x) | GetField(x, ..) | TypeAssert(x, _) | Assert(x, _) | Show(_, x) => scan(x, s),
+        SetGlobal(_, x) | Not(x) | Return(x) | Neg(_, x) | GetField(x, ..) | TypeAssert(x, ..) | Assert(x, _) | Show(_, x) => scan(x, s),
         Block(xs) | HCat(xs) | StrCat(xs) => xs.iter().for_each(|x| scan(x, s)),
         If(a, b, c) => {
             scan(a, s);

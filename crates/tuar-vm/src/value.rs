@@ -327,7 +327,12 @@ pub enum Type {
     TypeOf(Box<Type>),
     /// `Type{<:T}`
     TypeSub(Box<Type>),
+    /// `typeof(f)` of a function
+    FnOf(u32),
     Struct(u32),
+    /// A parametric struct with its parameters (`P{Int64}`; `None`: unconstrained), which a value's
+    /// fields determine (see [`struct_type`]).
+    StructP(u32, Vec<Option<Type>>),
     Abstract(u32),
     /// `Value::Foreign` (any runtime, any type there)
     Foreign,
@@ -373,13 +378,81 @@ pub fn set_supertype(is_struct: bool, id: u32, sup: Option<u32>) {
     })
 }
 
+/// Where a struct's type parameter shows in its fields: the field, and how (its type, or its element,
+/// key or value type).
+pub type ParamSource = Option<(usize, ParamOf)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamOf {
+    Type,
+    Elt,
+    Key,
+    Val,
+}
+
+thread_local! {
+    /// Parameter sources by struct (empty: not parametric).
+    static PARAMS: RefCell<Vec<Rc<Vec<ParamSource>>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn set_struct_params(def: u32, ps: Vec<ParamSource>) {
+    PARAMS.with(|p| {
+        let mut p = p.borrow_mut();
+        let n = p.len().max(def as usize + 1);
+        p.resize(n, Rc::new(Vec::new()));
+        p[def as usize] = Rc::new(ps);
+    })
+}
+
+pub fn struct_params(def: u32) -> Option<Rc<Vec<ParamSource>>> {
+    PARAMS.with(|p| p.borrow().get(def as usize).filter(|v| !v.is_empty()).cloned())
+}
+
+thread_local! {
+    /// For each struct: (parameter, field it types, how), for converting constructors.
+    static CONVS: RefCell<Vec<Rc<Vec<(usize, usize, ParamOf)>>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn set_struct_conversions(def: u32, cs: Vec<(usize, usize, ParamOf)>) {
+    CONVS.with(|p| {
+        let mut p = p.borrow_mut();
+        let n = p.len().max(def as usize + 1);
+        p.resize(n, Rc::new(Vec::new()));
+        p[def as usize] = Rc::new(cs);
+    })
+}
+
+pub fn struct_conversions(def: u32) -> Rc<Vec<(usize, usize, ParamOf)>> {
+    CONVS.with(|p| p.borrow().get(def as usize).cloned().unwrap_or_default())
+}
+
+/// The type of a struct with these fields (`P{Int64}` for `P(1)`).
+pub fn struct_type(def: u32, fields: &[Value]) -> Type {
+    let Some(ps) = struct_params(def) else { return Type::Struct(def) };
+    let out: Vec<Option<Type>> = ps
+        .iter()
+        .map(|p| {
+            let (i, how) = (*p)?;
+            let v = fields.get(i)?;
+            match (how, type_of_simple(v)) {
+                (ParamOf::Type, t) => Some(t),
+                (ParamOf::Elt, Type::Array(Some(e), _)) => Some(*e),
+                (ParamOf::Elt | ParamOf::Key, Type::Param(_, ps)) => ps.first().cloned().flatten(),
+                (ParamOf::Val, Type::Param(_, ps)) => ps.get(1).cloned().flatten(),
+                _ => None,
+            }
+        })
+        .collect();
+    if out.iter().all(|t| t.is_none()) { Type::Struct(def) } else { Type::StructP(def, out) }
+}
+
 /// The abstract types above `t`, nearest first (user-defined types).
 fn abstract_chain(t: &Type) -> Vec<u32> {
     SUPERS.with(|s| {
         let s = s.borrow();
         let mut out = Vec::new();
         let mut next = match t {
-            Type::Struct(i) => s.0.get(*i as usize).copied().flatten(),
+            Type::Struct(i) | Type::StructP(i, _) => s.0.get(*i as usize).copied().flatten(),
             Type::Abstract(i) => Some(*i),
             _ => None,
         };
@@ -428,7 +501,8 @@ pub fn typejoin(a: &Type, b: &Type) -> Type {
     }
     let reg = TypeRegistry::default();
     match (a, b) {
-        (Type::Struct(_) | Type::Abstract(_), Type::Struct(_) | Type::Abstract(_)) => {
+        (Type::Struct(i) | Type::StructP(i, _), Type::Struct(j) | Type::StructP(j, _)) if i == j => Type::Struct(*i),
+        (Type::Struct(_) | Type::StructP(..) | Type::Abstract(_), Type::Struct(_) | Type::StructP(..) | Type::Abstract(_)) => {
             let (x, y) = (abstract_chain(a), abstract_chain(b));
             match x.iter().find(|t| y.contains(t)) {
                 Some(t) => Type::Abstract(*t),
@@ -473,8 +547,11 @@ pub fn type_of_simple(v: &Value) -> Type {
         Value::Tuple(t) => Type::Tuple(Some(t.iter().map(type_of_simple).collect())),
         Value::NamedTuple(_) => Type::NamedTuple,
         Value::Range(_) => Type::Range,
-        Value::Struct(s) => Type::Struct(s.def),
-        Value::MStruct(s) => Type::Struct(s.borrow().def),
+        Value::Struct(s) => struct_type(s.def, &s.fields),
+        Value::MStruct(s) => {
+            let s = s.borrow();
+            struct_type(s.def, &s.fields)
+        }
         Value::Func(_) | Value::Closure(_) => Type::Function,
         Value::Type(_) => Type::DataType,
         Value::Foreign(_) => Type::Foreign,
@@ -510,6 +587,8 @@ pub struct StructDef {
     pub supertype: Option<u32>,
     /// generic function holding the constructors
     pub ctor: u32,
+    /// the fieldwise constructor (`new`)
+    pub newf: u32,
 }
 
 pub struct AbstractDef {
@@ -563,7 +642,12 @@ impl TypeRegistry {
             Type::DataType => "DataType".into(),
             Type::TypeOf(t) => format!("Type{{{}}}", self.type_name(t)),
             Type::TypeSub(t) => format!("Type{{<:{}}}", self.type_name(t)),
+            Type::FnOf(_) => "Function".into(),
             Type::Struct(i) => self.structs[*i as usize].name.to_string(),
+            Type::StructP(i, ps) => {
+                let ps: Vec<String> = ps.iter().map(|p| p.as_ref().map_or("Any".into(), |t| self.type_name(t))).collect();
+                format!("{}{{{}}}", self.structs[*i as usize].name, ps.join(", "))
+            }
             Type::Abstract(i) => self.abstracts[*i as usize].name.to_string(),
             Type::Foreign => "ForeignObject".into(),
             Type::Union(ts) => format!("Union{{{}}}", ts.iter().map(|t| self.type_name(t)).collect::<Vec<_>>().join(", ")),
@@ -650,12 +734,15 @@ impl TypeRegistry {
                 g == h && ys.iter().enumerate().all(|(i, y)| y.is_none() || xs.get(i).is_some_and(|x| x == y))
             }
             (Type::TypeOf(_) | Type::TypeSub(_), Type::DataType) => true,
+            (Type::FnOf(_), Type::Function) => true,
             (Type::TypeOf(x) | Type::TypeSub(x), Type::TypeSub(y)) => self.subtype(x, y),
             (Type::Tuple(_), Type::Tuple(None)) => true,
             (Type::Tuple(Some(xs)), Type::Tuple(Some(ys))) => {
                 xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.subtype(x, y))
             }
-            (Type::Struct(i), Type::Abstract(_)) => {
+            (Type::StructP(i, _), Type::Struct(j)) => i == j,
+            (Type::StructP(i, xs), Type::StructP(j, ys)) => i == j && ys.iter().zip(xs).all(|(y, x)| y.is_none() || x == y),
+            (Type::Struct(i) | Type::StructP(i, _), Type::Abstract(_)) => {
                 let mut s = self.structs[*i as usize].supertype;
                 while let Some(id) = s {
                     if Type::Abstract(id) == *b {
@@ -682,7 +769,12 @@ impl TypeRegistry {
     pub fn isa(&self, v: &Value, t: &Type) -> bool {
         match (v, t) {
             (_, Type::Any) => true,
+            (Value::Struct(s), Type::Struct(i)) => s.def == *i,
+            (Value::MStruct(s), Type::Struct(i)) => s.borrow().def == *i,
+            (Value::Struct(s), Type::Abstract(_)) => self.subtype(&Type::Struct(s.def), t),
+            (Value::MStruct(s), Type::Abstract(_)) => self.subtype(&Type::Struct(s.borrow().def), t),
             (_, Type::Union(ts)) => ts.iter().any(|t| self.isa(v, t)),
+            (Value::Func(f), Type::FnOf(g)) => f == g,
             (Value::Type(t), Type::TypeOf(x)) => **t == **x,
             (Value::Type(t), Type::TypeSub(x)) => self.subtype(t, x),
             (Value::Range(_), Type::Array(e, n)) => {
@@ -921,7 +1013,7 @@ impl TypeRegistry {
     }
 
     fn show_struct(&self, s: &StructVal, out: &mut String) {
-        out.push_str(&self.structs[s.def as usize].name);
+        out.push_str(&self.type_name(&struct_type(s.def, &s.fields)));
         out.push('(');
         for (i, x) in s.fields.iter().enumerate() {
             if i > 0 {

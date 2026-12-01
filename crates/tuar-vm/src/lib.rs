@@ -12,6 +12,7 @@ pub mod jmath;
 pub mod linalg;
 mod measure;
 pub mod lower;
+pub mod meta;
 pub mod modules;
 pub mod pkg;
 pub mod prof;

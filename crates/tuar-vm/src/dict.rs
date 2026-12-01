@@ -935,7 +935,7 @@ fn b_mergewith(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::Dict(d))
 }
 
-fn promote_type(a: &Type, b: &Type) -> Type {
+pub fn promote_type(a: &Type, b: &Type) -> Type {
     match (a, b) {
         (a, b) if a == b => a.clone(),
         (Type::Float64, Type::Int64 | Type::Bool) | (Type::Int64 | Type::Bool, Type::Float64) => Type::Float64,
@@ -1191,7 +1191,8 @@ fn b_sizehint(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
 /// functions written in Tuar).
 pub const SOFT: &[&str] = &[
     "haskey", "get", "get!", "delete!", "merge", "merge!", "mergewith", "union", "union!", "intersect", "intersect!", "setdiff", "setdiff!", "symdiff", "issubset", "issetequal", "hash",
-    "keytype", "valtype", "sizehint!", "tuple", "convert", "coalesce", "skipmissing", "iterate", "map!", "pairs", "isdefined", "names",
+    "keytype", "valtype", "sizehint!", "tuple", "convert", "coalesce", "skipmissing", "iterate", "map!", "pairs", "isdefined", "names", "gensym", "esc", "macroexpand", "supertype",
+    "typejoin", "promote_type", "nameof", "hasmethod", "applicable", "invokelatest", "broadcast", "Expr", "QuoteNode", "LineNumberNode", "MIME", "Enum",
 ];
 
 pub fn register(it: &mut Interp) {

@@ -761,11 +761,11 @@ fn register_rng_types(it: &mut Interp) {
     let sid = it.types.structs.len() as u32;
     let ctor = it.def_builtin("Xoshiro", b_xoshiro);
     let fields = ["s0", "s1", "s2", "s3"].iter().map(|f| Rc::from(*f)).collect();
-    it.types.structs.push(StructDef { name: Rc::from("Xoshiro"), fields, types: vec![Type::Int64; 4], mutable: true, supertype: Some(aid), ctor });
+    it.types.structs.push(StructDef { name: Rc::from("Xoshiro"), fields, types: vec![Type::Int64; 4], mutable: true, supertype: Some(aid), ctor, newf: ctor });
     it.set_global("Xoshiro", Value::Type(Rc::new(Type::Struct(sid))));
     let tid = it.types.structs.len() as u32;
     let tctor = it.def_builtin("TaskLocalRNG", b_task_local_rng);
-    it.types.structs.push(StructDef { name: Rc::from("TaskLocalRNG"), fields: vec![], types: vec![], mutable: false, supertype: Some(aid), ctor: tctor });
+    it.types.structs.push(StructDef { name: Rc::from("TaskLocalRNG"), fields: vec![], types: vec![], mutable: false, supertype: Some(aid), ctor: tctor, newf: tctor });
     // compiled code passes the (field-less) default generator around for free
     crate::tier::set_struct_layout(tid, Some(vec![]));
     it.set_global("TaskLocalRNG", Value::Type(Rc::new(Type::Struct(tid))));

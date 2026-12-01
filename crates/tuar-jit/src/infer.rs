@@ -526,7 +526,7 @@ fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Ki
 }
 
 /// Kind of a `TypeAssert` target, if it is a kind.
-fn type_kind(t: &Type) -> Option<Kind> {
+pub fn type_kind(t: &Type) -> Option<Kind> {
     Some(match t {
         Type::Int64 => Kind::Int,
         Type::Float64 => Kind::Float,
@@ -685,6 +685,14 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
         }
         if !changed {
             t.reach = reach;
+            for (v, want) in &f.asserts {
+                if let Ty::K(k) = t.tys[*v as usize] {
+                    let array = matches!(k, Kind::Int | Kind::Float | Kind::Bool | Kind::Nothing) || k.is_array();
+                    if k.jtype() != *want && !(array && it.types.subtype(&k.jtype(), want)) {
+                        return bail(format!("{} where {} is required", k.name(), it.types.type_name(want)));
+                    }
+                }
+            }
             return Ok(t);
         }
     }
@@ -815,6 +823,11 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             _ => c(a).join(c(b)),
         },
         Op::TypeAssert(a, _) => c(a),
+        Op::InBounds(a, rs) => match (t.tys[*a as usize], rs.len()) {
+            (Ty::Bottom, _) => Cst::Unk,
+            (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF), 1 | 2) => Cst::Var,
+            _ => Cst::Lit(Lit::Bool(true)),
+        },
         Op::Len(a) => match c(a) {
             Cst::Lit(Lit::Arr(id)) => Cst::Lit(Lit::Int(tuar_vm::tier::const_array(id).len() as i64)),
             Cst::Unk => Cst::Unk,
@@ -955,7 +968,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             match (ty(a), rs.len()) {
                 (Ty::Bottom, _) => Ty::Bottom,
                 (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Bool),
-                _ => return bail("unsupported indexing"),
+                // the accesses it guards are unreachable (or they bail)
+                _ => Ty::K(Kind::Bool),
             }
         }
         Op::Fill(v, dims) => {

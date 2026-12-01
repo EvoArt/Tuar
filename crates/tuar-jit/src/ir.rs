@@ -359,6 +359,8 @@ pub struct Func {
     /// Non-constant globals the function reads, passed as its last parameters (only when built
     /// for derivative code, `build_with`).
     pub globals: Vec<u32>,
+    /// Values that must have these (non-scalar) types: inference bails otherwise. No code.
+    pub asserts: Vec<(V, Type)>,
 }
 
 /// A loop body that is one block holding several copies of the same code, one per iteration

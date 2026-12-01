@@ -1,0 +1,12 @@
+# Typed errors, return types, MIME show, @enum.
+struct VV2; x; end; Base.show(io::IO, ::MIME"text/plain", v::VV2) = print(io, "VV2 pretty ", v.x); display(VV2(3)); println(); println(VV2(3))
+@enum Color red green blue; println(red, " ", Int(green), " ", Color(2)); println(red < blue, typeof(red))
+x = 5; s = "x is $(x > 3 ? "big" : "small") $x"; println(s); println("a\tb\\", raw"a\b", 'c', "α"[1])
+ret(x::Int)::Float64 = x; println(ret(2)); gx(x) = begin; x > 0 || return "neg"; "pos"; end; println(gx(-1), gx(1))
+try; [1,2][5]; catch e; println(typeof(e)); end; try; undefd; catch e; println(typeof(e), " ", e.var); end; try; sqrt(-1); catch e; println(typeof(e)); end; try; "a" + 1; catch e; println(typeof(e)); end
+struct MyErr <: Exception; m; end; Base.showerror(io::IO, e::MyErr) = print(io, "MyErr: ", e.m); try; throw(MyErr("z")); catch e; println(sprint(showerror, e)); end
+function fkw(; kwargs...); for (k, v) in kwargs; println(k, v); end; length(kwargs); end; println(fkw(a=1, b=2)); fkw2(; kw...) = kw; println(fkw2(x=1)[:x], keys(fkw2(x=1)))
+function rt(x)::Float64; x > 0 && return 1; x; end; println(rt(1), rt(-2)); rv(n)::Vector{Float64} = collect(1:n); println(rv(2)); for k in 1:3; println(rt(k)); end
+try; 1::Float64; catch e; println(e isa TypeError); end; try; div(1, 0); catch e; println(e); end; try; error("a"); catch e; println(e isa Exception, " ", e isa ErrorException); end
+println([Int[], Float64[1, 2]...], " ", Int[[1,2]..., 3], " ", join([1,2,3], ", ", " and "), " ", replace("aab", "a"=>"b", count=1), " ", (1:5)[2:3], " ", reverse(1:3))
+println(divrem(7, 3), fldmod(-7, 3), powermod(2, 10, 7), digits(123), searchsortedfirst([1,3,5], 3), circshift([1,2,3], 1), findnext(==(2), [1,2,3,2], 3), ndigits(1234), broadcast(+, [1,2], 1))

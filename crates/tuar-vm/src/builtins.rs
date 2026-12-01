@@ -82,6 +82,9 @@ fn arr_f64(v: Vec<f64>, dims: Vec<usize>) -> Value {
 }
 
 pub fn print_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
+    if let Some(s) = crate::meta::show_code(it, v, true) {
+        return Ok(s);
+    }
     match v {
         Value::Str(_) | Value::Char(_) | Value::Sym(_) => Ok(it.types.print_str(v)),
         Value::Func(fid) => Ok(it.fns[*fid as usize].name.to_string()),
@@ -100,6 +103,9 @@ pub fn show_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
         // Julia shows a generic function as its name, qualified unless it is Base's (Julia 1.11)
         let f = &it.fns[*fid as usize];
         return Ok(if f.base { f.name.to_string() } else { format!("Main.{}", f.name) });
+    }
+    if let Some(s) = crate::meta::show_code(it, v, false) {
+        return Ok(s);
     }
     if let Some(s) = user_show(it, v)? {
         return Ok(s);
@@ -125,9 +131,15 @@ fn collect_custom(it: &mut Interp, v: &Value, map: &mut std::collections::HashMa
             if map.contains_key(&k) {
                 return Ok(());
             }
-            if !top && let Some(s) = user_show(it, v)? {
-                map.insert(k, s);
-                return Ok(());
+            if !top {
+                let s = match crate::meta::show_code(it, v, false) {
+                    Some(s) => Some(s),
+                    None => user_show(it, v)?,
+                };
+                if let Some(s) = s {
+                    map.insert(k, s);
+                    return Ok(());
+                }
             }
             let fields = match v {
                 Value::Struct(s) => s.fields.clone(),
@@ -319,6 +331,20 @@ fn values_equal(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
             }
             true
         }
+        (Value::MStruct(x), Value::MStruct(y)) if !Rc::ptr_eq(x, y) => match (crate::meta::expr_parts(it, a), crate::meta::expr_parts(it, b)) {
+            (Some((h, p)), Some((g, q))) => {
+                if h != g || p.len() != q.len() {
+                    return Ok(false);
+                }
+                for (x, y) in p.iter().zip(&q) {
+                    if !values_equal(it, x, y)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
         (Value::Dict(x), Value::Dict(y)) => {
             if x.set != y.set || x.len() != y.len() {
                 return Ok(false);
@@ -516,9 +542,19 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
             let ctor = it.types.structs[*id as usize].ctor;
             it.call_fid(ctor, args, kw, None)
         }
+        Type::StructP(id, ps) => {
+            let ps = ps.clone();
+            construct_param(it, *id, &ps, args, kw)
+        }
         Type::Float64 | Type::Int64 | Type::Bool => {
             nargs(it, &it.types.type_name(t), args, 1, 1)?;
             let v = args.pop().unwrap();
+            // `Int(red)` of an `@enum`
+            if let (Value::Struct(s), Type::Int64) = (&v, t) {
+                if s.fields.len() == 1 && &*it.types.structs[s.def as usize].fields[0] == "_enum" {
+                    return Ok(s.fields[0].clone());
+                }
+            }
             if let (Type::Int64, Value::Char(c)) = (t, &v) {
                 return Ok(Value::Int(*c as i64));
             }
@@ -666,7 +702,7 @@ fn b_isdefined(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             None => it.is_stdlib_name(&name),
         },
         v @ (Value::Struct(_) | Value::MStruct(_)) => {
-            let Type::Struct(d) = type_of_simple(v) else { return Ok(Value::Bool(false)) };
+            let (Type::Struct(d) | Type::StructP(d, _)) = type_of_simple(v) else { return Ok(Value::Bool(false)) };
             let i = it.types.structs[d as usize].fields.iter().position(|f| **f == *name);
             let field = |i: usize| match v {
                 Value::Struct(s) => !matches!(s.fields[i], Value::Undef),
@@ -678,6 +714,10 @@ fn b_isdefined(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         Value::NamedTuple(nt) => nt.0.iter().any(|k| **k == *name),
         _ => return Err(no_method(it, "isdefined", a)),
     }))
+}
+
+fn b_os_name(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::str(std::env::consts::OS))
 }
 
 /// The environment variables, as a dictionary (`ENV`: a snapshot).
@@ -1528,7 +1568,13 @@ fn b_println(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 }
 
 fn b_show(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    nargs(it, "show", a, 1, 2)?;
+    nargs(it, "show", a, 1, 3)?;
+    if a.len() == 3 {
+        let (io, v) = (a[0].clone(), a[2].clone());
+        let s = display_string(it, &v)?;
+        io_write(it, &io, &s);
+        return Ok(Value::Nothing);
+    }
     if a.len() == 2 {
         let io = a[0].clone();
         let v = a[1].clone();
@@ -1559,6 +1605,21 @@ pub fn display_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
         let io = new_iobuffer(it);
         it.call_global("_show_plain", &mut vec![io.clone(), v.clone()])?;
         return Ok(take_iobuffer(&io));
+    }
+    // `show(io, MIME"text/plain"(), x)`
+    if let (Value::Struct(_) | Value::MStruct(_), Some(Value::Type(t))) = (v, it.global_value("_MIMEText").cloned()) {
+        if it.has_method("show", &[Type::Any, (*t).clone(), type_of_simple(v)]) {
+            let io = new_iobuffer(it);
+            let mime = match *t {
+                Type::Struct(def) => Value::Struct(Rc::new(StructVal { def, fields: vec![Value::str("text/plain")] })),
+                _ => Value::Nothing,
+            };
+            it.call_global("show", &mut vec![io.clone(), mime, v.clone()])?;
+            return Ok(take_iobuffer(&io));
+        }
+    }
+    if let Some(s) = crate::meta::show_code(it, v, false) {
+        return Ok(s);
     }
     if let Some(s) = user_show(it, v)? {
         return Ok(s);
@@ -1830,7 +1891,7 @@ fn b_fieldnames(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "fieldnames", a, 1, 1)?;
     match &a[0] {
         Value::Type(t) => match **t {
-            Type::Struct(id) => Ok(Value::tuple(it.types.structs[id as usize].fields.iter().map(|f| Value::Sym(f.clone())).collect())),
+            Type::Struct(id) | Type::StructP(id, _) => Ok(Value::tuple(it.types.structs[id as usize].fields.iter().map(|f| Value::Sym(f.clone())).collect())),
             _ => Ok(Value::tuple(vec![])),
         },
         _ => Err(no_method(it, "fieldnames", a)),
@@ -3119,6 +3180,131 @@ fn b_skipmissing(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }))
 }
 
+/// `P{A, B}(args...)`: a constructor defined for `P{...}`, else the fields converted to the
+/// parameters' types.
+fn construct_param(it: &mut Interp, id: u32, ps: &[Option<Type>], args: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(Value::Func(f)) = it.global_value(&format!("#curly#{id}")) {
+        let f = *f;
+        let mut full: Vec<Value> = ps.iter().map(|p| Value::Type(Rc::new(p.clone().unwrap_or(Type::Any)))).collect();
+        full.extend(args.iter().cloned());
+        if it.dispatch(f, &full) != crate::interp::NO_METHOD {
+            return it.call_fid(f, &mut full, kw, None);
+        }
+    }
+    new_param(it, id, ps, std::mem::take(args))
+}
+
+fn new_param(it: &mut Interp, id: u32, ps: &[Option<Type>], mut args: Vec<Value>) -> R {
+    for (k, i, how) in struct_conversions(id).iter() {
+        let Some(Some(t)) = ps.get(*k) else { continue };
+        if *i >= args.len() {
+            continue;
+        }
+        let v = std::mem::replace(&mut args[*i], Value::Nothing);
+        let t = match how {
+            ParamOf::Type => t.clone(),
+            ParamOf::Elt if matches!(v, Value::Arr(_) | Value::Range(_)) => Type::Array(Some(Box::new(t.clone())), None),
+            _ => Type::Any,
+        };
+        args[*i] = convert_to(it, &t, v)?;
+    }
+    let newf = it.types.structs[id as usize].newf;
+    it.call_fid(newf, &mut args, &[], None)
+}
+
+/// `new{T}(args...)` in an inner constructor: `#param_new(struct, (T,), args...)`.
+fn b_param_new(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let id = to_i64(it, &a[0])? as u32;
+    let ps: Vec<Option<Type>> = values_of(it, &a[1])?.into_iter().map(|t| if let Value::Type(t) = t { Some((*t).clone()) } else { None }).collect();
+    let args = a.split_off(2);
+    new_param(it, id, &ps, args)
+}
+
+/// Parameter `i` of a parametric struct's type (`f(p::P{T}) where T`).
+fn b_typeparam(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let i = to_i64(it, &a[1])? as usize;
+    Ok(Value::Type(Rc::new(match type_of_simple(&a[0]) {
+        Type::StructP(_, ps) => ps.get(i).cloned().flatten().unwrap_or(Type::Any),
+        _ => Type::Any,
+    })))
+}
+
+fn b_supertype(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "supertype", a, 1, 1)?;
+    let Value::Type(t) = &a[0] else { return Err(no_method(it, "supertype", a)) };
+    let sup = match &**t {
+        Type::Struct(i) | Type::StructP(i, _) => it.types.structs[*i as usize].supertype.map_or(Type::Any, Type::Abstract),
+        Type::Abstract(i) => it.types.abstracts[*i as usize].supertype.map_or(Type::Any, Type::Abstract),
+        Type::Int64 | Type::Bool => Type::Integer,
+        Type::Float64 => Type::AbstractFloat,
+        Type::Integer | Type::AbstractFloat => Type::Real,
+        Type::Real => Type::Number,
+        Type::String => Type::AbstractString,
+        _ => Type::Any,
+    };
+    Ok(Value::Type(Rc::new(sup)))
+}
+
+/// `typejoin(A, B)`, `promote_type(A, B)`
+fn b_typejoin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    match a.as_slice() {
+        [Value::Type(x), Value::Type(y)] => Ok(Value::Type(Rc::new(typejoin(x, y)))),
+        _ => Err(no_method(it, "typejoin", a)),
+    }
+}
+fn b_promote_type(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    match a.as_slice() {
+        [Value::Type(x), Value::Type(y)] => Ok(Value::Type(Rc::new(crate::dict::promote_type(x, y)))),
+        _ => Err(no_method(it, "promote_type", a)),
+    }
+}
+
+/// `nameof(f)`, `nameof(T)`, `nameof(m)`
+fn b_nameof(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "nameof", a, 1, 1)?;
+    let s = match &a[0] {
+        Value::Func(f) => it.fns[*f as usize].name.to_string(),
+        Value::Type(t) => it.types.type_name(t).split('{').next().unwrap_or("").to_string(),
+        Value::Sym(m) => m.rsplit('.').next().unwrap_or(m).to_string(),
+        Value::Closure(c) => c.lambda.name.to_string(),
+        _ => return Err(no_method(it, "nameof", a)),
+    };
+    Ok(Value::Sym(Rc::from(s.as_str())))
+}
+
+/// `hasmethod(f, (T, ...))`, `applicable(f, x...)`
+fn b_hasmethod(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "hasmethod", a, 2, 2)?;
+    let Value::Func(f) = a[0] else { return Ok(Value::Bool(matches!(a[0], Value::Closure(_) | Value::Type(_)))) };
+    let tys: Vec<Type> = match &a[1] {
+        Value::Type(t) => match &**t {
+            Type::Tuple(Some(ts)) => ts.clone(),
+            _ => vec![],
+        },
+        v => values_of(it, &v.clone())?.into_iter().filter_map(|t| if let Value::Type(t) = t { Some((*t).clone()) } else { None }).collect(),
+    };
+    Ok(Value::Bool(it.dispatch_types(f, &tys).is_some() || it.fns[f as usize].builtin.is_some()))
+}
+fn b_applicable(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let Some(Value::Func(f)) = a.first().cloned() else { return Ok(Value::Bool(!a.is_empty())) };
+    Ok(Value::Bool(it.fns[f as usize].builtin.is_some() || it.dispatch(f, &a[1..]) != crate::interp::NO_METHOD))
+}
+fn b_invokelatest(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if a.is_empty() {
+        return Err(no_method(it, "invokelatest", a));
+    }
+    let f = a.remove(0);
+    it.call_value(&f, a, kw)
+}
+
+fn b_broadcast(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if a.len() < 2 {
+        return Err(no_method(it, "broadcast", a));
+    }
+    let f = a.remove(0);
+    crate::broadcast::broadcast_kw(it, &f, None, std::mem::take(a), kw)
+}
+
 /// `iterate(x[, state])` of the built-in collections (the state is the next position).
 fn b_iterate(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "iterate", a, 1, 2)?;
@@ -3168,7 +3354,10 @@ fn b_apply_type(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         "Set" | "AbstractSet" => Type::Param(Gen::Set, ps),
         "Ref" => Type::Param(Gen::Ref, ps),
         "Type" => Type::DataType,
-        _ => it.resolve_type(&tuar_syntax::Expr::sym(&name), &[], it.line)?,
+        _ => match it.resolve_type(&tuar_syntax::Expr::sym(&name), &[], it.line)? {
+            Type::Struct(id) if struct_params(id).is_some() => Type::StructP(id, ps),
+            t => t,
+        },
     };
     Ok(Value::Type(Rc::new(t)))
 }
@@ -3232,6 +3421,11 @@ fn b_reverse(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "reverse", a, 1, 1)?;
     if let Value::Str(s) = &a[0] {
         return Ok(Value::str(&s.chars().rev().collect::<String>()));
+    }
+    if let Value::Range(r) = &a[0] {
+        if let Range::Int { start, step, stop } = **r {
+            return Ok(Value::Range(Rc::new(Range::int(stop, -step, start))));
+        }
     }
     let mut vals = values_of(it, &a[0])?;
     vals.reverse();
@@ -3690,8 +3884,16 @@ fn b_split(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 }
 
 fn b_join(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    nargs(it, "join", a, 1, 2)?;
+    nargs(it, "join", a, 1, 3)?;
     let vals = values_of(it, &a[0])?;
+    if let (3, [init @ .., last]) = (a.len(), &vals[..]) {
+        // `join(xs, ", ", " and ")`
+        if !init.is_empty() {
+            let end = format!("{}{}", print_string(it, &a[2].clone())?, print_string(it, last)?);
+            let head = b_join(it, &mut vec![Value::arr(Array::vec_any(init.to_vec())), a[1].clone()], &[])?;
+            return Ok(Value::str(&(print_string(it, &head)? + &end)));
+        }
+    }
     let delim = match a.get(1) {
         Some(d) => print_string(it, d)?,
         None => String::new(),
@@ -3703,15 +3905,33 @@ fn b_join(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::str(&parts.join(&delim)))
 }
 
-fn b_replace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_replace(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "replace", a, 2, 8)?;
+    let count = match kwarg(kw, "count") {
+        Some(n) => to_i64(it, n)?.max(0) as usize,
+        None => usize::MAX,
+    };
+    // `replace(xs, a => b, ...)` of a collection
+    if let Value::Arr(x) = &a[0] {
+        let mut out = x.to_values();
+        for v in out.iter_mut() {
+            for p in &a[1..] {
+                let Value::Pair(p) = p else { return Err(no_method(it, "replace", a)) };
+                if crate::dict::isequal(v, &p.0) {
+                    *v = p.1.clone();
+                    break;
+                }
+            }
+        }
+        return Ok(Value::arr(Array::from_values(out, x.dims.clone())));
+    }
     let mut s = str_arg(it, &a[0], "replace")?.to_string();
     for p in a[1..].iter() {
         match p {
             Value::Pair(t) => {
                 let from = print_string(it, &t.0)?;
                 let to = print_string(it, &t.1)?;
-                s = s.replace(&from, &to);
+                s = if count == usize::MAX { s.replace(&from, &to) } else { s.replacen(&from, &to, count) };
             }
             _ => return Err(it.err("replace: patterns must be `old => new` pairs")),
         }
@@ -3952,6 +4172,7 @@ pub fn register(it: &mut Interp) {
     it.set_global("Inf", Value::Float(f64::INFINITY));
     it.set_global("NaN", Value::Float(f64::NAN));
     crate::dict::register(it);
+    crate::meta::register(it);
     // the CLI sets it
     it.set_global("ARGS", Value::arr(Array::from_values(vec![], vec![0])));
     for name in ["pi", "π", "ℯ", "Inf", "NaN", "nothing"] {
@@ -3963,19 +4184,19 @@ pub fn register(it: &mut Interp) {
     let sid = it.types.structs.len() as u32;
     let ctor = it.builtin_fid("IOBuffer");
     it.def_builtin("IOBuffer", b_iobuffer);
-    it.types.structs.push(StructDef { name: Rc::from("IOBuffer"), fields: vec![Rc::from("data")], types: vec![Type::String], mutable: true, supertype: None, ctor });
+    it.types.structs.push(StructDef { name: Rc::from("IOBuffer"), fields: vec![Rc::from("data")], types: vec![Type::String], mutable: true, supertype: None, ctor, newf: ctor });
     it.set_global("IOBuffer", Value::Type(Rc::new(Type::Struct(sid))));
     it.set_global("IO", Value::Type(Rc::new(Type::Any)));
 
     // `RoundToZero`: a value that shows as Julia's does
     let rid = it.types.structs.len() as u32;
-    it.types.structs.push(StructDef { name: Rc::from("RoundingMode{:ToZero}"), fields: vec![], types: vec![], mutable: false, supertype: None, ctor: 0 });
+    it.types.structs.push(StructDef { name: Rc::from("RoundingMode{:ToZero}"), fields: vec![], types: vec![], mutable: false, supertype: None, ctor: 0, newf: 0 });
     it.set_global("RoundToZero", Value::Struct(Rc::new(StructVal { def: rid, fields: vec![] })));
 
     // ErrorException(msg): the value bound by `catch e` for `error(...)`
     let eid = it.types.structs.len() as u32;
     let ector = it.builtin_fid("ErrorException");
-    it.types.structs.push(StructDef { name: Rc::from("ErrorException"), fields: vec![Rc::from("msg")], types: vec![Type::String], mutable: false, supertype: None, ctor: ector });
+    it.types.structs.push(StructDef { name: Rc::from("ErrorException"), fields: vec![Rc::from("msg")], types: vec![Type::String], mutable: false, supertype: None, ctor: ector, newf: ector });
     it.set_global("ErrorException", Value::Type(Rc::new(Type::Struct(eid))));
     it.def_builtin("ErrorException", b_error_exception);
 
@@ -4198,11 +4419,22 @@ pub fn register(it: &mut Interp) {
         ("coalesce", b_coalesce),
         ("skipmissing", b_skipmissing),
         ("iterate", b_iterate),
+        ("#param_new", b_param_new),
+        ("#typeparam", b_typeparam),
+        ("supertype", b_supertype),
+        ("typejoin", b_typejoin),
+        ("promote_type", b_promote_type),
+        ("nameof", b_nameof),
+        ("hasmethod", b_hasmethod),
+        ("applicable", b_applicable),
+        ("invokelatest", b_invokelatest),
+        ("broadcast", b_broadcast),
         ("#apply_type", b_apply_type),
         ("#typeassert", b_typeassert),
         ("#namedtuple", b_namedtuple),
         ("isdefined", b_isdefined),
         ("_env", b_env),
+        ("_os_name", b_os_name),
         ("ntuple", b_ntuple),
         ("uppercase", b_uppercase),
         ("lowercase", b_lowercase),
@@ -4327,6 +4559,12 @@ pub fn error_message(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
                 return crate::dict::key_error_text(it, &k);
             }
             ("DomainError", 2) => return Ok(format!("DomainError with {}:\n{}", field(it, 0)?, field(it, 1)?)),
+            // (these hold the text of the runtime's error)
+            ("BoundsError" | "MethodError" | "TypeError" | "StackOverflowError" | "UndefKeywordError" | "UndefRefError" | "SystemError" | "StringIndexError", 1) => return field(it, 0),
+            ("UndefVarError", 2) => return Ok(format!("UndefVarError: `{}` not defined", field(it, 0)?)),
+            ("AssertionError", 1) => return Ok(format!("AssertionError: {}", field(it, 0)?)),
+            ("DivideError", 0) => return Ok("DivideError: integer division error".into()),
+            ("InterruptException", 0) => return Ok("InterruptException:".into()),
             ("ArgumentError" | "DimensionMismatch", 1) => return Ok(format!("{name}: {}", field(it, 0)?)),
             // `InexactError(:trunc, (Int64, x))` is "trunc(Int64, x)", `(:Int64, (Int64, x))` is "Int64(x)"
             ("InexactError", 2) => {
@@ -4390,7 +4628,29 @@ pub fn error_value(it: &Interp, msg: &str) -> Value {
             }
         }
     }
-    for name in ["ArgumentError", "DimensionMismatch"] {
+    for name in ["BoundsError", "MethodError", "TypeError", "StackOverflowError", "UndefKeywordError", "UndefRefError", "SystemError", "StringIndexError"] {
+        if msg.starts_with(name) && msg[name.len()..].starts_with([':', ' ']) || msg == name {
+            if let Some(e) = make(name, vec![Value::str(msg)]) {
+                return e;
+            }
+        }
+    }
+    if let Some(var) = msg.strip_prefix("UndefVarError: `").and_then(|r| r.strip_suffix("` not defined")) {
+        if let Some(e) = make("UndefVarError", vec![Value::Sym(Rc::from(var)), Value::Sym(Rc::from("Main"))]) {
+            return e;
+        }
+    }
+    if msg.starts_with("DivideError") {
+        if let Some(e) = make("DivideError", vec![]) {
+            return e;
+        }
+    }
+    if msg.starts_with("InterruptException") {
+        if let Some(e) = make("InterruptException", vec![]) {
+            return e;
+        }
+    }
+    for name in ["ArgumentError", "DimensionMismatch", "AssertionError"] {
         if let Some(m) = msg.strip_prefix(name).and_then(|r| r.strip_prefix(": ")) {
             if let Some(e) = make(name, vec![Value::str(m)]) {
                 return e;

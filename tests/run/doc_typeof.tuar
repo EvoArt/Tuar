@@ -1,0 +1,26 @@
+# Docstrings on signatures run nothing; methods on typeof(f).
+module DD
+"""
+    g(x)
+
+Never called.
+"""
+g(x)
+
+"Doc of h"
+h(x) = 2x
+end
+println(DD.h(3))
+nm(::typeof(sin)) = "sin"
+nm(::typeof(cos)) = "cos"
+nm(f) = "other"
+println(nm(sin), nm(cos), nm(tan))
+each(fs) = [nm(f) for f in fs]
+println(each([cos, sin, exp]))
+tt(x::NTuple{2,Int}) = sum(x)
+println(tt((1, 2)))
+abstract type Holder{T} end
+struct Boxed{T} <: Holder{T}
+    x::T
+end
+println(Boxed(1), Boxed(1) isa Holder)

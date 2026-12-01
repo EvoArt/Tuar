@@ -304,7 +304,7 @@ end
 ");
     for want in [
         "bad.tuar:5: in `bad1`: `println`: compiled libraries cannot print",
-        "`bad2` returns Float64, but is declared to return Int64",
+        "`bad2` cannot be compiled ahead of time: Float64 where Int64 is required",
         "`bad3` cannot be compiled ahead of time",
         "argument `s` has type String",
         "every argument of an exported function needs a type",
