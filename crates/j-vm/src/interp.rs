@@ -14,11 +14,15 @@ use std::time::Instant;
 /// interpreter poll it and raise `InterruptException`.
 pub static INTERRUPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A stack frame: (function, line, file). The file is empty for standard-library code, which is
+/// found by name when the error is printed.
+pub type Frame = (Sym, u32, Sym);
+
 #[derive(Debug, Clone)]
 pub struct JError {
     pub msg: String,
     pub line: u32,
-    pub trace: Vec<(Sym, u32)>,
+    pub trace: Vec<Frame>,
     /// value passed to `throw`, if any
     pub value: Option<Value>,
 }
@@ -88,6 +92,9 @@ pub struct Interp {
     pub capture: bool,
     pub start: Instant,
     pub file: String,
+    /// `file` as frames share it, and the standard library's empty name (`file_sym`).
+    file_cached: Sym,
+    no_file: Sym,
     /// Loading the standard library: may extend base functions, and new functions are base.
     pub base_mode: bool,
     /// T1 backend (installed by the embedder, e.g. the CLI) and when to use it.
@@ -145,6 +152,8 @@ impl Interp {
             global_names: Vec::new(),
             global_ids: HashMap::new(),
             global_const: Vec::new(),
+            file_cached: Rc::from(""),
+            no_file: Rc::from(""),
             fns: Vec::new(),
             fn_by_name: HashMap::new(),
             types: TypeRegistry::default(),
@@ -250,6 +259,11 @@ impl Interp {
         fid
     }
 
+    /// Function id of an existing builtin, whatever the user has bound to its name.
+    pub fn builtin_id(&self, name: &str) -> Option<u32> {
+        self.fn_by_name.get(name).copied()
+    }
+
     /// Function id for a standard-library function name, creating an empty one if needed.
     pub fn builtin_fid(&mut self, name: &str) -> u32 {
         if let Some(f) = self.fn_by_name.get(name) {
@@ -290,6 +304,18 @@ impl Interp {
         if self.out.len() > (1 << 16) || (self.flush_lines && s.contains('\n')) {
             self.flush_out();
         }
+    }
+
+    /// The file being run, for the stack frames of code lowered now (empty while the standard
+    /// library loads).
+    pub fn file_sym(&mut self) -> Sym {
+        if self.base_mode {
+            return self.no_file.clone();
+        }
+        if *self.file_cached != *self.file {
+            self.file_cached = Rc::from(self.file.as_str());
+        }
+        self.file_cached.clone()
     }
 
     pub fn err(&self, msg: impl Into<String>) -> Ctrl {
@@ -382,6 +408,15 @@ impl Interp {
             Expr::Node(h, a) if h == "macrocall" && is_ccallable(&a[0]) => match a[1..].iter().find(|x| !matches!(x, Expr::Line(_))) {
                 Some(def) => self.run_stmt(def, line),
                 None => Ok(Value::Nothing),
+            },
+            Expr::Node(h, a) if h == "macrocall" && macro_is(&a[0], "@kwdef") => match a[1..].iter().find(|x| x.is_head("struct")) {
+                Some(def) => {
+                    let (def, ctor) = kwdef(def).ok_or_else(|| JError::new("@kwdef: invalid struct definition", line))?;
+                    self.run_stmt(&def, line)?;
+                    self.define_method(&ctor.0, &ctor.1, line)?;
+                    Ok(Value::Nothing)
+                }
+                None => Err(JError::new("@kwdef needs a struct definition", line)),
             },
             Expr::Node(h, a) if h == "const" => {
                 if self.base_mode {
@@ -497,7 +532,11 @@ impl Interp {
                     }
                     ts
                 }
-                Some(t) => vec![self.resolve_type(t, &where_vars, line)?],
+                // also through an alias (`const Num = Union{A, B}`) or a bound (`T <: Union{A, B}`)
+                Some(t) => match self.resolve_type(t, &where_vars, line)? {
+                    Type::Union(ts) if !ts.is_empty() => ts,
+                    t => vec![t],
+                },
                 None => vec![Type::Any],
             });
         }
@@ -613,7 +652,11 @@ impl Interp {
                 }
                 Expr::Node(h, b) if h == "::" => {
                     fields.push(Rc::from(b[0].as_sym().unwrap_or("?")));
-                    ftypes.push(self.resolve_type(&b[1], &params, line)?);
+                    // a union field is unchecked, like `Any`
+                    ftypes.push(match self.resolve_type(&b[1], &params, line)? {
+                        Type::Union(_) => Type::Any,
+                        t => t,
+                    });
                 }
                 Expr::Str(_) => {}
                 Expr::Node(h, b) if (h == "function" || h == "=") && b.len() == 2 && is_method_def(&b[0]) => inner.push(f.clone()),
@@ -650,6 +693,7 @@ impl Interp {
             inout: false,
             slot_names: fields.clone(),
             line,
+            file: self.file_sym(),
         };
         // With inner constructors there is no default constructor: `new(...)` in their bodies
         // calls a hidden field-wise constructor instead.
@@ -783,7 +827,15 @@ impl Interp {
                     "Tuple" => Type::Tuple(if ps.iter().all(|p| p.is_some()) { Some(ps.into_iter().flatten().collect()) } else { None }),
                     "UnitRange" | "AbstractRange" | "StepRange" => Type::Range,
                     "Type" => Type::DataType,
-                    "Union" => Type::Any,
+                    // as an element type or type parameter a union is `Any`
+                    "Union" if param => Type::Any,
+                    "Union" => {
+                        let mut ts = Vec::with_capacity(a.len() - 1);
+                        for m in &a[1..] {
+                            ts.push(self.resolve_type_inner(m, vars, line, false)?.unwrap_or(Type::Any));
+                        }
+                        self.types.union(ts)
+                    }
                     _ => {
                         let k = self.key_of(base);
                         if k == base {
@@ -1109,7 +1161,7 @@ impl Interp {
         let r = match r {
             Ok(v) | Err(Ctrl::Return(v)) => Ok(v),
             Err(Ctrl::Err(mut e)) => {
-                e.trace.push((lam.name.clone(), self.line));
+                e.trace.push((lam.name.clone(), self.line, lam.file.clone()));
                 Err(Ctrl::Err(e))
             }
             Err(_) => Err(self.err("syntax: break or continue outside a loop")),
@@ -1625,7 +1677,11 @@ impl Interp {
                 let cur = std::mem::replace(self.lv_slot(*target), Value::Nothing);
                 if let Value::Undef = cur {
                     *self.lv_slot(*target) = cur;
-                    return Err(self.err("UndefVarError: variable passed to a `!` function is not defined"));
+                    let name = match target {
+                        LValue::Global(g) => format!("`{}`", self.global_names[*g as usize]),
+                        LValue::Local(_) => "variable passed to a `!` function".into(),
+                    };
+                    return Err(self.err(format!("UndefVarError: {name} not defined")));
                 }
                 argv[0] = cur;
                 let r = self.call_value(&fv, &mut argv, &kwv);
@@ -2227,7 +2283,7 @@ impl Interp {
         let mut s = format!("ERROR: {}", e.msg);
         let mut frames = e.trace.clone();
         if frames.is_empty() || frames.last().map(|f| &*f.0) != Some("top-level scope") {
-            frames.push((Rc::from("top-level scope"), e.line));
+            frames.push((Rc::from("top-level scope"), e.line, Rc::from(self.file.as_str())));
         }
         s.push_str("\nStacktrace:");
         // consecutive identical frames (deep recursion) are shown once, as Julia does
@@ -2238,10 +2294,14 @@ impl Interp {
             while i + n < frames.len() && frames[i + n] == frames[i] {
                 n += 1;
             }
-            let (name, line) = &frames[i];
+            let (name, line, file) = &frames[i];
             k += 1;
             let rep = if n > 1 { format!(" (repeats {n} times)") } else { String::new() };
-            let file = self.stdlib_file_of(name, *line).map_or_else(|| self.file.to_string(), |f| format!("stdlib/{f}"));
+            let file = if !file.is_empty() {
+                file.to_string()
+            } else {
+                self.stdlib_file_of(name, *line).map_or_else(|| self.file.to_string(), |f| format!("stdlib/{f}"))
+            };
             s.push_str(&format!("\n [{k}] {name}{rep}\n   @ {file}:{line}"));
             i += n;
         }
@@ -2325,11 +2385,59 @@ pub fn pow_int(x: f64, n: i64) -> f64 {
 
 /// `@ccallable` or `Base.@ccallable` (parsed as `(. Base (inert @ccallable))`).
 fn is_ccallable(m: &Expr) -> bool {
+    macro_is(m, "@ccallable")
+}
+
+/// Is `m` the macro `name`, plain or qualified (`Base.@kwdef`)?
+pub(crate) fn macro_is(m: &Expr, name: &str) -> bool {
     match m {
-        Expr::Sym(s) => s == "@ccallable",
-        Expr::Node(h, a) if h == "." => matches!(a.last(), Some(Expr::Node(q, y)) if (q == "inert" || q == "quote") && y.first().and_then(|e| e.as_sym()) == Some("@ccallable")),
+        Expr::Sym(s) => s == name,
+        Expr::Node(h, a) if h == "." => matches!(a.last(), Some(Expr::Node(q, y)) if (q == "inert" || q == "quote") && y.first().and_then(|e| e.as_sym()) == Some(name)),
         _ => false,
     }
+}
+
+/// `@kwdef struct S; a::T = x; b; end`: the struct without the defaults, and the signature and
+/// body of its keyword constructor `S(; a = x, b) = S(a, b)`.
+fn kwdef(def: &Expr) -> Option<(Expr, (Expr, Expr))> {
+    let a = def.args();
+    let mut fields = Vec::new();
+    let (mut params, mut names) = (vec![], vec![Expr::Nothing]);
+    for f in a[2].args() {
+        // a documented field: `"doc" a::T = x`
+        let (doc, inner) = match f {
+            Expr::Node(h, b) if h == "macrocall" && b[0].as_sym() == Some("Core.@doc") && b.len() > 2 => (Some(b), &b[2]),
+            f => (None, f),
+        };
+        let (field, default) = match inner {
+            Expr::Node(h, b) if h == "=" && !is_method_def(&b[0]) => (b[0].clone(), Some(b[1].clone())),
+            e => (e.clone(), None),
+        };
+        let name = match &field {
+            Expr::Sym(s) => Some(s.clone()),
+            Expr::Node(h, b) if h == "::" => Some(b[0].as_sym()?.to_string()),
+            _ => None,
+        };
+        if let Some(n) = name {
+            params.push(match default {
+                Some(d) => Expr::node("kw", vec![Expr::sym(&n), d]),
+                None => Expr::sym(&n),
+            });
+            names.push(Expr::sym(&n));
+        }
+        fields.push(match doc {
+            Some(b) => Expr::node("macrocall", vec![b[0].clone(), b[1].clone(), field]),
+            None => field,
+        });
+    }
+    let mut name = &a[1];
+    while name.is_head("<:") || name.is_head("curly") {
+        name = &name.args()[0];
+    }
+    names[0] = name.clone();
+    let sig = Expr::node("call", vec![name.clone(), Expr::node("parameters", params)]);
+    let s = Expr::node("struct", vec![a[0].clone(), a[1].clone(), Expr::node("block", fields)]);
+    Some((s, (sig, Expr::node("call", names))))
 }
 
 fn is_method_def(lhs: &Expr) -> bool {

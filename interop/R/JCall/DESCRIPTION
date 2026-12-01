@@ -2,7 +2,7 @@ Package: JCall
 Type: Package
 Title: Call the J Language from R
 Version: 0.1.0
-Authors@R: person("Arthur", role = c("aut", "cre"), email = "noreply@example.com")
+Authors@R: person("Arthur", role = c("aut", "cre"), email = "arn203@exeter.ac.uk")
 Description: Run J code from R in the same process: evaluate code, call J functions, and pass
     values both ways (vectors, matrices, lists, data frames). Objects without an R
     counterpart (fitted models, J functions) are kept in J and used through handles; R

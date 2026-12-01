@@ -341,7 +341,7 @@ pub extern "C" fn jit_call_rt(c: *mut JitCtx, site: u64, d: *const RtDesc, words
                 it.jit_ctx.final_ = Rc::into_raw(a) as u64;
             }
             let cx = &mut *it.jit_ctx;
-            let (_, line) = cx.site_info(site as u32);
+            let (_, line, _) = cx.site_info(site as u32);
             if e.trace.is_empty() {
                 e.line = line;
             }

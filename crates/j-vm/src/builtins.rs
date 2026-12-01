@@ -1666,9 +1666,17 @@ fn b_include(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let full = base.join(&**path);
     let src = std::fs::read_to_string(&full).map_err(|e| it.err(format!("SystemError: opening file \"{}\": {e}", full.display())))?;
     let saved = std::mem::replace(&mut it.file, full.display().to_string());
+    let saved_line = it.line;
     let r = it.run_source(&src);
-    it.file = saved;
-    r.map_err(|e| Ctrl::Err(Box::new(e)))
+    let file = std::mem::replace(&mut it.file, saved);
+    it.line = saved_line;
+    r.map_err(|mut e| {
+        // an error outside any function (syntax, a definition) has no frame of its own yet
+        if e.trace.last().map(|f| &*f.0) != Some("top-level scope") {
+            e.trace.push((Rc::from("top-level scope"), e.line, Rc::from(file.as_str())));
+        }
+        Ctrl::Err(Box::new(e))
+    })
 }
 
 fn b_exit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -2194,9 +2202,13 @@ fn b_resize(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 /// Julia-style pairwise summation (accurate; matches Julia closely).
 pub fn pairwise_sum(x: &[f64]) -> f64 {
+    if x.is_empty() {
+        return 0.0;
+    }
     if x.len() <= 1024 {
-        // 4 accumulators, like Julia's @simd reduction
-        let mut acc = [0.0f64; 4];
+        // 4 accumulators, like Julia's @simd reduction, from the identity -0.0 (so that a sum of
+        // -0.0s is -0.0)
+        let mut acc = [-0.0f64; 4];
         let chunks = x.chunks_exact(4);
         let rem = chunks.remainder();
         for c in chunks {
@@ -2296,7 +2308,7 @@ fn b_sum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     if vals.is_empty() {
         return match kwarg(kw, "init") {
             Some(v) => Ok(v.clone()),
-            None => Ok(Value::Int(0)),
+            None => empty_sum(it, a),
         };
     }
     if vals.iter().all(|v| matches!(v, Value::Float(_))) {
@@ -2318,6 +2330,29 @@ fn b_sum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         acc = it.binop(BinOp::Add, fid, acc, v)?;
     }
     Ok(acc)
+}
+
+/// Functions whose sum over no elements is known (Julia's `mapreduce_empty`).
+pub const EMPTY_SUM_FNS: &[&str] = &["identity", "abs", "abs2"];
+pub const EMPTY_SUM: &str = "ArgumentError: reducing over an empty collection is not allowed; consider supplying `init` to the reducer";
+
+/// `sum(x)` / `sum(f, x)` of an empty `x` (same rule as compiled code, j-jit build.rs and fuse.rs).
+fn empty_sum(it: &Interp, a: &[Value]) -> R {
+    if a.len() == 2 {
+        let known = match &a[0] {
+            Value::Func(f) => EMPTY_SUM_FNS.contains(&&*it.fns[*f as usize].name),
+            _ => false,
+        };
+        if !known {
+            return Err(it.err(EMPTY_SUM));
+        }
+    }
+    let float = match a.last() {
+        Some(Value::Arr(x)) => matches!(x.data, ArrData::F64(_)),
+        Some(Value::Range(r)) => matches!(**r, Range::Float { .. }),
+        _ => false,
+    };
+    Ok(if float { Value::Float(0.0) } else { Value::Int(0) })
 }
 
 fn b_prod(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -3454,6 +3489,8 @@ pub fn register(it: &mut Interp) {
     it.set_global("Inf", Value::Float(f64::INFINITY));
     it.set_global("NaN", Value::Float(f64::NAN));
     it.set_global("missing", Value::Nothing);
+    // the CLI sets it
+    it.set_global("ARGS", Value::arr(Array::from_values(vec![], vec![0])));
     for name in ["pi", "π", "ℯ", "Inf", "NaN", "nothing"] {
         let id = it.global_id(name);
         it.global_const[id as usize] = true;
@@ -3709,6 +3746,8 @@ pub fn register(it: &mut Interp) {
         ("isspace", b_isspace),
         ("isuppercase", b_isuppercase),
         ("islowercase", b_islowercase),
+        ("_log", b_log_message),
+        ("_error_text", b_error_text),
     ];
     for (name, f) in table {
         it.def_builtin(name, *f);
@@ -3722,6 +3761,71 @@ pub fn register(it: &mut Interp) {
     crate::table::register(it);
     crate::bayes::register(it);
     crate::ad::register(it);
+}
+
+/// `_log(level, file, line, msg, name, value, ...)`: a log message on stderr, laid out as Julia's
+/// console logger does.
+fn b_log_message(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let text = |it: &mut Interp, i: usize| print_string(it, &a[i].clone());
+    let (level, file) = (text(it, 0)?, text(it, 1)?);
+    let line = text(it, 2)?;
+    let msg = text(it, 3)?;
+    let mut lines: Vec<String> = msg.lines().map(String::from).collect();
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    let mut i = 4;
+    while i + 1 < a.len() {
+        let (name, v) = (text(it, i)?, a[i + 1].clone());
+        i += 2;
+        if name.starts_with('_') || name == "maxlog" {
+            continue;
+        }
+        let s = if name == "exception" { error_message(it, &v)? } else { display_string(it, &v)? };
+        let mut vs = s.lines();
+        match (vs.next(), s.contains('\n')) {
+            (Some(x), false) => lines.push(format!("  {name} = {x}")),
+            (x, _) => {
+                lines.push(format!("  {name} ="));
+                lines.extend(x.into_iter().chain(vs).map(|l| format!("   {l}")));
+            }
+        }
+    }
+    if level != "info" {
+        let m = it.modules[it.cur_module].name.clone();
+        lines.push(format!("@ {m} {file}:{line}"));
+    }
+    let title = match level.as_str() {
+        "info" => "Info",
+        "warn" => "Warning",
+        _ => "Error",
+    };
+    it.flush_out();
+    if let [one] = &lines[..] {
+        eprintln!("[ {title}: {one}");
+        return Ok(Value::Nothing);
+    }
+    let last = lines.len() - 1;
+    let mut s = String::new();
+    for (k, l) in lines.iter().enumerate() {
+        s += &match k {
+            0 => format!("┌ {title}: {l}
+"),
+            k if k == last => format!("└ {l}
+"),
+            _ => format!("│ {l}
+"),
+        };
+    }
+    eprint!("{s}");
+    Ok(Value::Nothing)
+}
+
+/// `_error_text(e)`: what `showerror` prints.
+fn b_error_text(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "_error_text", a, 1, 1)?;
+    let s = error_message(it, &a[0].clone())?;
+    Ok(Value::str(&s))
 }
 
 fn b_error_exception(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -3739,6 +3843,20 @@ pub fn error_message(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
             ("ErrorException", 1) => return field(it, 0),
             ("DomainError", 2) => return Ok(format!("DomainError with {}:\n{}", field(it, 0)?, field(it, 1)?)),
             ("ArgumentError" | "DimensionMismatch", 1) => return Ok(format!("{name}: {}", field(it, 0)?)),
+            // `InexactError(:trunc, (Int64, x))` is "trunc(Int64, x)", `(:Int64, (Int64, x))` is "Int64(x)"
+            ("InexactError", 2) => {
+                if let Value::Tuple(t) = &sv.fields[1] {
+                    let func = field(it, 0)?;
+                    let mut xs = Vec::new();
+                    for x in t.iter() {
+                        xs.push(show_string(it, x)?);
+                    }
+                    if xs.first() == Some(&func) {
+                        xs.remove(0);
+                    }
+                    return Ok(format!("InexactError: {func}({})", xs.join(", ")));
+                }
+            }
             _ => {}
         }
     }
@@ -3765,6 +3883,15 @@ pub fn error_value(it: &Interp, msg: &str) -> Value {
                 _ => Value::str(val),
             };
             if let Some(e) = make("DomainError", vec![v, Value::str(m)]) {
+                return e;
+            }
+        }
+    }
+    if let Some((func, x)) = msg.strip_prefix("InexactError: ").and_then(|r| r.strip_suffix(')')).and_then(|r| r.split_once('(')) {
+        let x = x.strip_prefix("Int64, ").unwrap_or(x);
+        if let (Ok(x), false) = (x.parse::<f64>(), func.contains(' ')) {
+            let args = Value::tuple(vec![Value::Type(Rc::new(Type::Int64)), Value::Float(x)]);
+            if let Some(e) = make("InexactError", vec![Value::Sym(Rc::from(func)), args]) {
                 return e;
             }
         }

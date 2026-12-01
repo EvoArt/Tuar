@@ -663,9 +663,21 @@ impl<'a> Fz<'a> {
         } else {
             vec![n]
         };
-        let fast = if arrs.len() > 1 {
+        // `sum(f, x)` of no elements is an error unless `f` is known: raised by the runtime's `sum`
+        let nonempty = match (&red, &root.op) {
+            (Some(r), Op::Call { args, .. }) if r.red == Red::Sum && args.len() == 2 => match self.kind(args[0]) {
+                Some(Kind::Func(g)) => !j_vm::builtins::EMPTY_SUM_FNS.contains(&&*self.it.fns[g as usize].name),
+                _ => true,
+            },
+            _ => false,
+        };
+        let fast = if arrs.len() > 1 || nonempty {
             // same shape everywhere (dot: same length), else the original operations
             let mut ok: Option<V> = None;
+            if nonempty {
+                let zero = self.int(b, 0);
+                ok = Some(self.push(b, Op::Bin(BinOp::Gt, n, zero), Ty::K(Kind::Bool), line));
+            }
             for a in arrs[1..].to_vec() {
                 let pairs = if dims.len() == 2 {
                     let (r1, c1) = (self.size(b, a, 1, line), self.size(b, a, 2, line));
@@ -730,11 +742,19 @@ impl<'a> Fz<'a> {
     /// to a vector and summed by the runtime.
     fn float_sum(&mut self, from: B, root: &Inst, tree: Tree, n: V, join: B, line: u32) {
         let fl = Ty::K(Kind::Float);
+        // no elements: 0.0 (the accumulators start at the identity -0.0)
+        let (none, some) = (self.block(vec![]), self.block(vec![]));
+        let zero = self.int(from, 0);
+        let empty = self.push(from, Op::Bin(BinOp::Eq, n, zero), Ty::K(Kind::Bool), line);
+        self.f.blocks[from as usize].term = Some(Term::Br(empty, Edge { to: none, args: vec![] }, Edge { to: some, args: vec![] }));
+        let z0 = self.push(none, Op::Const(Lit::Float(0.0)), fl, 0);
+        self.jump(none, join, vec![z0]);
+        let from = some;
         let lim = self.int(from, 1024);
         let small = self.push(from, Op::Bin(BinOp::Le, n, lim), Ty::K(Kind::Bool), line);
         let (sm, big) = (self.block(vec![]), self.block(vec![]));
         self.f.blocks[from as usize].term = Some(Term::Br(small, Edge { to: sm, args: vec![] }, Edge { to: big, args: vec![] }));
-        let z: Vec<(V, Ty)> = (0..4).map(|_| (self.push(sm, Op::Const(Lit::Float(0.0)), fl, 0), fl)).collect();
+        let z: Vec<(V, Ty)> = (0..4).map(|_| (self.push(sm, Op::Const(Lit::Float(-0.0)), fl, 0), fl)).collect();
         let one = self.int(sm, 1);
         let (mid, i, a) = self.fold(sm, one, z, n, 4, &mut |zz, bb, i, accs| {
             let mut out = Vec::new();

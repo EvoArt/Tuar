@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 /// (file, modules accepted by `using`)
-const FILES: &[(&str, &[&str])] = &[("distributions.j", &["Distributions", "StatsFuns"]), ("linalg.j", &["LinearAlgebra"]), ("dataframes.j", &["DataFrames", "CSV"]), ("models.j", &["GLM", "StatsModels"]), ("display.j", &[]), ("brms.j", &["PracticalBayesianRegression", "brms"]), ("plotting.j", &[])];
+const FILES: &[(&str, &[&str])] = &[("distributions.j", &["Distributions", "StatsFuns"]), ("linalg.j", &["LinearAlgebra"]), ("dataframes.j", &["DataFrames", "CSV"]), ("models.j", &["GLM", "StatsModels"]), ("display.j", &[]), ("brms.j", &["PracticalBayesianRegression", "brms"]), ("plotting.j", &[]), ("base.j", &[])];
 
 fn sym(e: &Expr) -> Option<&str> {
     match e {

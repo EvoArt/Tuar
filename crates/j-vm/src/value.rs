@@ -236,6 +236,10 @@ pub enum Type {
     Abstract(u32),
     /// `Value::Foreign` (any runtime, any type there)
     Foreign,
+    /// `Union{A, B, ...}`, for `isa`, `<:` and dispatch: no member a subtype of another, in Julia's
+    /// printing order (built by `TypeRegistry::union`); empty = `Union{}`. Element types, type
+    /// parameters and struct fields treat unions as `Any`.
+    Union(Vec<Type>),
 }
 
 pub fn type_of_simple(v: &Value) -> Type {
@@ -316,7 +320,37 @@ impl TypeRegistry {
             Type::Struct(i) => self.structs[*i as usize].name.to_string(),
             Type::Abstract(i) => self.abstracts[*i as usize].name.to_string(),
             Type::Foreign => "ForeignObject".into(),
+            Type::Union(ts) => format!("Union{{{}}}", ts.iter().map(|t| self.type_name(t)).collect::<Vec<_>>().join(", ")),
         }
+    }
+
+    /// `Union{ts...}`: nested unions flattened, members covered by another dropped, ordered as
+    /// Julia prints them (singletons, then bits types, then the rest, each by name).
+    pub fn union(&self, ts: Vec<Type>) -> Type {
+        let mut flat: Vec<Type> = Vec::new();
+        for t in ts {
+            match t {
+                Type::Union(xs) => flat.extend(xs),
+                t => flat.push(t),
+            }
+        }
+        let mut out: Vec<Type> = Vec::new();
+        for (i, t) in flat.iter().enumerate() {
+            let covered = flat.iter().enumerate().any(|(j, u)| if u == t { j < i } else { self.subtype(t, u) });
+            if !covered {
+                out.push(t.clone());
+            }
+        }
+        if out.len() == 1 {
+            return out.pop().unwrap();
+        }
+        let rank = |t: &Type| match t {
+            Type::Nothing => 0,
+            Type::Bool | Type::Char | Type::Int64 | Type::Float64 => 1,
+            _ => 2,
+        };
+        out.sort_by_cached_key(|t| (rank(t), self.type_name(t)));
+        Type::Union(out)
     }
 
     pub fn value_type_name(&self, v: &Value) -> String {
@@ -345,6 +379,8 @@ impl TypeRegistry {
             return true;
         }
         match (a, b) {
+            (Type::Union(xs), _) => xs.iter().all(|x| self.subtype(x, b)),
+            (_, Type::Union(ys)) => ys.iter().any(|y| self.subtype(a, y)),
             (Type::Int64 | Type::Bool, Type::Integer | Type::Real | Type::Number) => true,
             (Type::Float64, Type::AbstractFloat | Type::Real | Type::Number) => true,
             (Type::Integer | Type::AbstractFloat, Type::Real | Type::Number) => true,
@@ -395,6 +431,7 @@ impl TypeRegistry {
     pub fn isa(&self, v: &Value, t: &Type) -> bool {
         match (v, t) {
             (_, Type::Any) => true,
+            (_, Type::Union(ts)) => ts.iter().any(|t| self.isa(v, t)),
             (Value::Range(_), Type::Array(e, n)) => {
                 let r_e = match v {
                     Value::Range(r) => match **r {

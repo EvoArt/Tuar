@@ -32,7 +32,7 @@ pub const AOT_SITE_BIT: u32 = 1 << 31;
 #[derive(Default)]
 pub struct AotOut {
     pub descs: Vec<RtDesc>,
-    pub sites: Vec<(Sym, u32)>,
+    pub sites: Vec<j_vm::interp::Frame>,
     /// One manifest line per compiled specialisation.
     pub specs: Vec<String>,
     pub next_fn: usize,
@@ -224,7 +224,7 @@ pub fn spec_line(it: &Interp, key: &str, ret: Kind, owned: &[bool], inout: bool,
 
 pub fn manifest(it: &Interp, out: &AotOut) -> Result<String, String> {
     let mut m = String::new();
-    for (name, line) in &out.sites {
+    for (name, line, _) in &out.sites {
         let _ = writeln!(m, "S\t{}\t{line}", hex(name));
     }
     for d in &out.descs {
@@ -330,7 +330,7 @@ pub struct AotSpec {
 
 pub struct Loaded {
     pub specs: HashMap<String, AotSpec>,
-    pub sites: Vec<(Sym, u32)>,
+    pub sites: Vec<j_vm::interp::Frame>,
 }
 
 thread_local! {
@@ -383,7 +383,7 @@ fn load(obj: &[u8], manifest: &str) -> Result<Loaded, String> {
         match (f.next(), f.next()) {
             (Some("S"), Some(rest)) => {
                 let (name, l) = rest.split_once('\t').ok_or("bad site")?;
-                sites.push((Rc::from(unhex(name).ok_or("bad site")?.as_str()), l.parse().map_err(|_| "bad site")?));
+                sites.push((Rc::from(unhex(name).ok_or("bad site")?.as_str()), l.parse().map_err(|_| "bad site")?, Rc::from("")));
             }
             (Some("D"), Some(rest)) => {
                 let mut d = RtDesc::new(RtFn::Builtin(u32::MAX), vec![], Kind::Nothing, false);

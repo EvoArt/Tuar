@@ -1,0 +1,13 @@
+Union{Float64, Int64}
+false true true false
+false true
+Integer Union{Nothing, Float64, Int64, String} Int64
+true
+Union{Nothing, Float64, Int64}
+int or string | int or string | other
+none int
+2 2.5
+1.5 nothing
+2 2.5
+2
+not a number

@@ -186,11 +186,13 @@ pub struct Lambda {
     pub inout: bool,
     pub slot_names: Vec<Sym>,
     pub line: u32,
+    /// The file it was defined in (empty in the standard library).
+    pub file: Sym,
 }
 
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
-    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall",
+    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads",
 ];
 
 /// Module-qualified names that are not the plain name in J's flat namespace (`CSV.read` is not
@@ -287,6 +289,7 @@ impl<'a> Lowerer<'a> {
             inout: false,
             slot_names: sc.slot_names,
             line,
+            file: self.it.file_sym(),
         })
     }
 
@@ -372,6 +375,7 @@ impl<'a> Lowerer<'a> {
             inout: name.ends_with('!') && !params.is_empty(),
             slot_names: sc.slot_names,
             line,
+            file: self.it.file_sym(),
         };
         Ok((lam, cap_nodes))
     }
@@ -446,9 +450,10 @@ impl<'a> Lowerer<'a> {
         Ok(LValue::Local(s))
     }
 
-    /// The variable that `x[i] = v` rebinds (J arrays are values). Unlike a plain assignment this
-    /// never declares a new local: `x` must be a local, a declared `global`, or a global at top
-    /// level. A captured `x` is the closure's own copy, so writing to it is an error, as for `x = v`.
+    /// The variable that `x[i] = v`, `x .= v`, `f!(x)` or `x.f = v` writes (J arrays are values, so
+    /// these rebind `x`). Unlike a plain assignment this never declares a new local: an `x` that is
+    /// no local here or in an enclosing function is the global `x`, as if declared `global`. A
+    /// captured `x` is the closure's own copy, so writing to it is an error, as for `x = v`.
     fn index_target(&mut self, name: &str) -> LResult<LValue> {
         let line = self.line;
         if self.fns.is_empty() {
@@ -470,7 +475,14 @@ impl<'a> Lowerer<'a> {
                 format!("cannot assign into `{name}[...]` inside a closure: J closures capture variables by value, so this would change only the closure's copy (return the new array instead)"),
             );
         }
-        err(line, format!("`{name}[...] = v` inside a function rebinds the global `{name}` (J arrays are values): declare `global {name}` first, or pass `{name}` in and return it"))
+        Ok(LValue::Global(self.it.global_ref(name)))
+    }
+
+    /// [`Self::index_target`] for an in-out call or a field write, whose message for a captured
+    /// variable is a plain assignment's.
+    fn write_target(&mut self, name: &str) -> LResult<LValue> {
+        let captured = self.fns.last().is_some_and(|f| f.captures.iter().any(|(n, _)| &**n == name));
+        if captured { self.lvalue(name) } else { self.index_target(name) }
     }
 
     fn set(&mut self, lv: LValue, v: Node) -> Node {
@@ -867,7 +879,7 @@ impl<'a> Lowerer<'a> {
                         let target = target.clone();
                         let fnode = self.read_var(name)?;
                         let (largs, kw) = self.lower_args(args)?;
-                        let lv = self.lvalue(&target)?;
+                        let lv = self.write_target(&target)?;
                         return Ok(Node::CallInout { f: Box::new(fnode), args: largs, kw, target: lv });
                     }
                 }
@@ -999,7 +1011,7 @@ impl<'a> Lowerer<'a> {
                 let obj = self.lower(&a[0])?;
                 let v = self.lower(rhs)?;
                 let target = match &a[0] {
-                    Expr::Sym(name) => Some(self.lvalue(name)?),
+                    Expr::Sym(name) => Some(self.write_target(name)?),
                     _ => None,
                 };
                 Ok(Node::SetField { obj: Box::new(obj), field: Rc::from(field.as_str()), val: Box::new(v), target })
@@ -1022,7 +1034,7 @@ impl<'a> Lowerer<'a> {
         match lhs {
             Expr::Sym(name) => {
                 let v = self.lower(rhs)?;
-                let lv = self.lvalue(name)?;
+                let lv = self.index_target(name)?;
                 Ok(Node::BroadcastAssign { target: lv, val: Box::new(v) })
             }
             Expr::Node(h, a) if h == "ref" => {
@@ -1210,6 +1222,35 @@ impl<'a> Lowerer<'a> {
         Ok(Node::MakeClosure { lam: Rc::new(lam), captures: caps })
     }
 
+    /// `@warn msg x k=v ...`: `_log(level, file, line, msg, "x", x, "k", v, ...)`. `@debug` does
+    /// nothing (Julia's default logger hides it and does not evaluate its arguments).
+    fn lower_log(&mut self, level: &str, args: &[Expr]) -> LResult<Node> {
+        let line = self.line;
+        if level == "debug" {
+            return Ok(Node::Const(Value::Nothing));
+        }
+        let mut xs = args.iter().filter(|e| !matches!(e, Expr::Line(_)));
+        let Some(msg) = xs.next() else { return err(line, format!("@{level} needs a message")) };
+        let file = self.it.file_sym();
+        let mut nodes = vec![
+            Node::Const(Value::str(level)),
+            Node::Const(Value::str(&file)),
+            Node::Const(Value::Int(line as i64)),
+            self.lower(msg)?,
+        ];
+        for x in xs {
+            let (name, val) = match x {
+                Expr::Node(h, kv) if (h == "=" || h == "kw") && kv.len() == 2 => (kv[0].as_sym().unwrap_or("?").to_string(), &kv[1]),
+                e => (expr_text(e), e),
+            };
+            nodes.push(Node::Const(Value::str(&name)));
+            nodes.push(self.lower(val)?);
+        }
+        let fid = self.it.builtin_fid("_log");
+        let args = nodes.into_iter().map(|node| Arg { node, splat: false }).collect();
+        Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args, kw: vec![], cache: CallCache::default() })
+    }
+
     fn lower_macro(&mut self, a: &[Expr]) -> LResult<Node> {
         let line = self.line;
         let name = match &a[0] {
@@ -1290,6 +1331,21 @@ impl<'a> Lowerer<'a> {
                 self.lower(&e)
             }
             "Core.@doc" => self.lower(&args[1]),
+            // one thread: the loop itself (`@threads :static for ...` too)
+            "@threads" => match args.last() {
+                Some(e) if e.is_head("for") => self.lower(e),
+                _ => err(line, "@threads needs a `for` loop"),
+            },
+            // is `x` bound here? Reading an unbound variable raises, so: try to
+            "@isdefined" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
+                Some(Expr::Sym(s)) => {
+                    let read = self.read_var(s)?;
+                    let body = Node::Block(vec![read, Node::Const(Value::Bool(true))]);
+                    Ok(Node::Try { body: Box::new(body), var: None, catch: Box::new(Node::Const(Value::Bool(false))), finally: None })
+                }
+                _ => err(line, "@isdefined needs a variable name"),
+            },
+            "@info" | "@warn" | "@error" | "@debug" => self.lower_log(&name[1..], args),
             "@printf" => {
                 let (fargs, _) = self.lower_args(args)?;
                 let fid = self.it.builtin_fid("@printf");
@@ -1440,7 +1496,7 @@ pub fn parse_signature(sig: &Expr, line: u32) -> LResult<Signature> {
 fn scan_assigned(e: &Expr, out: &mut Vec<String>, globals: &mut HashSet<Sym>) {
     let Expr::Node(h, a) = e else { return };
     match h.as_str() {
-        "=" | "+=" | "-=" | "*=" | "/=" | "^=" | "÷=" | "%=" | "|=" | "&=" | ".=" | ".+=" | ".-=" | ".*=" | "./=" => {
+        "=" | "+=" | "-=" | "*=" | "/=" | "^=" | "÷=" | "%=" | "|=" | "&=" => {
             collect_lhs(&a[0], out);
             scan_assigned(&a[1], out, globals);
         }

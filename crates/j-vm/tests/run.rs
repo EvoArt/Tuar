@@ -32,12 +32,48 @@ fn indexed_assignment_targets() {
     assert!(in_closure.contains("cannot assign into `g[...]` inside a closure"), "{in_closure}");
     let dot = run_capture("function f()\n g = zeros(3)\n h = () -> (g[1:2] .= 1.0)\n h()\nend\nf()\n");
     assert!(dot.contains("cannot assign into `g[...]` inside a closure"), "{dot}");
-    let global = run_capture("g = zeros(3)\nfunction f(k)\n g[k] = 1.0\nend\nf(2)\n");
-    assert!(global.contains("rebinds the global `g`"), "{global}");
+    // a name that is no local writes the global, as in Julia
+    let global = run_capture("g = zeros(3)\nfunction f(k)\n g[k] = 1.0\nend\nf(2)\nprintln(g)\n");
+    assert_eq!(global, "[0.0, 1.0, 0.0]\n");
+    let undefined = run_capture("f() = push!(nothere, 1)\nf()\n");
+    assert!(undefined.contains("UndefVarError: `nothere` not defined"), "{undefined}");
+    let dot_all = run_capture("function f()\n g = zeros(3)\n h = () -> (g .= 1.0)\n h()\nend\nf()\n");
+    assert!(dot_all.contains("inside a closure"), "{dot_all}");
     let declared = run_capture("g = zeros(3)\nfunction f(k)\n global g\n g[k] = 1.0\nend\nf(2)\nprintln(g)\n");
     assert_eq!(declared, "[0.0, 1.0, 0.0]\n");
     let local = run_capture("function f()\n h = k -> (v = zeros(2); v[k] = 1.0; v)\n h(2)\nend\nprintln(f())\nfor i in 1:2\n w = zeros(2)\n w[i] = i\n println(w)\nend\n");
     assert_eq!(local, "[0.0, 1.0]\n[1.0, 0.0]\n[0.0, 2.0]\n");
+}
+
+/// Frames of an included file name that file, and `include` gives the caller its line back.
+#[test]
+fn included_files_in_stack_traces() {
+    let dir = std::env::temp_dir().join(format!("inc_trace_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.jl"), "x = 1\nfunction h(v)\n    v + undefined_thing\nend\n").unwrap();
+    std::fs::write(dir.join("b.jl"), "\n\nerror(\"boom\")\n").unwrap();
+    std::fs::write(dir.join("c.jl"), "\nf(x = \n").unwrap();
+    let run = |src: &str| {
+        let mut it = Interp::new();
+        it.capture = true;
+        it.file = dir.join("main.j").display().to_string();
+        let e = it.run_source(src).unwrap_err();
+        it.format_error(&e).replace(&format!("{}", dir.join("").display()), "")
+    };
+    let f = run("include(\"a.jl\")\n\nh(1)\n");
+    assert!(f.ends_with("[1] h\n   @ a.jl:3\n [2] top-level scope\n   @ main.j:3"), "{f}");
+    let top = run("\ninclude(\"b.jl\")\n");
+    assert!(top.ends_with("[1] top-level scope\n   @ b.jl:3\n [2] top-level scope\n   @ main.j:2"), "{top}");
+    let syntax = run("include(\"c.jl\")\n");
+    assert!(syntax.contains("ERROR: syntax:") && syntax.contains("@ c.jl:") && syntax.ends_with("@ main.j:1"), "{syntax}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `@warn` and friends go to stderr; only their effect on the program is checked here.
+#[test]
+fn logging_macros_return_nothing() {
+    let s = run_capture("x = 3\nprintln(@info(\"a\"))\n@warn \"b\" x y = 2\n@debug error(\"not evaluated\")\nprintln(\"ok\")\n");
+    assert_eq!(s, "nothing\nok\n");
 }
 
 fn check_dir(dir: &str) {

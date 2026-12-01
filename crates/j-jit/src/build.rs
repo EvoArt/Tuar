@@ -636,7 +636,31 @@ impl<'a> Builder<'a> {
         let slot = self.nslots;
         self.nslots += 1;
         let body = Node::Call { f: Box::new(Node::Const(g)), args: vec![Arg { node: Node::Local(slot), splat: false }], kw: vec![], cache: Default::default() };
-        let Some(v) = self.emit_map(slot, &args[1].node, &body, false)? else { return Ok(Some(None)) };
+        let name = self.it.fns[*fid as usize].name.clone();
+        let known = match callee_value(self.it, &args[0].node) {
+            Some(Value::Func(g)) => j_vm::builtins::EMPTY_SUM_FNS.contains(&&*self.it.fns[g as usize].name),
+            _ => false,
+        };
+        let Some(mut v) = self.emit_map(slot, &args[1].node, &body, false)? else { return Ok(Some(None)) };
+        if &*name == "sum" && !known {
+            // `isempty(v) && error(...)`: as the runtime's `sum(f, x)`
+            let tmp = self.nslots;
+            self.nslots += 1;
+            self.write(tmp, self.cur, v);
+            let (Some(isempty), Some(error)) = (self.it.builtin_id("isempty"), self.it.builtin_id("error")) else { return bail("sum(f, x): no error builtin") };
+            let call = |fid: u32, x: Node| Node::Call {
+                f: Box::new(Node::Const(Value::Func(fid))),
+                args: vec![Arg { node: x, splat: false }],
+                kw: vec![],
+                cache: Default::default(),
+            };
+            let cond = call(isempty, Node::Local(tmp));
+            let raise = call(error, Node::Const(Value::str(j_vm::builtins::EMPTY_SUM)));
+            if self.emit(&Node::If(Box::new(cond), Box::new(raise), Box::new(Node::Const(Value::Nothing))), false)?.is_none() {
+                return Ok(Some(None));
+            }
+            v = self.read(tmp, self.cur);
+        }
         Ok(Some(Some(self.call(fv.clone(), vec![v], false)?)))
     }
 

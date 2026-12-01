@@ -529,6 +529,11 @@ fn prescan_one(s: &Expr, out: &mut Vec<String>) {
             }
         }
         Expr::Node(h, a) if h == "macrocall" && a[0].as_sym() == Some("Core.@doc") && a.len() > 2 => prescan_one(&a[2], out),
+        Expr::Node(h, a) if h == "macrocall" && crate::interp::macro_is(&a[0], "@kwdef") => {
+            for x in &a[1..] {
+                prescan_one(x, out);
+            }
+        }
         Expr::Node(h, a) if h == "block" || h == "toplevel" => {
             for x in a {
                 prescan_one(x, out);

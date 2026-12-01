@@ -2,7 +2,7 @@ Package: jkernels
 Type: Package
 Title: Example of J Code Compiled into an R Package
 Version: 0.1.0
-Authors@R: person("J", "Authors", role = c("aut", "cre"), email = "maintainer@example.org")
+Authors@R: person("J", "Authors", role = c("aut", "cre"), email = "arn203@exeter.ac.uk")
 Description: Shows J code (Julia syntax) used the way 'Rcpp' code is used in R packages:
     the J source in 'inst/j' is compiled ahead of time to portable C by 'j build --r', and
     the package builds with R's own C compiler. Neither J nor Julia is needed to install

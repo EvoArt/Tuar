@@ -10,7 +10,7 @@
 //! native code, including the final value of an in-out argument, come with a reference for the
 //! caller. Native code never calls back into the interpreter; errors are reported through
 //! [`JitCtx`].
-use crate::interp::{Ctrl, Interp, JError, R};
+use crate::interp::{Ctrl, Frame, Interp, JError, R};
 use crate::lower::{Lambda, Node};
 use crate::value::*;
 use std::rc::Rc;
@@ -328,9 +328,9 @@ pub struct JitCtx {
     pub tape_i: Tape<i64>,
     pub error: Option<JError>,
     /// Error sites (function name, line), indexed by the site ids baked into native code.
-    pub sites: Vec<(Sym, u32)>,
+    pub sites: Vec<Frame>,
     /// Sites of the precompiled standard library (ids with the top bit set).
-    pub aot_sites: Vec<(Sym, u32)>,
+    pub aot_sites: Vec<Frame>,
     /// The interpreter running the native code (set on every entry), for runtime calls of
     /// builtins from native code.
     pub interp: *mut Interp,
@@ -403,16 +403,16 @@ impl JitCtx {
     pub fn new() -> JitCtx {
         JitCtx { err: 0, stack_limit: 0, final_: 0, tape_f: Tape::new(), tape_i: Tape::new(), error: None, sites: Vec::new(), aot_sites: Vec::new(), interp: std::ptr::null_mut() }
     }
-    /// (function name, line) of a site id baked into native code.
-    pub fn site_info(&self, site: u32) -> (Sym, u32) {
+    /// (function name, line, file) of a site id baked into native code.
+    pub fn site_info(&self, site: u32) -> Frame {
         const AOT: u32 = 1 << 31;
         if site & AOT != 0 { self.aot_sites[(site & !AOT) as usize].clone() } else { self.sites[site as usize].clone() }
     }
     /// Record an error raised at `site` (sets the flag native code tests).
     pub fn raise(&mut self, site: u32, msg: String) {
-        let (name, line) = self.site_info(site);
-        let mut e = JError::new(msg, line);
-        e.trace.push((name, line));
+        let s = self.site_info(site);
+        let mut e = JError::new(msg, s.1);
+        e.trace.push(s);
         self.error = Some(e);
         self.err = 1;
     }
@@ -422,10 +422,6 @@ impl JitCtx {
         if let Some(e) = &mut self.error {
             e.trace.push(s);
         }
-    }
-    pub fn site(&mut self, name: Sym, line: u32) -> u32 {
-        self.sites.push((name, line));
-        (self.sites.len() - 1) as u32
     }
 }
 

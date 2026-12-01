@@ -40,7 +40,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
     if profile {
         args.remove(0);
     }
-    let run = |src: &str, file: &str, show_last: bool| run(src, file, show_last, profile);
+    let run = |src: &str, file: &str, show_last: bool, rest: &[String]| run(src, file, show_last, profile, rest);
     match args.first().map(|s| s.as_str()) {
         None => repl(),
         Some("-v") | Some("--version") => {
@@ -57,7 +57,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
                 eprintln!("j: -e needs an argument");
                 return 2;
             };
-            run(code, "none", true)
+            run(code, "none", true, &args[2..])
         }
         Some("parse") => {
             let Some(path) = args.get(1) else {
@@ -92,16 +92,19 @@ fn real_main(mut args: Vec<String>) -> i32 {
                     return 1;
                 }
             };
-            run(&src, path, false)
+            run(&src, path, false, &args[1..])
         }
     }
 }
 
-fn run(src: &str, file: &str, show_last: bool, profile: bool) -> i32 {
+fn run(src: &str, file: &str, show_last: bool, profile: bool, script_args: &[String]) -> i32 {
     let mut it = Interp::new();
     j_jit::install(&mut it);
     j_interop::install(&mut it);
     it.file = file.to_string();
+    let args: Vec<Value> = script_args.iter().map(|a| Value::str(a)).collect();
+    let n = args.len();
+    it.set_global("ARGS", Value::arr(j_vm::value::Array::from_values(args, vec![n])));
     if profile {
         it.prof = Some(Box::default());
     }

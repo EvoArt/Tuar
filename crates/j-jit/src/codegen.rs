@@ -170,7 +170,7 @@ struct Gen<'a, 'b> {
     line: u32,
     hrefs: HashMap<&'static str, FuncRef>,
     frefs: HashMap<usize, FuncRef>,
-    sites: Vec<(Sym, u32)>,
+    sites: Vec<j_vm::interp::Frame>,
     site_base: u32,
     site_ids: HashMap<u32, u32>,
     /// Field names of every struct type.
@@ -483,7 +483,7 @@ impl<'a, 'b> Gen<'a, 'b> {
             Some(id) => *id,
             None => {
                 let id = self.site_base + self.sites.len() as u32;
-                self.sites.push((self.spec.name.clone(), line));
+                self.sites.push((self.spec.name.clone(), line, self.spec.lam.file.clone()));
                 self.site_ids.insert(line, id);
                 id
             }

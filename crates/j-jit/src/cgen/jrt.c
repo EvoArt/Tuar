@@ -657,8 +657,9 @@ double jrt_sqrt_nan(double x) { return x < 0.0 ? NAN : sqrt(x); }
 /* ------------------------------------------------------------------------------- reductions */
 
 static double pairwise(const double *x, int64_t n) {
+    if (n == 0) return 0.0;
     if (n <= 1024) {
-        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        double a0 = -0.0, a1 = -0.0, a2 = -0.0, a3 = -0.0;
         int64_t i = 0;
         for (; i + 4 <= n; i += 4) {
             a0 += x[i];

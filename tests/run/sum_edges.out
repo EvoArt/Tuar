@@ -1,0 +1,10 @@
+-0.0 -0.0 -0.0 -0.0 0.0
+0.0 0
+0.0 0 0.0 0.0
+-0.0 5.0 -0.0
+0.0
+ArgumentError: reducing over an empty collection is not allowed; consider supplying `init` to the reducer
+ArgumentError: reducing over an empty collection is not allowed; consider supplying `init` to the reducer
+3.0 0.0 -0.0 0.0 -0.0 0.0 2.0
+ArgumentError: reducing over an empty collection is not allowed; consider supplying `init` to the reducer
+ArgumentError: reducing over an empty collection is not allowed; consider supplying `init` to the reducer

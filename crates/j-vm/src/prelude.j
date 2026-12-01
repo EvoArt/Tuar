@@ -30,6 +30,10 @@ DomainError(val) = DomainError(val, "")
 struct ArgumentError
     msg::String
 end
+struct InexactError
+    func::Symbol
+    args
+end
 
 # linear algebra exceptions (raised by the kernels in linalg.rs)
 struct SingularException
