@@ -137,6 +137,12 @@ pub enum Node {
     /// `obj.field = val`; `target`: the variable `obj` is (a `setproperty!` method updates it in
     /// place, as an in-out call).
     SetField { obj: Box<Node>, field: Sym, val: Box<Node>, target: Option<LValue> },
+    /// A nested place: `c.v[1] = x`, `a[1][2] .= x`, `push!(c.v, x)`, and writes to a captured
+    /// variable. Read, modify, write back, moving each container out of its parent meanwhile (so
+    /// that it stays unique and is updated in place).
+    SetPath { root: PathRoot, steps: Vec<PathStep>, op: Box<PathOp> },
+    /// Evaluate, then clear these (temporary) slots, so that they keep no reference alive.
+    Release(Vec<u32>, Box<Node>),
     MakeClosure { lam: Rc<Lambda>, captures: Vec<Node> },
     StrCat(Vec<Node>),
     /// `f.(args...)` / `a .+ b`
@@ -157,6 +163,45 @@ pub enum Node {
     NewStruct(u32, usize),
     /// Lower a value-level type expression lazily (e.g. `Vector{Float64}` used as a value).
     TypeVal(Type),
+}
+
+pub enum PathRoot {
+    Var(LValue),
+    /// Not a variable that can be written (a captured one, by name, or any other expression: ""):
+    /// the write must go through a mutable struct.
+    Value(Box<Node>, Sym),
+}
+
+pub enum PathStep {
+    Field(Sym),
+    Index(Vec<Node>),
+    /// `@view x[i...]`, or `x[i...]` under `@views`: a slice that is written back
+    View(Vec<Node>),
+}
+
+pub enum PathOp {
+    Index { idx: Vec<Node>, val: Node, broadcast: bool },
+    Field { field: Sym, val: Node },
+    Broadcast { val: Node },
+    /// In-out call; the first argument is the place.
+    Call { f: Node, rest: Vec<Arg>, kw: Vec<(Sym, Node)> },
+}
+
+impl PathOp {
+    pub fn for_each_child(&self, g: &mut dyn FnMut(&Node)) {
+        match self {
+            PathOp::Index { idx, val, .. } => {
+                idx.iter().for_each(|n| g(n));
+                g(val)
+            }
+            PathOp::Field { val, .. } | PathOp::Broadcast { val } => g(val),
+            PathOp::Call { f, rest, kw } => {
+                g(f);
+                rest.iter().for_each(|a| g(&a.node));
+                kw.iter().for_each(|(_, n)| g(n));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,7 +237,7 @@ pub struct Lambda {
 
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
-    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads",
+    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators",
 ];
 
 /// Module-qualified names that are not the plain name in Tuar's flat namespace (`CSV.read` is not
@@ -202,8 +247,84 @@ pub fn qualified_name(module: &str, name: &str) -> Option<&'static str> {
         ("CSV", "read") => "_CSV_read",
         ("CSV", "write") => "_CSV_write",
         ("CSV", "File") => "_CSV_File",
+        ("Iterators", "take") => "_iter_take",
+        ("Iterators", "drop") => "_iter_drop",
+        ("Iterators", "product") => "_iter_product",
+        ("Iterators", "flatten") => "_iter_flatten",
+        ("Iterators", "partition") => "_iter_partition",
+        ("Iterators", "repeated") => "_iter_repeated",
+        ("Iterators", "cycle") => "_iter_cycle",
+        ("Iterators", "countfrom") => "_iter_countfrom",
+        ("Iterators", "takewhile") => "_iter_takewhile",
+        ("Iterators", "dropwhile") => "_iter_dropwhile",
+        ("Iterators", "reverse") => "reverse",
+        ("Iterators", "accumulate") => "accumulate",
         _ => return None,
     })
+}
+
+/// The standard-library module an expression names: `Iterators`, `Base.Iterators`.
+fn known_module(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Sym(s) if KNOWN_MODULES.contains(&s.as_str()) => Some(s),
+        Expr::Node(h, a) if h == "." && a.len() == 2 && known_module(&a[0]).is_some() => match &a[1] {
+            Expr::Node(ih, n) if ih == "inert" => n[0].as_sym().filter(|s| KNOWN_MODULES.contains(s)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `T = typeof(x)` for the type variables of a signature that its body uses (`f(x::T) where T`):
+/// where their values come from at run time. Names unnamed `::Type{T}` parameters.
+pub fn static_params(params: &mut [ParamSpec], where_vars: &[(String, Option<Expr>)], body: &Expr) -> Vec<Expr> {
+    fn mentions(e: &Expr, v: &str) -> bool {
+        match e {
+            Expr::Sym(s) => s == v,
+            Expr::Node(h, _) if h == "inert" => false,
+            Expr::Node(_, a) => a.iter().any(|x| mentions(x, v)),
+            _ => false,
+        }
+    }
+    let mut out = Vec::new();
+    for (v, _) in where_vars.iter().filter(|(v, _)| mentions(body, v)) {
+        for (k, p) in params.iter_mut().enumerate() {
+            let Some(t) = &p.ty else { continue };
+            if p.vararg {
+                continue;
+            }
+            let is_v = |e: &Expr| e.as_sym() == Some(v) || (e.is_head("<:") && e.args().len() == 1 && e.args()[0].as_sym() == Some(v));
+            let get = match t {
+                Expr::Sym(s) if s == v => Some("typeof"),
+                Expr::Node(h, a) if h == "curly" => match a[0].as_sym() {
+                    Some("Type") if a.len() == 2 && is_v(&a[1]) => Some("identity"),
+                    Some("Vector" | "Matrix" | "Array" | "AbstractVector" | "AbstractMatrix" | "AbstractArray" | "Set" | "AbstractSet") if a.len() > 1 && is_v(&a[1]) => Some("eltype"),
+                    Some("Dict" | "AbstractDict") if a.len() > 1 && is_v(&a[1]) => Some("keytype"),
+                    Some("Dict" | "AbstractDict") if a.len() > 2 && is_v(&a[2]) => Some("valtype"),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(f) = get {
+                let name = p.name.get_or_insert_with(|| format!("#type{k}")).clone();
+                let x = Expr::Sym(name);
+                let rhs = if f == "identity" { x } else { Expr::call(f, vec![x]) };
+                out.push(Expr::node("=", vec![Expr::Sym(v.clone()), rhs]));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// `body` after `stmts`.
+pub fn with_prelude(stmts: Vec<Expr>, body: &Expr) -> Expr {
+    if stmts.is_empty() {
+        return body.clone();
+    }
+    let mut v = stmts;
+    v.push(body.clone());
+    Expr::node("block", v)
 }
 
 // ----------------------------------------------------------------------------- scope bookkeeping
@@ -253,6 +374,16 @@ pub struct Lowerer<'a> {
     pub it: &'a mut Interp,
     fns: Vec<FnScope>,
     line: u32,
+    /// Inside `@views`.
+    views: bool,
+    /// Global variables indexed by an expression with `end`: `#base<n>` -> global.
+    base_globals: HashMap<String, u32>,
+}
+
+/// What `end` inside an index refers to.
+enum EndBase<'e> {
+    Node(Node),
+    Expr(&'e Expr),
 }
 
 type LResult<T> = Result<T, TuarError>;
@@ -263,7 +394,7 @@ fn err<T>(line: u32, msg: impl Into<String>) -> LResult<T> {
 
 impl<'a> Lowerer<'a> {
     pub fn new(it: &'a mut Interp) -> Self {
-        Lowerer { it, fns: Vec::new(), line: 0 }
+        Lowerer { it, fns: Vec::new(), line: 0, views: false, base_globals: HashMap::new() }
     }
 
     fn cur(&mut self) -> &mut FnScope {
@@ -318,6 +449,20 @@ impl<'a> Lowerer<'a> {
         }
         let kwparams: Vec<(Sym, Option<Expr>)> = kwparams.iter().filter(|(k, _)| !k.ends_with("...")).cloned().collect();
         let kwparams = &kwparams[..];
+        // destructured parameters `f((a, b), c)`: assignments before the body
+        let with_patterns;
+        let body = if params.iter().any(|p| p.pattern.is_some()) {
+            let mut stmts: Vec<Expr> =
+                params.iter().filter_map(|p| Some(Expr::node("=", vec![p.pattern.clone()?, Expr::Sym(p.name.clone()?)]))).collect();
+            stmts.push(body.clone());
+            with_patterns = Expr::node("block", stmts);
+            &with_patterns
+        } else {
+            body
+        };
+        if !self.it.base_mode {
+            crate::warn::check_function(self.it, name, params, body, line);
+        }
         // pre-scan assignments → function-level locals
         let mut assigned = Vec::new();
         let mut globals = HashSet::new();
@@ -406,6 +551,9 @@ impl<'a> Lowerer<'a> {
         if let Some(s) = self.fns[depth - 1].lookup(name) {
             return Ok(Node::Local(s));
         }
+        if let Some(g) = self.base_globals.get(name) {
+            return Ok(Node::Global(*g));
+        }
         if self.fns[depth - 1].globals.contains(name) || self.fns[depth - 1].toplevel {
             return Ok(Node::Global(self.it.global_ref(name)));
         }
@@ -452,10 +600,9 @@ impl<'a> Lowerer<'a> {
 
     /// The variable that `x[i] = v`, `x .= v`, `f!(x)` or `x.f = v` writes (Tuar arrays are values, so
     /// these rebind `x`). Unlike a plain assignment this never declares a new local: an `x` that is
-    /// no local here or in an enclosing function is the global `x`, as if declared `global`. A
-    /// captured `x` is the closure's own copy, so writing to it is an error, as for `x = v`.
+    /// no local here or in an enclosing function is the global `x`, as if declared `global`.
+    /// (Writes to a captured `x` are `SetPath`s: they only work through a mutable struct.)
     fn index_target(&mut self, name: &str) -> LResult<LValue> {
-        let line = self.line;
         if self.fns.is_empty() {
             return Ok(LValue::Global(self.it.global_ref(name)));
         }
@@ -466,23 +613,200 @@ impl<'a> Lowerer<'a> {
         if let Some(s) = f.scopes.iter().rev().find_map(|sc| sc.get(name).copied()) {
             return Ok(LValue::Local(s));
         }
-        if f.toplevel {
-            return Ok(LValue::Global(self.it.global_ref(name)));
-        }
-        if f.captures.iter().any(|(n, _)| &**n == name) || self.resolve_outer(name).is_some() {
-            return err(
-                line,
-                format!("cannot assign into `{name}[...]` inside a closure: Tuar closures capture variables by value, so this would change only the closure's copy (return the new array instead)"),
-            );
-        }
         Ok(LValue::Global(self.it.global_ref(name)))
     }
 
-    /// [`Self::index_target`] for an in-out call or a field write, whose message for a captured
-    /// variable is a plain assignment's.
-    fn write_target(&mut self, name: &str) -> LResult<LValue> {
-        let captured = self.fns.last().is_some_and(|f| f.captures.iter().any(|(n, _)| &**n == name));
-        if captured { self.lvalue(name) } else { self.index_target(name) }
+    /// Is `name` a variable of an enclosing function (which a closure sees as its own copy)?
+    fn is_captured(&self, name: &str) -> bool {
+        let Some(f) = self.fns.last() else { return false };
+        if f.globals.contains(name) || f.toplevel || f.scopes.iter().any(|sc| sc.contains_key(name)) {
+            return false;
+        }
+        f.captures.iter().any(|(n, _)| &**n == name) || self.resolve_outer(name).is_some()
+    }
+
+    /// The place a nested assignment target names (`c.v`, `a[1].x`, a variable).
+    fn lower_path(&mut self, e: &Expr) -> LResult<(PathRoot, Vec<PathStep>)> {
+        match e {
+            Expr::Sym(s) if self.is_captured(s) => Ok((PathRoot::Value(Box::new(self.read_var(s)?), Rc::from(s.as_str())), Vec::new())),
+            Expr::Sym(s) => Ok((PathRoot::Var(self.index_target(s)?), Vec::new())),
+            Expr::Node(h, a) if h == "." && a.len() == 2 && a[1].is_head("inert") => {
+                if let Some(Node::Global(g)) = self.module_member(e) {
+                    return Ok((PathRoot::Var(LValue::Global(g)), Vec::new()));
+                }
+                if a[0].as_sym().is_some_and(|m| KNOWN_MODULES.contains(&m) && self.fns.last().is_none_or(|sc| sc.lookup(m).is_none())) {
+                    return Ok((PathRoot::Value(Box::new(self.lower(e)?), Rc::from("")), Vec::new()));
+                }
+                let field = a[1].args()[0].as_sym().unwrap_or("?").to_string();
+                let (root, mut steps) = self.lower_path(&a[0])?;
+                steps.push(PathStep::Field(Rc::from(field.as_str())));
+                Ok((root, steps))
+            }
+            Expr::Node(h, a) if h == "ref" && !self.is_typed_literal(&a[0])? => {
+                let (root, mut steps) = self.lower_path(&a[0])?;
+                let idx = self.lower_path_indices(&a[0], &a[1..])?;
+                steps.push(if self.views { PathStep::View(idx) } else { PathStep::Index(idx) });
+                Ok((root, steps))
+            }
+            // `@view x[i]`, `view(x, i)`
+            Expr::Node(..) if view_of(e).is_some() => {
+                let a = view_of(e).unwrap();
+                let (root, mut steps) = self.lower_path(&a[0])?;
+                let idx = self.lower_path_indices(&a[0], &a[1..])?;
+                steps.push(PathStep::View(idx));
+                Ok((root, steps))
+            }
+            _ => Ok((PathRoot::Value(Box::new(self.lower(e)?), Rc::from("")), Vec::new())),
+        }
+    }
+
+    fn lower_path_indices(&mut self, base: &Expr, idx: &[Expr]) -> LResult<Vec<Node>> {
+        let base = match base {
+            Expr::Sym(s) => EndBase::Node(self.read_var(s)?),
+            e => EndBase::Expr(e),
+        };
+        self.lower_indices(idx, base)
+    }
+
+    fn set_path(root: PathRoot, steps: Vec<PathStep>, op: PathOp) -> Node {
+        // a variable or module global itself: the plain nodes
+        match (root, steps.is_empty(), op) {
+            (PathRoot::Var(target), true, PathOp::Index { idx, val, broadcast }) => Node::SetIndex { target, idx, val: Box::new(val), broadcast },
+            (PathRoot::Var(target), true, PathOp::Broadcast { val }) => Node::BroadcastAssign { target, val: Box::new(val) },
+            (root, _, op) => Node::SetPath { root, steps, op: Box::new(op) },
+        }
+    }
+
+    /// Is `a0[...]` a typed array literal (`Float64[...]`, `Vector{Int}[...]`)?
+    fn is_typed_literal(&mut self, a0: &Expr) -> LResult<bool> {
+        Ok(match a0 {
+            Expr::Sym(s) => {
+                if self.fns.last().is_some_and(|sc| sc.lookup(s).is_some()) {
+                    return Ok(false);
+                }
+                if self.it.key_of(s) == *s && crate::interp::STDLIB_TYPES.contains(&s.as_str()) {
+                    self.it.load_stdlib_name(s)?;
+                }
+                matches!(self.it.global_value_in(s), Some(Value::Type(_)))
+            }
+            Expr::Node(h, _) => h == "curly",
+            _ => false,
+        })
+    }
+
+    /// `x[i...] op= v` evaluates the indices (and `x`, if it is an expression) once: bind those that
+    /// do more than read variables to temporaries.
+    fn bind_indices(&mut self, e: &Expr, pre: &mut Vec<Node>, tmps: &mut Vec<u32>) -> LResult<Expr> {
+        let member = |x: &Expr| x.is_head(".") && x.args().len() == 2 && x.args()[1].is_head("inert");
+        let Expr::Node(h, a) = e else { return Ok(e.clone()) };
+        if !(h == "ref" || member(e)) || (h == "." && self.module_member(e).is_some()) {
+            return Ok(e.clone());
+        }
+        let base = match &a[0] {
+            Expr::Sym(_) => a[0].clone(),
+            x if x.is_head("ref") || member(x) => self.bind_indices(x, pre, tmps)?,
+            x if view_of(x).is_some() => x.clone(),
+            x => self.bind(x, pre, tmps)?,
+        };
+        let mut out = vec![base];
+        for x in &a[1..] {
+            out.push(if h == "ref" && has_call(x) && !contains_end(x) { self.bind(x, pre, tmps)? } else { x.clone() });
+        }
+        Ok(Expr::Node(h.clone(), out))
+    }
+
+    /// Evaluate `x` into a temporary; the temporary, as an expression.
+    fn bind(&mut self, x: &Expr, pre: &mut Vec<Node>, tmps: &mut Vec<u32>) -> LResult<Expr> {
+        let v = self.lower(x)?;
+        let (name, slot) = self.temp();
+        pre.push(Node::SetLocal(slot, Box::new(v)));
+        tmps.push(slot);
+        Ok(Expr::Sym(name))
+    }
+
+    /// A fresh temporary variable (a name no program can write) and its slot.
+    fn temp(&mut self) -> (String, u32) {
+        let name = format!("#t{}", self.cur().slot_names.len());
+        let slot = self.cur().declare(&name);
+        (name, slot)
+    }
+
+    /// `(a, b[i], c.x, rest...) = rhs` and `(; a, b) = rhs`
+    fn lower_destructure(&mut self, targets: &[Expr], rhs: &Expr) -> LResult<Node> {
+        let line = self.line;
+        if let [p] = targets
+            && p.is_head("parameters")
+        {
+            let v = self.lower(rhs)?;
+            let (tname, t) = self.temp();
+            let mut out = vec![Node::SetLocal(t, Box::new(v))];
+            for x in p.args() {
+                let name = match x {
+                    Expr::Sym(s) => s.clone(),
+                    Expr::Node(h, b) if h == "::" && b[0].as_sym().is_some() => b[0].as_sym().unwrap().to_string(),
+                    _ => return err(line, "invalid property destructuring"),
+                };
+                let get = Expr::node(".", vec![Expr::sym(&tname), Expr::node("inert", vec![Expr::Sym(name)])]);
+                out.push(self.lower_assign(x, &get)?);
+            }
+            out.push(Node::Local(t));
+            return Ok(Node::Release(vec![t], Box::new(Node::Block(out))));
+        }
+        if targets.iter().all(|t| matches!(t, Expr::Sym(_))) {
+            let v = self.lower(rhs)?;
+            let targets = targets.iter().map(|x| self.lvalue(x.as_sym().unwrap())).collect::<LResult<Vec<_>>>()?;
+            return Ok(Node::Destructure { targets, val: Box::new(v) });
+        }
+        let slurp = targets.last().is_some_and(|t| t.is_head("..."));
+        if targets[..targets.len() - 1].iter().any(|t| t.is_head("...")) {
+            return err(line, "`...` is only supported on the last variable of a destructuring assignment");
+        }
+        let mut out = Vec::new();
+        let mut tmps = Vec::new();
+        let mut names = Vec::new();
+        let literal = match rhs {
+            Expr::Node(h, r) if h == "tuple" && !slurp && r.len() == targets.len() && !r.iter().any(|x| x.is_head("...") || x.is_head("parameters") || x.is_head("=")) => Some(r),
+            _ => None,
+        };
+        let result = if let Some(r) = literal {
+            for x in r {
+                let v = self.lower(x)?;
+                let (n, t) = self.temp();
+                out.push(Node::SetLocal(t, Box::new(v)));
+                tmps.push(t);
+                names.push(n);
+            }
+            Node::Tuple(tmps.iter().map(|t| Arg { node: Node::Local(*t), splat: false }).collect())
+        } else {
+            let v = self.lower(rhs)?;
+            let (_, tv) = self.temp();
+            out.push(Node::SetLocal(tv, Box::new(v)));
+            let n = targets.len() - slurp as usize;
+            let mut lvs = Vec::new();
+            for _ in 0..n {
+                let (name, t) = self.temp();
+                lvs.push(LValue::Local(t));
+                tmps.push(t);
+                names.push(name);
+            }
+            out.push(Node::Destructure { targets: lvs, val: Box::new(Node::Local(tv)) });
+            if slurp {
+                let (name, t) = self.temp();
+                let fid = self.it.builtin_fid("#rest");
+                let args = vec![Arg { node: Node::Local(tv), splat: false }, Arg { node: Node::Const(Value::Int(n as i64)), splat: false }];
+                out.push(Node::SetLocal(t, Box::new(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args, kw: vec![], cache: CallCache::default() })));
+                tmps.push(t);
+                names.push(name);
+            }
+            tmps.push(tv);
+            Node::Local(tv)
+        };
+        for (t, n) in targets.iter().zip(&names) {
+            let lhs = if t.is_head("...") { &t.args()[0] } else { t };
+            out.push(self.lower_assign(lhs, &Expr::sym(n))?);
+        }
+        out.push(result);
+        Ok(Node::Release(tmps, Box::new(Node::Block(out))))
     }
 
     fn set(&mut self, lv: LValue, v: Node) -> Node {
@@ -525,6 +849,14 @@ impl<'a> Lowerer<'a> {
             Expr::Sym(s) => {
                 if s == "end" || s == "begin" {
                     return err(self.line, format!("`{s}` used outside of indexing"));
+                }
+                // a module as a value is its name
+                if s.starts_with(char::is_uppercase) && (KNOWN_MODULES.contains(&s.as_str()) || self.it.find_module(s).is_some()) && !self.is_local(s) && self.it.global_value_in(s).is_none() {
+                    let name = match self.it.find_module(s) {
+                        Some(m) => self.it.module_name(m),
+                        None => s.clone(),
+                    };
+                    return Ok(Node::Const(Value::Sym(Rc::from(name.as_str()))));
                 }
                 self.read_var(s)
             }
@@ -585,13 +917,19 @@ impl<'a> Lowerer<'a> {
             "=" => self.lower_assign(&a[0], &a[1]),
             "+=" | "-=" | "*=" | "/=" | "^=" | "÷=" | "%=" | "|=" | "&=" | "//=" | "<<=" | ">>=" => {
                 let op = &h[..h.len() - 1];
-                let rhs = Expr::call(op, vec![a[0].clone(), a[1].clone()]);
-                self.lower_assign(&a[0], &rhs)
+                let (mut pre, mut tmps) = (Vec::new(), Vec::new());
+                let lhs = self.bind_indices(&a[0], &mut pre, &mut tmps)?;
+                let rhs = Expr::call(op, vec![lhs.clone(), a[1].clone()]);
+                let n = self.lower_assign(&lhs, &rhs)?;
+                Ok(with_temps(pre, tmps, n))
             }
             ".+=" | ".-=" | ".*=" | "./=" | ".^=" => {
                 let op = format!(".{}", &h[1..h.len() - 1]);
-                let rhs = Expr::call(&op, vec![a[0].clone(), a[1].clone()]);
-                self.lower_dot_assign(&a[0], &rhs)
+                let (mut pre, mut tmps) = (Vec::new(), Vec::new());
+                let lhs = self.bind_indices(&a[0], &mut pre, &mut tmps)?;
+                let rhs = Expr::call(&op, vec![lhs.clone(), a[1].clone()]);
+                let n = self.lower_dot_assign(&lhs, &rhs)?;
+                Ok(with_temps(pre, tmps, n))
             }
             ".=" => self.lower_dot_assign(&a[0], &a[1]),
             "if" | "elseif" => {
@@ -630,11 +968,31 @@ impl<'a> Lowerer<'a> {
                     let binds: Vec<&Expr> = if a[0].is_head("block") { a[0].stmts().collect() } else { vec![&a[0]] };
                     for b in binds {
                         match b {
-                            Expr::Node(h, p) if h == "=" => {
+                            Expr::Node(h, p) if h == "=" && matches!(p[0], Expr::Sym(_)) => {
                                 let v = self.lower(&p[1])?;
                                 let name = p[0].as_sym().ok_or_else(|| TuarError::new("invalid let binding", line))?;
                                 let s = self.cur().declare(name);
                                 out.push(Node::SetLocal(s, Box::new(v)));
+                            }
+                            Expr::Node(h, p) if h == "=" => {
+                                let function = p[0].is_head("call") || p[0].is_head("where");
+                                let mut names = Vec::new();
+                                collect_lhs(&p[0], &mut names);
+                                if function {
+                                    for n in &names {
+                                        self.cur().declare(n);
+                                    }
+                                    out.push(self.lower_assign(&p[0], &p[1])?);
+                                    continue;
+                                }
+                                // the right-hand side does not see the new variables
+                                let v = self.lower(&p[1])?;
+                                let (tname, t) = self.temp();
+                                out.push(Node::SetLocal(t, Box::new(v)));
+                                for n in &names {
+                                    self.cur().declare(n);
+                                }
+                                out.push(self.lower_assign(&p[0], &Expr::Sym(tname))?);
                             }
                             Expr::Sym(s) => {
                                 let slot = self.cur().declare(s);
@@ -738,25 +1096,33 @@ impl<'a> Lowerer<'a> {
                     return err(line, "invalid `::` expression");
                 }
                 let v = self.lower(&a[0])?;
+                if self.mentions_local(&a[1]) {
+                    let t = self.lower(&a[1])?;
+                    return Ok(self.call_builtin("#typeassert", vec![v, t]));
+                }
                 let t = self.it.resolve_type(&a[1], &[], line)?;
                 Ok(Node::TypeAssert(Box::new(v), t))
             }
-            "local" => {
-                let x = &a[0];
-                match x {
-                    Expr::Sym(s) => {
-                        let slot = self.cur().declare_fn_level(s);
-                        Ok(Node::SetLocal(slot, Box::new(Node::Const(Value::Nothing))))
-                    }
-                    _ => self.lower(x),
+            "<:" | ">:" if a.len() == 2 => {
+                let (mut x, mut y) = (self.lower(&a[0])?, self.lower(&a[1])?);
+                if h == ">:" {
+                    std::mem::swap(&mut x, &mut y);
                 }
+                Ok(self.call_builtin("<:", vec![x, y]))
             }
-            "global" | "const" => {
-                let x = &a[0];
-                match x {
-                    Expr::Sym(_) => Ok(Node::Const(Value::Nothing)),
-                    _ => self.lower(x),
+            "local" | "global" | "const" => {
+                let mut out = Vec::new();
+                for x in a {
+                    out.push(match x {
+                        Expr::Sym(s) if h == "local" => {
+                            let slot = self.cur().declare_fn_level(s);
+                            Node::SetLocal(slot, Box::new(Node::Const(Value::Nothing)))
+                        }
+                        Expr::Sym(_) => Node::Const(Value::Nothing),
+                        _ => self.lower(x)?,
+                    });
                 }
+                Ok(if out.len() == 1 { out.pop().unwrap() } else { Node::Block(out) })
             }
             "macrocall" => self.lower_macro(a),
             "try" => {
@@ -780,6 +1146,15 @@ impl<'a> Lowerer<'a> {
                 _ => err(line, "unsupported quoted expression"),
             },
             "curly" => {
+                if a[1..].iter().any(|x| self.mentions_local(x)) {
+                    // `Vector{T}` where `T` is a variable
+                    let name = a[0].as_sym().ok_or_else(|| TuarError::new("invalid type expression", line))?.to_string();
+                    let mut args = vec![Node::Const(Value::str(&name))];
+                    for x in &a[1..] {
+                        args.push(self.lower(x)?);
+                    }
+                    return Ok(self.call_builtin("#apply_type", args));
+                }
                 let t = self.it.resolve_type(whole, &[], line)?;
                 Ok(Node::TypeVal(t))
             }
@@ -789,6 +1164,30 @@ impl<'a> Lowerer<'a> {
             "..." => err(line, "splatting `...` is only allowed in calls and tuples"),
             _ => err(line, format!("unsupported syntax `{h}`")),
         }
+    }
+
+    fn is_local(&self, name: &str) -> bool {
+        self.fns.last().is_some_and(|f| f.lookup(name).is_some()) || (!self.fns.last().is_some_and(|f| f.globals.contains(name)) && self.resolve_outer(name).is_some())
+    }
+
+    /// Does a type expression use a local variable (a type parameter `T`)?
+    fn mentions_local(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Sym(s) => self.is_local(s),
+            Expr::Node(h, a) if h == "curly" => a.iter().any(|x| self.mentions_local(x)),
+            _ => false,
+        }
+    }
+
+    fn call_builtin(&mut self, name: &str, args: Vec<Node>) -> Node {
+        let fid = self.it.builtin_fid(name);
+        let args = args.into_iter().map(|node| Arg { node, splat: false }).collect();
+        Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args, kw: vec![], cache: CallCache::default() }
+    }
+
+    /// Does `name` mean the builtin of that name here?
+    fn is_builtin(&self, name: &str) -> bool {
+        !self.is_local(name) && matches!((self.it.global_value_in(name), self.it.builtin_id(name)), (Some(Value::Func(f)), Some(b)) if *f == b)
     }
 
     fn lower_cond(&mut self, c: &Expr) -> LResult<Node> {
@@ -872,22 +1271,102 @@ impl<'a> Lowerer<'a> {
                     cache: CallCache::default(),
                 });
             }
-            // in-out call: `f!(x, ...)` with `x` a variable
-            if name.ends_with('!') {
-                if let Some(Expr::Sym(target)) = args.iter().find(|x| !x.is_head("parameters")) {
-                    if !(self.fns.last().is_some_and(|sc| sc.captures.iter().any(|(n, _)| &**n == target.as_str()))) {
-                        let target = target.clone();
-                        let fnode = self.read_var(name)?;
-                        let (largs, kw) = self.lower_args(args)?;
-                        let lv = self.write_target(&target)?;
-                        return Ok(Node::CallInout { f: Box::new(fnode), args: largs, kw, target: lv });
+            // `filter!(f, v)`, `map!(f, dest, v)` and `shuffle!(rng, v)` change their second argument
+            // (so does `get!(f, d, k)`, as a `do` block makes it)
+            if plain_args && args.len() >= 2 && matches!(name.as_str(), "filter!" | "map!" | "shuffle!" | "get!") && self.is_builtin(name) {
+                let second = match name.as_str() {
+                    "map!" => args.len() >= 3,
+                    "get!" => args.len() == 3 && args[0].is_head("->"),
+                    _ => args.len() == 2,
+                };
+                if second {
+                    let mut v = vec![Expr::Sym(format!("#{name}")), args[1].clone(), args[0].clone()];
+                    v.extend_from_slice(&args[2..]);
+                    return self.lower_call(&v);
+                }
+            }
+            // Julia sizes the table of `Dict(generator)` when it knows the length
+            if let ("Dict" | "Set", [g]) = (name.as_str(), args) {
+                let unsized_gen = g.is_head("flatten") || (g.is_head("generator") && g.args().get(1).is_some_and(|f| f.is_head("filter")));
+                if unsized_gen && !self.is_local(name) {
+                    let g = self.lower(g)?;
+                    return Ok(self.call_builtin(&format!("#{name}"), vec![g]));
+                }
+            }
+            // `push!(get!(d, k, default), x)`: change the element in the dictionary
+            if name.ends_with('!') && plain_args && !args.is_empty() {
+                if let Expr::Node(h, g) = &args[0] {
+                    let lambda = g.get(1).is_some_and(|x| x.is_head("->"));
+                    if h == "call" && g.len() == 4 && g[0].as_sym() == Some("get!") && self.is_builtin("get!") && self.is_place(&g[1 + lambda as usize])? {
+                        let (mut pre, mut tmps) = (Vec::new(), Vec::new());
+                        let (d, key) = if lambda { (&g[2], &g[3]) } else { (&g[1], &g[2]) };
+                        let k = self.bind(key, &mut pre, &mut tmps)?;
+                        let call = if lambda { vec![g[1].clone(), d.clone(), k.clone()] } else { vec![d.clone(), k.clone(), g[3].clone()] };
+                        pre.push(self.lower(&Expr::call("get!", call))?);
+                        let mut v = a.to_vec();
+                        v[1] = Expr::node("ref", vec![d.clone(), k]);
+                        let call = self.lower_call(&v)?;
+                        return Ok(with_temps(pre, tmps, call));
                     }
                 }
             }
+            // in-out call: `f!(x, ...)` with `x` a variable or a nested place (`f!(c.v, ...)`)
+            if name.ends_with('!') {
+                let first = args.iter().position(|x| !x.is_head("parameters"));
+                match first.map(|k| &args[k]) {
+                    Some(Expr::Sym(target)) if !self.is_captured(target) => {
+                        let target = target.clone();
+                        let fnode = self.callee_var(name)?;
+                        let (largs, kw) = self.lower_args(args)?;
+                        let lv = self.index_target(&target)?;
+                        return Ok(Node::CallInout { f: Box::new(fnode), args: largs, kw, target: lv });
+                    }
+                    Some(x) if self.is_place(x)? => {
+                        let f = self.callee_var(name)?;
+                        let mut rest = args.to_vec();
+                        rest.remove(first.unwrap());
+                        let (rest, kw) = self.lower_args(&rest)?;
+                        let (root, steps) = self.lower_path(x)?;
+                        return Ok(Self::set_path(root, steps, PathOp::Call { f, rest, kw }));
+                    }
+                    _ => {}
+                }
+            }
         }
-        let fnode = self.lower_callee(f)?;
+        // `NamedTuple{(:a, :b)}((x, y))`
+        if let (Expr::Node(h, t), [x]) = (f, args) {
+            if h == "curly" && t.len() == 2 && t[0].as_sym() == Some("NamedTuple") {
+                let names = self.lower(&t[1])?;
+                let x = self.lower(x)?;
+                return Ok(self.call_builtin("#namedtuple", vec![names, x]));
+            }
+        }
+        let fnode = match f {
+            Expr::Sym(name) if name.starts_with('#') => self.callee_var(name)?,
+            _ => self.lower_callee(f)?,
+        };
         let (largs, kw) = self.lower_args(args)?;
         Ok(Node::Call { f: Box::new(fnode), args: largs, kw, cache: CallCache::default() })
+    }
+
+    /// The function an in-out call calls: `#map!` is a hidden builtin.
+    fn callee_var(&mut self, name: &str) -> LResult<Node> {
+        if name.starts_with('#') && self.fns.last().is_none_or(|sc| sc.lookup(name).is_none()) {
+            if let Some(f) = self.it.builtin_id(name) {
+                return Ok(Node::Const(Value::Func(f)));
+            }
+        }
+        self.read_var(name)
+    }
+
+    /// Does an in-out call write to argument expression `x`?
+    fn is_place(&mut self, x: &Expr) -> LResult<bool> {
+        Ok(match x {
+            Expr::Sym(_) => true,
+            Expr::Node(h, a) if h == "." => a.len() == 2 && a[1].is_head("inert"),
+            Expr::Node(h, a) if h == "ref" => !self.is_typed_literal(&a[0])?,
+            _ => view_of(x).is_some(),
+        })
     }
 
     fn lower_callee(&mut self, f: &Expr) -> LResult<Node> {
@@ -897,17 +1376,13 @@ impl<'a> Lowerer<'a> {
             if let Some(n) = self.module_member(f) {
                 return Ok(n);
             }
-            if let (Some(Expr::Sym(m)), Some(Expr::Node(ih, n))) = (f.args().first(), f.args().get(1)) {
-                if ih == "inert" && KNOWN_MODULES.contains(&m.as_str()) {
+            if let (Some(m), Some(Expr::Node(ih, n))) = (f.args().first().and_then(known_module), f.args().get(1)) {
+                if ih == "inert" {
                     if let Some(name) = n[0].as_sym() {
                         return Ok(Node::Global(self.it.global_id(qualified_name(m, name).unwrap_or(name))));
                     }
                 }
             }
-        }
-        if f.is_head("curly") {
-            let t = self.it.resolve_type(f, &[], self.line)?;
-            return Ok(Node::TypeVal(t));
         }
         self.lower(f)
     }
@@ -947,8 +1422,9 @@ impl<'a> Lowerer<'a> {
                 if let Some(node) = self.module_member(&Expr::node(".", a.to_vec())) {
                     return Ok(node);
                 }
-                if let Expr::Sym(m) = &a[0] {
-                    if KNOWN_MODULES.contains(&m.as_str()) && self.fns.last().is_none_or(|sc| sc.lookup(m).is_none()) {
+                if let Some(m) = known_module(&a[0]) {
+                    let root = a[0].as_sym().unwrap_or("Base");
+                    if self.fns.last().is_none_or(|sc| sc.lookup(root).is_none()) {
                         return Ok(Node::Global(self.it.global_id(qualified_name(m, field).unwrap_or(field))));
                     }
                 }
@@ -979,48 +1455,52 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Node(h, a) if h == "::" => {
                 let v = self.lower(rhs)?;
-                let t = self.it.resolve_type(&a[1], &[], line)?;
                 let name = a[0].as_sym().ok_or_else(|| TuarError::new("invalid typed assignment", line))?;
+                if self.mentions_local(&a[1]) {
+                    let t = self.lower(&a[1])?;
+                    let v = self.call_builtin("convert", vec![t, v]);
+                    let lv = self.lvalue(name)?;
+                    return Ok(self.set(lv, v));
+                }
+                let t = self.it.resolve_type(&a[1], &[], line)?;
                 let lv = self.lvalue(name)?;
                 Ok(self.set(lv, Node::TypeAssert(Box::new(v), t)))
             }
             Expr::Node(h, a) if h == "tuple" => {
-                let v = self.lower(rhs)?;
-                let mut targets = Vec::new();
-                for x in a {
-                    let n = x.as_sym().ok_or_else(|| TuarError::new("only variables can be destructured into", line))?;
-                    targets.push(self.lvalue(n)?);
-                }
-                Ok(Node::Destructure { targets, val: Box::new(v) })
+                self.lower_destructure(a, rhs)
             }
             Expr::Node(h, a) if h == "ref" => {
-                let target = match &a[0] {
-                    Expr::Sym(s) => self.index_target(s)?,
-                    _ => return err(line, "indexed assignment needs a variable on the left (Tuar arrays are values: `x[i] = v` rebinds `x`)"),
-                };
-                let base = Self::read_lv(target);
-                let idx = self.lower_indices(&a[1..], &base)?;
-                let v = self.lower(rhs)?;
-                Ok(Node::SetIndex { target, idx, val: Box::new(v), broadcast: false })
+                let (root, steps) = self.lower_path(&a[0])?;
+                let idx = self.lower_path_indices(&a[0], &a[1..])?;
+                let val = self.lower(rhs)?;
+                Ok(Self::set_path(root, steps, PathOp::Index { idx, val, broadcast: false }))
             }
             Expr::Node(h, a) if h == "." => {
                 let field = match &a[1] {
                     Expr::Node(ih, n) if ih == "inert" => n[0].as_sym().unwrap_or("?").to_string(),
                     _ => return err(line, "invalid field assignment"),
                 };
+                if !matches!(a[0], Expr::Sym(_)) {
+                    let val = self.lower(rhs)?;
+                    let (root, steps) = self.lower_path(&a[0])?;
+                    return Ok(Self::set_path(root, steps, PathOp::Field { field: Rc::from(field.as_str()), val }));
+                }
                 let obj = self.lower(&a[0])?;
                 let v = self.lower(rhs)?;
                 let target = match &a[0] {
-                    Expr::Sym(name) => Some(self.write_target(name)?),
+                    // (a captured mutable struct is shared: its fields can be set)
+                    Expr::Sym(name) if !self.is_captured(name) => Some(self.index_target(name)?),
                     _ => None,
                 };
                 Ok(Node::SetField { obj: Box::new(obj), field: Rc::from(field.as_str()), val: Box::new(v), target })
             }
             Expr::Node(h, _) if h == "call" || h == "where" => {
                 // local function definition (closure) inside a function body
-                let sig = parse_signature(lhs, line)?;
+                let mut sig = parse_signature(lhs, line)?;
                 let name = sig.name.clone();
-                let (lam, caps) = self.lower_lambda(&name, &sig.params, &sig.kwparams, rhs, line)?;
+                let prelude = static_params(&mut sig.params, &sig.where_vars, rhs);
+                let body = with_prelude(prelude, rhs);
+                let (lam, caps) = self.lower_lambda(&name, &sig.params, &sig.kwparams, &body, line)?;
                 let lv = self.lvalue(&name)?;
                 let node = Node::MakeClosure { lam: Rc::new(lam), captures: caps };
                 Ok(self.set(lv, node))
@@ -1030,46 +1510,36 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_dot_assign(&mut self, lhs: &Expr, rhs: &Expr) -> LResult<Node> {
-        let line = self.line;
         match lhs {
-            Expr::Sym(name) => {
-                let v = self.lower(rhs)?;
-                let lv = self.index_target(name)?;
-                Ok(Node::BroadcastAssign { target: lv, val: Box::new(v) })
-            }
             Expr::Node(h, a) if h == "ref" => {
-                let target = match &a[0] {
-                    Expr::Sym(s) => self.index_target(s)?,
-                    _ => return err(line, "`.=` into an index needs a variable"),
-                };
-                let base = Self::read_lv(target);
-                let idx = self.lower_indices(&a[1..], &base)?;
-                let v = self.lower(rhs)?;
-                Ok(Node::SetIndex { target, idx, val: Box::new(v), broadcast: true })
+                let (root, steps) = self.lower_path(&a[0])?;
+                let idx = self.lower_path_indices(&a[0], &a[1..])?;
+                let val = self.lower(rhs)?;
+                Ok(Self::set_path(root, steps, PathOp::Index { idx, val, broadcast: true }))
             }
-            _ => err(line, "invalid `.=` target"),
+            _ => {
+                let val = self.lower(rhs)?;
+                let (root, steps) = self.lower_path(lhs)?;
+                Ok(Self::set_path(root, steps, PathOp::Broadcast { val }))
+            }
         }
     }
 
     fn lower_ref(&mut self, a: &[Expr]) -> LResult<Node> {
-        let line = self.line;
         // typed array literal: Float64[1, 2]
-        if let Expr::Sym(s) = &a[0] {
-            if let Some(Value::Type(_)) = self.it.global_value_in(s) {
-                if self.fns.last().is_none_or(|sc| sc.lookup(s).is_none()) {
-                    let t = self.read_var(s)?;
-                    let elts = a[1..].iter().map(|x| self.lower(x)).collect::<LResult<Vec<_>>>()?;
-                    return Ok(Node::TypedVect(Box::new(t), elts));
-                }
-            }
+        if self.is_typed_literal(&a[0])? {
+            let t = self.lower(&a[0])?;
+            let elts = a[1..].iter().map(|x| self.lower(x)).collect::<LResult<Vec<_>>>()?;
+            return Ok(Node::TypedVect(Box::new(t), elts));
         }
         let uses_end = a[1..].iter().any(contains_end);
         if uses_end && !matches!(a[0], Expr::Sym(_)) {
             // evaluate the base once into a temporary
             let tmp = self.cur().new_slot("#ref");
             let base = self.lower(&a[0])?;
-            let idx = self.lower_indices(&a[1..], &Node::Local(tmp))?;
-            return Ok(Node::Block(vec![Node::SetLocal(tmp, Box::new(base)), Node::Index(Box::new(Node::Local(tmp)), idx)]));
+            let idx = self.lower_indices(&a[1..], EndBase::Node(Node::Local(tmp)))?;
+            let n = Node::Block(vec![Node::SetLocal(tmp, Box::new(base)), Node::Index(Box::new(Node::Local(tmp)), idx)]);
+            return Ok(Node::Release(vec![tmp], Box::new(n)));
         }
         let base = self.lower(&a[0])?;
         let base_reader = match &base {
@@ -1077,25 +1547,26 @@ impl<'a> Lowerer<'a> {
             Node::Global(g) => Node::Global(*g),
             _ => Node::Const(Value::Nothing),
         };
-        let _ = line;
-        let idx = self.lower_indices(&a[1..], &base_reader)?;
+        let idx = self.lower_indices(&a[1..], EndBase::Node(base_reader))?;
         Ok(Node::Index(Box::new(base), idx))
     }
 
     /// Lower index expressions, replacing `end` with `lastindex(base, d)`.
-    fn lower_indices(&mut self, idx: &[Expr], base: &Node) -> LResult<Vec<Node>> {
+    fn lower_indices(&mut self, idx: &[Expr], base: EndBase) -> LResult<Vec<Node>> {
         let n = idx.len();
         let mut out = Vec::new();
         for (d, x) in idx.iter().enumerate() {
             if contains_end(x) {
-                let last = if n == 1 {
-                    Expr::call("lastindex", vec![Expr::sym("#base")])
-                } else {
-                    Expr::call("lastindex", vec![Expr::sym("#base"), Expr::Int(d as i64 + 1)])
-                };
-                let replaced = replace_end(x, &last);
+                // `#base<n>`: the indexed variable, under a name of its own (indices nest)
+                let name = format!("#base{}", self.cur().slot_names.len());
+                self.cur().new_slot(&name);
+                let mut bargs = vec![Expr::Sym(name.clone())];
+                if n > 1 {
+                    bargs.push(Expr::Int(d as i64 + 1));
+                }
+                let replaced = replace_end(x, &Expr::call("lastindex", bargs));
                 // lower with #base bound to the base node
-                let node = self.with_base(base, |this| this.lower(&replaced))?;
+                let node = self.with_base(&name, &base, |this| this.lower(&replaced))?;
                 out.push(node);
             } else if x.as_sym() == Some(":") {
                 out.push(Node::Const(Value::Sym(Rc::from(":"))));
@@ -1106,19 +1577,30 @@ impl<'a> Lowerer<'a> {
         Ok(out)
     }
 
-    fn with_base(&mut self, base: &Node, f: impl FnOnce(&mut Self) -> LResult<Node>) -> LResult<Node> {
-        let slot = self.cur().new_slot("#base");
+    /// Lower with `name` standing for the indexed value: the variable itself (a temporary would
+    /// hold a second reference to the array, and make an update copy it) or an expression.
+    fn with_base(&mut self, name: &str, base: &EndBase, f: impl FnOnce(&mut Self) -> LResult<Node>) -> LResult<Node> {
+        let (slot, init) = match base {
+            EndBase::Node(Node::Local(s)) => (*s, None),
+            EndBase::Node(Node::Global(g)) => {
+                self.base_globals.insert(name.to_string(), *g);
+                return f(self);
+            }
+            EndBase::Node(_) => return err(self.line, "`end` in this indexing position is not supported"),
+            EndBase::Expr(e) => {
+                let v = self.lower(e)?;
+                (self.cur().new_slot(name), Some(v))
+            }
+        };
         self.cur().scopes.push(HashMap::new());
-        self.cur().scopes.last_mut().unwrap().insert(Rc::from("#base"), slot);
+        self.cur().scopes.last_mut().unwrap().insert(Rc::from(name), slot);
         let r = f(self);
         self.cur().scopes.pop();
         let inner = r?;
-        let read = match base {
-            Node::Local(s) => Node::Local(*s),
-            Node::Global(g) => Node::Global(*g),
-            _ => return err(self.line, "`end` in this indexing position is not supported"),
-        };
-        Ok(Node::Block(vec![Node::SetLocal(slot, Box::new(read)), inner]))
+        Ok(match init {
+            None => inner,
+            Some(v) => Node::Release(vec![slot], Box::new(Node::Block(vec![Node::SetLocal(slot, Box::new(v)), inner]))),
+        })
     }
 
     fn lower_for(&mut self, spec: &Expr, body: &Expr) -> LResult<Node> {
@@ -1322,9 +1804,39 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(if out.len() == 1 { out.pop().unwrap() } else { Node::Block(out) })
             }
-            "@inbounds" | "@simd" | "@inline" | "@noinline" | "@fastmath" | "@views" | "@interpret" | "@propagate_inbounds" | "@nospecialize" | "@static" => {
+            // slices are copies in Tuar; under `@views`, `f!(x[i:j])` writes the slice back
+            "@views" => {
+                let saved = std::mem::replace(&mut self.views, true);
+                let r = self.lower_block(args);
+                self.views = saved;
+                r
+            }
+            "@view" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
+                Some(Expr::Node(h, r)) if h == "ref" => self.lower_ref(r),
+                _ => err(line, "@view needs an indexing expression `x[...]`"),
+            },
+            "@inbounds" | "@simd" | "@inline" | "@noinline" | "@fastmath" | "@interpret" | "@propagate_inbounds" | "@nospecialize" | "@static" => {
                 // performance annotations are not needed in Tuar (the compiler decides)
                 self.lower_block(args)
+            }
+            "@v_str" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
+                Some(Expr::Str(s)) => {
+                    let f = self.it.global_id("VersionNumber");
+                    let arg = Arg { node: Node::Const(Value::str(s)), splat: false };
+                    Ok(Node::Call { f: Box::new(Node::Global(f)), args: vec![arg], kw: vec![], cache: CallCache::default() })
+                }
+                _ => err(line, "invalid version literal"),
+            },
+            "@__MODULE__" => {
+                let m = self.it.modules[self.it.cur_module].name.clone();
+                Ok(Node::Const(Value::Sym(m)))
+            }
+            "@__LINE__" => Ok(Node::Const(Value::Int(line as i64))),
+            "@__FILE__" => Ok(Node::Const(Value::str(&self.it.file_sym()))),
+            "@__DIR__" => {
+                let f = self.it.file_sym();
+                let dir = std::path::Path::new(&*f).parent().map(|p| p.display().to_string()).unwrap_or_default();
+                Ok(Node::Const(Value::str(if dir.is_empty() { "." } else { &dir })))
             }
             "@__dot__" => {
                 let e = dotify(&args[0]);
@@ -1383,6 +1895,8 @@ pub struct ParamSpec {
     pub ty: Option<Expr>,
     pub default: Option<Expr>,
     pub vararg: bool,
+    /// A destructured parameter `(a, b)` (then `name` is a hidden variable).
+    pub pattern: Option<Expr>,
 }
 
 pub struct Signature {
@@ -1396,10 +1910,15 @@ pub struct Signature {
 
 pub fn parse_param(p: &Expr, line: u32) -> LResult<ParamSpec> {
     match p {
-        Expr::Sym(s) => Ok(ParamSpec { name: Some(s.clone()), ty: None, default: None, vararg: false }),
+        Expr::Sym(s) => Ok(ParamSpec { name: Some(s.clone()), ty: None, default: None, vararg: false, pattern: None }),
+        Expr::Node(h, _) if h == "tuple" => {
+            thread_local! { static N: Cell<u32> = const { Cell::new(0) }; }
+            let n = N.with(|n| n.replace(n.get() + 1));
+            Ok(ParamSpec { name: Some(format!("#arg{n}")), ty: None, default: None, vararg: false, pattern: Some(p.clone()) })
+        }
         Expr::Node(h, a) if h == "::" => {
             if a.len() == 1 {
-                return Ok(ParamSpec { name: None, ty: Some(a[0].clone()), default: None, vararg: false });
+                return Ok(ParamSpec { name: None, ty: Some(a[0].clone()), default: None, vararg: false, pattern: None });
             }
             let mut inner = parse_param(&a[0], line)?;
             inner.ty = Some(a[1].clone());
@@ -1496,7 +2015,7 @@ pub fn parse_signature(sig: &Expr, line: u32) -> LResult<Signature> {
 fn scan_assigned(e: &Expr, out: &mut Vec<String>, globals: &mut HashSet<Sym>) {
     let Expr::Node(h, a) = e else { return };
     match h.as_str() {
-        "=" | "+=" | "-=" | "*=" | "/=" | "^=" | "÷=" | "%=" | "|=" | "&=" => {
+        "=" | "+=" | "-=" | "*=" | "/=" | "^=" | "÷=" | "%=" | "|=" | "&=" | "//=" | "<<=" | ">>=" => {
             collect_lhs(&a[0], out);
             scan_assigned(&a[1], out, globals);
         }
@@ -1508,10 +2027,12 @@ fn scan_assigned(e: &Expr, out: &mut Vec<String>, globals: &mut HashSet<Sym>) {
                     Expr::Sym(s) => {
                         globals.insert(Rc::from(s.as_str()));
                     }
-                    Expr::Node(h2, b) if h2 == "=" => {
-                        if let Some(s) = b[0].as_sym() {
-                            globals.insert(Rc::from(s));
-                        }
+                    // `global x = v`, `global x += v`, `global x, y = v`
+                    Expr::Node(h2, b) if h2.ends_with('=') && b.len() == 2 => {
+                        let mut names = Vec::new();
+                        collect_lhs(&b[0], &mut names);
+                        globals.extend(names.iter().map(|s| Rc::from(s.as_str())));
+                        scan_assigned(&b[1], out, globals);
                     }
                     _ => {}
                 }
@@ -1546,19 +2067,19 @@ fn scan_assigned(e: &Expr, out: &mut Vec<String>, globals: &mut HashSet<Sym>) {
     }
 }
 
-fn collect_lhs(lhs: &Expr, out: &mut Vec<String>) {
+pub(crate) fn collect_lhs(lhs: &Expr, out: &mut Vec<String>) {
     match lhs {
         Expr::Sym(s) => {
             if !out.contains(s) {
                 out.push(s.clone())
             }
         }
-        Expr::Node(h, a) if h == "tuple" => {
+        Expr::Node(h, a) if h == "tuple" || h == "parameters" => {
             for x in a {
                 collect_lhs(x, out);
             }
         }
-        Expr::Node(h, a) if h == "::" => collect_lhs(&a[0], out),
+        Expr::Node(h, a) if h == "::" || h == "..." => collect_lhs(&a[0], out),
         Expr::Node(h, a) if h == "call" || h == "where" => {
             // local function definition
             if let Ok(sig) = parse_signature(lhs, 0) {
@@ -1572,9 +2093,39 @@ fn collect_lhs(lhs: &Expr, out: &mut Vec<String>) {
     }
 }
 
+/// The indexing arguments of `@view x[i...]` and `view(x, i...)`: `x`, then the indices.
+pub(crate) fn view_of(e: &Expr) -> Option<&[Expr]> {
+    match e {
+        Expr::Node(h, a) if h == "macrocall" && crate::interp::macro_is(&a[0], "@view") => a[1..].iter().find(|x| x.is_head("ref")).map(|x| x.args()),
+        Expr::Node(h, a) if h == "call" && a.len() >= 3 && a[0].as_sym() == Some("view") => Some(&a[1..]),
+        _ => None,
+    }
+}
+
+/// Does `e` call anything but an operator (so that evaluating it twice might matter)?
+fn has_call(e: &Expr) -> bool {
+    match e {
+        Expr::Node(h, a) if h == "call" => {
+            !a[0].as_sym().is_some_and(|s| tuar_syntax::parser::op_prec(s).is_some()) || a[1..].iter().any(has_call)
+        }
+        Expr::Node(h, _) if h == "macrocall" || h == "do" || h == "block" || h.ends_with('=') => true,
+        Expr::Node(_, a) => a.iter().any(has_call),
+        _ => false,
+    }
+}
+
+/// `n` after the statements `pre`, clearing the temporaries they set.
+fn with_temps(mut pre: Vec<Node>, tmps: Vec<u32>, n: Node) -> Node {
+    if pre.is_empty() {
+        return n;
+    }
+    pre.push(n);
+    Node::Release(tmps, Box::new(Node::Block(pre)))
+}
+
 fn contains_end(e: &Expr) -> bool {
     match e {
-        Expr::Sym(s) => s == "end",
+        Expr::Sym(s) => s == "end" || s == "begin",
         Expr::Node(h, _) if h == "ref" => false, // nested indexing has its own `end`
         Expr::Node(_, a) => a.iter().any(contains_end),
         _ => false,
@@ -1584,6 +2135,7 @@ fn contains_end(e: &Expr) -> bool {
 fn replace_end(e: &Expr, with: &Expr) -> Expr {
     match e {
         Expr::Sym(s) if s == "end" => with.clone(),
+        Expr::Sym(s) if s == "begin" => Expr::Int(1),
         Expr::Node(h, _) if h == "ref" => e.clone(),
         Expr::Node(h, a) => Expr::Node(h.clone(), a.iter().map(|x| replace_end(x, with)).collect()),
         _ => e.clone(),

@@ -1,0 +1,32 @@
+# Dict and Set: contents, iteration order (Julia's hashes) and printing.
+d = Dict("b"=>2,"a"=>1,"c"=>3); println(d); for (k,v) in d; println(k,v); end
+d = Dict(i => i^2 for i in 1:20); println(d)
+d = Dict{String,Int}(); for w in split("the quick brown fox jumps over the lazy dog the end", " "); d[w] = get(d, w, 0) + 1; end; println(d)
+d = Dict(:a=>1, :bcd=>2, :longer_symbol_name=>3); println(d, " ", keys(d), " ", values(d))
+d = Dict(1.5=>"x", 2.0=>"y", -3.25=>"z"); println(d)
+d = Dict((i,j)=>i+j for i in 1:4, j in 1:3); println(d)
+d = Dict('a'+i => i for i in 0:12); println(d)
+s = Set([5,3,9,1,100,42]); println(s); push!(s, 7); delete!(s, 3); println(s, " ", length(s))
+println(Set("hello world"), " ", Set(["x","yy","zzz"]))
+d = Dict("a"=>1); d["z"] = 5; delete!(d, "a"); println(d, isempty(d), haskey(d,"z"))
+println(Dict("a"=>1,"b"=>2.5), " ", Dict("a"=>1,"b"=>"x"), " ", Dict{Symbol,Any}(:x=>1))
+println(Dict(), " ", Dict{Int,String}(), " ", Set{Int}(), " ", Set())
+try; Dict("a"=>1)["b"]; catch e; println(e, " ", e isa KeyError); println(sprint(showerror, e)); end
+try; Dict(1=>2)[3]; catch e; println(sprint(showerror, e)); end
+display(Dict("b"=>2,"a"=>1)); println(); display(Set([1,2])); println(); display(1=>2); println()
+println(merge(Dict(1=>2), Dict(3=>4, 1=>9)), " ", mergewith(+, Dict(1=>2), Dict(1=>5)))
+println(filter(p -> p.second > 1, Dict(:a=>1,:b=>2)), " ", sort(collect(Dict(3=>1,1=>2))))
+println(union(Set([1,2]), [3]), intersect(Set([1,2,3]), Set([2,3,9])), setdiff(Set([1,2]), [1]), issubset([1],[1,2]), [1,2] ∪ [2,3], [1,2] ∩ [2,3])
+d = Dict("a"=>[1]); push!(d["a"], 2); d["a"][1] = 9; println(d); push!(get!(d, "b", Int[]), 5); println(d["b"])
+d = Dict{Int,Vector{Int}}(); for i in 1:6; push!(get!(() -> Int[], d, i % 2), i); end; println(d[0], d[1])
+d = Dict(); d[1] = "a"; d["k"] = 2; println(length(d), d[1])
+println(pop!(Dict(1=>2), 1), " ", get(Dict(1=>2), 5, "none"), " ", collect(keys(Dict(1=>2))))
+println(Dict(1=>2) == Dict(1=>2), Dict(1=>2) == Dict(1=>3), isequal(Dict(1=>NaN), Dict(1=>NaN)), Set([1]) == Set([1]))
+println(Dict("a"=>Dict("b"=>1)), " ", Dict("a"=>[1,2]), " ", Dict("a"=>true), " ", Dict(1=>nothing), Dict(1=>missing))
+println(typeof(Dict(1=>"a")), typeof(Set([1])), typeof(Ref(1)), typeof(1=>2.0), eltype(Dict(1=>2)), keytype(Dict(1=>2)))
+for (i, (k, v)) in enumerate(sort(collect(Dict("x"=>1,"y"=>2)))); println(i, k, v); end
+println([k for (k,v) in sort(collect(Dict(2=>1, 1=>5)))], sum(values(Dict(1=>2,2=>3))), maximum(values(Dict(1=>2))))
+println(Dict(zip(["a","b"], [1,2])), " ", Dict([("a",1)]), " ", Dict(["a"=>1]), " ", Dict(i=>1 for i in 1:40 if iseven(i)))
+println(in(1, Set([1])), 1 in keys(Dict(1=>2)), (1=>2) in Dict(1=>2), any(v -> v > 1, values(Dict(1=>2))))
+struct PP{T}; x::T; end; f(p::PP{T}) where T = p.x; println(f(PP(2)))
+println(get((a=1,), :a, 0), get([1,2], 5, -1), haskey((a=1,), :b), (; a=1, b=2), merge((a=1,), (a=3,)))

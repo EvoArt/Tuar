@@ -183,7 +183,7 @@ pub fn build(files: &[(String, String)], name: &str) -> Result<Lib, Vec<String>>
         match export_sig(&it, e) {
             Ok((fname, params, ret, line)) => {
                 let file = short_path(path);
-                let Some(Value::Func(fid)) = it.global_value(&fname).cloned() else {
+                let Some(Value::Func(fid)) = it.global_value_in(&fname).cloned() else {
                     errs.push(format!("{file}: `{fname}` is not a function"));
                     continue;
                 };
@@ -453,7 +453,7 @@ fn type_kind(it: &Interp, t: &Expr) -> Result<Kind, String> {
             if let Some(k) = scalar(s) {
                 return Ok(k);
             }
-            if let Some(Value::Type(ty)) = it.global_value(s) {
+            if let Some(Value::Type(ty)) = it.global_value_in(s) {
                 if let Type::Struct(def) = **ty {
                     if tuar_vm::tier::struct_layout(def).is_some() {
                         return Ok(Kind::Struct(def));
@@ -1349,8 +1349,10 @@ impl<'a> Em<'a> {
                 self.tmp += 1;
                 let s = format!("s{}", self.tmp);
                 let fail = self.fail();
+                // (T0's messages, which are Julia 1.11's)
+                let msg = if name == "trunc" { "round(Int64, %s, RoundingMode{:ToZero}())" } else { "Int64(%s)" };
                 self.w(&format!(
-                    "if (!(fabs({t}) <= 9.2e18)) {{ char {s}[40]; jrt_fmt_float({s}, sizeof {s}, {x}); jrt_raise(c, {l}, \"InexactError: {name}(Int64, %s)\", {s}); {fail} }}"
+                    "if (!(fabs({t}) <= 9.2e18)) {{ char {s}[40]; jrt_fmt_float({s}, sizeof {s}, {x}); jrt_raise(c, {l}, \"InexactError: {msg}\", {s}); {fail} }}"
                 ));
                 self.set(dst, &format!("(int64_t){t}"));
             }

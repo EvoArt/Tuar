@@ -1,2 +1,2 @@
-# `missing` is `nothing` until Tuar has a real missing value.
+# `ismissing` and `something`.
 println(ismissing(missing), " ", ismissing(1), " ", ismissing([missing, 2][1]))

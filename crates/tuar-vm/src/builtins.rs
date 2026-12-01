@@ -85,6 +85,12 @@ pub fn print_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
     match v {
         Value::Str(_) | Value::Char(_) | Value::Sym(_) => Ok(it.types.print_str(v)),
         Value::Func(fid) => Ok(it.fns[*fid as usize].name.to_string()),
+        // a `print` method of its own
+        Value::Struct(_) | Value::MStruct(_) if it.has_method("print", &[Type::Any, type_of_simple(v)]) => {
+            let io = new_iobuffer(it);
+            it.call_global("print", &mut vec![io.clone(), v.clone()])?;
+            Ok(take_iobuffer(&io))
+        }
         _ => show_string(it, v),
     }
 }
@@ -98,49 +104,78 @@ pub fn show_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
     if let Some(s) = user_show(it, v)? {
         return Ok(s);
     }
-    // containers whose elements may have user-defined `show`, or are functions
-    let has_funcs = match v {
-        Value::Arr(a) => matches!(&a.data, ArrData::Any(x) if x.iter().any(|e| matches!(e, Value::Func(_)))),
-        Value::Tuple(t) => t.iter().any(|e| matches!(e, Value::Func(_))),
-        _ => false,
-    };
-    if has_funcs || has_user_show(it) {
-        match v {
-            Value::Arr(a) if a.dims.len() == 1 && matches!(a.data, ArrData::Any(_)) => {
-                let mut s = it.types.elt_prefix(a);
-                s.push('[');
-                for i in 0..a.len() {
-                    if i > 0 {
-                        s.push_str(", ");
-                    }
-                    s.push_str(&show_string(it, &a.get(i))?);
-                }
-                s.push(']');
-                return Ok(s);
-            }
-            Value::Tuple(t) => {
-                let mut s = String::from("(");
-                for (i, x) in t.iter().enumerate() {
-                    if i > 0 {
-                        s.push_str(", ");
-                    }
-                    s.push_str(&show_string(it, x)?);
-                }
-                if t.len() == 1 {
-                    s.push(',');
-                }
-                s.push(')');
-                return Ok(s);
-            }
-            _ => {}
-        }
-    }
-    Ok(it.types.show(v))
+    with_custom(it, v, |it| it.types.show(v))
 }
 
-fn has_user_show(it: &mut Interp) -> bool {
-    let fid = it.builtin_fid("show");
-    !it.fns[fid as usize].methods.is_empty()
+/// Run `f`, which shows `v`, with the forms of the objects inside `v` that have a `show` method (or
+/// are functions) at hand.
+fn with_custom(it: &mut Interp, v: &Value, f: impl FnOnce(&Interp) -> String) -> Result<String, Ctrl> {
+    let mut map = std::collections::HashMap::new();
+    collect_custom(it, v, &mut map, true)?;
+    let saved = it.types.custom.replace(map);
+    let s = f(it);
+    it.types.custom.replace(saved);
+    Ok(s)
+}
+
+fn collect_custom(it: &mut Interp, v: &Value, map: &mut std::collections::HashMap<usize, String>, top: bool) -> Result<(), Ctrl> {
+    match v {
+        Value::Struct(_) | Value::MStruct(_) => {
+            let k = object_key(v).unwrap();
+            if map.contains_key(&k) {
+                return Ok(());
+            }
+            if !top && let Some(s) = user_show(it, v)? {
+                map.insert(k, s);
+                return Ok(());
+            }
+            let fields = match v {
+                Value::Struct(s) => s.fields.clone(),
+                Value::MStruct(s) => s.borrow().fields.clone(),
+                _ => vec![],
+            };
+            for x in &fields {
+                collect_custom(it, x, map, false)?;
+            }
+        }
+        Value::Func(_) => {
+            let s = show_string(it, v)?;
+            map.insert(object_key(v).unwrap(), s);
+        }
+        Value::Arr(a) => {
+            if let ArrData::Any(d) = &a.data {
+                for x in d {
+                    collect_custom(it, x, map, false)?;
+                }
+            }
+        }
+        Value::Tuple(t) => {
+            for x in t.iter() {
+                collect_custom(it, x, map, false)?;
+            }
+        }
+        Value::NamedTuple(nt) => {
+            for x in &nt.1 {
+                collect_custom(it, x, map, false)?;
+            }
+        }
+        Value::Pair(p) => {
+            collect_custom(it, &p.0, map, false)?;
+            collect_custom(it, &p.1, map, false)?;
+        }
+        Value::Dict(d) => {
+            for (k, x) in d.iter() {
+                collect_custom(it, k, map, false)?;
+                collect_custom(it, x, map, false)?;
+            }
+        }
+        Value::Cell(c) => {
+            let x = c.v.borrow().clone();
+            collect_custom(it, &x, map, false)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// User-defined `show(io, x)` for structs: call it with a string buffer.
@@ -208,7 +243,11 @@ fn io_write(it: &mut Interp, io: &Value, s: &str) {
 
 pub fn egal(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Nothing, Value::Nothing) => true,
+        (Value::Nothing, Value::Nothing) | (Value::Missing, Value::Missing) => true,
+        (Value::Pair(x), Value::Pair(y)) => egal(&x.0, &y.0) && egal(&x.1, &y.1),
+        (Value::Dict(x), Value::Dict(y)) => Rc::ptr_eq(x, y),
+        (Value::Cell(x), Value::Cell(y)) => Rc::ptr_eq(x, y),
+        (Value::NamedTuple(x), Value::NamedTuple(y)) => x.0 == y.0 && x.1.iter().zip(&y.1).all(|(p, q)| egal(p, q)),
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Int(x), Value::Int(y)) => x == y,
         (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
@@ -268,8 +307,63 @@ fn values_equal(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
             }
             true
         }
+        (Value::Pair(x), Value::Pair(y)) => values_equal(it, &x.0, &y.0)? && values_equal(it, &x.1, &y.1)?,
+        (Value::NamedTuple(x), Value::NamedTuple(y)) => {
+            if x.0 != y.0 {
+                return Ok(false);
+            }
+            for (p, q) in x.1.iter().zip(&y.1) {
+                if !values_equal(it, p, q)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        (Value::Dict(x), Value::Dict(y)) => {
+            if x.set != y.set || x.len() != y.len() {
+                return Ok(false);
+            }
+            for (k, v) in x.iter() {
+                match y.get(k) {
+                    Some(w) if x.set || values_equal(it, v, w)? => {}
+                    _ => return Ok(false),
+                }
+            }
+            true
+        }
         _ => egal(a, b),
     })
+}
+
+/// `a == b` with `missing`: `missing` unless an element decides it.
+fn equal_missing(it: &mut Interp, a: &Value, b: &Value) -> R {
+    if matches!(a, Value::Missing) || matches!(b, Value::Missing) {
+        return Ok(Value::Missing);
+    }
+    let has = |v: &Value| match v {
+        Value::Arr(x) => matches!(&x.data, ArrData::Any(d) if d.iter().any(|e| matches!(e, Value::Missing))),
+        Value::Tuple(t) => t.iter().any(|e| matches!(e, Value::Missing)),
+        _ => false,
+    };
+    if has(a) || has(b) {
+        if dims_of(a) != dims_of(b) {
+            return Ok(Value::Bool(false));
+        }
+        let (va, vb) = (values_of(it, a)?, values_of(it, b)?);
+        if va.len() != vb.len() {
+            return Ok(Value::Bool(false));
+        }
+        let mut r = Value::Bool(true);
+        for (x, y) in va.iter().zip(&vb) {
+            match equal_missing(it, x, y)? {
+                Value::Bool(false) => return Ok(Value::Bool(false)),
+                Value::Missing => r = Value::Missing,
+                _ => {}
+            }
+        }
+        return Ok(r);
+    }
+    Ok(Value::Bool(values_equal(it, a, b)?))
 }
 
 fn dims_of(v: &Value) -> Vec<usize> {
@@ -284,7 +378,11 @@ fn dims_of(v: &Value) -> Vec<usize> {
 pub fn isless(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
     Ok(match (a, b) {
         (Value::Int(x), Value::Int(y)) => x < y,
+        (Value::Missing, _) => false,
+        (_, Value::Missing) => true,
+        (Value::Pair(x), Value::Pair(y)) => isless(it, &x.0, &y.0)? || (crate::dict::isequal(&x.0, &y.0) && isless(it, &x.1, &y.1)?),
         (Value::Str(x), Value::Str(y)) => x < y,
+        (Value::Sym(x), Value::Sym(y)) => x < y,
         (Value::Char(x), Value::Char(y)) => x < y,
         (Value::Bool(x), Value::Bool(y)) => !x & y,
         (Value::Tuple(x), Value::Tuple(y)) => {
@@ -339,6 +437,23 @@ pub fn convert_to(it: &mut Interp, t: &Type, v: Value) -> R {
         (Type::Int64 | Type::Integer, Value::Bool(b)) => Ok(Value::Int(*b as i64)),
         (Type::Bool, Value::Int(0)) => Ok(Value::Bool(false)),
         (Type::Bool, Value::Int(1)) => Ok(Value::Bool(true)),
+        // `convert(Union{Missing, Float64}, 1)`
+        (Type::Union(ts), _) => {
+            for t in ts {
+                if !matches!(t, Type::Nothing | Type::Missing) {
+                    if let Ok(x) = convert_to(it, t, v.clone()) {
+                        return Ok(x);
+                    }
+                }
+            }
+            let (from, to) = (it.type_name_of(&v), it.types.type_name(t));
+            Err(it.err(format!("MethodError: Cannot `convert` an object of type {from} to an object of type {to}")))
+        }
+        (Type::Param(g @ (Gen::Dict | Gen::Set), ps), Value::Dict(d)) if d.set == (*g == Gen::Set) => crate::dict::convert_dict(it, ps, &d.clone()),
+        (Type::Param(Gen::Pair, ps), Value::Pair(p)) => {
+            let mut args = vec![p.0.clone(), p.1.clone()];
+            crate::dict::construct(it, Gen::Pair, ps, &mut args, true)
+        }
         (Type::Array(Some(e), _), Value::Arr(_) | Value::Range(_)) => {
             let vals = values_of(it, &v)?;
             let dims = dims_of(&v);
@@ -366,7 +481,7 @@ fn typed_array(it: &mut Interp, e: &Type, vals: Vec<Value>, dims: Vec<usize>) ->
         Type::Float64 => ArrData::F64(vals.iter().map(|x| to_f64(it, x)).collect::<Result<_, _>>()?),
         Type::Int64 => ArrData::I64(vals.iter().map(|x| to_i64(it, x)).collect::<Result<_, _>>()?),
         Type::Bool => ArrData::Bool(vals.iter().map(|x| matches!(x, Value::Bool(true))).collect()),
-        _ => ArrData::Any(vals),
+        _ => ArrData::Any(AnyVec::typed(vals, e)),
     };
     Ok(Array { dims, data })
 }
@@ -385,8 +500,11 @@ fn filled(t: &Type, dims: Vec<usize>, v: f64) -> Array {
     let data = match t {
         Type::Int64 => ArrData::I64(vec![v as i64; n]),
         Type::Bool => ArrData::Bool(vec![v != 0.0; n]),
-        Type::Any => ArrData::Any(vec![if v == 0.0 { Value::Nothing } else { Value::Float(v) }; n]),
-        _ => ArrData::F64(vec![v; n]),
+        Type::Float64 | Type::AbstractFloat | Type::Real | Type::Number => ArrData::F64(vec![v; n]),
+        Type::Any => ArrData::Any(AnyVec::typed(vec![if v == 0.0 { Value::Nothing } else { Value::Float(v) }; n], t)),
+        Type::Union(ts) if ts.contains(&Type::Missing) => ArrData::Any(AnyVec::typed(vec![Value::Missing; n], t)),
+        Type::Union(ts) if ts.contains(&Type::Nothing) => ArrData::Any(AnyVec::typed(vec![Value::Nothing; n], t)),
+        _ => ArrData::Any(AnyVec::typed(vec![Value::Undef; n], t)),
     };
     Array { dims, data }
 }
@@ -430,8 +548,15 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
         Type::Symbol => match args.as_slice() {
             [Value::Str(s)] => Ok(Value::Sym(Rc::from(&**s))),
             [Value::Sym(s)] => Ok(Value::Sym(s.clone())),
-            _ => Err(no_method(it, "Symbol", args)),
+            [] => Err(no_method(it, "Symbol", args)),
+            _ => Ok(Value::Sym(Rc::from(print_args(it, args)?.as_str()))),
         },
+        Type::Param(g, ps) => {
+            let ps = ps.clone();
+            crate::dict::construct(it, *g, &ps, args, true)
+        }
+        Type::Missing if args.is_empty() => Ok(Value::Missing),
+        Type::Nothing if args.is_empty() => Ok(Value::Nothing),
         Type::Array(e, nd) => {
             if matches!(args.first(), Some(Value::Sym(s)) if &**s == "undef") {
                 let dims = dims_from(it, &args[1..])?;
@@ -442,6 +567,14 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
                 }
                 let e = e.as_deref().cloned().unwrap_or(Type::Any);
                 return Ok(Value::arr(filled(&e, dims, 0.0)));
+            }
+            // `Vector{Union{Missing, T}}(missing, n)`
+            if args.len() >= 2 && matches!(args[0], Value::Missing | Value::Nothing) {
+                let e = e.as_deref().cloned().unwrap_or(Type::Any);
+                let dims = dims_from(it, &args[1..])?;
+                let n: usize = dims.iter().product();
+                let x = args[0].clone();
+                return Ok(Value::arr(Array { dims, data: ArrData::Any(AnyVec::typed(vec![x; n], &e)) }));
             }
             if args.len() == 1 {
                 let v = args.pop().unwrap();
@@ -495,6 +628,67 @@ pub fn hcat_values(it: &mut Interp, vals: Vec<Value>) -> R {
     Ok(Value::arr(Array::from_values(cols.into_iter().flatten().collect(), vec![m, n])))
 }
 
+/// `NamedTuple{names}(values)`
+fn b_namedtuple(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let names = values_of(it, &a[0])?;
+    let vals = match &a[1] {
+        Value::NamedTuple(nt) => {
+            let mut out = Vec::new();
+            for n in &names {
+                match nt.0.iter().position(|k| matches!(n, Value::Sym(s) if s == k)) {
+                    Some(i) => out.push(nt.1[i].clone()),
+                    None => return Err(it.err("ArgumentError: names not found in the named tuple")),
+                }
+            }
+            out
+        }
+        v => values_of(it, &v.clone())?,
+    };
+    let syms: Vec<Sym> = names.iter().filter_map(|n| if let Value::Sym(s) = n { Some(s.clone()) } else { None }).collect();
+    if syms.len() != vals.len() {
+        return Err(it.err("ArgumentError: wrong number of values for the named tuple"));
+    }
+    Ok(Value::NamedTuple(Rc::new((syms, vals))))
+}
+
+/// `isdefined(m, :x)` (a module, by name) or `isdefined(s, :field)`
+fn b_isdefined(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "isdefined", a, 2, 2)?;
+    let Value::Sym(name) = &a[1] else { return Err(no_method(it, "isdefined", a)) };
+    let name = name.to_string();
+    Ok(Value::Bool(match &a[0] {
+        Value::Sym(m) => match it.find_module(m.rsplit('.').next().unwrap_or(m)) {
+            Some(k) => {
+                let key = it.member_key(k, &name);
+                it.global_value(&key).is_some() || it.modules[k].modules.contains_key(name.as_str())
+            }
+            None if &**m == "Main" => it.global_value_in(&name).is_some() || it.is_stdlib_name(&name) || it.find_module(&name).is_some(),
+            None => it.is_stdlib_name(&name),
+        },
+        v @ (Value::Struct(_) | Value::MStruct(_)) => {
+            let Type::Struct(d) = type_of_simple(v) else { return Ok(Value::Bool(false)) };
+            let i = it.types.structs[d as usize].fields.iter().position(|f| **f == *name);
+            let field = |i: usize| match v {
+                Value::Struct(s) => !matches!(s.fields[i], Value::Undef),
+                Value::MStruct(s) => !matches!(s.borrow().fields[i], Value::Undef),
+                _ => false,
+            };
+            i.is_some_and(field)
+        }
+        Value::NamedTuple(nt) => nt.0.iter().any(|k| **k == *name),
+        _ => return Err(no_method(it, "isdefined", a)),
+    }))
+}
+
+/// The environment variables, as a dictionary (`ENV`: a snapshot).
+fn b_env(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    let mut d = crate::dict::Dict::new(false, Type::String, Type::String);
+    for (k, v) in std::env::vars() {
+        d.insert(Value::str(&k), Value::str(&v));
+    }
+    Ok(Value::Dict(Rc::new(d)))
+}
+
 pub fn vcat_values(it: &mut Interp, vals: Vec<Value>) -> R {
     // all vectors/scalars → vector
     let all_vecish = vals.iter().all(|v| match v {
@@ -502,6 +696,9 @@ pub fn vcat_values(it: &mut Interp, vals: Vec<Value>) -> R {
         _ => true,
     });
     if all_vecish {
+        if let [Value::Arr(_)] = vals[..] {
+            return Ok(vals.into_iter().next().unwrap());
+        }
         let mut out = Vec::new();
         for v in &vals {
             match v {
@@ -577,7 +774,10 @@ fn arith(it: &mut Interp, op: BinOp, a: &mut Vec<Value>) -> R {
     let x = a.pop().unwrap();
     let fid = it.builtin_fid(op.name());
     if op == BinOp::Eq {
-        return Ok(Value::Bool(values_equal(it, &x, &y)?));
+        return equal_missing(it, &x, &y);
+    }
+    if matches!(x, Value::Missing) || matches!(y, Value::Missing) {
+        return Ok(Value::Missing);
     }
     if matches!(x, Value::Int(_) | Value::Float(_)) && matches!(y, Value::Int(_) | Value::Float(_)) {
         return it.binop(op, fid, x, y);
@@ -683,6 +883,7 @@ fn b_not(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "!", a, 1, 1)?;
     match &a[0] {
         Value::Bool(b) => Ok(Value::Bool(!b)),
+        Value::Missing => Ok(Value::Missing),
         _ => Err(no_method(it, "!", a)),
     }
 }
@@ -693,15 +894,16 @@ fn b_egal(_: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 fn b_ne(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "!=", a, 2, 2)?;
-    Ok(Value::Bool(!values_equal(it, &a[0], &a[1])?))
+    Ok(match equal_missing(it, &a[0], &a[1])? {
+        Value::Bool(b) => Value::Bool(!b),
+        v => v,
+    })
 }
 
 fn b_isequal(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "isequal", a, 2, 2)?;
-    if let (Value::Float(x), Value::Float(y)) = (&a[0], &a[1]) {
-        return Ok(Value::Bool((x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()));
-    }
-    Ok(Value::Bool(values_equal(it, &a[0], &a[1])?))
+    let _ = it;
+    Ok(Value::Bool(crate::dict::isequal(&a[0], &a[1])))
 }
 
 fn b_isless(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -744,6 +946,7 @@ fn unary_float(it: &mut Interp, name: &str, a: &mut Vec<Value>, f: fn(f64) -> f6
         Value::Int(i) => *i as f64,
         Value::Float(x) => *x,
         Value::Bool(b) => *b as i64 as f64,
+        Value::Missing => return Ok(Value::Missing),
         Value::Arr(_) | Value::Range(_) => {
             return Err(it.err(format!("MethodError: no method matching {name}(::{}). Use broadcasting: `{name}.(x)`", it.type_name_of(&a[0]))))
         }
@@ -913,7 +1116,9 @@ fn rounding(it: &mut Interp, name: &str, a: &mut Vec<Value>, kw: Kw, f: fn(f64) 
             return match **t {
                 Type::Int64 | Type::Integer => {
                     if !y.is_finite() || y.abs() > 9.2e18 {
-                        return Err(it.err(format!("InexactError: {name}(Int64, {})", fmt_float(x))));
+                        // (the names are Julia 1.11's)
+                        let x = fmt_float(x);
+                        return Err(it.err(if name == "trunc" { format!("InexactError: round(Int64, {x}, RoundingMode{{:ToZero}}())") } else { format!("InexactError: Int64({x})") }));
                     }
                     Ok(Value::Int(y as i64))
                 }
@@ -1326,7 +1531,12 @@ fn b_show(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "show", a, 1, 2)?;
     if a.len() == 2 {
         let io = a[0].clone();
-        let s = it.types.show(&a[1]);
+        let v = a[1].clone();
+        let s = match v {
+            // the default form (a `show` method calls this for its own type)
+            Value::Struct(_) | Value::MStruct(_) => with_custom(it, &v, |it| it.types.show(&v))?,
+            v => show_string(it, &v)?,
+        };
         io_write(it, &io, &s);
         return Ok(Value::Nothing);
     }
@@ -1360,7 +1570,7 @@ pub fn display_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
             format!("{} (generic function with {n} method{})", f.name, if n == 1 { "" } else { "s" })
         }
         Value::Closure(c) => format!("#{} (generic function with 1 method)", c.lambda.name.trim_start_matches('#')),
-        _ => it.types.display(v),
+        _ => with_custom(it, v, |it| it.types.display(v))?,
     })
 }
 
@@ -1599,6 +1809,14 @@ fn b_eltype(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             Range::Float { .. } => Type::Float64,
         },
         Value::Str(_) => Type::Char,
+        Value::Dict(d) if d.set => d.kt.clone(),
+        Value::Dict(d) => Type::Param(Gen::Pair, vec![Some(d.kt.clone()), Some(d.vt.clone())]),
+        Value::Tuple(t) => t.iter().map(type_of_simple).reduce(|a, b| typejoin(&a, &b)).unwrap_or(Type::Union(vec![])),
+        Value::Type(t) => match &**t {
+            Type::Array(Some(e), _) => (**e).clone(),
+            _ => Type::Any,
+        },
+        v @ (Value::Int(_) | Value::Float(_) | Value::Bool(_)) => type_of_simple(v),
         _ => Type::Any,
     })))
 }
@@ -1699,6 +1917,8 @@ fn b_length(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         Value::NamedTuple(t) => t.0.len() as i64,
         Value::Str(s) => s.chars().count() as i64,
         Value::Int(_) | Value::Float(_) | Value::Bool(_) => 1,
+        Value::Dict(d) => d.len() as i64,
+        Value::Pair(_) => 2,
         _ => return Err(no_method(it, "length", a)),
     }))
 }
@@ -1774,7 +1994,7 @@ fn b_readlines(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let p = path_arg(it, "readlines", a)?;
     let s = std::fs::read_to_string(&*p).map_err(|e| io_err(it, "opening file", &p, e))?;
     let lines: Vec<Value> = s.lines().map(Value::str).collect();
-    Ok(Value::arr(Array { dims: vec![lines.len()], data: ArrData::Any(lines) }))
+    Ok(Value::arr(Array { dims: vec![lines.len()], data: ArrData::Any(AnyVec::typed(lines, &Type::String)) }))
 }
 
 /// `write(path, s::String)`: the number of bytes written.
@@ -1900,7 +2120,10 @@ fn b_fill(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         Value::Float(x) => ArrData::F64(vec![x; n]),
         Value::Int(x) => ArrData::I64(vec![x; n]),
         Value::Bool(x) => ArrData::Bool(vec![x; n]),
-        other => ArrData::Any(vec![other; n]),
+        other => {
+            let t = type_of_simple(&other);
+            ArrData::Any(AnyVec::typed(vec![other; n], &t))
+        }
     };
     Ok(Value::arr(Array { dims, data }))
 }
@@ -2027,10 +2250,17 @@ fn arr_mut<'a>(it: &Interp, v: &'a mut Value, name: &str) -> Result<&'a mut Arra
     }
 }
 
-fn push_value(it: &Interp, arr: &mut Array, v: Value) -> Result<(), Ctrl> {
+fn push_value(it: &mut Interp, arr: &mut Array, v: Value) -> Result<(), Ctrl> {
     if arr.dims.len() != 1 {
         return Err(it.err("push! is only defined for vectors"));
     }
+    let v = match &arr.data {
+        ArrData::Any(AnyVec { t: Some(t), .. }) if **t != Type::Any => {
+            let t = t.clone();
+            convert_to(it, &t, v)?
+        }
+        _ => v,
+    };
     match (&mut arr.data, v) {
         (ArrData::F64(d), Value::Float(x)) => d.push(x),
         (ArrData::F64(d), Value::Int(x)) => d.push(x as f64),
@@ -2058,6 +2288,9 @@ fn b_push(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if a.len() < 2 {
         return Err(no_method(it, "push!", a));
     }
+    if let Value::Dict(_) = a[0] {
+        return crate::dict::push_dict(it, a);
+    }
     let items: Vec<Value> = a.drain(1..).collect();
     // an empty untyped vector `[]` adopts nothing: it stays Vector{Any}, as in Julia
     let arr = arr_mut(it, &mut a[0], "push!")?;
@@ -2079,6 +2312,9 @@ fn b_append(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 }
 
 fn b_pop(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if let Some(Value::Dict(_)) = a.first() {
+        return crate::dict::pop_dict(it, a);
+    }
     nargs(it, "pop!", a, 1, 1)?;
     let arr = arr_mut(it, &mut a[0], "pop!")?;
     if arr.len() == 0 {
@@ -2180,6 +2416,10 @@ fn b_deleteat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 fn b_empty(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "empty!", a, 1, 1)?;
+    if let Value::Dict(d) = &mut a[0] {
+        Rc::make_mut(d).clear();
+        return Ok(a[0].clone());
+    }
     let et = if let Value::Arr(x) = &a[0] { x.eltype() } else { Type::Any };
     a[0] = Value::arr(typed_array(it, &et, vec![], vec![0])?);
     Ok(a[0].clone())
@@ -2193,7 +2433,15 @@ fn b_resize(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         ArrData::F64(d) => d.resize(n, 0.0),
         ArrData::I64(d) => d.resize(n, 0),
         ArrData::Bool(d) => d.resize(n, false),
-        ArrData::Any(d) => d.resize(n, Value::Nothing),
+        ArrData::Any(d) => {
+            let fill = match d.t.as_deref() {
+                None | Some(Type::Any) => Value::Nothing,
+                Some(Type::Union(ts)) if ts.contains(&Type::Missing) => Value::Missing,
+                Some(Type::Union(ts)) if ts.contains(&Type::Nothing) => Value::Nothing,
+                _ => Value::Undef,
+            };
+            d.resize(n, fill)
+        }
     }
     arr.dims = vec![n];
     a.truncate(1);
@@ -2521,6 +2769,9 @@ fn b_foreach(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn b_filter(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "filter", a, 2, 2)?;
     let f = a[0].clone();
+    if let Value::Dict(d) = &a[1] {
+        return crate::dict::filter_dict(it, &f, &d.clone());
+    }
     let vals = values_of(it, &a[1])?;
     let mut out = Vec::new();
     for v in vals {
@@ -2554,6 +2805,29 @@ fn b_filter_inplace(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
 fn b_reduce(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "reduce", a, 2, 2)?;
     let f = a[0].clone();
+    if let (Some(d), Value::Arr(x)) = (dims_kw(it, kw)?, &a[1]) {
+        let (m, n) = (x.dims[0], x.dims.get(1).copied().unwrap_or(1));
+        let (outer, inner) = match d {
+            1 => (n, m),
+            2 => (m, n),
+            _ => return Err(it.err("dims must be 1 or 2")),
+        };
+        let x = x.clone();
+        let mut out = Vec::with_capacity(outer);
+        for i in 0..outer {
+            let mut acc = kwarg(kw, "init").cloned();
+            for j in 0..inner {
+                let v = x.get(if d == 1 { i * m + j } else { j * m + i });
+                acc = Some(match acc {
+                    None => v,
+                    Some(s) => it.call2(&f, s, v)?,
+                });
+            }
+            out.push(acc.ok_or_else(|| it.err(EMPTY_SUM))?);
+        }
+        let dims = if d == 1 { vec![1, outer] } else { vec![outer, 1] };
+        return Ok(Value::arr(Array::from_values(out, dims)));
+    }
     let vals = values_of(it, &a[1])?;
     let mut acc = kwarg(kw, "init").cloned();
     for v in vals {
@@ -2674,13 +2948,28 @@ fn b_in(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if let (Value::Str(s), Value::Char(c)) = (&a[1], &x) {
         return Ok(Value::Bool(s.contains(*c)));
     }
+    if let Value::Dict(d) = &a[1] {
+        return Ok(Value::Bool(match &x {
+            _ if d.set => d.find(&x).is_some(),
+            Value::Pair(p) => match d.get(&p.0).cloned() {
+                Some(v) => values_equal(it, &v, &p.1)?,
+                None => false,
+            },
+            _ => {
+                return Err(it.err("AbstractDict collections only contain Pairs;\nEither look for e.g. A=>B instead, or use the `keys` or `values`\nfunction if you are looking for a key or value respectively."));
+            }
+        }));
+    }
     let vals = values_of(it, &a[1])?;
+    let mut unknown = false;
     for v in vals {
-        if values_equal(it, &x, &v)? {
-            return Ok(Value::Bool(true));
+        match equal_missing(it, &x, &v)? {
+            Value::Bool(true) => return Ok(Value::Bool(true)),
+            Value::Missing => unknown = true,
+            _ => {}
         }
     }
-    Ok(Value::Bool(false))
+    Ok(if unknown { Value::Missing } else { Value::Bool(false) })
 }
 
 fn b_isempty(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -2696,10 +2985,22 @@ fn b_first(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let vals = values_of(it, &a[0])?;
     if a.len() == 2 {
         let n = (to_i64(it, &a[1])?.max(0) as usize).min(vals.len());
-        let v = vals[..n].to_vec();
-        return Ok(Value::arr(Array::from_values(v, vec![n])));
+        return part_of(it, &a[0].clone(), vals[..n].to_vec());
     }
     vals.first().cloned().ok_or_else(|| it.err("BoundsError: attempt to access empty collection"))
+}
+
+/// Some of the elements of `x`, as `first(x, n)` returns them: a string or a vector.
+fn part_of(it: &mut Interp, x: &Value, vals: Vec<Value>) -> R {
+    let n = vals.len();
+    match x {
+        Value::Str(_) => Ok(Value::str(&vals.iter().map(|c| if let Value::Char(c) = c { *c } else { '?' }).collect::<String>())),
+        Value::Arr(a) => {
+            let et = a.eltype();
+            Ok(Value::arr(typed_array(it, &et, vals, vec![n])?))
+        }
+        _ => Ok(Value::arr(Array::from_values(vals, vec![n]))),
+    }
 }
 
 fn b_last(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -2707,31 +3008,185 @@ fn b_last(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let vals = values_of(it, &a[0])?;
     if a.len() == 2 {
         let n = (to_i64(it, &a[1])?.max(0) as usize).min(vals.len());
-        let v = vals[vals.len() - n..].to_vec();
-        return Ok(Value::arr(Array::from_values(v, vec![n])));
+        return part_of(it, &a[0].clone(), vals[vals.len() - n..].to_vec());
     }
     vals.last().cloned().ok_or_else(|| it.err("BoundsError: attempt to access empty collection"))
 }
 
 fn b_unique(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "unique", a, 1, 1)?;
-    let vals = values_of(it, &a[0])?;
-    let mut out: Vec<Value> = Vec::new();
-    for v in vals {
-        let mut seen = false;
-        for u in &out {
-            if values_equal(it, u, &v)? {
-                seen = true;
-                break;
-            }
+    let out = crate::dict::unique_values(values_of(it, &a[0])?);
+    let n = out.len();
+    match &a[0] {
+        Value::Arr(x) => {
+            let et = x.eltype();
+            Ok(Value::arr(typed_array(it, &et, out, vec![n])?))
         }
-        if !seen {
-            out.push(v);
+        _ => Ok(Value::arr(Array::from_values(out, vec![n]))),
+    }
+}
+
+/// `(a, b..., rest...) = x`: what is left after `n` elements, a tuple or a vector.
+fn b_rest(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let n = to_i64(it, &a[1])? as usize;
+    let vals = values_of(it, &a[0])?;
+    let rest = vals.get(n..).unwrap_or(&[]).to_vec();
+    match &a[0] {
+        Value::Tuple(_) => Ok(Value::tuple(rest)),
+        v => part_of(it, &v.clone(), rest),
+    }
+}
+
+/// `filter!(f, v)` with the collection first (in-out; see `lower_call`).
+fn b_filter_first(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    nargs(it, "filter!", a, 2, 2)?;
+    let mut args = vec![a[1].clone(), a[0].clone()];
+    let r = b_filter(it, &mut args, kw)?;
+    a[0] = r.clone();
+    Ok(r)
+}
+
+/// `map!(f, dest, xs...)` with the destination first (in-out).
+fn b_map_first(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if a.len() < 3 {
+        return Err(no_method(it, "map!", a));
+    }
+    let mut args = vec![a[1].clone()];
+    args.extend(a[2..].iter().cloned());
+    let r = b_map(it, &mut args, kw)?;
+    let vals = values_of(it, &r)?;
+    let mut dest = std::mem::replace(&mut a[0], Value::Nothing);
+    for (i, v) in vals.into_iter().enumerate() {
+        if let Err(m) = crate::index::setindex(&mut dest, &[Value::Int(i as i64 + 1)], v, false) {
+            a[0] = dest;
+            return Err(it.err(m));
         }
     }
-    let n = out.len();
-    Ok(Value::arr(Array::from_values(out, vec![n])))
+    a[0] = dest;
+    Ok(a[0].clone())
 }
+
+/// `map!(f, dest, xs...)` called as a value: the result only.
+fn b_map_inplace(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if a.len() < 3 {
+        return Err(no_method(it, "map!", a));
+    }
+    a.swap(0, 1);
+    b_map_first(it, a, kw)
+}
+
+fn b_tuple(_: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::tuple(std::mem::take(a)))
+}
+
+fn b_convert(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "convert", a, 2, 2)?;
+    let v = a.pop().unwrap();
+    match &a[0] {
+        Value::Type(t) => convert_to(it, &t.clone(), v),
+        _ => Err(no_method(it, "convert", a)),
+    }
+}
+
+fn b_coalesce(_: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    Ok(a.iter().find(|v| !matches!(v, Value::Missing)).cloned().unwrap_or(Value::Missing))
+}
+
+/// `skipmissing(x)`: the elements that are not missing (a vector, not a lazy iterator).
+fn b_skipmissing(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "skipmissing", a, 1, 1)?;
+    let et = match &a[0] {
+        Value::Arr(x) => match x.eltype() {
+            Type::Union(ts) => {
+                let mut r: Vec<Type> = ts.into_iter().filter(|t| *t != Type::Missing).collect();
+                if r.len() == 1 { Some(r.pop().unwrap()) } else { None }
+            }
+            Type::Any => None,
+            t => Some(t),
+        },
+        _ => None,
+    };
+    let vals: Vec<Value> = values_of(it, &a[0])?.into_iter().filter(|v| !matches!(v, Value::Missing)).collect();
+    let n = vals.len();
+    Ok(Value::arr(match et {
+        Some(t) => typed_array(it, &t, vals, vec![n])?,
+        None => Array::from_values(vals, vec![n]),
+    }))
+}
+
+/// `iterate(x[, state])` of the built-in collections (the state is the next position).
+fn b_iterate(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "iterate", a, 1, 2)?;
+    let i = match a.get(1) {
+        Some(s) => to_i64(it, s)?,
+        None => 1,
+    };
+    let v = match &a[0] {
+        Value::Arr(x) if i >= 1 && i as usize <= x.len() => Some(x.get(i as usize - 1)),
+        Value::Arr(_) => None,
+        Value::Struct(_) | Value::MStruct(_) => return Err(no_method(it, "iterate", a)),
+        x => values_of(it, &x.clone())?.get((i - 1) as usize).cloned(),
+    };
+    Ok(match v {
+        Some(v) => Value::tuple(vec![v, Value::Int(i + 1)]),
+        None => Value::Nothing,
+    })
+}
+
+/// `Vector{T}` where `T` is a variable: `#apply_type("Vector", T)`.
+fn b_apply_type(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let name = match &a[0] {
+        Value::Str(s) => s.to_string(),
+        _ => return Err(no_method(it, "#apply_type", a)),
+    };
+    let mut ps: Vec<Option<Type>> = Vec::new();
+    let mut dims = None;
+    for x in &a[1..] {
+        match x {
+            Value::Type(t) => ps.push(Some((**t).clone())),
+            Value::Int(n) => dims = Some(*n as u8),
+            other => {
+                let t = it.type_name_of(other);
+                return Err(it.err(format!("TypeError: in Type, in parameter, expected Type, got a value of type {t}")));
+            }
+        }
+    }
+    let first = || ps.first().cloned().flatten().map(Box::new);
+    let t = match name.as_str() {
+        "Vector" | "AbstractVector" => Type::Array(first(), Some(1)),
+        "Matrix" | "AbstractMatrix" => Type::Array(first(), Some(2)),
+        "Array" | "AbstractArray" => Type::Array(first(), dims),
+        "Tuple" => Type::Tuple(Some(ps.into_iter().flatten().collect())),
+        "Union" => it.types.union(ps.into_iter().flatten().collect()),
+        "Pair" => Type::Param(Gen::Pair, ps),
+        "Dict" | "AbstractDict" => Type::Param(Gen::Dict, ps),
+        "Set" | "AbstractSet" => Type::Param(Gen::Set, ps),
+        "Ref" => Type::Param(Gen::Ref, ps),
+        "Type" => Type::DataType,
+        _ => it.resolve_type(&tuar_syntax::Expr::sym(&name), &[], it.line)?,
+    };
+    Ok(Value::Type(Rc::new(t)))
+}
+
+/// `x::T` where `T` is a variable.
+fn b_typeassert(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "typeassert", a, 2, 2)?;
+    let Value::Type(t) = &a[1] else { return Err(it.err("TypeError: typeassert: expected a type")) };
+    let t = t.clone();
+    if it.types.isa(&a[0], &t) {
+        return Ok(a[0].clone());
+    }
+    let (want, got) = (it.types.type_name(&t), it.type_name_of(&a[0]));
+    Err(it.err(format!("TypeError: in typeassert, expected {want}, got a value of type {got}")))
+}
+
+/// Builtins that are `missing` when an argument is.
+pub const LIFT_MISSING: &[&str] = &[
+    "abs", "abs2", "sign", "floor", "ceil", "round", "trunc", "min", "max", "clamp", "mod", "fld", "cld", "isnan", "isinf", "isfinite", "iseven", "isodd", "zero", "one", "hypot",
+    "float", "real", "^", "log", "muladd", "fma", "atan",
+];
+/// Reductions that are `missing` when an element is.
+pub const REDUCE_MISSING: &[&str] = &["mean", "std", "var", "median", "quantile", "maximum", "minimum", "extrema", "prod", "cor", "cov", "sum"];
 
 /// `_levelcodes(v, levels)`: for each element of `v`, its 1-based position in `levels` (0 when
 /// absent), for coding categorical columns (one pass with a hash map when the levels are strings).
@@ -3015,7 +3470,16 @@ fn b_enumerate(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 }
 
 fn b_zip(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    let cols: Vec<Vec<Value>> = a.iter().map(|x| values_of(it, x)).collect::<Result<_, _>>()?;
+    // iterators of the program's own may be endless: no further than the shortest of the others
+    let own = |x: &Value| matches!(x, Value::Struct(_) | Value::MStruct(_));
+    let mut limit = usize::MAX;
+    for x in a.iter().filter(|x| !own(x)) {
+        limit = limit.min(values_of(it, x)?.len());
+    }
+    let mut cols: Vec<Vec<Value>> = Vec::with_capacity(a.len());
+    for x in a.iter() {
+        cols.push(if own(x) { it.take_values(x, limit)? } else { values_of(it, x)? });
+    }
     let n = cols.iter().map(|c| c.len()).min().unwrap_or(0);
     let out: Vec<Value> = (0..n).map(|i| Value::tuple(cols.iter().map(|c| c[i].clone()).collect())).collect();
     Ok(Value::arr(Array::from_values(out, vec![n])))
@@ -3168,21 +3632,6 @@ fn b_norm(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }))
 }
 
-fn b_keys(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    nargs(it, "keys", a, 1, 1)?;
-    match &a[0] {
-        Value::NamedTuple(nt) => Ok(Value::tuple(nt.0.iter().map(|k| Value::Sym(k.clone())).collect())),
-        _ => b_eachindex(it, a, &[]),
-    }
-}
-
-fn b_values(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    nargs(it, "values", a, 1, 1)?;
-    match &a[0] {
-        Value::NamedTuple(nt) => Ok(Value::tuple(nt.1.clone())),
-        v => Ok(v.clone()),
-    }
-}
 
 fn b_ntuple(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "ntuple", a, 2, 2)?;
@@ -3254,9 +3703,9 @@ fn b_replace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let mut s = str_arg(it, &a[0], "replace")?.to_string();
     for p in a[1..].iter() {
         match p {
-            Value::Tuple(t) if t.len() == 2 => {
-                let from = print_string(it, &t[0])?;
-                let to = print_string(it, &t[1])?;
+            Value::Pair(t) => {
+                let from = print_string(it, &t.0)?;
+                let to = print_string(it, &t.1)?;
                 s = s.replace(&from, &to);
             }
             _ => return Err(it.err("replace: patterns must be `old => new` pairs")),
@@ -3265,8 +3714,10 @@ fn b_replace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::str(&s))
 }
 
-fn b_pair(_: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    Ok(Value::tuple(std::mem::take(a)))
+fn b_pair(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "=>", a, 2, 2)?;
+    let (b, x) = (a.pop().unwrap(), a.pop().unwrap());
+    Ok(Value::Pair(Rc::new((x, b))))
 }
 
 fn two_strs(it: &Interp, a: &[Value], name: &str) -> Result<(String, String), Ctrl> {
@@ -3414,6 +3865,13 @@ fn bitop(it: &mut Interp, name: &str, a: &[Value], fi: fn(i64, i64) -> i64, fb: 
             None => Ok(Value::Int(fi(*x as i64, *y as i64))),
         },
         (Value::Int(_) | Value::Bool(_), Value::Int(_) | Value::Bool(_)) => Ok(Value::Int(fi(a[0].as_i64().unwrap(), a[1].as_i64().unwrap()))),
+        // three-valued logic: known only if the missing value cannot change it
+        (Value::Missing, Value::Bool(x)) | (Value::Bool(x), Value::Missing) => Ok(match (name, x) {
+            ("&", false) => Value::Bool(false),
+            ("|", true) => Value::Bool(true),
+            _ => Value::Missing,
+        }),
+        (Value::Missing, Value::Missing | Value::Int(_)) | (Value::Int(_), Value::Missing) => Ok(Value::Missing),
         _ => Err(no_method(it, name, a)),
     }
 }
@@ -3488,7 +3946,7 @@ pub fn register(it: &mut Interp) {
     it.set_global("ℯ", Value::Float(std::f64::consts::E));
     it.set_global("Inf", Value::Float(f64::INFINITY));
     it.set_global("NaN", Value::Float(f64::NAN));
-    it.set_global("missing", Value::Nothing);
+    crate::dict::register(it);
     // the CLI sets it
     it.set_global("ARGS", Value::arr(Array::from_values(vec![], vec![0])));
     for name in ["pi", "π", "ℯ", "Inf", "NaN", "nothing"] {
@@ -3503,6 +3961,11 @@ pub fn register(it: &mut Interp) {
     it.types.structs.push(StructDef { name: Rc::from("IOBuffer"), fields: vec![Rc::from("data")], types: vec![Type::String], mutable: true, supertype: None, ctor });
     it.set_global("IOBuffer", Value::Type(Rc::new(Type::Struct(sid))));
     it.set_global("IO", Value::Type(Rc::new(Type::Any)));
+
+    // `RoundToZero`: a value that shows as Julia's does
+    let rid = it.types.structs.len() as u32;
+    it.types.structs.push(StructDef { name: Rc::from("RoundingMode{:ToZero}"), fields: vec![], types: vec![], mutable: false, supertype: None, ctor: 0 });
+    it.set_global("RoundToZero", Value::Struct(Rc::new(StructVal { def: rid, fields: vec![] })));
 
     // ErrorException(msg): the value bound by `catch e` for `error(...)`
     let eid = it.types.structs.len() as u32;
@@ -3720,8 +4183,20 @@ pub fn register(it: &mut Interp) {
         ("dot", b_dot),
         ("⋅", b_dot),
         ("norm", b_norm),
-        ("keys", b_keys),
-        ("values", b_values),
+        ("#rest", b_rest),
+        ("#filter!", b_filter_first),
+        ("#map!", b_map_first),
+        ("map!", b_map_inplace),
+        ("tuple", b_tuple),
+        ("convert", b_convert),
+        ("coalesce", b_coalesce),
+        ("skipmissing", b_skipmissing),
+        ("iterate", b_iterate),
+        ("#apply_type", b_apply_type),
+        ("#typeassert", b_typeassert),
+        ("#namedtuple", b_namedtuple),
+        ("isdefined", b_isdefined),
+        ("_env", b_env),
         ("ntuple", b_ntuple),
         ("uppercase", b_uppercase),
         ("lowercase", b_lowercase),
@@ -3841,6 +4316,10 @@ pub fn error_message(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
         let field = |it: &mut Interp, i: usize| -> Result<String, Ctrl> { print_string(it, &sv.fields[i]) };
         match (name.as_str(), sv.fields.len()) {
             ("ErrorException", 1) => return field(it, 0),
+            ("KeyError", 1) => {
+                let k = sv.fields[0].clone();
+                return crate::dict::key_error_text(it, &k);
+            }
             ("DomainError", 2) => return Ok(format!("DomainError with {}:\n{}", field(it, 0)?, field(it, 1)?)),
             ("ArgumentError" | "DimensionMismatch", 1) => return Ok(format!("{name}: {}", field(it, 0)?)),
             // `InexactError(:trunc, (Int64, x))` is "trunc(Int64, x)", `(:Int64, (Int64, x))` is "Int64(x)"
@@ -3889,8 +4368,17 @@ pub fn error_value(it: &Interp, msg: &str) -> Value {
     }
     if let Some((func, x)) = msg.strip_prefix("InexactError: ").and_then(|r| r.strip_suffix(')')).and_then(|r| r.split_once('(')) {
         let x = x.strip_prefix("Int64, ").unwrap_or(x);
+        // `round(Int64, x, RoundingMode{:ToZero}())`: Julia's `trunc(Int, x)`, `floor(Int, x)`, ...
+        let (x, mode) = match x.split_once(", RoundingMode{:") {
+            Some((x, m)) => (x, m.strip_suffix("}()")),
+            None => (x, None),
+        };
         if let (Ok(x), false) = (x.parse::<f64>(), func.contains(' ')) {
-            let args = Value::tuple(vec![Value::Type(Rc::new(Type::Int64)), Value::Float(x)]);
+            let mut args = vec![Value::Type(Rc::new(Type::Int64)), Value::Float(x)];
+            if let (Some(_), Some(m)) = (mode, it.global_value("RoundToZero")) {
+                args.push(m.clone());
+            }
+            let args = Value::tuple(args);
             if let Some(e) = make("InexactError", vec![Value::Sym(Rc::from(func)), args]) {
                 return e;
             }

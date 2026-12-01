@@ -171,7 +171,7 @@ pub extern "C" fn jit_fill_b(n: i64, x: i64) -> *const Array {
 pub extern "C" fn jit_newvec(float: i64, n: i64, any_if_empty: i64) -> *const Array {
     let n = n.max(0) as usize;
     let data = match (n, any_if_empty != 0, float != 0) {
-        (0, true, _) => ArrData::Any(Vec::new()),
+        (0, true, _) => ArrData::Any(Vec::new().into()),
         (_, _, true) => ArrData::F64(vec![0.0; n]),
         (_, _, false) => ArrData::I64(vec![0; n]),
     };

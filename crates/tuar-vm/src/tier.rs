@@ -758,6 +758,18 @@ impl Node {
                 f(obj);
                 f(val)
             }
+            SetPath { root, steps, op } => {
+                if let crate::lower::PathRoot::Value(n, _) = root {
+                    f(n);
+                }
+                for s in steps {
+                    if let crate::lower::PathStep::Index(xs) | crate::lower::PathStep::View(xs) = s {
+                        xs.iter().for_each(|n| f(n));
+                    }
+                }
+                op.for_each_child(f)
+            }
+            Release(_, x) => f(x),
             MakeClosure { captures, .. } => captures.iter().for_each(|n| f(n)),
             Bench { body, setup, opts, .. } => {
                 f(body);

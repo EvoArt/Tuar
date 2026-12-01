@@ -1,0 +1,6 @@
+# Ref, Pair.
+r = Ref(1.5); r[] = 2; println(r[], " ", r, " ", r.x); f!(r) = (r[] += 1; nothing); f!(r); println(r[])
+function acc(); t = Ref(0); foreach(x -> t[] += x, 1:4); t[]; end; println(acc())
+println([1 => 2, 3 => 4], " ", (1=>2)=>3, " ", 1=>(2=>3), " ", [(1, 2), (1, "a")])
+println(string(1 => 2), " ", typeof(1=>2))
+p = 1 => "a"; println(p.first, p.second)

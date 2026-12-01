@@ -45,6 +45,117 @@ fn indexed_assignment_targets() {
     assert_eq!(local, "[0.0, 1.0]\n[1.0, 0.0]\n[0.0, 2.0]\n");
 }
 
+/// Definition-time warnings about mutation the caller does not see (`warn.rs`).
+#[test]
+fn mutation_warnings() {
+    let warnings = |src: &str| {
+        let mut it = Interp::new();
+        it.capture = true;
+        it.run_source(src).unwrap();
+        it.warnings.iter().map(|w| w.0.clone()).collect::<Vec<_>>()
+    };
+    let one = |src: &str, part: &str| {
+        let w = warnings(src);
+        assert!(w.len() == 1 && w[0].contains(part), "{src}: {w:?}");
+    };
+    one("function fill_it(a)
+ a[1] = 99
+ nothing
+end
+", "`fill_it` changes its argument `a`");
+    one("f(a) = (a .= 0; nothing)
+", "Rename it `f!`");
+    one("f(a::Vector{Float64}) = (push!(a, 1.0); 3)
+", "argument `a`");
+    one("function f!(x, y)
+ y[1] = x[1]
+ x
+end
+", "`f!` changes its argument `y`");
+    one("g(x) = foreach(v -> v[1] = 0, x)
+", "this function changes its argument `v`");
+    one("function f(x)
+ y = @view x[1:2]
+ y[1] = 0
+ x
+end
+", "`y` is a view");
+    one("f(d::Dict) = (d[1] = 2; length(d))
+", "argument `d`");
+    for quiet in [
+        "function f(a)
+ a[1] = 99
+ a
+end
+",
+        "function f(a)
+ a[1] = 99
+ return (a, 1)
+end
+",
+        "function f!(a, n)
+ a[1] = n
+end
+",
+        "mutable struct P
+ n::Int
+end
+function step(p)
+ p.n += 1
+ nothing
+end
+",
+        "function f(a)
+ b = copy(a)
+ b[1] = 0
+ b
+end
+",
+        "function f(a)
+ a = copy(a)
+ a[1] = 0
+ sum(a)
+end
+",
+        "f(r) = (r[] += 1; nothing)
+",
+        "struct W
+ v
+end
+function W(n::Int, v)
+ v[1] = n
+ W(v)
+end
+",
+        "function f(x)
+ y = @view x[1:2]
+ sum(y)
+end
+",
+        "update!(m, x) = (m.a = x)
+f(m) = (update!(m, 1); nothing)
+",
+    ] {
+        let w = warnings(quiet);
+        assert!(w.is_empty(), "{quiet}: {w:?}");
+    }
+    // in-out writes to a captured variable are an error, unless it is shared
+    let s = run_capture("function f()
+ v = Int[]
+ foreach(x -> push!(v, x), 1:3)
+ v
+end
+f()
+");
+    assert!(s.contains("cannot modify `v` inside a closure"), "{s}");
+    let s = run_capture("f() = begin
+ [1][1].x[1] = 2
+end
+f()
+");
+    assert!(s.contains("has no field x"), "{s}");
+}
+
 /// Frames of an included file name that file, and `include` gives the caller its line back.
 #[test]
 fn included_files_in_stack_traces() {

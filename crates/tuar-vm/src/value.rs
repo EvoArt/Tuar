@@ -11,6 +11,7 @@ pub enum Value {
     /// Unassigned local or global (reading it is an `UndefVarError`).
     Undef,
     Nothing,
+    Missing,
     Bool(bool),
     Int(i64),
     Float(f64),
@@ -21,6 +22,11 @@ pub enum Value {
     Tuple(Rc<Vec<Value>>),
     NamedTuple(Rc<(Vec<Sym>, Vec<Value>)>),
     Range(Rc<Range>),
+    Pair(Rc<(Value, Value)>),
+    /// `Dict` or `Set` (`dict.rs`): a value, as arrays are.
+    Dict(Rc<crate::dict::Dict>),
+    /// `Ref(x)`: a shared cell.
+    Cell(Rc<crate::dict::CellVal>),
     Struct(Rc<StructVal>),
     /// `mutable struct`: shared, reference semantics (opt-in).
     MStruct(Rc<RefCell<StructVal>>),
@@ -95,7 +101,52 @@ pub enum ArrData {
     F64(Vec<f64>),
     I64(Vec<i64>),
     Bool(Vec<bool>),
-    Any(Vec<Value>),
+    Any(AnyVec),
+}
+
+/// Elements of any type. `t`: the declared element type (`String[]`, `Vector{Shape}(undef, n)`);
+/// without one it is inferred from the elements.
+#[derive(Clone, Debug, Default)]
+pub struct AnyVec {
+    pub v: Vec<Value>,
+    pub t: Option<Rc<Type>>,
+}
+
+impl AnyVec {
+    pub fn typed(v: Vec<Value>, t: &Type) -> AnyVec {
+        AnyVec { v, t: Some(Rc::new(t.clone())) }
+    }
+    /// The same element type, other elements.
+    pub fn with(&self, v: Vec<Value>) -> AnyVec {
+        AnyVec { v, t: self.t.clone() }
+    }
+}
+
+impl From<Vec<Value>> for AnyVec {
+    fn from(v: Vec<Value>) -> AnyVec {
+        AnyVec { v, t: None }
+    }
+}
+
+impl std::ops::Deref for AnyVec {
+    type Target = Vec<Value>;
+    fn deref(&self) -> &Vec<Value> {
+        &self.v
+    }
+}
+
+impl std::ops::DerefMut for AnyVec {
+    fn deref_mut(&mut self) -> &mut Vec<Value> {
+        &mut self.v
+    }
+}
+
+impl<'a> IntoIterator for &'a AnyVec {
+    type Item = &'a Value;
+    type IntoIter = std::slice::Iter<'a, Value>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.v.iter()
+    }
 }
 
 #[derive(Clone)]
@@ -134,7 +185,7 @@ impl Array {
         Array { dims: vec![v.len()], data: ArrData::I64(v) }
     }
     pub fn vec_any(v: Vec<Value>) -> Array {
-        Array { dims: vec![v.len()], data: ArrData::Any(v) }
+        Array { dims: vec![v.len()], data: ArrData::Any(v.into()) }
     }
     /// Build a vector from values, choosing the tightest storage (like Julia's `[a, b, c]`).
     pub fn from_values(vals: Vec<Value>, dims: Vec<usize>) -> Array {
@@ -145,7 +196,7 @@ impl Array {
         } else if !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Bool(_))) {
             ArrData::Bool(vals.iter().map(|v| matches!(v, Value::Bool(true))).collect())
         } else {
-            ArrData::Any(vals)
+            ArrData::Any(vals.into())
         };
         Array { dims, data }
     }
@@ -155,14 +206,23 @@ impl Array {
             ArrData::I64(_) => Type::Int64,
             ArrData::Bool(_) => Type::Bool,
             ArrData::Any(v) => {
-                // Julia would have inferred a concrete eltype for homogeneous literals
+                if let Some(t) = &v.t {
+                    return (**t).clone();
+                }
+                // Julia would have inferred the element type of a literal
                 let mut t: Option<Type> = None;
                 for x in v {
                     let tx = type_of_simple(x);
                     match &t {
                         None => t = Some(tx),
                         Some(t0) if *t0 == tx => {}
-                        _ => return Type::Any,
+                        Some(t0) => {
+                            let j = typejoin(t0, &tx);
+                            if j == Type::Any {
+                                return j;
+                            }
+                            t = Some(j);
+                        }
                     }
                 }
                 t.unwrap_or(Type::Any)
@@ -214,6 +274,9 @@ impl Value {
 pub enum Type {
     Any,
     Nothing,
+    Missing,
+    /// `Pair`, `Dict`, `Set`, `Ref` with their parameters (none, or `None`: unconstrained)
+    Param(Gen, Vec<Option<Type>>),
     Bool,
     Int64,
     Float64,
@@ -232,19 +295,146 @@ pub enum Type {
     Range,
     Function,
     DataType,
+    /// `Type{T}`: the type `T` itself (`f(::Type{Int})`)
+    TypeOf(Box<Type>),
+    /// `Type{<:T}`
+    TypeSub(Box<Type>),
     Struct(u32),
     Abstract(u32),
     /// `Value::Foreign` (any runtime, any type there)
     Foreign,
-    /// `Union{A, B, ...}`, for `isa`, `<:` and dispatch: no member a subtype of another, in Julia's
-    /// printing order (built by `TypeRegistry::union`); empty = `Union{}`. Element types, type
-    /// parameters and struct fields treat unions as `Any`.
+    /// `Union{A, B, ...}`, for `isa`, `<:`, dispatch and element types: no member a subtype of
+    /// another, in Julia's printing order (built by `TypeRegistry::union`); empty = `Union{}`.
     Union(Vec<Type>),
+}
+
+/// The built-in generic types of `dict.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Gen {
+    Pair,
+    Dict,
+    Set,
+    Ref,
+}
+
+impl Gen {
+    pub fn name(self) -> &'static str {
+        match self {
+            Gen::Pair => "Pair",
+            Gen::Dict => "Dict",
+            Gen::Set => "Set",
+            Gen::Ref => "Base.RefValue",
+        }
+    }
+}
+
+thread_local! {
+    /// Supertypes of the structs and abstract types of this thread's interpreter (for `typejoin`,
+    /// which has no registry at hand).
+    static SUPERS: RefCell<(Vec<Option<u32>>, Vec<Option<u32>>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+pub fn set_supertype(is_struct: bool, id: u32, sup: Option<u32>) {
+    SUPERS.with(|s| {
+        let mut s = s.borrow_mut();
+        let v = if is_struct { &mut s.0 } else { &mut s.1 };
+        if v.len() <= id as usize {
+            v.resize(id as usize + 1, None);
+        }
+        v[id as usize] = sup;
+    })
+}
+
+/// The abstract types above `t`, nearest first (user-defined types).
+fn abstract_chain(t: &Type) -> Vec<u32> {
+    SUPERS.with(|s| {
+        let s = s.borrow();
+        let mut out = Vec::new();
+        let mut next = match t {
+            Type::Struct(i) => s.0.get(*i as usize).copied().flatten(),
+            Type::Abstract(i) => Some(*i),
+            _ => None,
+        };
+        while let Some(a) = next {
+            out.push(a);
+            next = s.1.get(a as usize).copied().flatten();
+        }
+        out
+    })
+}
+
+/// Julia's `promote_typejoin`: the element type of a literal holding both types.
+pub fn typejoin(a: &Type, b: &Type) -> Type {
+    if a == b {
+        return a.clone();
+    }
+    let single = |t: &Type| matches!(t, Type::Nothing | Type::Missing);
+    // `nothing` and `missing` join as unions
+    let parts = |t: &Type| -> (Vec<Type>, Vec<Type>) {
+        match t {
+            Type::Union(ts) => ts.iter().cloned().partition(|t| matches!(t, Type::Nothing | Type::Missing)),
+            t if matches!(t, Type::Nothing | Type::Missing) => (vec![t.clone()], vec![]),
+            t => (vec![], vec![t.clone()]),
+        }
+    };
+    if single(a) || single(b) || matches!(a, Type::Union(_)) || matches!(b, Type::Union(_)) {
+        let ((mut s, o1), (s2, o2)) = (parts(a), parts(b));
+        s.extend(s2);
+        s.sort_by_key(|t| matches!(t, Type::Nothing) as u8);
+        s.dedup();
+        let other = match (&o1[..], &o2[..]) {
+            ([], []) => None,
+            ([x], []) | ([], [x]) => Some(x.clone()),
+            ([x], [y]) => Some(typejoin(x, y)),
+            _ => Some(Type::Any),
+        };
+        return match other {
+            Some(Type::Any) => Type::Any,
+            Some(t) => {
+                s.push(t);
+                Type::Union(s)
+            }
+            None if s.len() == 1 => s.pop().unwrap(),
+            None => Type::Union(s),
+        };
+    }
+    let reg = TypeRegistry::default();
+    match (a, b) {
+        (Type::Struct(_) | Type::Abstract(_), Type::Struct(_) | Type::Abstract(_)) => {
+            let (x, y) = (abstract_chain(a), abstract_chain(b));
+            match x.iter().find(|t| y.contains(t)) {
+                Some(t) => Type::Abstract(*t),
+                None => Type::Any,
+            }
+        }
+        (Type::Tuple(Some(x)), Type::Tuple(Some(y))) if x.len() == y.len() => Type::Tuple(Some(x.iter().zip(y).map(|(p, q)| typejoin(p, q)).collect())),
+        (Type::Param(g, x), Type::Param(h, y)) if g == h => {
+            let ps: Vec<Option<Type>> = x.iter().zip(y).map(|(p, q)| if p == q { p.clone() } else { None }).collect();
+            Type::Param(*g, if ps.iter().all(|p| p.is_none()) { vec![] } else { ps })
+        }
+        (Type::Array(_, n), Type::Array(_, m)) if n == m => Type::Any,
+        _ => [Type::Integer, Type::Real, Type::Number].into_iter().find(|t| reg.subtype(a, t) && reg.subtype(b, t)).unwrap_or(Type::Any),
+    }
+}
+
+/// Types whose arrays Julia prints without an element type.
+fn typeinfo_implicit(t: &Type) -> bool {
+    match t {
+        Type::Float64 | Type::Int64 | Type::Char | Type::String | Type::Symbol | Type::Nothing | Type::Missing => true,
+        Type::Array(Some(e), Some(_)) => typeinfo_implicit(e),
+        Type::Tuple(Some(ts)) => ts.iter().all(typeinfo_implicit),
+        Type::Param(Gen::Pair | Gen::Dict, ps) => ps.len() == 2 && ps.iter().all(|p| p.as_ref().is_some_and(typeinfo_implicit)),
+        _ => false,
+    }
 }
 
 pub fn type_of_simple(v: &Value) -> Type {
     match v {
         Value::Nothing | Value::Undef => Type::Nothing,
+        Value::Missing => Type::Missing,
+        Value::Pair(p) => Type::Param(Gen::Pair, vec![Some(type_of_simple(&p.0)), Some(type_of_simple(&p.1))]),
+        Value::Dict(d) => d.ty(),
+        Value::Cell(c) => Type::Param(Gen::Ref, vec![Some(c.t.clone())]),
         Value::Bool(_) => Type::Bool,
         Value::Int(_) => Type::Int64,
         Value::Float(_) => Type::Float64,
@@ -268,6 +458,20 @@ pub fn type_of_simple(v: &Value) -> Type {
 pub struct TypeRegistry {
     pub structs: Vec<StructDef>,
     pub abstracts: Vec<AbstractDef>,
+    /// What to show for particular objects (by address), instead of the default form: structs with
+    /// a `show` method, functions. Set by `builtins::show_string` while it shows a value.
+    pub custom: RefCell<std::collections::HashMap<usize, String>>,
+}
+
+/// The identity of an object in `TypeRegistry::custom`.
+pub fn object_key(v: &Value) -> Option<usize> {
+    Some(match v {
+        Value::Struct(s) => Rc::as_ptr(s) as usize,
+        Value::MStruct(s) => Rc::as_ptr(s) as *const u8 as usize,
+        // (small numbers are no addresses)
+        Value::Func(f) => *f as usize + 1,
+        _ => return None,
+    })
 }
 
 pub struct StructDef {
@@ -290,6 +494,18 @@ impl TypeRegistry {
         match t {
             Type::Any => "Any".into(),
             Type::Nothing => "Nothing".into(),
+            Type::Missing => "Missing".into(),
+            Type::Param(g, ps) => {
+                let mut ps = &ps[..];
+                while let [rest @ .., None] = ps {
+                    ps = rest;
+                }
+                if ps.is_empty() {
+                    return if *g == Gen::Ref { "Ref".into() } else { g.name().into() };
+                }
+                let names: Vec<String> = ps.iter().map(|p| p.as_ref().map_or("<:Any".into(), |t| self.type_name(t))).collect();
+                format!("{}{{{}}}", g.name(), names.join(", "))
+            }
             Type::Bool => "Bool".into(),
             Type::Int64 => "Int64".into(),
             Type::Float64 => "Float64".into(),
@@ -317,6 +533,8 @@ impl TypeRegistry {
             Type::Range => "AbstractRange".into(),
             Type::Function => "Function".into(),
             Type::DataType => "DataType".into(),
+            Type::TypeOf(t) => format!("Type{{{}}}", self.type_name(t)),
+            Type::TypeSub(t) => format!("Type{{<:{}}}", self.type_name(t)),
             Type::Struct(i) => self.structs[*i as usize].name.to_string(),
             Type::Abstract(i) => self.abstracts[*i as usize].name.to_string(),
             Type::Foreign => "ForeignObject".into(),
@@ -345,7 +563,7 @@ impl TypeRegistry {
             return out.pop().unwrap();
         }
         let rank = |t: &Type| match t {
-            Type::Nothing => 0,
+            Type::Nothing | Type::Missing => 0,
             Type::Bool | Type::Char | Type::Int64 | Type::Float64 => 1,
             _ => 2,
         };
@@ -400,6 +618,11 @@ impl TypeRegistry {
                 };
                 e_ok && n_ok
             }
+            (Type::Param(g, xs), Type::Param(h, ys)) => {
+                g == h && ys.iter().enumerate().all(|(i, y)| y.is_none() || xs.get(i).is_some_and(|x| x == y))
+            }
+            (Type::TypeOf(_) | Type::TypeSub(_), Type::DataType) => true,
+            (Type::TypeOf(x) | Type::TypeSub(x), Type::TypeSub(y)) => self.subtype(x, y),
             (Type::Tuple(_), Type::Tuple(None)) => true,
             (Type::Tuple(Some(xs)), Type::Tuple(Some(ys))) => {
                 xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.subtype(x, y))
@@ -432,6 +655,8 @@ impl TypeRegistry {
         match (v, t) {
             (_, Type::Any) => true,
             (_, Type::Union(ts)) => ts.iter().any(|t| self.isa(v, t)),
+            (Value::Type(t), Type::TypeOf(x)) => **t == **x,
+            (Value::Type(t), Type::TypeSub(x)) => self.subtype(t, x),
             (Value::Range(_), Type::Array(e, n)) => {
                 let r_e = match v {
                     Value::Range(r) => match **r {
@@ -482,6 +707,15 @@ impl TypeRegistry {
     fn show_into(&self, v: &Value, out: &mut String, in_container: bool) {
         match v {
             Value::Nothing => out.push_str("nothing"),
+            Value::Missing => out.push_str("missing"),
+            Value::Pair(p) => self.show_pair(p, None, out),
+            Value::Dict(d) => self.show_dict(d, true, out),
+            Value::Cell(c) => {
+                out.push_str(&self.type_name(&Type::Param(Gen::Ref, vec![Some(c.t.clone())])));
+                out.push('(');
+                self.show_ctx(&c.v.borrow(), Some(&c.t), out);
+                out.push(')');
+            }
             Value::Undef => out.push_str("#undef"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Value::Int(i) => {
@@ -535,6 +769,9 @@ impl TypeRegistry {
                     let _ = write!(out, "{}:{}:{}", fmt_float(start), fmt_float(step), fmt_float(stop));
                 }
             },
+            Value::Struct(_) | Value::MStruct(_) | Value::Func(_) if object_key(v).is_some_and(|k| self.custom.borrow().contains_key(&k)) => {
+                out.push_str(&self.custom.borrow()[&object_key(v).unwrap()]);
+            }
             Value::Struct(s) => self.show_struct(s, out),
             Value::MStruct(s) => self.show_struct(&s.borrow(), out),
             Value::Func(_) | Value::Closure(_) => out.push_str("#<function>"),
@@ -542,6 +779,117 @@ impl TypeRegistry {
             Value::Foreign(f) => out.push_str(&crate::foreign::show(f, false)),
         }
         let _ = in_container;
+    }
+
+    /// Show `v` where its type is already known to be `ctx` (Julia's `:typeinfo`): `Bool`s as 1/0,
+    /// collections without their type.
+    fn show_ctx(&self, v: &Value, ctx: Option<&Type>, out: &mut String) {
+        match (v, ctx) {
+            (Value::Bool(b), Some(Type::Bool)) => out.push(if *b { '1' } else { '0' }),
+            (Value::Arr(a), Some(t)) if type_of_simple(v) == *t => self.show_array_body(a, out),
+            (Value::Pair(p), Some(Type::Param(Gen::Pair, ps))) if ps.len() == 2 => self.show_pair(p, Some((ps[0].as_ref(), ps[1].as_ref())), out),
+            (Value::Dict(d), Some(t)) if d.ty() == *t => self.show_dict(d, false, out),
+            (Value::Tuple(xs), Some(Type::Tuple(Some(ts)))) if xs.len() == ts.len() && xs.len() > 0 => {
+                out.push('(');
+                for (i, (x, t)) in xs.iter().zip(ts).enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    self.show_ctx(x, Some(t), out);
+                }
+                out.push_str(if xs.len() == 1 { ",)" } else { ")" });
+            }
+            _ => self.show_into(v, out, true),
+        }
+    }
+
+    fn show_pair(&self, p: &(Value, Value), ctx: Option<(Option<&Type>, Option<&Type>)>, out: &mut String) {
+        for (i, x) in [&p.0, &p.1].into_iter().enumerate() {
+            if i == 1 {
+                out.push_str(" => ");
+            }
+            let paren = matches!(x, Value::Pair(_));
+            if paren {
+                out.push('(');
+            }
+            let t = match ctx {
+                Some((a, b)) => if i == 0 { a } else { b },
+                None => None,
+            };
+            self.show_ctx(x, t, out);
+            if paren {
+                out.push(')');
+            }
+        }
+    }
+
+    /// `Dict("a" => 1)`, `Set([1, 2])`; `typed`: with the type when Julia shows it.
+    fn show_dict(&self, d: &crate::dict::Dict, typed: bool, out: &mut String) {
+        if d.set {
+            if d.is_empty() {
+                out.push_str(&if typed { self.type_name(&d.ty()) } else { "Set".into() });
+                out.push_str("()");
+                return;
+            }
+            out.push_str("Set(");
+            let mut a = Array::vec_any(d.items());
+            if let ArrData::Any(v) = &mut a.data {
+                v.t = Some(Rc::new(d.kt.clone()));
+            }
+            self.show_array_inline(&a, out);
+            out.push(')');
+            return;
+        }
+        let implicit = typeinfo_implicit(&d.kt) && typeinfo_implicit(&d.vt);
+        if typed && (d.is_empty() || !implicit) {
+            out.push_str(&self.type_name(&d.ty()));
+        } else {
+            out.push_str("Dict");
+        }
+        out.push('(');
+        for (i, (k, v)) in d.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            self.show_pair(&(k.clone(), v.clone()), Some((Some(&d.kt), Some(&d.vt))), out);
+        }
+        out.push(')');
+    }
+
+    /// Julia's text/plain form of a dictionary or set: a summary, then a line per element.
+    fn display_dict(&self, d: &crate::dict::Dict) -> String {
+        if d.is_empty() {
+            return self.show(&Value::Dict(Rc::new(d.clone())));
+        }
+        let n = d.len();
+        let what = match (d.set, n) {
+            (true, 1) => "element",
+            (true, _) => "elements",
+            (false, 1) => "entry",
+            (false, _) => "entries",
+        };
+        let mut out = format!("{} with {n} {what}:", self.type_name(&d.ty()));
+        let limit = DISPLAY_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        let rows = if limit { displaysize().0.saturating_sub(4).max(1) } else { usize::MAX };
+        let text = |v: &Value, t: &Type| {
+            let mut s = String::new();
+            self.show_ctx(v, Some(t), &mut s);
+            s
+        };
+        let items: Vec<(String, String)> = d.iter().take(rows).map(|(k, v)| (text(k, &d.kt), if d.set { String::new() } else { text(v, &d.vt) })).collect();
+        let w = if limit && !d.set { items.iter().map(|x| x.0.chars().count()).max().unwrap_or(0) } else { 0 };
+        for (i, (k, v)) in items.iter().enumerate() {
+            let more = i + 1 == rows && rows < n;
+            let k = if more { "⋮" } else { k };
+            out.push_str("\n  ");
+            out.push_str(k);
+            if !d.set {
+                out.push_str(&" ".repeat(w.saturating_sub(k.chars().count())));
+                out.push_str(" => ");
+                out.push_str(if more { "⋮" } else { v });
+            }
+        }
+        out
     }
 
     fn show_struct(&self, s: &StructVal, out: &mut String) {
@@ -560,20 +908,16 @@ impl TypeRegistry {
     pub fn elt_prefix(&self, a: &Array) -> String {
         let t = a.eltype();
         // Bool arrays keep the prefix and show their elements as 1/0: Bool[1, 0]
-        let implicit = matches!(t, Type::Float64 | Type::Int64 | Type::String | Type::Char | Type::Symbol | Type::Nothing | Type::Tuple(_));
-        if a.len() > 0 && implicit { String::new() } else { self.type_name(&t) }
-    }
-
-    /// An element as shown inside an array (Bool arrays show 1/0, as Julia).
-    fn show_elt(&self, a: &Array, i: usize, out: &mut String) {
-        match &a.data {
-            ArrData::Bool(b) => out.push(if b[i] { '1' } else { '0' }),
-            _ => self.show_into(&a.get(i), out, true),
-        }
+        if a.len() > 0 && typeinfo_implicit(&t) { String::new() } else { self.type_name(&t) }
     }
 
     fn show_array_inline(&self, a: &Array, out: &mut String) {
         out.push_str(&self.elt_prefix(a));
+        self.show_array_body(a, out);
+    }
+
+    fn show_array_body(&self, a: &Array, out: &mut String) {
+        let t = a.eltype();
         if a.dims.len() == 2 {
             let (m, n) = (a.dims[0], a.dims[1]);
             out.push('[');
@@ -585,10 +929,10 @@ impl TypeRegistry {
                     if j > 0 {
                         out.push(' ');
                     }
-                    self.show_elt(a, i + j * m, out);
+                    self.show_ctx(&a.get(i + j * m), Some(&t), out);
                 }
             }
-            out.push(']');
+            out.push_str(if n == 1 { ";;]" } else { "]" });
             return;
         }
         out.push('[');
@@ -596,7 +940,7 @@ impl TypeRegistry {
             if i > 0 {
                 out.push_str(", ");
             }
-            self.show_elt(a, i, out);
+            self.show_ctx(&a.get(i), Some(&t), out);
         }
         out.push(']');
     }
@@ -605,6 +949,7 @@ impl TypeRegistry {
     pub fn display(&self, v: &Value) -> String {
         match v {
             Value::Arr(a) => self.display_array(a),
+            Value::Dict(d) => self.display_dict(d),
             Value::Range(_) => self.show(v),
             Value::Func(_) | Value::Closure(_) => self.show(v),
             Value::Foreign(f) => crate::foreign::show(f, true),
@@ -636,6 +981,7 @@ impl TypeRegistry {
         }
         let (m, n) = (a.dims[0], if a.dims.len() == 2 { a.dims[1] } else { 1 });
         let compact = n > 1;
+        let elt = a.eltype();
         let cell = |i: usize, j: usize| -> (String, (usize, usize)) {
             let k = i + j * m;
             let mut s = String::new();
@@ -654,7 +1000,7 @@ impl TypeRegistry {
                         Some(true)
                     }
                     v => {
-                        self.show_into(&v, &mut s, true);
+                        self.show_ctx(&v, Some(&elt), &mut s);
                         None
                     }
                 },

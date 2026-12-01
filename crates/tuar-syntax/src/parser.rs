@@ -1377,11 +1377,15 @@ impl Parser {
                     break;
                 }
                 Tok::Semi | Tok::Newline => {
+                    let mut semi = matches!(t.tok, Tok::Semi);
                     self.pos += 1;
                     while matches!(self.toks[self.pos].tok, Tok::Newline | Tok::Semi) {
+                        semi |= matches!(self.toks[self.pos].tok, Tok::Semi);
                         self.pos += 1;
                     }
                     if matches!(self.toks[self.pos].tok, Tok::RBracket) {
+                        // `[1:3;]` is a vcat
+                        saw_row_sep |= semi;
                         continue;
                     }
                     saw_row_sep = true;

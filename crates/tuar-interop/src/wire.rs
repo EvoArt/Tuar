@@ -164,6 +164,14 @@ fn is_dataframe(it: &Interp, def: u32) -> bool {
 pub fn encode(it: &Interp, w: &mut Writer, v: &Value, dest: u8) {
     match v {
         Value::Nothing | Value::Undef => w.u8(tag::NOTHING),
+        Value::Missing => w.u8(tag::MISSING),
+        // (a pair goes as a tuple)
+        Value::Pair(p) => {
+            w.u8(tag::TUPLE);
+            w.u64(2);
+            encode(it, w, &p.0, dest);
+            encode(it, w, &p.1, dest);
+        }
         Value::Bool(b) => {
             w.u8(tag::BOOL);
             w.u8(*b as u8);
@@ -217,7 +225,7 @@ pub fn encode(it: &Interp, w: &mut Writer, v: &Value, dest: u8) {
         },
         Value::Struct(s) if is_dataframe(it, s.def) => encode_dataframe(it, w, s, dest),
         Value::Foreign(f) if f.rt == dest => w.handle(f.rt, f.id, f.callable, &f.type_name),
-        Value::Struct(_) | Value::MStruct(_) | Value::Func(_) | Value::Closure(_) | Value::Type(_) | Value::Foreign(_) => encode_handle(it, w, v),
+        Value::Struct(_) | Value::MStruct(_) | Value::Func(_) | Value::Closure(_) | Value::Type(_) | Value::Foreign(_) | Value::Dict(_) | Value::Cell(_) => encode_handle(it, w, v),
     }
 }
 
@@ -325,7 +333,8 @@ fn encode_dataframe(it: &Interp, w: &mut Writer, s: &StructVal, dest: u8) {
 pub fn decode(it: &mut Interp, r: &mut Reader) -> Result<Value, String> {
     let t = r.u8()?;
     Ok(match t {
-        tag::NOTHING | tag::MISSING => Value::Nothing,
+        tag::NOTHING => Value::Nothing,
+        tag::MISSING => Value::Missing,
         tag::BOOL => Value::Bool(r.u8()? != 0),
         tag::INT => Value::Int(r.i64()?),
         tag::FLOAT => Value::Float(r.f64()?),
@@ -396,14 +405,14 @@ fn decode_array(it: &mut Interp, r: &mut Reader) -> Result<Array, String> {
             for _ in 0..n {
                 v.push(Value::str(r.str()?));
             }
-            ArrData::Any(v)
+            ArrData::Any(v.into())
         }
         elt::ANY => {
             let mut v = Vec::with_capacity(n.min(1 << 20));
             for _ in 0..n {
                 v.push(decode(it, r)?);
             }
-            ArrData::Any(v)
+            ArrData::Any(v.into())
         }
         other => return Err(format!("interop: unknown array element type {other}")),
     };

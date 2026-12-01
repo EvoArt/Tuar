@@ -1,0 +1,7 @@
+# `missing`.
+println([1, missing, 3] .+ 1, " ", sum([1, missing]), " ", sum(skipmissing([1,missing,2.5])), " ", [1.0, missing] == [1.0, missing], " ", isequal([1.0, missing], [1.0, missing]))
+println(missing > 1, missing & false, " ", ismissing.([1, missing]), " ", coalesce.([1, missing], 0), " ", any(ismissing, [1, missing]))
+println(typeof([missing, 1.5]), typeof([nothing, "a"]), eltype([missing]), " ", Union{Missing,Float64}[1, 2], " ", Vector{Union{Missing,Int}}(missing, 2))
+println(sort([3, missing, 1]), " ", isless(1, missing), " ", max(1, missing), " ", abs(missing), " ", sqrt(missing), " ", missing === missing, " ", string(missing))
+try; if missing; end; catch e; println(sprint(showerror, e)); end
+display([1.0, missing, 2.25]); println(); display([1 missing; 3 4]); println(); display([nothing, 1]); println()

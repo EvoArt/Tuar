@@ -1,7 +1,134 @@
 # Small Base functions, loaded when used.
 
-# `missing` is `nothing` until Tuar has a real `missing` value
-ismissing(x) = x === nothing
+ismissing(x) = x === missing
+isnothing(x) = x === nothing
+mod1(x, n) = (m = mod(x, n); m == 0 ? n : m)
+allunique(xs) = length(unique(xs)) == length(xs)
+
+const ENV = _env()
+
+struct VersionNumber
+    major::Int
+    minor::Int
+    patch::Int
+    prerelease
+    build
+end
+VersionNumber(a::Int) = VersionNumber(a, 0, 0, (), ())
+VersionNumber(a::Int, b::Int) = VersionNumber(a, b, 0, (), ())
+VersionNumber(a::Int, b::Int, c::Int) = VersionNumber(a, b, c, (), ())
+function VersionNumber(s::String)
+    t = split(s, "-")
+    n = [parse(Int, x) for x in split(t[1], ".")]
+    VersionNumber(n[1], length(n) > 1 ? n[2] : 0, length(n) > 2 ? n[3] : 0, length(t) > 1 ? (t[2],) : (), ())
+end
+# the Julia version whose behaviour Tuar follows
+const VERSION = VersionNumber(1, 11, 1, (), ())
+isless(a::VersionNumber, b::VersionNumber) =
+    (a.major, a.minor, a.patch, isempty(a.prerelease) ? 1 : 0) < (b.major, b.minor, b.patch, isempty(b.prerelease) ? 1 : 0)
+print(io::IO, v::VersionNumber) = print(io, string(v))
+string(v::VersionNumber) = isempty(v.prerelease) ? "$(v.major).$(v.minor).$(v.patch)" : "$(v.major).$(v.minor).$(v.patch)-$(v.prerelease[1])"
+show(io::IO, v::VersionNumber) = print(io, "v\"", string(v), "\"")
+
+promote(a, b) = (a, b)
+promote(a::Int, b::Float64) = (float(a), b)
+promote(a::Float64, b::Int) = (a, float(b))
+
+function foldr(op, xs; init = nothing)
+    v = collect(xs)
+    n = length(v)
+    if init === nothing
+        n == 0 && throw(ArgumentError("reducing over an empty collection is not allowed; consider supplying `init` to the reducer"))
+        acc = v[n]
+        n -= 1
+    else
+        acc = init
+    end
+    for i in n:-1:1
+        acc = op(v[i], acc)
+    end
+    acc
+end
+
+# rows and columns, as vectors (copies)
+eachrow(A::AbstractMatrix) = [A[i, :] for i in 1:size(A, 1)]
+eachcol(A::AbstractMatrix) = [A[:, j] for j in 1:size(A, 2)]
+eachrow(v::AbstractVector) = [[x] for x in v]
+eachcol(v::AbstractVector) = [copy(v)]
+
+function mapslices(f, A::AbstractMatrix; dims)
+    if dims == 1
+        hcat([f(A[:, j]) for j in 1:size(A, 2)]...)
+    else
+        permutedims(hcat([f(A[i, :]) for i in 1:size(A, 1)]...))
+    end
+end
+
+function dropdims(A; dims)
+    d = dims isa Tuple ? dims : (dims,)
+    reshape(A, Tuple([size(A, k) for k in 1:ndims(A) if !(k in d)]))
+end
+
+# paths
+basename(p::String) = split(p, "/")[end]
+dirname(p::String) = join(split(p, "/")[1:end-1], "/")
+function splitext(p::String)
+    k = findlast('.', p)
+    (k === nothing || k == 1) && return (p, "")
+    (p[1:k-1], p[k:end])
+end
+
+# `Base.Iterators`: vectors, except for the endless ones
+function _iter_take(xs, n)
+    out = Any[]
+    n <= 0 && return out
+    for x in xs
+        push!(out, x)
+        length(out) == n && break
+    end
+    [x for x in out]
+end
+_iter_drop(xs, n) = [x for (i, x) in enumerate(xs) if i > n]
+_iter_product(a, b) = [(x, y) for x in a, y in b]
+_iter_product(a, b, c) = [(x, y, z) for x in a, y in b, z in c]
+_iter_flatten(xss) = [x for xs in xss for x in xs]
+function _iter_partition(xs, n)
+    v = xs isa AbstractRange ? xs : collect(xs)
+    [v[i:min(i + n - 1, length(v))] for i in 1:n:length(v)]
+end
+_iter_repeated(x, n) = fill(x, n)
+function _iter_takewhile(p, xs)
+    out = Any[]
+    for x in xs
+        p(x) || break
+        push!(out, x)
+    end
+    [x for x in out]
+end
+function _iter_dropwhile(p, xs)
+    out = Any[]
+    dropping = true
+    for x in xs
+        dropping = dropping && p(x)
+        dropping || push!(out, x)
+    end
+    [x for x in out]
+end
+struct _Endless
+    kind::Symbol
+    xs
+    step
+end
+_iter_repeated(x) = _Endless(:repeated, x, 0)
+_iter_cycle(xs) = _Endless(:cycle, collect(xs), 0)
+_iter_countfrom(a = 1, step = 1) = _Endless(:countfrom, a, step)
+function iterate(e::_Endless, i = 1)
+    e.kind === :repeated && return (e.xs, i + 1)
+    e.kind === :countfrom && return (e.xs + (i - 1) * e.step, i + 1)
+    n = length(e.xs)
+    n == 0 && return nothing
+    (e.xs[mod(i - 1, n) + 1], i + 1)
+end
 
 function something(args...)
     for x in args

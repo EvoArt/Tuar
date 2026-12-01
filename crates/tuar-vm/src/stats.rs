@@ -608,7 +608,7 @@ fn rand_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
                     for _ in 0..n {
                         vals.push(pick(it)?);
                     }
-                    Ok(Value::arr(Array { dims, data: ArrData::Any(vals) }))
+                    Ok(Value::arr(Array { dims, data: ArrData::Any(vals.into()) }))
                 }
             }
         }
@@ -640,7 +640,7 @@ fn rand_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
                             ArrData::F64(_) => ArrData::F64(vals.iter().map(|v| v.as_f64().unwrap()).collect()),
                             ArrData::I64(_) => ArrData::I64(vals.iter().map(|v| v.as_i64().unwrap()).collect()),
                             ArrData::Bool(_) => ArrData::Bool(vals.iter().map(|v| matches!(v, Value::Bool(true))).collect()),
-                            ArrData::Any(_) => ArrData::Any(vals),
+                            ArrData::Any(d) => ArrData::Any(d.with(vals)),
                         },
                         _ => return Ok(Value::arr(Array::from_values(vals, dims))),
                     };

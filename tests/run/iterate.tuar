@@ -1,0 +1,8 @@
+# User-defined iterators and Base.Iterators.
+struct Cnt; n::Int; end; Base.iterate(c::Cnt, s=1) = s > c.n ? nothing : (s, s+1); Base.length(c::Cnt) = c.n; Base.eltype(::Type{Cnt}) = Int
+println(sum(Cnt(3)), [x^2 for x in Cnt(3)], 2 in Cnt(3)); a, b = Cnt(2); println(a+b, maximum(Cnt(4)))
+for x in Cnt(5); x > 2 && break; println(x); end
+println([Cnt(2)...], (Cnt(2)...,))
+for (i, x) in zip(1:3, Iterators.cycle([7,8])); println(i, x); end
+for i in Iterators.countfrom(5); i > 7 && break; println(i); end
+println(collect(Iterators.take(Iterators.cycle([1,2]), 5)), collect(Iterators.drop(1:5, 3)), vec(collect(Iterators.product(1:2, [3,4]))))

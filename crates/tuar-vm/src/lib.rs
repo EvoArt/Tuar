@@ -3,6 +3,7 @@ pub mod ad;
 pub mod bayes;
 pub mod alloc;
 pub mod broadcast;
+pub mod dict;
 pub mod foreign;
 pub mod builtins;
 pub mod index;
@@ -22,6 +23,7 @@ pub mod table;
 mod textwidth;
 pub mod tier;
 pub mod value;
+pub mod warn;
 mod ziggurat;
 mod log_ext_table;
 

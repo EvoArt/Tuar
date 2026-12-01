@@ -1,7 +1,9 @@
 //! Modules and packages (docs/packages.md).
 //!
-//! Main keeps Tuar's flat namespace: its globals, and the standard library's, are stored under their
-//! plain names, so code without modules runs exactly as before. A global `x` owned by module `M`
+//! The standard library's globals are stored under their plain names, and so are Main's, unless
+//! Main defines a variable, type or function with a standard-library name (`lines = 5`): that one is
+//! Main's own, under the key `Main.lines`, and the standard library keeps its `lines` (as in Julia,
+//! where they are different modules' bindings). A global `x` owned by module `M`
 //! is stored under the key `M.x` (`M.Sub.x` in a submodule). Resolving a name inside a module, at
 //! lowering time: explicit imports (`import A: x`, `using A: x`), then the module's own names, then
 //! the exports of the modules it `using`s, then the standard library (the plain name).
@@ -33,6 +35,8 @@ pub struct Module {
     /// Module names visible here: itself, its submodules, packages it loaded.
     pub modules: HashMap<Sym, usize>,
     pub exports: Vec<Sym>,
+    /// Main only: standard-library names it defines for itself (keys `Main.x`).
+    pub shadows: HashSet<Sym>,
 }
 
 impl Module {
@@ -46,9 +50,13 @@ impl Module {
             imports: HashMap::new(),
             modules: HashMap::new(),
             exports: Vec::new(),
+            shadows: HashSet::new(),
         }
     }
 }
+
+/// Prefix of the keys of Main's own bindings of standard-library names.
+pub const SHADOW: &str = "Main.";
 
 /// One statement of a module body after `include` expansion, with the file it came from.
 struct Item {
@@ -71,6 +79,9 @@ impl Interp {
         if let Some(k) = md.imports.get(name) {
             return Some(k.clone());
         }
+        if m == MAIN && md.shadows.contains(name) {
+            return Some(format!("{SHADOW}{name}"));
+        }
         if md.own.contains(name) {
             return Some(format!("{}{name}", md.prefix));
         }
@@ -87,7 +98,46 @@ impl Interp {
     }
 
     fn plain_module(&self) -> bool {
-        self.cur_module == MAIN && self.modules[MAIN].usings.is_empty() && self.modules[MAIN].imports.is_empty()
+        // (the standard library sees its own names only)
+        self.base_mode || self.cur_module == MAIN && self.modules[MAIN].usings.is_empty() && self.modules[MAIN].imports.is_empty() && self.modules[MAIN].shadows.is_empty()
+    }
+
+    /// A module's name as Julia prints it (`Main.M`, a package's plain name).
+    pub fn module_name(&self, m: usize) -> String {
+        let name = self.modules[m].name.to_string();
+        if m == MAIN || self.packages.values().any(|p| *p == m) {
+            return name;
+        }
+        format!("{}.{name}", self.module_name(self.modules[m].parent))
+    }
+
+    /// Is `name` defined by the standard library (loaded or not)?
+    pub fn is_stdlib_name(&self, name: &str) -> bool {
+        self.is_tuar_stdlib_name(name) || self.is_base_global(name)
+    }
+
+    /// Is `name` defined by the part of the standard library written in Tuar, or a builtin Julia
+    /// programs commonly define a function of the same name of?
+    pub(crate) fn is_tuar_stdlib_name(&self, name: &str) -> bool {
+        static NAMES: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+        let names = NAMES.get_or_init(|| crate::interp::STDLIB_STMTS.iter().flat_map(|s| s.4.iter().copied()).collect());
+        names.contains(name) || crate::dict::SOFT.contains(&name)
+    }
+
+    /// Key for defining global variable or type `name` in the current module: in Main, a
+    /// standard-library name becomes Main's own binding.
+    pub(crate) fn def_var_key(&mut self, name: &str) -> String {
+        if !self.base_mode && self.cur_module == MAIN && !self.modules[MAIN].imports.contains_key(name) && self.is_stdlib_name(name) {
+            self.modules[MAIN].shadows.insert(Rc::from(name));
+            return format!("{SHADOW}{name}");
+        }
+        self.def_key(name)
+    }
+
+    /// Set a variable of the program (an embedder's assignment).
+    pub fn set_user_global(&mut self, name: &str, v: Value) {
+        let k = self.def_var_key(name);
+        self.set_global(&k, v);
     }
 
     /// Global slot for reading `name` in the current module (the lowerer's lookup).
@@ -119,6 +169,9 @@ impl Interp {
         if let Some(k) = self.modules[m].imports.get(name) {
             return k.clone();
         }
+        if m == MAIN && self.modules[MAIN].shadows.contains(name) {
+            return format!("{SHADOW}{name}");
+        }
         if m == MAIN {
             // Main: plain names, as always; recorded so they beat exports of `using`d packages
             if !self.modules[MAIN].own.contains(name) {
@@ -133,20 +186,21 @@ impl Interp {
     }
 
     pub fn global_def(&mut self, name: &str) -> u32 {
-        if self.plain_module() || self.base_mode {
-            if !self.base_mode && self.cur_module == MAIN {
-                self.def_key(name);
-            }
+        if self.base_mode {
             return self.global_id(name);
         }
-        let k = self.def_key(name);
+        let k = self.def_var_key(name);
         self.global_id(&k)
     }
 
     /// Value of global `name` as seen from the current module.
-    pub(crate) fn global_value_in(&self, name: &str) -> Option<&Value> {
+    pub fn global_value_in(&self, name: &str) -> Option<&Value> {
         let k = self.key_of(name);
-        self.global_value(&k)
+        match self.global_value(&k) {
+            // not assigned yet: still the standard library's
+            None if k.len() > name.len() && k.strip_prefix(SHADOW) == Some(name) => self.global_value(name),
+            v => v,
+        }
     }
 
     /// A module visible by `name` from the current module.
@@ -293,6 +347,17 @@ impl Interp {
         for n in names {
             if !self.modules[m].imports.contains_key(n.as_str()) {
                 self.modules[m].own.insert(Rc::from(n.as_str()));
+            }
+        }
+        // a variable or type of the program with a standard-library name is the program's
+        // throughout, also in functions defined before it
+        if m == MAIN {
+            let mut vars = Vec::new();
+            stmts.iter().for_each(|s| prescan_vars(s, &mut vars));
+            for n in vars {
+                if self.is_stdlib_name(&n) {
+                    self.def_var_key(&n);
+                }
             }
         }
     }
@@ -480,6 +545,22 @@ fn prescan(stmts: &[&Expr], out: &mut Vec<String>) {
     }
 }
 
+/// The variables and types (not functions) a top-level statement defines.
+fn prescan_vars(s: &Expr, out: &mut Vec<String>) {
+    match s {
+        Expr::Node(h, a) if h == "=" && a.len() == 2 => match &a[0] {
+            Expr::Node(h2, _) if h2 == "call" || h2 == "where" || (h2 == "::" && a[0].args()[0].is_head("call")) => {}
+            lhs => crate::lower::collect_lhs(lhs, out),
+        },
+        Expr::Node(h, a) if matches!(h.as_str(), "const" | "global" | "block" | "toplevel") => a.iter().for_each(|x| prescan_vars(x, out)),
+        Expr::Node(h, a) if h == "struct" => out.extend(type_name(&a[1])),
+        Expr::Node(h, a) if h == "abstract" => out.extend(type_name(&a[0])),
+        Expr::Node(h, a) if h == "macrocall" => a[1..].iter().for_each(|x| prescan_vars(x, out)),
+        Expr::Node(h, a) if h == "if" || h == "elseif" => a[1..].iter().for_each(|x| prescan_vars(x, out)),
+        _ => {}
+    }
+}
+
 fn prescan_one(s: &Expr, out: &mut Vec<String>) {
     match s {
         Expr::Node(h, a) if h == "function" => {
@@ -500,13 +581,7 @@ fn prescan_one(s: &Expr, out: &mut Vec<String>) {
                     out.push(n);
                 }
             }
-            Expr::Node(h2, b) if h2 == "tuple" => {
-                for x in b {
-                    if let Some(n) = x.as_sym() {
-                        out.push(n.to_string());
-                    }
-                }
-            }
+            Expr::Node(h2, _) if h2 == "tuple" => crate::lower::collect_lhs(&a[0], out),
             lhs => {
                 if let Some(n) = sig_name(lhs) {
                     out.push(n);

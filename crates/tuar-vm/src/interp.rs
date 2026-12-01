@@ -1,5 +1,5 @@
 //! T0 tier: tree-walking interpreter over lowered `Node`s.
-use crate::lower::{Arg, BinOp, CallCache, LValue, Lambda, Lowerer, Node, Pattern};
+use crate::lower::{Arg, BinOp, CallCache, LValue, Lambda, Lowerer, Node, PathOp, PathRoot, PathStep, Pattern};
 use crate::value::*;
 use tuar_syntax::Expr;
 use std::cell::Cell;
@@ -69,6 +69,15 @@ pub struct Function {
     pub builtin: Option<Builtin>,
     /// Owned by the Tuar standard library: extending it requires one of your own types (closed dispatch).
     pub base: bool,
+    /// What the builtin does with `missing`: nothing special, `missing` for a `missing` argument
+    /// (1), or for an array with one (2).
+    pub missing: u8,
+}
+
+impl Function {
+    fn new(name: Sym, base: bool) -> Function {
+        Function { name, methods: Vec::new(), builtin: None, base, missing: 0 }
+    }
 }
 
 const MAX_DEPTH: usize = 20_000;
@@ -132,6 +141,10 @@ pub struct Interp {
     pub packages: HashMap<String, usize>,
     pub(crate) loading_packages: Vec<String>,
     pub(crate) pkg_start: Option<std::path::PathBuf>,
+    /// Warnings given so far (`warn.rs`): message and line.
+    pub warnings: Vec<(String, u32)>,
+    /// Globals below this are the builtins' and the prelude's.
+    base_globals: usize,
 }
 
 mod stdlib_index {
@@ -187,9 +200,18 @@ impl Interp {
             packages: HashMap::new(),
             loading_packages: Vec::new(),
             pkg_start: None,
+            warnings: Vec::new(),
+            base_globals: 0,
         };
         crate::tier::clear_struct_layouts();
         crate::builtins::register(&mut it);
+        for (names, k) in [(crate::builtins::LIFT_MISSING, 1), (crate::builtins::REDUCE_MISSING, 2)] {
+            for n in names {
+                if let Some(f) = it.builtin_id(n) {
+                    it.fns[f as usize].missing = k;
+                }
+            }
+        }
         it.base_mode = true;
         if let Err(e) = it.run_source(include_str!("prelude.tuar")) {
             panic!("Tuar prelude failed to load: {}: {}", e.line, e.msg);
@@ -226,6 +248,7 @@ impl Interp {
                 panic!("Tuar standard library failed to load: {}", e.msg);
             }
         }
+        it.base_globals = it.globals.len();
         it
     }
 
@@ -246,6 +269,11 @@ impl Interp {
 
     pub fn global_value(&self, name: &str) -> Option<&Value> {
         self.global_ids.get(name).map(|id| &self.globals[*id as usize]).filter(|v| !matches!(v, Value::Undef))
+    }
+
+    /// Is global `name` one of the builtins (or the prelude's)?
+    pub(crate) fn is_base_global(&self, name: &str) -> bool {
+        self.global_ids.get(name).is_some_and(|id| (*id as usize) < self.base_globals && !matches!(self.globals[*id as usize], Value::Undef))
     }
 
     pub fn set_global(&mut self, name: &str, v: Value) {
@@ -277,7 +305,7 @@ impl Interp {
         }
         let fid = self.fns.len() as u32;
         let s: Sym = Rc::from(name);
-        self.fns.push(Function { name: s.clone(), methods: Vec::new(), builtin: None, base: true });
+        self.fns.push(Function::new(s.clone(), true));
         self.fn_by_name.insert(s, fid);
         self.set_global(name, Value::Func(fid));
         fid
@@ -472,7 +500,7 @@ impl Interp {
             Some(_) => Err(TuarError::new(format!("cannot define function `{name}`: it is already a variable"), line)),
             None => {
                 let fid = self.fns.len() as u32;
-                self.fns.push(Function { name: Rc::from(name), methods: Vec::new(), builtin: None, base: self.base_mode });
+                self.fns.push(Function::new(Rc::from(name), self.base_mode));
                 self.set_global(key, Value::Func(fid));
                 Ok(fid)
             }
@@ -488,6 +516,19 @@ impl Interp {
                 Some(m) if !q.as_sym().is_some_and(|s| crate::lower::KNOWN_MODULES.contains(&s)) => self.member_key(m, &sig.name),
                 _ => sig.name.clone(),
             },
+            None if !self.base_mode && self.cur_module == crate::modules::MAIN && self.is_tuar_stdlib_name(&sig.name) && !self.modules[0].shadows.contains(sig.name.as_str()) => {
+                // a standard-library function: a method for a type of the program's own extends
+                // it, anything else is the program's own function of that name
+                let mut owns = false;
+                for p in &sig.params {
+                    if let Some(t) = &p.ty {
+                        if let Ok(t) = self.resolve_type(t, &[], line) {
+                            owns |= self.involves_user_type(&t);
+                        }
+                    }
+                }
+                if owns || self.modules[0].imports.contains_key(sig.name.as_str()) { self.def_key(&sig.name) } else { self.def_var_key(&sig.name) }
+            }
             None => self.def_key(&sig.name),
         };
         // A standard-library function that is not loaded yet: a method for one of the user's own
@@ -564,7 +605,9 @@ impl Interp {
         let total = sig.params.len();
         for k in nreq..=total {
             let (params, body_e): (Vec<crate::lower::ParamSpec>, Expr) = if k == total {
-                (clone_params(&sig.params), body.clone())
+                let mut params = clone_params(&sig.params);
+                let prelude = crate::lower::static_params(&mut params, &sig.where_vars, body);
+                (params, crate::lower::with_prelude(prelude, body))
             } else {
                 // f(a, b=2) with 1 arg → f(a, 2)
                 let mut call = vec![Expr::Sym(sig.name.clone())];
@@ -608,7 +651,8 @@ impl Interp {
     fn involves_user_type(&self, t: &Type) -> bool {
         match t {
             Type::Struct(_) | Type::Abstract(_) => true,
-            Type::Array(Some(e), _) => self.involves_user_type(e),
+            Type::Array(Some(e), _) | Type::TypeOf(e) | Type::TypeSub(e) => self.involves_user_type(e),
+            Type::Param(_, ps) => ps.iter().flatten().any(|t| self.involves_user_type(t)),
             Type::Tuple(Some(ts)) => ts.iter().any(|t| self.involves_user_type(t)),
             _ => false,
         }
@@ -639,7 +683,7 @@ impl Interp {
             name_e = &name_e.args()[0];
         }
         let name = name_e.as_sym().ok_or_else(|| TuarError::new("invalid struct name", line))?.to_string();
-        let key = self.def_key(&name);
+        let key = self.def_var_key(&name);
         let mut fields = Vec::new();
         let mut ftypes = Vec::new();
         let mut inner: Vec<Expr> = Vec::new();
@@ -652,11 +696,7 @@ impl Interp {
                 }
                 Expr::Node(h, b) if h == "::" => {
                     fields.push(Rc::from(b[0].as_sym().unwrap_or("?")));
-                    // a union field is unchecked, like `Any`
-                    ftypes.push(match self.resolve_type(&b[1], &params, line)? {
-                        Type::Union(_) => Type::Any,
-                        t => t,
-                    });
+                    ftypes.push(self.resolve_type(&b[1], &params, line)?);
                 }
                 Expr::Str(_) => {}
                 Expr::Node(h, b) if (h == "function" || h == "=") && b.len() == 2 && is_method_def(&b[0]) => inner.push(f.clone()),
@@ -678,8 +718,9 @@ impl Interp {
             }
         }
         let sid = self.types.structs.len() as u32;
+        set_supertype(true, sid, supertype);
         let ctor = self.fns.len() as u32;
-        self.fns.push(Function { name: Rc::from(name.as_str()), methods: Vec::new(), builtin: None, base: self.base_mode });
+        self.fns.push(Function::new(Rc::from(name.as_str()), self.base_mode));
         let n = fields.len();
         let lam = Lambda {
             name: Rc::from(name.as_str()),
@@ -702,7 +743,9 @@ impl Interp {
             self.fns[ctor as usize].methods.push(Method::new(vec![Type::Any; n], false, Rc::new(lam)));
         } else {
             let nf = self.fns.len() as u32;
-            self.fns.push(Function { name: Rc::from(name.as_str()), methods: vec![Method::new(vec![Type::Any; n], false, Rc::new(lam))], builtin: None, base: self.base_mode });
+            let mut f = Function::new(Rc::from(name.as_str()), self.base_mode);
+            f.methods.push(Method::new(vec![Type::Any; n], false, Rc::new(lam)));
+            self.fns.push(f);
             self.set_global(&new_name, Value::Func(nf));
         }
         // compiled code holds immutable structs of Float64 / Int64 / Bool fields unboxed
@@ -735,7 +778,7 @@ impl Interp {
         let (name_e, sup) = if e.is_head("<:") { (&e.args()[0], Some(&e.args()[1])) } else { (e, None) };
         let name_e = if name_e.is_head("curly") { &name_e.args()[0] } else { name_e };
         let name = name_e.as_sym().ok_or_else(|| TuarError::new("invalid abstract type name", line))?.to_string();
-        let key = self.def_key(&name);
+        let key = self.def_var_key(&name);
         let supertype = match sup {
             Some(s) => match self.resolve_type(s, &[], line)? {
                 Type::Abstract(id) => Some(id),
@@ -747,6 +790,7 @@ impl Interp {
             return Ok(Value::Nothing);
         }
         let id = self.types.abstracts.len() as u32;
+        set_supertype(false, id, supertype);
         self.types.abstracts.push(AbstractDef { name: Rc::from(name.as_str()), supertype });
         self.set_global(&key, Value::Type(Rc::new(Type::Abstract(id))));
         Ok(Value::Nothing)
@@ -767,6 +811,11 @@ impl Interp {
                 let t = match s.as_str() {
                     "Any" => Type::Any,
                     "Nothing" => Type::Nothing,
+                    "Missing" => Type::Missing,
+                    "Pair" => Type::Param(Gen::Pair, vec![]),
+                    "Dict" | "AbstractDict" => Type::Param(Gen::Dict, vec![]),
+                    "Set" | "AbstractSet" => Type::Param(Gen::Set, vec![]),
+                    "Ref" | "RefValue" => Type::Param(Gen::Ref, vec![]),
                     "Bool" => Type::Bool,
                     "Int" | "Int64" => Type::Int64,
                     "Float64" => Type::Float64,
@@ -792,10 +841,10 @@ impl Interp {
                     }
                     _ => {
                         let k = self.key_of(s);
-                        if k == *s {
+                        if k == *s || self.global_value(&k).is_none() {
                             self.load_stdlib_name(s)?;
                         }
-                        match self.global_value(&k) {
+                        match self.global_value_in(s) {
                             Some(Value::Type(t)) => (**t).clone(),
                             _ => return Err(TuarError::new(format!("UndefVarError: type `{s}` not defined"), line)),
                         }
@@ -826,9 +875,22 @@ impl Interp {
                     "Array" | "AbstractArray" => Type::Array(elt(0), int_param(2)),
                     "Tuple" => Type::Tuple(if ps.iter().all(|p| p.is_some()) { Some(ps.into_iter().flatten().collect()) } else { None }),
                     "UnitRange" | "AbstractRange" | "StepRange" => Type::Range,
-                    "Type" => Type::DataType,
-                    // as an element type or type parameter a union is `Any`
-                    "Union" if param => Type::Any,
+                    "Type" => match (&a[1], ps.first().cloned().flatten()) {
+                        (Expr::Node(h, b), _) if h == "<:" && b.len() == 1 => match self.resolve_type_inner(&b[0], vars, line, false)? {
+                            Some(Type::Any) | None => Type::DataType,
+                            Some(t) => Type::TypeSub(Box::new(t)),
+                        },
+                        (_, Some(t)) => Type::TypeOf(Box::new(t)),
+                        // a type variable, with its bound
+                        (e, None) => match vars.iter().find(|(v, _)| e.as_sym() == Some(v)) {
+                            Some((_, Some(b))) if *b != Type::Any => Type::TypeSub(Box::new(b.clone())),
+                            _ => Type::DataType,
+                        },
+                    },
+                    "Pair" => Type::Param(Gen::Pair, ps),
+                    "Dict" | "AbstractDict" => Type::Param(Gen::Dict, ps),
+                    "Set" | "AbstractSet" => Type::Param(Gen::Set, ps),
+                    "Ref" | "RefValue" => Type::Param(Gen::Ref, ps),
                     "Union" => {
                         let mut ts = Vec::with_capacity(a.len() - 1);
                         for m in &a[1..] {
@@ -838,10 +900,10 @@ impl Interp {
                     }
                     _ => {
                         let k = self.key_of(base);
-                        if k == base {
+                        if k == base || self.global_value(&k).is_none() {
                             self.load_stdlib_name(base)?;
                         }
-                        match self.global_value(&k) {
+                        match self.global_value_in(base) {
                             Some(Value::Type(t)) => (**t).clone(),
                             _ => return Err(TuarError::new(format!("UndefVarError: type `{base}` not defined"), line)),
                         }
@@ -927,6 +989,9 @@ impl Interp {
         let f = &self.fns[fid as usize];
         if f.methods.is_empty() {
             if let Some(b) = f.builtin {
+                if f.missing != 0 && is_missing_call(f.missing, args) {
+                    return Ok(Value::Missing);
+                }
                 if has_foreign(args, kw) {
                     return self.call_builtin_foreign(fid, b, args, kw);
                 }
@@ -961,6 +1026,10 @@ impl Interp {
         };
         if m == NO_METHOD {
             if let Some(b) = self.fns[fid as usize].builtin {
+                let k = self.fns[fid as usize].missing;
+                if k != 0 && is_missing_call(k, args) {
+                    return Ok(Value::Missing);
+                }
                 if has_foreign(args, kw) {
                     return self.call_builtin_foreign(fid, b, args, kw);
                 }
@@ -1072,6 +1141,10 @@ impl Interp {
             let arity_ok = if m.vararg { tys.len() + 1 >= n } else { tys.len() == n };
             if !arity_ok {
                 continue;
+            }
+            // `f(::Type{T})`: the types say a type was passed, not which
+            if tys.iter().enumerate().any(|(k, t)| *t == Type::DataType && matches!(if k < n { &m.sig[k] } else { &m.sig[n - 1] }, Type::TypeOf(_) | Type::TypeSub(_))) {
+                return None;
             }
             let ok = tys.iter().enumerate().all(|(k, t)| self.types.subtype(t, if k < n { &m.sig[k] } else { &m.sig[n - 1] }));
             if !ok {
@@ -1199,6 +1272,10 @@ impl Interp {
             Value::Arr(a) => out.extend(a.to_values()),
             Value::Range(r) => out.extend((0..r.len()).map(|i| r.get(i))),
             Value::NamedTuple(nt) => out.extend(nt.1.iter().cloned()),
+            v @ (Value::Dict(_) | Value::Pair(_) | Value::Struct(_) | Value::MStruct(_) | Value::Str(_)) => {
+                let src = self.iter_source(v)?;
+                out.extend((0..src.len()).map(|i| src.get(i)));
+            }
             other => out.push(other),
         }
         Ok(())
@@ -1361,6 +1438,17 @@ impl Interp {
     #[cold]
     fn global_lazy(&mut self, g: u32) -> R {
         let name = self.global_names[g as usize].clone();
+        // Main's own binding of a standard-library name, before it is assigned
+        if let Some(n) = name.strip_prefix(crate::modules::SHADOW) {
+            if self.modules[0].shadows.contains(n) {
+                let n = n.to_string();
+                let id = self.global_id(&n);
+                return match &self.globals[id as usize] {
+                    Value::Undef => self.global_lazy(id),
+                    v => Ok(v.clone()),
+                };
+            }
+        }
         match self.load_stdlib_name(&name) {
             Ok(true) if !matches!(self.globals[g as usize], Value::Undef) => Ok(self.globals[g as usize].clone()),
             Ok(_) => Err(self.undef_global(g)),
@@ -1392,6 +1480,7 @@ impl Interp {
 
     fn undef_global(&self, g: u32) -> Ctrl {
         let name = &self.global_names[g as usize];
+        let name = name.strip_prefix(crate::modules::SHADOW).unwrap_or(name);
         self.err(format!("UndefVarError: `{name}` not defined"))
     }
 
@@ -1525,7 +1614,7 @@ impl Interp {
 
     #[inline(never)]
     fn eval_index(&mut self, base: &Node, idx: &[Node]) -> R {
-        let is_struct = |it: &Self, s: u32| matches!(it.stack[it.base + s as usize], Value::Struct(_) | Value::MStruct(_) | Value::Foreign(_));
+        let is_struct = |it: &Self, s: u32| matches!(it.stack[it.base + s as usize], Value::Struct(_) | Value::MStruct(_) | Value::Foreign(_) | Value::Dict(_) | Value::Cell(_) | Value::Pair(_) | Value::Type(_));
         if let Node::Local(s) = *base
             && !is_struct(self, s)
         {
@@ -1551,24 +1640,13 @@ impl Interp {
         for x in idx {
             iv.push(self.eval(x)?);
         }
-        if let Value::Foreign(_) = b {
-            let mut args = vec![b];
-            args.extend(iv);
-            return crate::foreign::fallback(self, "getindex", &args, &[]).unwrap_or_else(|| Err(self.err("cannot index a foreign object: no interop runtime is loaded")));
-        }
-        if let Value::Struct(_) | Value::MStruct(_) = b {
-            let fid = self.builtin_fid("getindex");
-            let mut args = vec![b];
-            args.extend(iv);
-            return self.call_fid(fid, &mut args, &[], None);
-        }
-        crate::index::getindex(&b, &iv).map_err(|m| self.err(m))
+        self.getindex_value(&b, iv)
     }
 
     #[inline(never)]
     fn eval_setindex(&mut self, target: LValue, idx: &[Node], val: &Node, broadcast: bool) -> R {
         let v = self.eval(val)?;
-        let is_struct = matches!(self.lv_slot(target), Value::Struct(_) | Value::MStruct(_));
+        let is_struct = matches!(self.lv_slot(target), Value::Struct(_) | Value::MStruct(_) | Value::Dict(_) | Value::Cell(_));
         if let [i] = idx
             && !is_struct
         {
@@ -1584,23 +1662,346 @@ impl Interp {
         }
         let line = self.line;
         let slot = self.lv_slot(target);
+        if let (Value::Dict(_) | Value::Cell(_), false) = (&*slot, broadcast) {
+            // (no user code runs: the variable may be moved out)
+            let mut x = std::mem::replace(slot, Value::Nothing);
+            let r = self.set_index_value(&mut x, iv, v.clone(), false);
+            *self.lv_slot(target) = x;
+            r?;
+            return Ok(v);
+        }
         if let (Value::Struct(_) | Value::MStruct(_), false) = (&*slot, broadcast) {
-            // `x[i...] = v` on a struct: `setindex!(x, v, i...)`, in-out (`x` takes its result)
-            let obj = slot.clone();
-            let fid = match self.global_value("setindex!") {
-                Some(Value::Func(f)) => *f,
-                _ => return Err(self.err("no setindex! method")),
+            // (a local is moved out meanwhile, so that its arrays stay unique)
+            let mut obj = match target {
+                LValue::Local(_) => std::mem::replace(slot, Value::Nothing),
+                LValue::Global(_) => slot.clone(),
             };
-            let mut args = vec![obj, v.clone()];
-            args.extend(iv);
-            self.call_fid(fid, &mut args, &[], None)?;
-            if let Some(x) = args.into_iter().next() {
-                self.assign(target, x)?;
+            let r = self.setindex_struct(&mut obj, iv, v.clone());
+            match target {
+                LValue::Local(_) => *self.lv_slot(target) = obj,
+                LValue::Global(_) if r.is_ok() => self.assign(target, obj)?,
+                _ => {}
             }
+            r?;
             return Ok(v);
         }
         crate::index::setindex(slot, &iv, v.clone(), broadcast).map_err(|m| Ctrl::Err(Box::new(TuarError::new(m, line))))?;
         Ok(v)
+    }
+
+    /// `x[i...] = v` on a struct: `setindex!(x, v, i...)`, in-out (`x` takes its result).
+    fn setindex_struct(&mut self, x: &mut Value, idx: Vec<Value>, v: Value) -> Result<(), Ctrl> {
+        let fid = match self.global_value("setindex!") {
+            Some(Value::Func(f)) => *f,
+            _ => return Err(self.err("no setindex! method")),
+        };
+        let mut args = vec![std::mem::replace(x, Value::Nothing), v];
+        args.extend(idx);
+        let r = self.call_fid(fid, &mut args, &[], None);
+        if let Some(y) = args.into_iter().next() {
+            *x = y;
+        }
+        r.map(|_| ())
+    }
+
+    /// `x[i...]` for any indexable value.
+    pub fn getindex_value(&mut self, b: &Value, iv: Vec<Value>) -> R {
+        match b {
+            Value::Foreign(_) => {
+                let mut args = vec![b.clone()];
+                args.extend(iv);
+                crate::foreign::fallback(self, "getindex", &args, &[]).unwrap_or_else(|| Err(self.err("cannot index a foreign object: no interop runtime is loaded")))
+            }
+            Value::Struct(_) | Value::MStruct(_) => {
+                let fid = self.builtin_fid("getindex");
+                let mut args = vec![b.clone()];
+                args.extend(iv);
+                self.call_fid(fid, &mut args, &[], None)
+            }
+            // `T[a, b]` where `T` is a variable
+            Value::Type(t) => crate::builtins::typed_vector(self, &t.clone(), iv),
+            Value::Dict(d) => crate::dict::dict_get(self, d, &iv),
+            Value::Cell(c) if iv.is_empty() => {
+                let v = c.v.borrow().clone();
+                if let Value::Undef = v {
+                    return Err(self.err("UndefRefError: access to undefined reference"));
+                }
+                Ok(v)
+            }
+            Value::Pair(p) => match iv[..] {
+                [Value::Int(1)] => Ok(p.0.clone()),
+                [Value::Int(2)] => Ok(p.1.clone()),
+                _ => Err(self.err("BoundsError: attempt to access Pair at an index other than 1 or 2")),
+            },
+            _ => crate::index::getindex(b, &iv).map_err(|m| self.err(m)),
+        }
+    }
+
+    // ------------------------------------------------------------------ nested assignment
+
+    /// `Node::SetPath`: evaluate the values and indices, move the root variable's value out, modify
+    /// it, put it back.
+    #[inline(never)]
+    fn eval_set_path(&mut self, root: &PathRoot, steps: &[PathStep], op: &PathOp) -> R {
+        let mut act = match op {
+            PathOp::Index { val, .. } => Act::Index(Vec::new(), self.eval(val)?, matches!(op, PathOp::Index { broadcast: true, .. })),
+            PathOp::Field { field, val } => Act::Field(field.clone(), self.eval(val)?),
+            PathOp::Broadcast { val } => Act::Broadcast(self.eval(val)?),
+            PathOp::Call { f, rest, kw } => {
+                let fv = self.eval(f)?;
+                let mut args = self.eval_args(rest)?;
+                args.insert(0, Value::Nothing);
+                let kw = self.eval_kw(kw)?;
+                // user code may look at the container being modified: it then gets a copy of the
+                // element instead of the element itself
+                let is_fn = |v: &Value| matches!(v, Value::Func(_) | Value::Closure(_));
+                let plain = matches!(fv, Value::Func(f) if self.fns[f as usize].methods.is_empty()) && !args.iter().any(is_fn) && !kw.iter().any(|(_, v)| is_fn(v));
+                Act::Call(fv, args, kw, plain)
+            }
+        };
+        let mut sv = Vec::with_capacity(steps.len());
+        for s in steps {
+            sv.push(match s {
+                PathStep::Field(f) => Step::Field(f.clone()),
+                PathStep::Index(ns) => Step::Index(self.eval_all(ns)?, false),
+                PathStep::View(ns) => Step::Index(self.eval_all(ns)?, true),
+            });
+        }
+        if let (PathOp::Index { idx, .. }, Act::Index(iv, ..)) = (op, &mut act) {
+            *iv = self.eval_all(idx)?;
+        }
+        match root {
+            PathRoot::Var(lv) => {
+                if let Value::Undef = self.lv_slot(*lv) {
+                    match lv {
+                        LValue::Global(g) => drop(self.global_lazy(*g)?),
+                        LValue::Local(_) => return Err(self.undef_local()),
+                    }
+                }
+                let slot = self.lv_slot(*lv);
+                // shared objects are modified in place (and user code may read the variable)
+                if matches!(slot, Value::MStruct(_) | Value::Cell(_) | Value::Foreign(_)) {
+                    let mut cur = slot.clone();
+                    return self.modify(&mut cur, &sv, &mut act);
+                }
+                let mut cur = std::mem::replace(slot, Value::Nothing);
+                let r = self.modify(&mut cur, &sv, &mut act);
+                *self.lv_slot(*lv) = cur;
+                r
+            }
+            PathRoot::Value(n, name) => {
+                let mut cur = self.eval(n)?;
+                let before = cur.clone();
+                let r = self.modify(&mut cur, &sv, &mut act)?;
+                if !same_object(&before, &cur) {
+                    return Err(self.err(if name.is_empty() {
+                        "nested assignment needs a variable (or a field of a mutable struct) at its root: Tuar arrays are values".to_string()
+                    } else if matches!(op, PathOp::Call { .. }) {
+                        format!("cannot modify `{name}` inside a closure: Tuar closures capture variables by value, so this would change only the closure's copy (return the new value, or use a `Ref`)")
+                    } else {
+                        format!("cannot assign into `{name}[...]` inside a closure: Tuar closures capture variables by value, so this would change only the closure's copy (return the new array instead)")
+                    }));
+                }
+                Ok(r)
+            }
+        }
+    }
+
+    fn eval_all(&mut self, ns: &[Node]) -> Result<Vec<Value>, Ctrl> {
+        let mut out = Vec::with_capacity(ns.len());
+        for n in ns {
+            out.push(self.eval(n)?);
+        }
+        Ok(out)
+    }
+
+    /// Apply `act` to the place that `steps` lead to inside `cur`.
+    fn modify(&mut self, cur: &mut Value, steps: &[Step], act: &mut Act) -> R {
+        let Some((step, rest)) = steps.split_first() else { return self.act(cur, act) };
+        // may the child be moved out while it is modified? (an in-out call may run user code)
+        let movable = |v: &Value| match v {
+            Value::MStruct(_) | Value::Cell(_) | Value::Foreign(_) => false,
+            Value::Struct(_) => matches!(rest.first(), Some(Step::Field(_))),
+            _ => !matches!(act, Act::Call(_, _, _, false)),
+        };
+        match step {
+            Step::Field(f) => {
+                let def = match &*cur {
+                    Value::Struct(s) => Some(s.def),
+                    Value::MStruct(s) => Some(s.borrow().def),
+                    _ => None,
+                };
+                let pos = def.and_then(|d| self.types.structs[d as usize].fields.iter().position(|x| x == f));
+                match (&mut *cur, pos) {
+                    (Value::MStruct(s), Some(i)) => {
+                        let s = s.clone();
+                        let mut child = {
+                            let mut b = s.borrow_mut();
+                            let m = movable(&b.fields[i]);
+                            if m { std::mem::replace(&mut b.fields[i], Value::Nothing) } else { b.fields[i].clone() }
+                        };
+                        let r = self.modify(&mut child, rest, act);
+                        let def = s.borrow().def;
+                        let t = &self.types.structs[def as usize].types[i];
+                        if *t != Type::Any && !self.types.isa(&child, t) {
+                            let t = t.clone();
+                            child = crate::builtins::convert_to(self, &t, child)?;
+                        }
+                        s.borrow_mut().fields[i] = child;
+                        r
+                    }
+                    (Value::Struct(s), Some(i)) => {
+                        let m = movable(&s.fields[i]);
+                        let sv = Rc::make_mut(s);
+                        let mut child = if m { std::mem::replace(&mut sv.fields[i], Value::Nothing) } else { sv.fields[i].clone() };
+                        let r = self.modify(&mut child, rest, act);
+                        if let Value::Struct(s) = cur {
+                            Rc::make_mut(s).fields[i] = child;
+                        }
+                        r
+                    }
+                    (Value::NamedTuple(nt), _) if nt.0.iter().any(|k| k == f) => {
+                        let i = nt.0.iter().position(|k| k == f).unwrap();
+                        let mut child = std::mem::replace(&mut Rc::make_mut(nt).1[i], Value::Nothing);
+                        let r = self.modify(&mut child, rest, act);
+                        if let Value::NamedTuple(nt) = cur {
+                            Rc::make_mut(nt).1[i] = child;
+                        }
+                        r
+                    }
+                    _ => {
+                        // a derived property (`df.x`): getproperty, modify, setproperty!
+                        let mut child = self.getfield(cur, f)?;
+                        let before = child.clone();
+                        let r = self.modify(&mut child, rest, act)?;
+                        if !same_object(&before, &child) {
+                            drop(before);
+                            self.set_field_value(cur, f, child)?;
+                        }
+                        Ok(r)
+                    }
+                }
+            }
+            Step::Index(idx, view) => {
+                match &mut *cur {
+                    Value::Arr(a) if matches!(a.data, ArrData::Any(_)) => {
+                        let p = match crate::index::scalar_position(a, idx) {
+                            Ok(p) => p,
+                            Err(m) => return Err(self.err(m)),
+                        };
+                        if let Some(p) = p {
+                            let ArrData::Any(d) = &mut Rc::make_mut(a).data else { unreachable!() };
+                            let mut child = if movable(&d[p]) { std::mem::replace(&mut d[p], Value::Nothing) } else { d[p].clone() };
+                            let r = self.modify(&mut child, rest, act);
+                            if let Value::Arr(a) = cur {
+                                if let ArrData::Any(d) = &mut Rc::make_mut(a).data {
+                                    d[p] = child;
+                                }
+                            }
+                            return r;
+                        }
+                    }
+                    Value::Tuple(t) => {
+                        if let [Value::Int(i)] = idx[..] {
+                            if i >= 1 && (i as usize) <= t.len() {
+                                let i = i as usize - 1;
+                                let mut child = std::mem::replace(&mut Rc::make_mut(t)[i], Value::Nothing);
+                                let r = self.modify(&mut child, rest, act);
+                                if let Value::Tuple(t) = cur {
+                                    Rc::make_mut(t)[i] = child;
+                                }
+                                return r;
+                            }
+                        }
+                    }
+                    Value::Dict(d) => {
+                        if let [k] = &idx[..] {
+                            let Some(p) = d.find(k) else { return Err(crate::dict::key_error(self, k)) };
+                            let mut child = {
+                                let d = Rc::make_mut(d);
+                                if movable(d.val_at(p)) { std::mem::replace(d.val_at_mut(p), Value::Nothing) } else { d.val_at(p).clone() }
+                            };
+                            let r = self.modify(&mut child, rest, act);
+                            if let Value::Dict(d) = cur {
+                                // (found again: the modification cannot have moved it)
+                                *Rc::make_mut(d).val_at_mut(p) = child;
+                            }
+                            return r;
+                        }
+                    }
+                    Value::Cell(c) if idx.is_empty() => {
+                        let c = c.clone();
+                        let m = movable(&c.v.borrow());
+                        let mut child = if m { c.v.replace(Value::Nothing) } else { c.v.borrow().clone() };
+                        let r = self.modify(&mut child, rest, act);
+                        *c.v.borrow_mut() = child;
+                        return r;
+                    }
+                    _ => {}
+                }
+                // a slice, or a struct with its own `getindex`
+                let mut child = self.getindex_value(cur, idx.clone())?;
+                let is_struct = matches!(cur, Value::Struct(_) | Value::MStruct(_));
+                if !*view && !is_struct {
+                    // `sort!(x[2:3])` changes the slice, not `x`, as in Julia
+                    return self.modify(&mut child, rest, act);
+                }
+                let before = child.clone();
+                let r = self.modify(&mut child, rest, act)?;
+                if !same_object(&before, &child) {
+                    drop(before);
+                    self.set_index_value(cur, idx.clone(), child, false)?;
+                }
+                Ok(r)
+            }
+        }
+    }
+
+    fn act(&mut self, cur: &mut Value, act: &mut Act) -> R {
+        match act {
+            Act::Index(idx, v, broadcast) => {
+                self.set_index_value(cur, std::mem::take(idx), v.clone(), *broadcast)?;
+                Ok(v.clone())
+            }
+            Act::Field(f, v) => {
+                self.set_field_value(cur, f, v.clone())?;
+                Ok(v.clone())
+            }
+            Act::Broadcast(v) => {
+                crate::index::broadcast_assign(cur, v.clone()).map_err(|m| self.err(m))?;
+                Ok(v.clone())
+            }
+            Act::Call(f, args, kw, _) => {
+                args[0] = std::mem::replace(cur, Value::Nothing);
+                let r = self.call_value(f, args, kw);
+                if !args.is_empty() {
+                    *cur = std::mem::replace(&mut args[0], Value::Nothing);
+                }
+                r
+            }
+        }
+    }
+
+    /// `x[i...] = v` (or `.= v`) where `x` is in `slot`.
+    pub fn set_index_value(&mut self, slot: &mut Value, idx: Vec<Value>, v: Value, broadcast: bool) -> Result<(), Ctrl> {
+        match slot {
+            Value::Struct(_) | Value::MStruct(_) if !broadcast => self.setindex_struct(slot, idx, v),
+            Value::Dict(d) => crate::dict::dict_set(self, d, &idx, v),
+            Value::Cell(c) if idx.is_empty() => c.clone().set(self, v),
+            _ => crate::index::setindex(slot, &idx, v, broadcast).map_err(|m| self.err(m)),
+        }
+    }
+
+    /// `x.f = v` where `x` is in `slot`.
+    fn set_field_value(&mut self, slot: &mut Value, field: &Sym, v: Value) -> Result<(), Ctrl> {
+        if let Some(r) = self.setproperty_hook(slot, field, &v) {
+            let (_, x) = r?;
+            if let Some(x) = x {
+                *slot = x;
+            }
+            return Ok(());
+        }
+        self.set_field(slot, field, v).map(|_| ())
     }
 
     /// `x.f`, with an inline cache of the field position for structs.
@@ -1640,6 +2041,21 @@ impl Interp {
             }
             Node::ForIter { pat, iter, body } => {
                 let it = self.eval(iter)?;
+                if matches!(it, Value::Struct(_) | Value::MStruct(_)) && self.has_iterate(&it) {
+                    // a user-defined iterator, one element at a time
+                    let mut next = self.iterate(&it, None)?;
+                    while let Some((x, state)) = next {
+                        self.poll_interrupt()?;
+                        self.bind_pattern(pat, x)?;
+                        match self.eval(body) {
+                            Ok(_) | Err(Ctrl::Continue) => {}
+                            Err(Ctrl::Break) => break,
+                            Err(e) => return Err(e),
+                        }
+                        next = self.iterate(&it, Some(state))?;
+                    }
+                    return Ok(Value::Nothing);
+                }
                 let items = self.iter_source(it)?;
                 let n = items.len();
                 for i in 0..n {
@@ -1702,7 +2118,12 @@ impl Interp {
             Node::Vect(args) => {
                 let vals = self.eval_args(args)?;
                 let n = vals.len();
-                Ok(Value::arr(Array::from_values(vals, vec![n])))
+                let mut a = Array::from_values(vals, vec![n]);
+                if let (0, ArrData::Any(d)) = (n, &mut a.data) {
+                    // `[]` is a `Vector{Any}`, whatever is pushed into it
+                    d.t = Some(Rc::new(Type::Any));
+                }
+                Ok(Value::arr(a))
             }
             Node::HCat(xs) => {
                 let mut vals = Vec::with_capacity(xs.len());
@@ -1737,31 +2158,22 @@ impl Interp {
             Node::SetField { obj, field, val, target } => {
                 let o = self.eval(obj)?;
                 let v = self.eval(val)?;
-                if let Some(r) = self.setproperty_hook(&o, field, &v, *target) {
-                    return r;
+                if let Some(r) = self.setproperty_hook(&o, field, &v) {
+                    let (_, x) = r?;
+                    if let (Some(lv), Some(x)) = (target, x) {
+                        self.assign(*lv, x)?;
+                    }
+                    return Ok(v);
                 }
-                match &o {
-                    Value::MStruct(s) => {
-                        let def = s.borrow().def;
-                        let d = &self.types.structs[def as usize];
-                        let Some(i) = d.fields.iter().position(|f| f == field) else {
-                            let name = d.name.clone();
-                            return Err(self.err(format!("type {name} has no field {field}")));
-                        };
-                        let t = d.types[i].clone();
-                        let v = crate::builtins::convert_to(self, &t, v)?;
-                        s.borrow_mut().fields[i] = v.clone();
-                        Ok(v)
-                    }
-                    Value::Struct(s) => {
-                        let name = self.types.structs[s.def as usize].name.clone();
-                        Err(self.err(format!("setfield!: immutable struct of type {name} cannot be changed (use `mutable struct`, or build a new value)")))
-                    }
-                    other => {
-                        let t = self.type_name_of(other);
-                        Err(self.err(format!("cannot set field `{field}` of a value of type {t}")))
-                    }
+                self.set_field(&o, field, v)
+            }
+            Node::SetPath { root, steps, op } => self.eval_set_path(root, steps, op),
+            Node::Release(slots, x) => {
+                let r = self.eval(x);
+                for s in slots {
+                    self.stack[self.base + *s as usize] = Value::Undef;
                 }
+                r
             }
             Node::MakeClosure { lam, captures } => {
                 let mut caps = Vec::with_capacity(captures.len());
@@ -1895,6 +2307,36 @@ impl Interp {
         }
     }
 
+    /// `o.field = v` for a field of a mutable struct.
+    fn set_field(&mut self, o: &Value, field: &Sym, v: Value) -> R {
+        match o {
+            Value::MStruct(s) => {
+                let def = s.borrow().def;
+                let d = &self.types.structs[def as usize];
+                let Some(i) = d.fields.iter().position(|f| f == field) else {
+                    let name = d.name.clone();
+                    return Err(self.err(format!("type {name} has no field {field}")));
+                };
+                let t = d.types[i].clone();
+                let v = crate::builtins::convert_to(self, &t, v)?;
+                s.borrow_mut().fields[i] = v.clone();
+                Ok(v)
+            }
+            Value::Struct(s) => {
+                let name = self.types.structs[s.def as usize].name.clone();
+                Err(self.err(format!("setfield!: immutable struct of type {name} cannot be changed (use `mutable struct`, or build a new value)")))
+            }
+            Value::Cell(c) if &**field == "x" => {
+                c.set(self, v.clone())?;
+                Ok(v)
+            }
+            other => {
+                let t = self.type_name_of(other);
+                Err(self.err(format!("cannot set field `{field}` of a value of type {t}")))
+            }
+        }
+    }
+
     fn eval_kw(&mut self, kw: &[(Sym, Node)]) -> Result<Vec<(Sym, Value)>, Ctrl> {
         let mut out = Vec::with_capacity(kw.len());
         for (k, n) in kw {
@@ -2006,8 +2448,50 @@ impl Interp {
         }
     }
 
+    /// Does `x` have an `iterate` method of its own?
+    fn has_iterate(&mut self, x: &Value) -> bool {
+        self.has_method("iterate", &[type_of_simple(x)])
+    }
+
+    /// At most `n` elements of `x` (which may be an endless iterator of the program's own).
+    pub fn take_values(&mut self, x: &Value, n: usize) -> Result<Vec<Value>, Ctrl> {
+        if !self.has_iterate(x) {
+            return crate::builtins::values_of(self, x);
+        }
+        let mut out = Vec::new();
+        let mut next = if n == 0 { None } else { self.iterate(x, None)? };
+        while let Some((v, state)) = next {
+            out.push(v);
+            next = if out.len() < n { self.iterate(x, Some(state))? } else { None };
+        }
+        Ok(out)
+    }
+
+    /// `iterate(x[, state])`: the next element and state.
+    fn iterate(&mut self, x: &Value, state: Option<Value>) -> Result<Option<(Value, Value)>, Ctrl> {
+        let mut args = vec![x.clone()];
+        args.extend(state);
+        match self.call_global("iterate", &mut args)? {
+            Value::Nothing => Ok(None),
+            Value::Tuple(t) if t.len() == 2 => Ok(Some((t[0].clone(), t[1].clone()))),
+            _ => Err(self.err("iterate must return `nothing` or a tuple (element, state)")),
+        }
+    }
+
     pub fn iter_source(&mut self, v: Value) -> Result<IterSource, Ctrl> {
         Ok(match v {
+            Value::Dict(d) => IterSource::Vals(Rc::new(d.items())),
+            Value::Pair(p) => IterSource::Vals(Rc::new(vec![p.0.clone(), p.1.clone()])),
+            Value::Struct(_) | Value::MStruct(_) if self.has_iterate(&v) => {
+                let mut out = Vec::new();
+                let mut next = self.iterate(&v, None)?;
+                while let Some((x, state)) = next {
+                    self.poll_interrupt()?;
+                    out.push(x);
+                    next = self.iterate(&v, Some(state))?;
+                }
+                IterSource::Vals(Rc::new(out))
+            }
             Value::Arr(a) => IterSource::Arr(a),
             Value::Range(r) => IterSource::Range(r),
             Value::Tuple(t) => IterSource::Vals(t),
@@ -2098,8 +2582,9 @@ impl Interp {
     }
 
     /// `x.name = v` for a struct without that field, or an immutable one: `setproperty!(x, :name,
-    /// v)` if it has a method, called in-out (the variable `x` takes the updated value).
-    fn setproperty_hook(&mut self, o: &Value, field: &str, v: &Value, target: Option<LValue>) -> Option<R> {
+    /// v)` if it has a method, called in-out (the variable `x` takes the updated value, returned
+    /// second).
+    fn setproperty_hook(&mut self, o: &Value, field: &str, v: &Value) -> Option<Result<(Value, Option<Value>), Ctrl>> {
         let def = match o {
             Value::Struct(s) => s.def,
             Value::MStruct(s) => s.borrow().def,
@@ -2117,12 +2602,7 @@ impl Interp {
         self.dispatch_types(fid, &tys)?;
         let mut args = vec![o.clone(), Value::Sym(Rc::from(field)), v.clone()];
         let r = self.call_fid(fid, &mut args, &[], None);
-        if let (Ok(_), Some(lv), Some(x)) = (&r, target, args.into_iter().next()) {
-            if let Err(e) = self.assign(lv, x) {
-                return Some(Err(e));
-            }
-        }
-        Some(r.map(|_| v.clone()))
+        Some(r.map(|r| (r, args.into_iter().next())))
     }
 
     pub fn getfield(&mut self, o: &Value, field: &str) -> R {
@@ -2151,6 +2631,9 @@ impl Interp {
                     }
                 }
             }
+            Value::Pair(p) if field == "first" => Ok(p.0.clone()),
+            Value::Pair(p) if field == "second" => Ok(p.1.clone()),
+            Value::Cell(c) if field == "x" => Ok(c.v.borrow().clone()),
             Value::NamedTuple(nt) => match nt.0.iter().position(|f| &**f == field) {
                 Some(i) => Ok(nt.1[i].clone()),
                 None => Err(self.err(format!("type NamedTuple has no field {field}"))),
@@ -2236,6 +2719,9 @@ impl Interp {
                     let same = crate::builtins::egal(&x, &y);
                     return Ok(Value::Bool(same == (op == Egal)));
                 }
+                if matches!(x, Value::Missing) || matches!(y, Value::Missing) {
+                    return Ok(Value::Missing);
+                }
                 if op == Ne {
                     let eq = self.builtin_fid("==");
                     let r = self.call_fid(eq, &mut vec![x, y], &[], None)?;
@@ -2319,6 +2805,34 @@ impl Interp {
             let last = first + src[start as usize..end as usize].matches('\n').count() as u32;
             (line <= last).then_some(file)
         })
+    }
+}
+
+/// An evaluated step of a nested place.
+enum Step {
+    Field(Sym),
+    /// indices; write a slice back? (`@view`)
+    Index(Vec<Value>, bool),
+}
+
+/// What a nested assignment does at its place.
+enum Act {
+    Index(Vec<Value>, Value, bool),
+    Field(Sym, Value),
+    Broadcast(Value),
+    /// function, arguments (the place's value goes first), keywords, runs no user code
+    Call(Value, Vec<Value>, Vec<(Sym, Value)>, bool),
+}
+
+/// Is `b` still the value `a` was (nothing was replaced or updated)?
+fn same_object(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Arr(x), Value::Arr(y)) => Rc::ptr_eq(x, y),
+        (Value::Tuple(x), Value::Tuple(y)) => Rc::ptr_eq(x, y),
+        (Value::NamedTuple(x), Value::NamedTuple(y)) => Rc::ptr_eq(x, y),
+        (Value::Struct(x), Value::Struct(y)) => Rc::ptr_eq(x, y),
+        (Value::Dict(x), Value::Dict(y)) => Rc::ptr_eq(x, y),
+        _ => crate::builtins::egal(a, b),
     }
 }
 
@@ -2464,7 +2978,7 @@ fn rename_new(e: &Expr, new_name: &str) -> Expr {
 
 fn clone_params(p: &[crate::lower::ParamSpec]) -> Vec<crate::lower::ParamSpec> {
     p.iter()
-        .map(|x| crate::lower::ParamSpec { name: x.name.clone(), ty: x.ty.clone(), default: x.default.clone(), vararg: x.vararg })
+        .map(|x| crate::lower::ParamSpec { name: x.name.clone(), ty: x.ty.clone(), default: x.default.clone(), vararg: x.vararg, pattern: x.pattern.clone() })
         .collect()
 }
 
@@ -2565,6 +3079,15 @@ impl IterSource {
             IterSource::Vals(v) => v[i].clone(),
         }
     }
+}
+
+/// Is the result of a builtin of kind `k` (`Function::missing`) `missing`?
+fn is_missing_call(k: u8, args: &[Value]) -> bool {
+    let missing = |v: &Value| matches!(v, Value::Missing);
+    if k == 1 {
+        return args.iter().any(missing);
+    }
+    args.iter().any(|v| matches!(v, Value::Arr(a) if matches!(&a.data, ArrData::Any(d) if d.iter().any(missing))))
 }
 
 /// Does any argument refer to another runtime's object?

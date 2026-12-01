@@ -78,9 +78,15 @@ fn select(a: &Array, positions: Vec<usize>, dims: Vec<usize>) -> Array {
         ArrData::F64(v) => ArrData::F64(positions.iter().map(|&i| v[i]).collect()),
         ArrData::I64(v) => ArrData::I64(positions.iter().map(|&i| v[i]).collect()),
         ArrData::Bool(v) => ArrData::Bool(positions.iter().map(|&i| v[i]).collect()),
-        ArrData::Any(v) => ArrData::Any(positions.iter().map(|&i| v[i].clone()).collect()),
+        ArrData::Any(v) => ArrData::Any(v.with(positions.iter().map(|&i| v[i].clone()).collect())),
     };
     Array { dims, data }
+}
+
+/// The (0-based) position `a[idx...]` refers to, if it is one element.
+pub fn scalar_position(a: &Array, idx: &[Value]) -> Result<Option<usize>, String> {
+    let (pos, shape) = resolve(a, idx)?;
+    Ok(if shape.is_none() { Some(pos[0]) } else { None })
 }
 
 /// Linear positions + result shape for an index tuple, or None for a scalar position.
@@ -274,7 +280,17 @@ fn set_elem(data: &mut ArrData, i: usize, v: Value) -> Result<(), String> {
             Value::Int(1) => d[i] = true,
             other => return Err(convert_err(&other, "Bool")),
         },
-        ArrData::Any(d) => d[i] = v,
+        ArrData::Any(d) => {
+            // a declared element type: what can be checked without the type registry
+            let v = match (d.t.as_deref(), v) {
+                (Some(Type::String), v) if !matches!(v, Value::Str(_)) => return Err(convert_err(&v, "String")),
+                (Some(Type::Symbol), v) if !matches!(v, Value::Sym(_)) => return Err(convert_err(&v, "Symbol")),
+                (Some(Type::Char), v) if !matches!(v, Value::Char(_)) => return Err(convert_err(&v, "Char")),
+                (Some(Type::Union(ts)), Value::Int(x)) if ts.contains(&Type::Float64) && !ts.contains(&Type::Int64) => Value::Float(x as f64),
+                (_, v) => v,
+            };
+            d[i] = v
+        }
     }
     Ok(())
 }

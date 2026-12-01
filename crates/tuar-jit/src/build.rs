@@ -341,6 +341,8 @@ impl<'a> Builder<'a> {
                     _ => return bail(format!("global `{}`", self.it.global_names[g])),
                 }
             }
+            // (liveness, not slots, decides when compiled code drops a temporary)
+            Release(_, x) => return self.emit(x, want),
             Line(l) => {
                 self.line = *l;
                 self.nothing()
@@ -1305,7 +1307,8 @@ fn scan<'n>(n: &'n Node, s: &mut Scan<'n>) {
             targets.iter().for_each(|t| scan_lvalue(t, s));
             scan(val, s);
         }
-        While(..) | ForRange { .. } | ForIter { .. } | Comprehension { .. } | MakeClosure { .. } | Try { .. } | Measure(..) | Bench { .. } | CodeIr { .. } => s.complex = true,
+        Release(_, x) => scan(x, s),
+        While(..) | ForRange { .. } | ForIter { .. } | Comprehension { .. } | MakeClosure { .. } | Try { .. } | Measure(..) | Bench { .. } | CodeIr { .. } | SetPath { .. } => s.complex = true,
     }
 }
 

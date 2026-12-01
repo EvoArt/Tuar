@@ -1,0 +1,14 @@
+String[] ["a"] Any[1, 2] Any[1] Float64[]Int64[] Vector{String}
+Shape[Ci(1.0), Sq(2.0)]Vector{Shape}
+2
+Shape[Ci(1.0), Sq(3.0)]2
+00.0
+Float64[]Int64[]
+[0, 0]
+Int64[]
+3.53
+intfloatstrrealotherother
+tag
+intfloattag
+intfloattag
+intfloattag

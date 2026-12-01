@@ -1,0 +1,8 @@
+# Declared and inferred element types; type variables used in function bodies.
+println(String[], " ", push!(String[], "a"), " ", Any[1, 2], " ", push!([], 1), " ", Float64[], Int[], " ", typeof(String[]))
+abstract type Shape end; struct Ci <: Shape; r::Float64; end; struct Sq <: Shape; a::Float64; end; xs = [Ci(1.0), Sq(2.0)]; println(xs, typeof(xs)); g(v::Vector{Shape}) = length(v); println(g(xs)); ys = Shape[Ci(1.0)]; push!(ys, Sq(3.0)); println(ys, g(ys))
+f(x::T) where {T} = zero(T); println(f(1), f(2.5)); g(v::Vector{T}) where T = T[]; println(g([1.5]), g([1])); h(::Type{T}, n) where T = zeros(T, n); println(h(Int, 2)); k(v::AbstractVector{T}) where T = Vector{T}(undef, 0); println(k([1]))
+function f(v::Vector{T}) where {T<:Real}; s = zero(T); for x in v; s += x; end; s::T; end; println(f([1.5, 2.0]), f([1,2]))
+tn(::Type{Int}) = "int"; tn(::Type{Float64}) = "float"; tn(::Type{<:AbstractString}) = "str"; tn(::Type{T}) where {T<:Real} = "real"; tn(x) = "other"
+println(tn(Int), tn(Float64), tn(String), tn(Bool), tn(1), tn(Char))
+struct Tag; end; tn(::Type{Tag}) = "tag"; println(tn(Tag)); usetn(x) = tn(typeof(x)); for k in 1:3; println(usetn(1), usetn(1.5), usetn(Tag())); end

@@ -857,6 +857,8 @@ pub fn node_name(n: &Node) -> &'static str {
         Index(..) => "indexing",
         SetIndex { .. } => "indexed assignment",
         GetField(..) | SetField { .. } => "field access",
+        SetPath { .. } => "nested assignment",
+        Release(..) => "block",
         MakeClosure { .. } => "closure",
         StrCat(_) => "string interpolation",
         Broadcast { .. } | BroadcastAssign { .. } => "broadcast",

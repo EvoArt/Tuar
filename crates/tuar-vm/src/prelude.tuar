@@ -34,6 +34,9 @@ struct InexactError
     func::Symbol
     args
 end
+struct KeyError
+    key
+end
 
 # linear algebra exceptions (raised by the kernels in linalg.rs)
 struct SingularException

@@ -1,0 +1,47 @@
+Dict("c" => 3, "b" => 2, "a" => 1)
+c3
+b2
+a1
+Dict(5 => 25, 16 => 256, 7 => 49, 20 => 400, 12 => 144, 8 => 64, 17 => 289, 1 => 1, 19 => 361, 4 => 16, 6 => 36, 13 => 169, 2 => 4, 10 => 100, 11 => 121, 9 => 81, 15 => 225, 18 => 324, 14 => 196, 3 => 9)
+Dict("brown" => 1, "jumps" => 1, "lazy" => 1, "the" => 3, "quick" => 1, "fox" => 1, "over" => 1, "end" => 1, "dog" => 1)
+Dict(:a => 1, :bcd => 2, :longer_symbol_name => 3) [:a, :bcd, :longer_symbol_name] [1, 2, 3]
+Dict(-3.25 => "z", 2.0 => "y", 1.5 => "x")
+Dict((1, 2) => 3, (3, 1) => 4, (4, 2) => 6, (1, 3) => 4, (2, 2) => 4, (4, 3) => 7, (2, 3) => 5, (3, 2) => 5, (1, 1) => 2, (3, 3) => 6, (4, 1) => 5, (2, 1) => 3)
+Dict('f' => 5, 'a' => 0, 'c' => 2, 'd' => 3, 'e' => 4, 'm' => 12, 'g' => 6, 'h' => 7, 'i' => 8, 'j' => 9, 'k' => 10, 'l' => 11, 'b' => 1)
+Set([5, 9, 42, 3, 1, 100])
+Set([5, 7, 9, 42, 1, 100]) 6
+Set(['w', 'd', 'e', 'o', 'h', 'l', 'r', ' ']) Set(["zzz", "x", "yy"])
+Dict("z" => 5)falsetrue
+Dict{String, Real}("b" => 2.5, "a" => 1) Dict{String, Any}("b" => "x", "a" => 1) Dict{Symbol, Any}(:x => 1)
+Dict{Any, Any}() Dict{Int64, String}() Set{Int64}() Set{Any}()
+KeyError("b") true
+KeyError: key "b" not found
+KeyError: key 3 not found
+Dict{String, Int64} with 2 entries:
+  "b" => 2
+  "a" => 1
+
+Set{Int64} with 2 elements:
+  2
+  1
+
+1 => 2
+
+Dict(3 => 4, 1 => 9) Dict(1 => 7)
+Dict(:b => 2) [1 => 2, 3 => 1]
+Set([2, 3, 1])Set([2, 3])Set([2])true[1, 2, 3][2]
+Dict("a" => [9, 2])
+[5]
+[2, 4, 6][1, 3, 5]
+2a
+2 none [1]
+truefalsetruetrue
+Dict("a" => Dict("b" => 1)) Dict("a" => [1, 2]) Dict{String, Bool}("a" => 1) Dict(1 => nothing)Dict(1 => missing)
+Dict{Int64, String}Set{Int64}Base.RefValue{Int64}Pair{Int64, Float64}Pair{Int64, Int64}Int64
+1x1
+2y2
+[1, 2]52
+Dict("b" => 2, "a" => 1) Dict("a" => 1) Dict("a" => 1) Dict(16 => 1, 20 => 1, 12 => 1, 24 => 1, 28 => 1, 8 => 1, 30 => 1, 22 => 1, 32 => 1, 6 => 1, 36 => 1, 14 => 1, 40 => 1, 34 => 1, 4 => 1, 2 => 1, 10 => 1, 18 => 1, 26 => 1, 38 => 1)
+truetruetruetrue
+2
+1-1false(a = 1, b = 2)(a = 3,)

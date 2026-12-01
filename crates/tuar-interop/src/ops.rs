@@ -81,7 +81,7 @@ fn serve(it: &mut Interp, msg: &[u8], from: u8) -> Result<Vec<u8>, String> {
             if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '!') || name.starts_with(|c: char| c.is_ascii_digit()) {
                 return Err(format!("`{name}` is not a valid Tuar variable name"));
             }
-            it.set_global(&name, v);
+            it.set_user_global(&name, v);
             Value::Nothing
         }
         op::PROPNAMES => {
@@ -103,7 +103,7 @@ fn serve(it: &mut Interp, msg: &[u8], from: u8) -> Result<Vec<u8>, String> {
 
 /// A function (or any global) by name: `mean`, `Statistics.mean`, `CSV.read`, `+`.
 fn resolve(it: &mut Interp, name: &str) -> Result<Value, String> {
-    if let Some(v) = it.global_value(name) {
+    if let Some(v) = it.global_value_in(name) {
         return Ok(v.clone());
     }
     let src = if name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '!') { name.to_string() } else { format!("({name})") };

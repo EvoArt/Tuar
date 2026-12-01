@@ -199,9 +199,9 @@ fn b_csv_read(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
             Some(ColKind::Int) => ArrData::I64(rows.iter().zip(&miss).map(|(r, m)| if *m { 0 } else { parse_int(field_at(r, j)).unwrap() }).collect()),
             Some(ColKind::Float) => ArrData::F64(rows.iter().zip(&miss).map(|(r, m)| if *m { 0.0 } else { parse_float(field_at(r, j)).unwrap() }).collect()),
             Some(ColKind::Bool) => ArrData::Bool(rows.iter().zip(&miss).map(|(r, m)| !*m && parse_bool(field_at(r, j)).unwrap()).collect()),
-            Some(ColKind::Str) => ArrData::Any(rows.iter().zip(&miss).map(|(r, m)| if *m { Value::Nothing } else { Value::str(field_at(r, j)) }).collect()),
+            Some(ColKind::Str) => ArrData::Any(rows.iter().zip(&miss).map(|(r, m)| if *m { Value::Nothing } else { Value::str(field_at(r, j)) }).collect::<Vec<_>>().into()),
             // no values at all
-            None => ArrData::Any(vec![Value::Nothing; nrow]),
+            None => ArrData::Any(vec![Value::Nothing; nrow].into()),
         };
         cols.push(Value::arr(Array { dims: vec![nrow], data }));
         masks.push(if any_missing { Value::arr(Array { dims: vec![nrow], data: ArrData::Bool(miss) }) } else { Value::Nothing });

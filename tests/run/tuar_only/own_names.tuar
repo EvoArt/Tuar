@@ -1,0 +1,26 @@
+# A program's variables, types and functions may have standard-library names: the standard library
+# keeps its own.
+lines = 5
+nrow = 1
+df = DataFrame(x = [1, 2])
+println(lines, " ", nrow, " ", size(df))
+sum = 0
+for x in 1:3
+    global sum += x
+end
+println(sum, " ", mean([1, 2, 3]), " ", std([1.0, 2.0]))
+length = 7
+println(length, " ", [1, 2, 3][end])
+# before its assignment a name is still the standard library's, also in the assignment itself
+maximum = maximum([3, 1])
+println(maximum)
+# functions and types of the program's own
+merge(a) = "my merge $a"
+println(merge(1), " ", Base.merge((a = 1,), (b = 2,)))
+struct Poisson
+    n
+end
+println(Poisson(2), " ", mean(Distributions.Normal(1, 2)))
+use_before() = extrema + 1
+extrema = 1
+println(use_before())

@@ -93,7 +93,7 @@ fn items(v: &Value) -> Vec<Value> {
     match v {
         Value::Tuple(t) => t.to_vec(),
         Value::Arr(a) => match &a.data {
-            ArrData::Any(d) => d.clone(),
+            ArrData::Any(d) => d.v.clone(),
             _ => vec![],
         },
         _ => vec![],
