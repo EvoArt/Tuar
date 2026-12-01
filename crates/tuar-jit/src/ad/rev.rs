@@ -1540,7 +1540,7 @@ pub fn op_desc(op: &Op) -> String {
         Op::Call { name, .. } => format!("`{name}`"),
         Op::GetField(_, f) => format!("the field access .{f}"),
         Op::NewStruct(..) => "a struct".into(),
-        Op::MkTuple(_) | Op::Part(..) => "a tuple".into(),
+        Op::MkTuple(_) | Op::MkClosure(..) | Op::Part(..) => "a tuple or closure".into(),
         Op::Final(_) => "an in-out call (`f!`)".into(),
         Op::Select(..) => "`ifelse`".into(),
         Op::Bin(op, ..) => format!("the operator {}", op.name()),

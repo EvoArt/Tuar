@@ -88,6 +88,7 @@ fn builtin_lambda(it: &Interp, fid: u32, n: usize) -> Rc<Lambda> {
                     slot_names: (0..n).map(|i| Rc::from(format!("x{}", i + 1))).collect(),
                     line: 0,
                     file: Rc::from(""),
+                    tier: Default::default(),
                 })
             })
             .clone()

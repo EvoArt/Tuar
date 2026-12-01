@@ -3,7 +3,7 @@
 //! different types at different points as long as no block parameter joins two of them. Anything
 //! outside the supported subset makes the whole specialisation stay in T0 ("bail").
 use crate::ir::{Check, Func, Lit, Op, Term, V};
-use crate::{Jit, SpecState};
+use crate::{Jit, SpecState, comptime};
 use tuar_vm::builtins::MATH1;
 use tuar_vm::interp::Interp;
 use tuar_vm::lower::{BinOp, Node};
@@ -16,6 +16,42 @@ use std::collections::HashMap;
 pub enum Ty {
     Bottom,
     K(Kind),
+}
+
+/// What is known at compile time about a value.
+#[derive(Clone, Copy, Debug)]
+pub enum Cst {
+    /// Nothing yet (no definition reached).
+    Unk,
+    Lit(Lit),
+    /// Not a constant.
+    Var,
+}
+
+impl PartialEq for Cst {
+    fn eq(&self, o: &Cst) -> bool {
+        match (self, o) {
+            (Cst::Unk, Cst::Unk) | (Cst::Var, Cst::Var) => true,
+            (Cst::Lit(a), Cst::Lit(b)) => a.same(*b),
+            _ => false,
+        }
+    }
+}
+
+impl Cst {
+    pub fn join(self, o: Cst) -> Cst {
+        match (self, o) {
+            (Cst::Unk, x) | (x, Cst::Unk) => x,
+            (a, b) if a == b => a,
+            _ => Cst::Var,
+        }
+    }
+    pub fn lit(self) -> Option<Lit> {
+        match self {
+            Cst::Lit(l) => Some(l),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +82,8 @@ pub enum Intr {
     /// `size(a, d)`
     Size,
     ToFloat,
+    /// The argument itself (`Int(x)` of an Int).
+    Id,
     IsEven,
     IsOdd,
     Abs2,
@@ -168,6 +206,8 @@ const RT_NAMES: &[&str] = &[
     "factorial",
     "falses",
     "trues",
+    "zeros",
+    "ones",
     "error",
     "_tmul",
 ];
@@ -192,11 +232,20 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
         Value::Type(t) => {
             return match (&**t, args) {
                 (Type::Float64, [Kind::Int | Kind::Float]) => Ok(Target::Intr(Intr::ToFloat)),
+                (Type::Int64, [Kind::Int]) | (Type::Bool, [Kind::Bool]) => Ok(Target::Intr(Intr::Id)),
                 (Type::Struct(id), _) if tuar_vm::tier::struct_layout(*id).is_some() => Ok(Target::User { fid: it.types.structs[*id as usize].ctor, m: 0 }),
                 _ => bail(format!("constructor call {}", it.types.type_name(t))),
             };
         }
-        _ => unreachable!(),
+        // a closure: its captured values follow the arguments
+        Value::Closure(c) => {
+            let lam = &c.lambda;
+            if lam.vararg || lam.inout || args.len() != lam.nparams + lam.capture_slots.len() {
+                return bail("call of a closure with the wrong number of arguments");
+            }
+            return Ok(Target::User { fid: tuar_vm::tier::closure_fid(lam), m: 0 });
+        }
+        _ => return bail("call of a value that is not a function"),
     };
     let func = &it.fns[fid as usize];
     if !func.methods.is_empty() {
@@ -248,7 +297,7 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
 pub fn intr_kind(i: Intr, args: &[Kind]) -> Kind {
     match i {
         Intr::Math1(_) | Intr::Sqrt | Intr::ToFloat | Intr::Eps => Kind::Float,
-        Intr::Abs | Intr::Abs2 => args[0],
+        Intr::Abs | Intr::Abs2 | Intr::Id => args[0],
         Intr::Length | Intr::Size => Kind::Int,
         Intr::IsEven | Intr::IsOdd | Intr::IsInteger | Intr::Pred(_) | Intr::IsEmpty => Kind::Bool,
         Intr::Math2(_) | Intr::Math3(_) => Kind::Float,
@@ -305,7 +354,7 @@ pub fn arr_bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
 }
 
 /// Element kind of an array kind.
-fn elt_kind(k: Kind) -> Option<Kind> {
+pub fn elt_kind(k: Kind) -> Option<Kind> {
     match k {
         Kind::VecF | Kind::MatF => Some(Kind::Float),
         Kind::VecI => Some(Kind::Int),
@@ -315,7 +364,7 @@ fn elt_kind(k: Kind) -> Option<Kind> {
 }
 
 /// Result type of calling the constant function `f` on scalars of kinds `elts` (the function a
-/// broadcast, `map` or `sum(f, x)` applies to each element).
+/// broadcast, `map` or `sum(f, x)` applies to each element). A closure's captured kinds follow.
 fn elt_call(it: &Interp, jit: &mut Jit, f: &Value, elts: &[Kind]) -> IResult<Ty> {
     match resolve(it, f, elts)? {
         Target::Intr(i) => Ok(Ty::K(intr_kind(i, elts))),
@@ -351,8 +400,13 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
                 Float
             }
         }
-        ("sum" | "prod" | "maximum" | "minimum" | "mean" | "map" | "count" | "any" | "all", [Func(g), a]) if arr(*a) => {
-            let y = match elt_call(it, jit, &Value::Func(*g), &[elt_kind(*a).unwrap()])? {
+        ("sum" | "prod" | "maximum" | "minimum" | "mean" | "map" | "count" | "any" | "all", [g @ (Func(_) | Closure(_)), a]) if arr(*a) => {
+            let gv = tuar_vm::tier::callable(*g).unwrap();
+            let mut elts = vec![elt_kind(*a).unwrap()];
+            if let Closure(_) = g {
+                elts.extend(g.elts().unwrap().iter().copied());
+            }
+            let y = match elt_call(it, jit, &gv, &elts)? {
                 Ty::Bottom => return Ok(Ty::Bottom),
                 Ty::K(y) => y,
             };
@@ -415,6 +469,10 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("_tmul", [MatF | VecF, MatF]) => MatF,
         ("factorial", [Int]) => Int,
         ("falses" | "trues", [Int]) => VecB,
+        // (with the element type first; others are `Op::Fill`, build.rs)
+        ("zeros" | "ones", [Const(c), Int]) if scalar_type_kind(*c) == Some(Float) => VecF,
+        ("zeros" | "ones", [Const(c), Int]) if scalar_type_kind(*c) == Some(Int) => VecI,
+        ("zeros" | "ones", [Const(c), Int, Int]) if scalar_type_kind(*c) == Some(Float) => MatF,
         // raises: the call never returns
         ("error", [Const(_)]) => return Ok(Ty::Bottom),
         ("print" | "println", _) => Nothing,
@@ -492,19 +550,38 @@ pub fn eachindex_arg<'n>(it: &Interp, iter: &'n Node) -> Option<&'n Node> {
     }
     None
 }
-/// Types and call resolutions of one specialisation.
-#[derive(Clone, PartialEq)]
+/// Types, known values and call resolutions of one specialisation.
+#[derive(Clone, PartialEq, Default)]
 pub struct Typed {
     /// Type of every SSA value.
     pub tys: Vec<Ty>,
     pub ret: Ty,
-    /// Resolution of every call site (`Op::Call::site`); `None` while an argument type is unknown.
+    /// Resolution of every call site (`Op::Call::site`); `None` while an argument type is unknown,
+    /// and for calls whose result is known (`comptime::fold_call`).
     pub targets: Vec<Option<Target>>,
+    /// What is known about every SSA value, and about the result.
+    pub cst: Vec<Cst>,
+    pub ret_cst: Cst,
+    /// Blocks that can be reached.
+    pub reach: Vec<bool>,
+}
+
+impl Default for Ty {
+    fn default() -> Ty {
+        Ty::Bottom
+    }
+}
+
+impl Default for Cst {
+    fn default() -> Cst {
+        Cst::Unk
+    }
 }
 
 /// Infer a type for every value of `f` given the parameter kinds: a forward dataflow over the
-/// blocks in reverse postorder, repeated to a fixpoint. Block parameters join the types of their
-/// arguments; a conflict makes the specialisation stay in T0. Calls to user functions create callee
+/// reachable blocks in reverse postorder, repeated to a fixpoint. Block parameters join the types
+/// of their arguments; a conflict makes the specialisation stay in T0. Values known at compile
+/// time are tracked along the way, and a branch they decide makes the other one unreachable. Calls to user functions create callee
 /// specialisations; recursion is solved by the fixpoint in `lib.rs` (callees still being inferred
 /// contribute their current return-type guess).
 pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<Typed> {
@@ -512,54 +589,82 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
         // `f!(x)` hands its final `x` back; only supported when `x` is an array updated in place
         return bail("in-out function with a scalar first argument");
     }
-    let mut t = Typed { tys: vec![Ty::Bottom; f.nvals as usize], ret: Ty::Bottom, targets: vec![None; f.ncalls as usize] };
+    let mut t = Typed { tys: vec![Ty::Bottom; f.nvals as usize], ret: Ty::Bottom, targets: vec![None; f.ncalls as usize], cst: vec![Cst::Unk; f.nvals as usize], ret_cst: Cst::Unk, reach: Vec::new() };
     for (p, k) in f.blocks[0].params.iter().zip(params) {
         t.tys[*p as usize] = Ty::K(*k);
+        t.cst[*p as usize] = comptime::kind_lit(*k).map_or(Cst::Var, Cst::Lit);
     }
-    // in-out calls: call value -> its in-out argument; integer constants (tuple indices)
+    // in-out calls: call value -> its in-out argument
     let mut finals = HashMap::new();
-    let mut ints = HashMap::new();
     for &b in &f.rpo {
         for inst in &f.blocks[b as usize].insts {
-            match &inst.op {
-                Op::Call { args, inout: true, .. } => {
-                    finals.insert(inst.dst, args[0]);
-                }
-                Op::Const(Lit::Int(i)) => {
-                    ints.insert(inst.dst, *i);
-                }
-                _ => {}
+            if let Op::Call { args, inout: true, .. } = &inst.op {
+                finals.insert(inst.dst, args[0]);
             }
         }
     }
-    for _ in 0..100 {
+    let mut reach = vec![false; f.blocks.len()];
+    reach[0] = true;
+    for _ in 0..200 {
         let mut changed = false;
         for &b in &f.rpo {
+            if !reach[b as usize] {
+                continue;
+            }
             let blk = &f.blocks[b as usize];
             for inst in &blk.insts {
-                let ty = op_ty(it, jit, &inst.op, &mut t, &finals, &ints)?;
+                let (ty, c) = op_ty(it, jit, &inst.op, &mut t, &finals)?;
                 let d = inst.dst as usize;
                 if ty != t.tys[d] {
                     t.tys[d] = join(t.tys[d], ty).ok_or_else(|| Bail("expression changes type".into()))?;
                     changed = true;
                 }
+                let c = match (c, t.tys[d]) {
+                    // a kind with one value
+                    (_, Ty::K(k @ (Kind::Func(_) | Kind::Const(_)))) => comptime::kind_lit(k).map_or(Cst::Var, Cst::Lit),
+                    (_, Ty::Bottom) => Cst::Unk,
+                    (c, _) => c,
+                };
+                let c = t.cst[d].join(c);
+                if c != t.cst[d] {
+                    t.cst[d] = c;
+                    changed = true;
+                }
             }
+            let mut skip: Option<usize> = None;
             match f.term(b) {
                 Term::Br(c, ..) => match t.tys[*c as usize] {
-                    Ty::Bottom | Ty::K(Kind::Bool) => {}
+                    Ty::Bottom | Ty::K(Kind::Bool) => {
+                        if let Cst::Lit(Lit::Bool(x)) = t.cst[*c as usize] {
+                            skip = Some(x as usize);
+                        }
+                    }
                     Ty::K(k) => return bail(format!("non-boolean ({}) condition", k.name())),
                 },
                 Term::Ret(v, _) => {
                     t.ret = join(t.ret, t.tys[*v as usize]).ok_or_else(|| Bail("returns values of different types".into()))?;
-                    if let Ty::K(Kind::Func(_) | Kind::Const(_)) = t.ret {
+                    t.ret_cst = t.ret_cst.join(t.cst[*v as usize]);
+                    if jit.is_aot() && matches!(t.ret, Ty::K(k) if k.is_comptime()) {
                         return bail("returns a function or string constant");
                     }
                 }
                 _ => {}
             }
-            for e in f.term(b).edges() {
+            for (ei, e) in f.term(b).edges().into_iter().enumerate() {
+                if skip == Some(ei) {
+                    continue;
+                }
+                if !reach[e.to as usize] {
+                    reach[e.to as usize] = true;
+                    changed = true;
+                }
                 for (p, a) in f.blocks[e.to as usize].params.iter().zip(&e.args) {
                     let (p, a) = (*p as usize, *a as usize);
+                    let c = t.cst[p].join(t.cst[a]);
+                    if c != t.cst[p] {
+                        t.cst[p] = c;
+                        changed = true;
+                    }
                     match join(t.tys[p], t.tys[a]) {
                         Some(j) if j == t.tys[p] => {}
                         Some(j) => {
@@ -579,6 +684,7 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
             }
         }
         if !changed {
+            t.reach = reach;
             return Ok(t);
         }
     }
@@ -596,8 +702,7 @@ fn kinds(t: &Typed, vs: &[V]) -> Option<Vec<Kind>> {
 
 /// Element `i` (0-based) of a tuple of kind `k`.
 pub fn tuple_elt(k: Kind, i: i64) -> IResult<Kind> {
-    let Kind::Tuple(id) = k else { return bail(format!("destructuring or indexing {} as a tuple", k.name())) };
-    let elts = tuar_vm::tier::tuple_elts(id);
+    let Some(elts) = k.elts() else { return bail(format!("destructuring or indexing {} as a tuple", k.name())) };
     match usize::try_from(i).ok().and_then(|i| elts.get(i)) {
         Some(e) => Ok(*e),
         // T0 raises the BoundsError
@@ -605,7 +710,139 @@ pub fn tuple_elt(k: Kind, i: i64) -> IResult<Kind> {
     }
 }
 
-fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V, V>, consts: &HashMap<V, i64>) -> IResult<Ty> {
+/// Result type (and value, if known) of calling `fv` on values of kinds `ks` at call site `site`.
+fn call_ty(it: &Interp, jit: &mut Jit, fv: &Value, ks: Vec<Kind>, lits: &[Option<Lit>], site: u32, inout: bool, t: &mut Typed) -> IResult<(Ty, Cst)> {
+    if !inout {
+        if let Some(l) = comptime::fold_call(it, fv, &ks, lits) {
+            t.targets[site as usize] = None;
+            return Ok((Ty::K(comptime::lit_kind(l)), Cst::Lit(l)));
+        }
+    }
+    let target = resolve(it, fv, &ks)?;
+    if inout && !matches!(target, Target::User { .. } | Target::Rt(_)) {
+        return bail("in-out call of a built-in function");
+    }
+    if let (Target::User { fid, m }, false, Some(ls)) = (target, inout, lits.iter().copied().collect::<Option<Vec<Lit>>>()) {
+        if let Some(l) = comptime::eval_call(jit, it, fid, m, &ls) {
+            t.targets[site as usize] = None;
+            return Ok((Ty::K(comptime::lit_kind(l)), Cst::Lit(l)));
+        }
+    }
+    t.targets[site as usize] = Some(target);
+    Ok(match target {
+        Target::Intr(i) => (Ty::K(intr_kind(i, &ks)), Cst::Var),
+        Target::Rt(fid) => (rt_kind(it, jit, fid, &ks, inout)?, Cst::Var),
+        Target::User { fid, m } => {
+            let sid = jit.spec(it, fid, m, ks)?;
+            let sp = &jit.specs[sid];
+            if let SpecState::Failed(why) = &sp.state {
+                return bail(format!("callee {}: {why}", sp.name));
+            }
+            (sp.t.ret, if sp.t.ret == Ty::Bottom { Cst::Unk } else if sp.t.cst.is_empty() { Cst::Var } else { sp.t.ret_cst })
+        }
+    })
+}
+
+fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V, V>) -> IResult<(Ty, Cst)> {
+    let lits = |t: &Typed, vs: &[V]| -> Vec<Option<Lit>> { vs.iter().map(|v| t.cst[*v as usize].lit()).collect() };
+    match op {
+        Op::Call { f, args, site, inout, .. } => {
+            let Some(ks) = kinds(t, args) else { return Ok((Ty::Bottom, Cst::Unk)) };
+            let ls = lits(t, args);
+            return call_ty(it, jit, f, ks, &ls, *site, *inout, t);
+        }
+        Op::CallVal { f, args, site } => {
+            let (Some(mut ks), Ty::K(fk)) = (kinds(t, args), t.tys[*f as usize]) else { return Ok((Ty::Bottom, Cst::Unk)) };
+            let Some(fv) = tuar_vm::tier::callable(fk) else { return bail(format!("call of a value of type {}", fk.name())) };
+            let mut ls = lits(t, args);
+            if let Kind::Closure(_) = fk {
+                let caps = fk.elts().unwrap();
+                ks.extend(caps.iter().copied());
+                ls.extend(caps.iter().map(|k| comptime::kind_lit(*k)));
+            }
+            return call_ty(it, jit, &fv, ks, &ls, *site, false, t);
+        }
+        _ => {}
+    }
+    let ty = plain_ty(it, jit, op, t, finals)?;
+    let c = |v: &V| t.cst[*v as usize];
+    let known2 = |a: &V, b: &V, f: &dyn Fn(Lit, Lit) -> Option<Lit>| match (c(a), c(b)) {
+        (Cst::Unk, _) | (_, Cst::Unk) => Cst::Unk,
+        (Cst::Lit(x), Cst::Lit(y)) => f(x, y).map_or(Cst::Var, Cst::Lit),
+        _ => Cst::Var,
+    };
+    let cst = match op {
+        Op::Undef => Cst::Unk,
+        Op::Const(l) => Cst::Lit(*l),
+        Op::Bin(o, a, b) => {
+            let by_kind = match (t.tys[*a as usize], t.tys[*b as usize]) {
+                (Ty::K(x), Ty::K(y)) => comptime::kinds_eq(*o, x, y),
+                _ => None,
+            };
+            match by_kind {
+                Some(r) => Cst::Lit(Lit::Bool(r)),
+                None => known2(a, b, &|x, y| comptime::fold_bin(*o, x, y)),
+            }
+        }
+        Op::And(a, b) => match (c(a), c(b)) {
+            (Cst::Lit(Lit::Bool(false)), _) | (_, Cst::Lit(Lit::Bool(false))) => Cst::Lit(Lit::Bool(false)),
+            _ => known2(a, b, &|x, y| match (x, y) {
+                (Lit::Bool(x), Lit::Bool(y)) => Some(Lit::Bool(x & y)),
+                _ => None,
+            }),
+        },
+        Op::Or(a, b) => match (c(a), c(b)) {
+            (Cst::Lit(Lit::Bool(true)), _) | (_, Cst::Lit(Lit::Bool(true))) => Cst::Lit(Lit::Bool(true)),
+            _ => known2(a, b, &|x, y| match (x, y) {
+                (Lit::Bool(x), Lit::Bool(y)) => Some(Lit::Bool(x | y)),
+                _ => None,
+            }),
+        },
+        Op::Not(a) => match c(a) {
+            Cst::Lit(Lit::Bool(x)) => Cst::Lit(Lit::Bool(!x)),
+            Cst::Unk => Cst::Unk,
+            _ => Cst::Var,
+        },
+        Op::Neg(a) => match c(a) {
+            Cst::Lit(Lit::Int(x)) => Cst::Lit(Lit::Int(x.wrapping_neg())),
+            Cst::Lit(Lit::Float(x)) if !x.is_nan() => Cst::Lit(Lit::Float(-x)),
+            Cst::Unk => Cst::Unk,
+            _ => Cst::Var,
+        },
+        Op::Select(s, a, b) => match c(s) {
+            Cst::Lit(Lit::Bool(x)) => c(if x { a } else { b }),
+            Cst::Unk => Cst::Unk,
+            _ => c(a).join(c(b)),
+        },
+        Op::TypeAssert(a, _) => c(a),
+        Op::Len(a) => match c(a) {
+            Cst::Lit(Lit::Arr(id)) => Cst::Lit(Lit::Int(tuar_vm::tier::const_array(id).len() as i64)),
+            Cst::Unk => Cst::Unk,
+            _ => Cst::Var,
+        },
+        Op::Elt(a, idx) | Op::Index(a, idx) => match (c(a), &idx[..]) {
+            (Cst::Lit(Lit::Arr(id)), [i]) => match c(i) {
+                Cst::Lit(Lit::Int(i)) => {
+                    let arr = tuar_vm::tier::const_array(id);
+                    match usize::try_from(i - 1).ok().filter(|i| *i < arr.len()).map(|i| arr.get(i)) {
+                        Some(Value::Float(x)) => Cst::Lit(Lit::Float(x)),
+                        Some(Value::Int(x)) => Cst::Lit(Lit::Int(x)),
+                        Some(Value::Bool(x)) => Cst::Lit(Lit::Bool(x)),
+                        _ => Cst::Var,
+                    }
+                }
+                Cst::Unk => Cst::Unk,
+                _ => Cst::Var,
+            },
+            (Cst::Unk, _) => Cst::Unk,
+            _ => Cst::Var,
+        },
+        _ => Cst::Var,
+    };
+    Ok((ty, cst))
+}
+
+fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V, V>) -> IResult<Ty> {
     let tys = &t.tys;
     let ty = |v: &V| tys[*v as usize];
     let need_bool = |x: Ty| match x {
@@ -627,8 +864,45 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             Lit::Float(_) => Kind::Float,
             Lit::Func(fid) => Kind::Func(*fid),
             Lit::Const(id) => Kind::Const(*id),
+            Lit::Arr(_) if jit.is_aot() => return bail("constant array"),
+            Lit::Arr(_) => comptime::lit_kind(*l),
         }),
+        Op::Bail(why) => return bail(why.to_string()),
+        Op::Call { .. } | Op::CallVal { .. } => unreachable!("op_ty"),
+        Op::MkClosure(lam, xs) => {
+            if jit.is_aot() {
+                return bail("closure");
+            }
+            match kinds(t, xs) {
+                Some(ks) => Ty::K(tuar_vm::tier::closure_kind(lam, &ks)),
+                None => Ty::Bottom,
+            }
+        }
+        Op::BcastVal { f, args, site } => {
+            let (Some(ks), Ty::K(fk)) = (kinds(t, args), ty(f)) else { return Ok(Ty::Bottom) };
+            let Some(fv) = tuar_vm::tier::callable(fk) else { return bail(format!("broadcast of a value of type {}", fk.name())) };
+            match fk {
+                Kind::Closure(_) => {
+                    // a loop over one vector (`comptime::specialise`)
+                    let vecs = ks.iter().filter(|k| k.is_array()).count();
+                    if vecs != 1 || !ks.iter().all(|k| matches!(k, Kind::VecF | Kind::VecI | Kind::VecB | Kind::Float | Kind::Int | Kind::Bool)) {
+                        return bail("broadcast of a closure over several arrays or a matrix");
+                    }
+                    let mut elts: Vec<Kind> = ks.iter().map(|k| elt_kind(*k).unwrap_or(*k)).collect();
+                    elts.extend(fk.elts().unwrap().iter().copied());
+                    t.targets[*site as usize] = Some(resolve(it, &fv, &elts)?);
+                    match elt_call(it, jit, &fv, &elts)? {
+                        Ty::Bottom => Ty::Bottom,
+                        Ty::K(Kind::Float) => Ty::K(Kind::VecF),
+                        Ty::K(Kind::Int) => Ty::K(Kind::VecI),
+                        Ty::K(k) => return bail(format!("broadcast giving an array of {}", k.name())),
+                    }
+                }
+                _ => bcast_kind(it, jit, &fv, None, &ks)?,
+            }
+        }
         Op::Bin(op, a, b) => match (ty(a), ty(b)) {
+            (Ty::K(x), Ty::K(y)) if comptime::kinds_eq(*op, x, y).is_some() => Ty::K(Kind::Bool),
             (Ty::K(x), Ty::K(y)) => match bin_kind(*op, x, y).or_else(|| arr_bin_kind(*op, x, y)) {
                 Some(k) => Ty::K(k),
                 None => {
@@ -650,31 +924,6 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             need_bool(ty(a))?;
             need_bool(ty(b))?;
             Ty::K(Kind::Bool)
-        }
-        Op::Call { f, args, site, inout, .. } => {
-            let Some(ks) = kinds(t, args) else {
-                return Ok(Ty::Bottom);
-            };
-            let target = resolve(it, f, &ks)?;
-            if *inout && !matches!(target, Target::User { .. } | Target::Rt(_)) {
-                return bail("in-out call of a built-in function");
-            }
-            if matches!(target, Target::User { .. }) && ks.iter().any(|k| matches!(k, Kind::Func(_) | Kind::Const(_))) {
-                return bail("function or string passed to a user function");
-            }
-            t.targets[*site as usize] = Some(target);
-            match target {
-                Target::Intr(i) => Ty::K(intr_kind(i, &ks)),
-                Target::Rt(fid) => rt_kind(it, jit, fid, &ks, *inout)?,
-                Target::User { fid, m } => {
-                    let sid = jit.spec(it, fid, m, ks)?;
-                    let sp = &jit.specs[sid];
-                    if let SpecState::Failed(why) = &sp.state {
-                        return bail(format!("callee {}: {why}", sp.name));
-                    }
-                    sp.t.ret
-                }
-            }
         }
         Op::Final(c) => match (finals.get(c), ty(c)) {
             (_, Ty::Bottom) => Ty::Bottom,
@@ -776,7 +1025,7 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             let Some(ks) = kinds(t, xs) else {
                 return Ok(Ty::Bottom);
             };
-            if ks.iter().any(|k| matches!(k, Kind::Func(_) | Kind::Const(_))) {
+            if jit.is_aot() && ks.iter().any(|k| k.is_comptime()) {
                 return bail("tuple of functions or strings");
             }
             Ty::K(tuar_vm::tier::tuple_kind(&ks))
@@ -800,9 +1049,10 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
         Op::Index(a, idx) | Op::Elt(a, idx) => {
             ints(idx)?;
             match (ty(a), idx.len()) {
-                (Ty::K(k @ Kind::Tuple(_)), 1) => match consts.get(&idx[0]) {
-                    Some(i) => Ty::K(tuple_elt(k, i - 1)?),
-                    None => return bail("tuple index that is not a constant"),
+                (Ty::K(k @ Kind::Tuple(_)), 1) => match t.cst[idx[0] as usize] {
+                    Cst::Lit(Lit::Int(i)) => Ty::K(tuple_elt(k, i - 1)?),
+                    Cst::Unk => Ty::Bottom,
+                    _ => return bail("tuple index that is not a constant"),
                 },
                 (Ty::K(Kind::VecF), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Float),
                 (Ty::K(Kind::VecI), 1) => Ty::K(Kind::Int),
@@ -829,6 +1079,7 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
         Op::TypeAssert(a, want) => match (ty(a), type_kind(want)) {
             (Ty::Bottom, _) => Ty::Bottom,
             (Ty::K(k), Some(k2)) if k == k2 => Ty::K(k),
+            (Ty::K(k), None) if it.types.subtype(&k.jtype(), want) => Ty::K(k),
             (Ty::K(k), _) => return bail(format!("{} where {want:?} is required", k.name())),
         },
         Op::Check(Check::StepNonzero, _) => Ty::K(Kind::Nothing),

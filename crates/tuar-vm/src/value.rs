@@ -46,6 +46,34 @@ pub struct StructVal {
 pub struct Closure {
     pub lambda: Rc<crate::lower::Lambda>,
     pub captures: Vec<Value>,
+    /// Cached `kind_id` (0: not computed).
+    kind: std::cell::Cell<u32>,
+}
+
+impl Closure {
+    pub fn new(lambda: Rc<crate::lower::Lambda>, captures: Vec<Value>) -> Closure {
+        Closure { lambda, captures, kind: std::cell::Cell::new(0) }
+    }
+
+    /// Identifies the code and the kinds of the captured values (which never change): 1 if
+    /// compiled code cannot hold some captured value, else the closure kind's number + 2.
+    pub fn kind_id(&self) -> u32 {
+        if self.kind.get() == 0 {
+            let ks: Option<Vec<_>> = self.captures.iter().map(crate::tier::Kind::of).collect();
+            self.kind.set(match ks.map(|ks| crate::tier::closure_kind(&self.lambda, &ks)) {
+                Some(crate::tier::Kind::Closure(id)) => id + 2,
+                _ => 1,
+            });
+        }
+        self.kind.get()
+    }
+
+    pub fn kind(&self) -> Option<crate::tier::Kind> {
+        match self.kind_id() {
+            1 => None,
+            id => Some(crate::tier::Kind::Closure(id - 2)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

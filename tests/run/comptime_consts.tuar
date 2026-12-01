@@ -1,0 +1,67 @@
+# const arrays, tuples and structs in compiled code
+const TAB = [0.1, 0.2, 0.3, 0.4]
+const IDX = [4, 3, 2, 1]
+const FLAGS = [true, false, true, false]
+const M = [1.0 2.0; 3.0 4.0]
+const PAIR = (2, 0.5)
+struct Params
+    a::Float64
+    n::Int
+end
+const P = Params(1.5, 3)
+const addp = x -> x + 0.25
+function look(n)
+    s = 0.0
+    for i in 1:n
+        s += TAB[i % 4 + 1]
+    end
+    s
+end
+println(look(100))
+function walk()
+    s = 0.0
+    for i in eachindex(TAB)
+        s += TAB[IDX[i]] * i
+        if FLAGS[i]
+            s += M[(i + 1) ÷ 2, 1]
+        end
+    end
+    s
+end
+println(walk())
+function over(n)
+    s = 0.0
+    for i in 1:n
+        s += TAB[i]
+    end
+    s
+end
+println(over(4), " ", try over(5) catch e; "caught" end)
+function use_parts(n)
+    s = 0.0
+    for i in 1:n
+        s += P.a * i + PAIR[2] - P.n + addp(i)
+    end
+    s
+end
+println(use_parts(10))
+matvec(v) = M * v
+println(matvec([1.0, 1.0]), " ", length(TAB), " ", sum(TAB), " ", sum(abs2, IDX))
+function poly(x)
+    r = 0.0
+    for c in TAB
+        r = r * x + c
+    end
+    r
+end
+println(poly(2.0), " ", poly(-1.0))
+second() = TAB[2] + M[2, 1] + IDX[1]
+println(second())
+scaled(k) = sum(TAB .* k)
+println(scaled(2.0), " ", scaled(3))
+function copies()
+    t = copy(TAB)
+    t[1] = 100.0
+    sum(t) + TAB[1]
+end
+println(copies(), " ", TAB)

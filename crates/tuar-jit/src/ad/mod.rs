@@ -135,6 +135,27 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
     let mut rounds = 0;
     loop {
         let t = infer::infer(it, jit, &f, kinds)?;
+        // direct calls of functions and closures, known values, unreachable code
+        let pending = f.rpo.iter().filter(|b| t.reach[**b as usize]).any(|b| {
+            f.blocks[*b as usize].insts.iter().any(|i| match &i.op {
+                Op::Call { site, .. } | Op::CallVal { site, .. } => {
+                    let returns = match t.targets[*site as usize] {
+                        Some(Target::User { .. }) => true,
+                        Some(Target::Rt(fid)) => &*it.fns[fid as usize].name != "error",
+                        _ => false,
+                    };
+                    returns && t.tys[i.dst as usize] == Ty::Bottom
+                }
+                Op::BcastVal { .. } | Op::Bcast { .. } => t.tys[i.dst as usize] == Ty::Bottom,
+                _ => false,
+            })
+        });
+        if let Some((nf, ..)) = crate::comptime::specialise(it, &f, &t, !pending)? {
+            if changes(&f, &nf) {
+                f = nf;
+                continue;
+            }
+        }
         let mut calls = Vec::new();
         for &b in &f.rpo {
             for (k, inst) in f.blocks[b as usize].insts.iter().enumerate() {
@@ -163,7 +184,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         // last first, so the positions of the others stay valid
         calls.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
         for (b, k, fid, m) in calls {
-            let clam = it.fns[fid as usize].methods[m as usize].lambda.clone();
+            let clam = tuar_vm::tier::lambda_of(it, fid, m);
             let g = match cache.get(&Rc::as_ptr(&clam)) {
                 Some(g) => g.clone(),
                 None => {
@@ -180,6 +201,15 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         }
         f.compute_rpo();
     }
+}
+
+/// Did `comptime::specialise` change anything (it always runs for functions that make closures)?
+fn changes(f: &Func, g: &Func) -> bool {
+    let count = |f: &Func| f.rpo.iter().map(|b| f.blocks[*b as usize].insts.len()).sum::<usize>();
+    let left = |f: &Func, skip: fn(&Op) -> bool| f.rpo.iter().flat_map(|b| f.blocks[*b as usize].insts.iter()).filter(|i| !skip(&i.op)).count();
+    let constant = |o: &Op| matches!(o, Op::Const(_));
+    let direct = |o: &Op| !matches!(o, Op::CallVal { .. } | Op::BcastVal { .. });
+    f.rpo != g.rpo || count(f) != count(g) || left(f, constant) != left(g, constant) || left(f, direct) != left(g, direct)
 }
 
 /// Replace the call at `f.blocks[b].insts[k]` by a copy of `g`'s body: the block is split at the
@@ -318,7 +348,7 @@ fn expand_broadcasts(it: &Interp, f: &mut Func, t: &Typed) -> bool {
 
 /// Drop block parameters that receive one value along every edge (an inlined call's result
 /// has one return to pass), so later passes see the value itself. Returns whether any went.
-fn remove_trivial_params(f: &mut Func) -> bool {
+pub fn remove_trivial_params(f: &mut Func) -> bool {
     let mut subst: HashMap<V, V> = HashMap::new();
     let res = |s: &HashMap<V, V>, mut v: V| {
         while let Some(w) = s.get(&v) {
@@ -494,7 +524,7 @@ fn scalar_replace(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
     for blk in &f.blocks {
         for inst in &blk.insts {
             match &inst.op {
-                Op::NewStruct(..) | Op::MkTuple(_) | Op::TypeAssert(..) => {
+                Op::NewStruct(..) | Op::MkTuple(_) | Op::MkClosure(..) | Op::TypeAssert(..) => {
                     defs.insert(inst.dst, inst.op.clone());
                 }
                 Op::Const(Lit::Int(i)) => {
@@ -540,7 +570,7 @@ fn scalar_replace(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                     _ => None,
                 },
                 Op::Part(tv, i) => match defs.get(&root(*tv)) {
-                    Some(Op::MkTuple(xs)) => xs.get(*i as usize).copied(),
+                    Some(Op::MkTuple(xs) | Op::MkClosure(_, xs)) => xs.get(*i as usize).copied(),
                     _ => None,
                 },
                 Op::Index(tv, idx) if idx.len() == 1 => match (defs.get(&root(*tv)), ints.get(&idx[0])) {
@@ -581,7 +611,7 @@ pub fn diff_kind(k: Kind) -> bool {
     match k {
         Kind::Float | Kind::VecF | Kind::MatF => true,
         Kind::Struct(def) => tuar_vm::tier::struct_layout(def).is_some_and(|l| l.contains(&Kind::Float)),
-        Kind::Tuple(id) => tuar_vm::tier::tuple_elts(id).iter().any(|k| diff_kind(*k)),
+        Kind::Tuple(_) | Kind::Closure(_) => k.elts().unwrap().iter().any(|k| diff_kind(*k)),
         _ => false,
     }
 }

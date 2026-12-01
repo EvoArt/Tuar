@@ -35,7 +35,7 @@ impl Set {
         self.0[v as usize / 64] &= !(1 << (v % 64));
     }
     pub fn has(&self, v: V) -> bool {
-        self.0[v as usize / 64] & (1 << (v % 64)) != 0
+        self.0.get(v as usize / 64).is_some_and(|w| w & (1 << (v % 64)) != 0)
     }
     pub fn union(&mut self, o: &Set) {
         for (a, b) in self.0.iter_mut().zip(&o.0) {
@@ -111,13 +111,23 @@ pub struct Rc_<'a> {
     /// Owned-parameter mask of the callee of each call site (empty: all borrowed).
     pub callee_owned: &'a dyn Fn(u32) -> Vec<bool>,
     pub owned_params: Vec<bool>,
+    /// Constant arrays: kept alive by the constant pool, so borrowed.
+    pub const_arrays: Set,
 }
 
 /// Make reference counting explicit in a copy of `f` typed by `tys`.
 /// Returns the new function and the types of its values (new values appended).
 pub fn insert_rc(f: &Func, tys: &[Ty], params: &[Kind], callee_owned: &dyn Fn(u32) -> Vec<bool>) -> (Func, Vec<Ty>) {
     let owned_params: Vec<bool> = params.iter().zip(&f.updated).map(|(k, u)| k.is_array() && *u).collect();
-    let mut r = Rc_ { f: f.clone(), tys: tys.to_vec(), callee_owned, owned_params };
+    let mut const_arrays = Set::new(f.nvals);
+    for &b in &f.rpo {
+        for inst in &f.blocks[b as usize].insts {
+            if let Op::Const(Lit::Arr(_)) = inst.op {
+                const_arrays.add(inst.dst);
+            }
+        }
+    }
+    let mut r = Rc_ { f: f.clone(), tys: tys.to_vec(), callee_owned, owned_params, const_arrays };
     r.split_critical_edges();
     r.insert_unique();
     r.insert_counts();
@@ -135,6 +145,9 @@ impl<'a> Rc_<'a> {
     }
 
     fn borrowed(&self, v: V) -> bool {
+        if self.const_arrays.has(v) {
+            return true;
+        }
         match self.f.blocks[0].params.iter().position(|p| *p == v) {
             Some(i) => !self.owned_params[i],
             None => false,
@@ -170,7 +183,7 @@ impl<'a> Rc_<'a> {
             Op::SetIndex(a, ..) | Op::SetElt(a, ..) | Op::Unique(a) => {
                 cons.push(*a);
             }
-            Op::MkTuple(xs) => {
+            Op::MkTuple(xs) | Op::MkClosure(_, xs) => {
                 cons.extend(xs.iter().copied().filter(|x| self.is_arr(*x)));
                 return (cons, borr);
             }
@@ -214,7 +227,7 @@ impl<'a> Rc_<'a> {
                     let e = t.edges()[i];
                     (e.to, e.args.clone())
                 };
-                if npreds[to as usize] < 2 {
+                if npreds[to as usize] < 2 && args.is_empty() {
                     continue;
                 }
                 let nb = self.f.blocks.len() as B;

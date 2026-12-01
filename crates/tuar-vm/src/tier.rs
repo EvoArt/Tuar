@@ -30,12 +30,14 @@ pub enum Kind {
     VecB,
     /// `Matrix{Float64}`
     MatF,
-    /// A known function (a compile-time constant, no run-time representation). Only inside
-    /// compiled code: arguments from the interpreter never have this kind.
+    /// A known function (a compile-time constant, no run-time representation).
     Func(u32),
-    /// Another compile-time constant (e.g. a string), by index into the constant pool
-    /// ([`const_value`]); only passed to builtins. Only inside compiled code.
+    /// Another compile-time constant (a type, a string, ...), by index into the constant pool
+    /// ([`const_value`]). Arguments from the interpreter have this kind if they are types.
     Const(u32),
+    /// A closure of known code ([`closure_parts`], interned by [`closure_kind`]): the words of
+    /// its captured values, in order, as a tuple's.
+    Closure(u32),
     /// An immutable struct whose fields are all declared `Float64`, `Int64` or `Bool`
     /// ([`struct_layout`]): one word per field, in order.
     Struct(u32),
@@ -66,6 +68,104 @@ pub fn tuple_kind(elts: &[Kind]) -> Kind {
 /// Element kinds of tuple kind `id`.
 pub fn tuple_elts(id: u32) -> Rc<[Kind]> {
     TUPLES.with(|t| t.borrow().0[id as usize].clone())
+}
+
+/// Pseudo function ids of closure bodies (`CLOSURE_FID | k`, method 0): what `Target::User` and
+/// specialisations name a closure's code by.
+pub const CLOSURE_FID: u32 = 1 << 31;
+
+#[derive(Default)]
+struct Closures {
+    /// Closure bodies, by `CLOSURE_FID` number (kept alive, as compiled code is).
+    bodies: Vec<Rc<Lambda>>,
+    body_ids: std::collections::HashMap<*const Lambda, u32>,
+    kinds: Vec<(u32, Rc<[Kind]>)>,
+    kind_ids: std::collections::HashMap<(u32, Vec<Kind>), u32>,
+}
+
+thread_local! {
+    static CLOSURES: std::cell::RefCell<Closures> = Default::default();
+}
+
+/// The pseudo function id of a closure body.
+pub fn closure_fid(lam: &Rc<Lambda>) -> u32 {
+    CLOSURES.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(id) = c.body_ids.get(&Rc::as_ptr(lam)) {
+            return *id;
+        }
+        let id = CLOSURE_FID | c.bodies.len() as u32;
+        c.bodies.push(lam.clone());
+        c.body_ids.insert(Rc::as_ptr(lam), id);
+        id
+    })
+}
+
+/// The kind of a closure of code `lam` whose captured values have kinds `caps`.
+pub fn closure_kind(lam: &Rc<Lambda>, caps: &[Kind]) -> Kind {
+    let fid = closure_fid(lam);
+    CLOSURES.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(id) = c.kind_ids.get(&(fid, caps.to_vec())) {
+            return Kind::Closure(*id);
+        }
+        let id = c.kinds.len() as u32;
+        c.kinds.push((fid, Rc::from(caps)));
+        c.kind_ids.insert((fid, caps.to_vec()), id);
+        Kind::Closure(id)
+    })
+}
+
+/// Code (pseudo function id) and captured kinds of closure kind `id`.
+pub fn closure_parts(id: u32) -> (u32, Rc<[Kind]>) {
+    CLOSURES.with(|c| c.borrow().kinds[id as usize].clone())
+}
+
+/// The body of a closure's pseudo function id.
+pub fn closure_body(fid: u32) -> Rc<Lambda> {
+    CLOSURES.with(|c| c.borrow().bodies[(fid & !CLOSURE_FID) as usize].clone())
+}
+
+/// The code of method `m` of `fid` (a closure body for a pseudo id).
+pub fn lambda_of(it: &Interp, fid: u32, m: u32) -> Rc<Lambda> {
+    if fid & CLOSURE_FID != 0 { closure_body(fid) } else { it.fns[fid as usize].methods[m as usize].lambda.clone() }
+}
+
+/// What a value of kind `k` calls, if it is callable: a function, a type, or a closure (its
+/// captured values left out).
+pub fn callable(k: Kind) -> Option<Value> {
+    match k {
+        Kind::Func(f) => Some(Value::Func(f)),
+        Kind::Const(id) => match const_value(id) {
+            v @ Value::Type(_) => Some(v),
+            _ => None,
+        },
+        Kind::Closure(id) => Some(Value::Closure(Rc::new(Closure::new(closure_body(closure_parts(id).0), Vec::new())))),
+        _ => None,
+    }
+}
+
+thread_local! {
+    static CODES: std::cell::RefCell<std::collections::HashMap<Kind, u16>> = Default::default();
+}
+
+/// A 16-bit code of a function, type or closure, for `interp::arg_key` (0: none left).
+pub fn kind_code(k: Kind) -> u16 {
+    match k {
+        Kind::Func(f) if f < 0x1000 => 0x6000 + f as u16,
+        k => CODES.with(|c| {
+            let mut c = c.borrow_mut();
+            let n = c.len() as u16;
+            match c.get(&k) {
+                Some(x) => *x,
+                None if n < 0x1000 => {
+                    c.insert(k, 0x7000 + n);
+                    0x7000 + n
+                }
+                None => 0,
+            }
+        }),
+    }
 }
 
 /// Field kinds of struct `def` if compiled code can hold it unboxed.
@@ -132,6 +232,28 @@ pub fn const_id(v: &Value) -> u32 {
     })
 }
 
+thread_local! {
+    static ARRAYS: std::cell::RefCell<Vec<Rc<Array>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Add an array to the pool of compiled code, which keeps it alive (and, values being copied on
+/// write, unchanged) for good.
+pub fn const_array_id(a: &Rc<Array>) -> u32 {
+    ARRAYS.with(|p| {
+        let mut p = p.borrow_mut();
+        if let Some(i) = p.iter().position(|x| Rc::ptr_eq(x, a)) {
+            return i as u32;
+        }
+        p.push(a.clone());
+        (p.len() - 1) as u32
+    })
+}
+
+/// A pooled array.
+pub fn const_array(id: u32) -> Rc<Array> {
+    ARRAYS.with(|p| p.borrow()[id as usize].clone())
+}
+
 /// A pooled constant.
 pub fn const_value(id: u32) -> Value {
     CONSTS.with(|c| c.borrow()[id as usize].clone())
@@ -153,8 +275,32 @@ impl Kind {
             },
             Value::Struct(st) if struct_layout(st.def).is_some() => Kind::Struct(st.def),
             Value::Tuple(t) => tuple_kind(&t.iter().map(Kind::of).collect::<Option<Vec<_>>>()?),
+            Value::Func(f) => Kind::Func(*f),
+            Value::Type(_) => Kind::Const(const_id(v)),
+            Value::Closure(c) => c.kind()?,
             _ => return None,
         })
+    }
+    /// Element kinds of a tuple, captured kinds of a closure.
+    pub fn elts(self) -> Option<Rc<[Kind]>> {
+        match self {
+            Kind::Tuple(id) => Some(tuple_elts(id)),
+            Kind::Closure(id) => Some(closure_parts(id).1),
+            _ => None,
+        }
+    }
+    /// Is the value itself known at compile time?
+    pub fn is_known(self) -> bool {
+        matches!(self, Kind::Func(_) | Kind::Const(_) | Kind::Nothing)
+    }
+    /// Does the kind say what a function (or a type, or other constant) is, so that code for it
+    /// is particular to that value?
+    pub fn is_comptime(self) -> bool {
+        match self {
+            Kind::Func(_) | Kind::Const(_) | Kind::Closure(_) => true,
+            Kind::Tuple(id) => tuple_elts(id).iter().any(|k| k.is_comptime()),
+            _ => false,
+        }
     }
     /// Number of 64-bit words in the flattened representation.
     pub fn words(self) -> usize {
@@ -164,32 +310,31 @@ impl Kind {
             Kind::VecF | Kind::VecI | Kind::VecB => 3,
             Kind::MatF => 4,
             Kind::Struct(def) => struct_layout(def).map_or(0, |l| l.len()),
-            Kind::Tuple(id) => tuple_elts(id).iter().map(|k| k.words()).sum(),
+            Kind::Tuple(_) | Kind::Closure(_) => self.elts().unwrap().iter().map(|k| k.words()).sum(),
         }
     }
     pub fn is_array(self) -> bool {
         matches!(self, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF)
     }
-    /// Does the flattened value hold array references (an array, or a tuple with one inside)?
+    /// Does the flattened value hold array references (an array, or a tuple or closure with one
+    /// inside)?
     pub fn has_refs(self) -> bool {
-        match self {
-            Kind::Tuple(id) => tuple_elts(id).iter().any(|k| k.has_refs()),
-            k => k.is_array(),
+        match self.elts() {
+            Some(es) => es.iter().any(|k| k.has_refs()),
+            None => self.is_array(),
         }
     }
     /// Word offsets of the array references in the flattened value (each is an `Rc` pointer).
     pub fn ref_words(self) -> Vec<usize> {
         fn go(k: Kind, base: usize, out: &mut Vec<usize>) {
-            match k {
-                Kind::Tuple(id) => {
-                    let mut off = base;
-                    for e in tuple_elts(id).iter() {
-                        go(*e, off, out);
-                        off += e.words();
-                    }
+            if let Some(es) = k.elts() {
+                let mut off = base;
+                for e in es.iter() {
+                    go(*e, off, out);
+                    off += e.words();
                 }
-                k if k.is_array() => out.push(base),
-                _ => {}
+            } else if k.is_array() {
+                out.push(base);
             }
         }
         let mut out = Vec::new();
@@ -207,8 +352,11 @@ impl Kind {
             Kind::VecI => Type::Array(Some(Box::new(Type::Int64)), Some(1)),
             Kind::VecB => Type::Array(Some(Box::new(Type::Bool)), Some(1)),
             Kind::MatF => Type::Array(Some(Box::new(Type::Float64)), Some(2)),
-            Kind::Func(_) => Type::Function,
-            Kind::Const(_) => Type::Any,
+            Kind::Func(_) | Kind::Closure(_) => Type::Function,
+            Kind::Const(id) => match const_value(id) {
+                Value::Type(t) => Type::TypeOf(Box::new((*t).clone())),
+                v => type_of_simple(&v),
+            },
             Kind::Struct(def) => Type::Struct(def),
             Kind::Tuple(id) => Type::Tuple(Some(tuple_elts(id).iter().map(|k| k.jtype()).collect())),
         }
@@ -225,6 +373,7 @@ impl Kind {
             Kind::MatF => "Matrix{Float64}",
             Kind::Func(_) => "Function",
             Kind::Const(_) => "constant",
+            Kind::Closure(_) => "closure",
             Kind::Struct(_) => "struct",
             Kind::Tuple(_) => "Tuple",
         }
@@ -237,7 +386,12 @@ impl Kind {
             (Kind::Int, Value::Int(x)) => words.push(*x as u64),
             (Kind::Float, Value::Float(x)) => words.push(x.to_bits()),
             (Kind::Bool, Value::Bool(b)) => words.push(*b as u64),
-            (Kind::Nothing, Value::Nothing) => {}
+            (Kind::Nothing, Value::Nothing) | (Kind::Func(_), Value::Func(_)) | (Kind::Const(_), _) => {}
+            (Kind::Closure(id), Value::Closure(c)) => {
+                for (k, x) in closure_parts(id).1.iter().zip(&c.captures) {
+                    k.push_words(x, words);
+                }
+            }
             (Kind::Struct(_), Value::Struct(st)) => struct_words(st, words),
             (Kind::Tuple(id), Value::Tuple(t)) => {
                 for (k, x) in tuple_elts(id).iter().zip(t.iter()) {
@@ -275,15 +429,18 @@ impl Kind {
                 }
             }
             Kind::Struct(def) => struct_from_words(def, &w[..self.words()]),
-            Kind::Tuple(id) => {
+            Kind::Tuple(_) | Kind::Closure(_) => {
                 let mut off = 0;
                 let mut out = Vec::new();
-                for k in tuple_elts(id).iter() {
+                for k in self.elts().unwrap().iter() {
                     // SAFETY: (caller) the element's words follow
                     out.push(unsafe { k.from_words(&w[off..], take) });
                     off += k.words();
                 }
-                Value::tuple(out)
+                match self {
+                    Kind::Closure(id) => Value::Closure(Rc::new(Closure::new(closure_body(closure_parts(id).0), out))),
+                    _ => Value::tuple(out),
+                }
             }
             Kind::Func(fid) => Value::Func(fid),
             Kind::Const(id) => const_value(id),
@@ -504,6 +661,8 @@ pub enum TierState {
 #[derive(Clone)]
 pub struct TierSlot {
     pub key: u64,
+    /// Closures: the kind of the captured values (`Closure::kind_id`), else 0.
+    pub caps: u32,
     pub epoch: u32,
     pub state: TierState,
 }
@@ -511,6 +670,8 @@ pub struct TierSlot {
 /// Does the body loop or call function `fid` directly (recursion)? Such functions are compiled on
 /// their first call.
 pub fn is_hot(lam: &Lambda, fid: u32, it: &Interp) -> bool {
+    /// Builtins that call their first argument for each element of the second.
+    const MAPS: &[&str] = &["sum", "prod", "maximum", "minimum", "mean", "map", "count", "any", "all"];
     fn walk(n: &Node, fid: u32, it: &Interp) -> bool {
         use Node::*;
         match n {
@@ -521,7 +682,14 @@ pub fn is_hot(lam: &Lambda, fid: u32, it: &Interp) -> bool {
                     Global(g) => matches!(it.globals[*g as usize], Value::Func(h) if h == fid),
                     _ => false,
                 };
-                direct || walk(f, fid, it) || args.iter().any(|a| walk(&a.node, fid, it))
+                // `sum(x -> ..., v)` loops over `v`
+                let maps = matches!(args.first(), Some(a) if matches!(a.node, MakeClosure { .. }))
+                    && match &**f {
+                        Const(Value::Func(g)) => MAPS.contains(&&*it.fns[*g as usize].name),
+                        Global(g) => matches!(it.globals[*g as usize], Value::Func(h) if MAPS.contains(&&*it.fns[h as usize].name)),
+                        _ => false,
+                    };
+                direct || maps || walk(f, fid, it) || args.iter().any(|a| walk(&a.node, fid, it))
             }
             _ => {
                 let mut hot = false;
@@ -536,23 +704,34 @@ pub fn is_hot(lam: &Lambda, fid: u32, it: &Interp) -> bool {
 impl Interp {
     /// Tier-up hook, called by `call_fid` once method `m` has been selected. `None`: run in T0.
     pub(crate) fn tier_call(&mut self, fid: u32, m: u32, key: u64, args: &mut Vec<Value>) -> Option<R> {
+        self.tier_call_lam(None, fid, m, key, 0, args)
+    }
+
+    /// `tier_call` of a closure (its captured values follow its arguments in `args`).
+    pub(crate) fn tier_call_closure(&mut self, c: &Rc<Closure>, key: u64, caps: u32, args: &mut Vec<Value>) -> Option<R> {
+        self.tier_call_lam(Some(c), closure_fid(&c.lambda), 0, key, caps, args)
+    }
+
+    fn tier_call_lam(&mut self, clo: Option<&Rc<Closure>>, fid: u32, m: u32, key: u64, caps: u32, args: &mut Vec<Value>) -> Option<R> {
         let epoch = self.epoch;
         let state = {
-            let method = &self.fns[fid as usize].methods[m as usize];
-            let mut tier = method.tier.borrow_mut();
-            let pos = match tier.iter().position(|s| s.key == key) {
+            let lam: &Lambda = match clo {
+                Some(c) => &c.lambda,
+                None => &self.fns[fid as usize].methods[m as usize].lambda,
+            };
+            let mut tier = lam.tier.borrow_mut();
+            let pre = |it: &Interp, args: &[Value]| clo.is_none() && it.jit.as_ref().is_some_and(|j| j.precompiled(it, fid, m, args));
+            let pos = match tier.iter().position(|s| s.key == key && s.caps == caps) {
                 Some(p) => p,
                 None => {
-                    let pre = self.jit.as_ref().is_some_and(|j| j.precompiled(self, fid, m, args));
-                    tier.push(TierSlot { key, epoch, state: TierState::Interp { calls: 0, hot: pre || is_hot(&method.lambda, fid, self) } });
+                    tier.push(TierSlot { key, caps, epoch, state: TierState::Interp { calls: 0, hot: pre(self, args) || is_hot(lam, fid, self) } });
                     tier.len() - 1
                 }
             };
             let slot = &mut tier[pos];
             if slot.epoch != epoch {
                 slot.epoch = epoch;
-                let pre = self.jit.as_ref().is_some_and(|j| j.precompiled(self, fid, m, args));
-                slot.state = TierState::Interp { calls: 0, hot: pre || is_hot(&method.lambda, fid, self) };
+                slot.state = TierState::Interp { calls: 0, hot: pre(self, args) || is_hot(lam, fid, self) };
             }
             match &mut slot.state {
                 TierState::Interp { calls, hot } => {
@@ -575,9 +754,12 @@ impl Interp {
             Some(_) => return None,
             None => {
                 self.preload_for_jit(fid, m);
+                for a in args.iter() {
+                    self.preload_value(a);
+                }
                 let mut jit = self.jit.take()?;
+                let name = lambda_of(self, fid, m).name.clone();
                 if let Some(p) = &mut self.prof {
-                    let name = self.fns[fid as usize].name.clone();
                     p.enter(crate::prof::Where::Compile, fid as usize, || name.to_string());
                 }
                 let t0 = std::time::Instant::now();
@@ -595,9 +777,9 @@ impl Interp {
                     self.tier_failed = true;
                 }
                 let r = r.ok();
-                let method = &self.fns[fid as usize].methods[m as usize];
-                let mut tier = method.tier.borrow_mut();
-                if let Some(slot) = tier.iter_mut().find(|s| s.key == key) {
+                let lam = lambda_of(self, fid, m);
+                let mut tier = lam.tier.borrow_mut();
+                if let Some(slot) = tier.iter_mut().find(|s| s.key == key && s.caps == caps) {
                     slot.state = match &r {
                         Some(ne) => TierState::Native(ne.clone()),
                         None => TierState::Failed,
@@ -618,7 +800,8 @@ impl Interp {
     /// `f(::T1, ::T2)` for messages.
     pub fn call_sig(&self, fid: u32, args: &[Value]) -> String {
         let tys: Vec<String> = args.iter().map(|a| format!("::{}", self.type_name_of(a))).collect();
-        format!("{}({})", self.fns[fid as usize].name, tys.join(", "))
+        let name = if fid & CLOSURE_FID != 0 { closure_body(fid).name.clone() } else { self.fns[fid as usize].name.clone() };
+        format!("{name}({})", tys.join(", "))
     }
 
     /// Call native code with interpreter values.

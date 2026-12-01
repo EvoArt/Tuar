@@ -1,0 +1,736 @@
+//! Compile-time evaluation (the idea is Zig's `comptime`; design notes in docs/comptime.md).
+//!
+//! Inference (`infer.rs`) tracks, besides the kind of every SSA value, whether the value itself
+//! is known: literals, constants, functions, types, and what follows from them. Conditions it
+//! knows make one branch unreachable, and unreachable code is neither inferred nor compiled (sparse
+//! conditional constant propagation, Wegman & Zadeck 1991). This module holds the pieces:
+//!
+//! - [`fold_bin`], [`fold_call`]: operations and builtins on known values, or on values whose
+//!   kinds say enough (`typeof(x)`, `x isa T`, `x === nothing`);
+//! - [`Eval`]: calls of functions on known arguments, run on their SSA with a step budget. Only
+//!   scalar code without effects is evaluated (there is no way to write, print, draw random
+//!   numbers or read changing globals), so a call it can finish is safe to replace by its result;
+//! - [`specialise`]: the rewrite, after inference, that makes calls of parameters and closures
+//!   direct, replaces known values by constants and removes unreachable blocks.
+use crate::Jit;
+use crate::infer::{self, Cst, IResult, Intr, Target, Ty, Typed, bail};
+use crate::ir::*;
+use std::collections::HashMap;
+use std::rc::Rc;
+use tuar_vm::interp::Interp;
+use tuar_vm::lower::BinOp;
+use tuar_vm::tier::{self, Kind};
+use tuar_vm::value::{Type, Value};
+
+/// SSA instructions evaluated for one call before giving up, and for all calls of one compile
+/// request: folding must not cost more than compiling.
+const FUEL: u32 = 2_000;
+pub const TOTAL_FUEL: u32 = 10_000;
+const DEPTH: u32 = 60;
+
+pub fn lit_kind(l: Lit) -> Kind {
+    match l {
+        Lit::Nothing => Kind::Nothing,
+        Lit::Bool(_) => Kind::Bool,
+        Lit::Int(_) => Kind::Int,
+        Lit::Float(_) => Kind::Float,
+        Lit::Func(f) => Kind::Func(f),
+        Lit::Const(c) => Kind::Const(c),
+        Lit::Arr(a) => Kind::of(&Value::Arr(tier::const_array(a))).expect("pooled array"),
+    }
+}
+
+/// The value of a kind that has only one.
+pub fn kind_lit(k: Kind) -> Option<Lit> {
+    match k {
+        Kind::Nothing => Some(Lit::Nothing),
+        Kind::Func(f) => Some(Lit::Func(f)),
+        Kind::Const(c) => Some(Lit::Const(c)),
+        _ => None,
+    }
+}
+
+fn type_lit(t: Type) -> Lit {
+    Lit::Const(tier::const_id(&Value::Type(Rc::new(t))))
+}
+
+/// `===`, `!==`, `==`, `!=` where the kinds decide: values known by their kinds, or kinds whose
+/// values are never the same.
+pub fn kinds_eq(op: BinOp, x: Kind, y: Kind) -> Option<bool> {
+    let scalar = |k: Kind| matches!(k, Kind::Bool | Kind::Int | Kind::Float);
+    let eq = match op {
+        BinOp::Egal | BinOp::NotEgal => match (x.is_known(), y.is_known()) {
+            (true, true) => x == y,
+            (true, false) | (false, true) => false,
+            _ if scalar(x) && scalar(y) && x != y => false,
+            _ => return None,
+        },
+        BinOp::Eq | BinOp::Ne => match (x.is_known(), y.is_known()) {
+            (true, true) => x == y,
+            (true, false) if scalar(y) => false,
+            (false, true) if scalar(x) => false,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(eq == matches!(op, BinOp::Egal | BinOp::Eq))
+}
+
+/// A binary operator on known scalars, exactly as compiled code computes it. `None`: it raises,
+/// gives NaN (whose bits may differ), or is not folded.
+pub fn fold_bin(op: BinOp, a: Lit, b: Lit) -> Option<Lit> {
+    use BinOp::*;
+    if let Some(r) = kinds_eq(op, lit_kind(a), lit_kind(b)) {
+        return Some(Lit::Bool(r));
+    }
+    let f = |x: f64| if x.is_nan() { None } else { Some(Lit::Float(x)) };
+    Some(match (a, b) {
+        (Lit::Int(x), Lit::Int(y)) => match op {
+            Add => Lit::Int(x.wrapping_add(y)),
+            Sub => Lit::Int(x.wrapping_sub(y)),
+            Mul => Lit::Int(x.wrapping_mul(y)),
+            Div => return f(x as f64 / y as f64),
+            Pow if (0..=i64::from(u32::MAX)).contains(&y) => Lit::Int(x.wrapping_pow(y as u32)),
+            Rem if y != 0 => Lit::Int(x.wrapping_rem(y)),
+            IntDiv if y != 0 => Lit::Int(x.wrapping_div(y)),
+            Lt => Lit::Bool(x < y),
+            Le => Lit::Bool(x <= y),
+            Gt => Lit::Bool(x > y),
+            Ge => Lit::Bool(x >= y),
+            Eq | Egal => Lit::Bool(x == y),
+            Ne | NotEgal => Lit::Bool(x != y),
+            _ => return None,
+        },
+        (Lit::Float(x), Lit::Float(y)) if matches!(op, Egal | NotEgal) => Lit::Bool((x.to_bits() == y.to_bits()) == (op == Egal)),
+        (Lit::Int(_) | Lit::Float(_), Lit::Int(_) | Lit::Float(_)) => {
+            let v = |l: Lit| match l {
+                Lit::Int(i) => i as f64,
+                Lit::Float(x) => x,
+                _ => unreachable!(),
+            };
+            let (x, y) = (v(a), v(b));
+            match op {
+                Add => return f(x + y),
+                Sub => return f(x - y),
+                Mul => return f(x * y),
+                Div => return f(x / y),
+                Lt => Lit::Bool(x < y),
+                Le => Lit::Bool(x <= y),
+                Gt => Lit::Bool(x > y),
+                Ge => Lit::Bool(x >= y),
+                Eq => Lit::Bool(x == y),
+                Ne => Lit::Bool(x != y),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// A builtin whose result follows from the kinds of its arguments, or from their values.
+pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> Option<Lit> {
+    let Value::Func(fid) = f else { return None };
+    let func = it.fns.get(*fid as usize)?;
+    func.builtin?;
+    if !func.methods.is_empty() {
+        let tys: Vec<Type> = ks.iter().map(|k| k.jtype()).collect();
+        if it.dispatch_types(*fid, &tys).is_some() {
+            return None;
+        }
+    }
+    let ty_of = |k: Kind| -> Option<Type> {
+        match k {
+            Kind::Const(id) => match tier::const_value(id) {
+                Value::Type(t) => Some((*t).clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let float = |t: &Type| *t == Type::Float64;
+    let int = |t: &Type| *t == Type::Int64;
+    Some(match (&*func.name, ks) {
+        ("typeof", [k]) => match k {
+            Kind::Func(_) | Kind::Closure(_) => return None,
+            Kind::Const(_) if ty_of(*k).is_some() => type_lit(Type::DataType),
+            k => type_lit(k.jtype()),
+        },
+        ("isa", [k, t]) => {
+            let t = ty_of(*t)?;
+            Lit::Bool(match k {
+                Kind::Const(id) => it.types.isa(&tier::const_value(*id), &t),
+                k => it.types.subtype(&k.jtype(), &t),
+            })
+        }
+        ("<:", [a, b]) => Lit::Bool(it.types.subtype(&ty_of(*a)?, &ty_of(*b)?)),
+        ("eltype", [k]) if k.is_array() => match k.jtype() {
+            Type::Array(Some(e), _) => type_lit(*e),
+            _ => return None,
+        },
+        ("eltype", [k]) => match ty_of(*k)? {
+            Type::Array(Some(e), _) => type_lit(*e),
+            _ => return None,
+        },
+        ("ndims", [Kind::VecF | Kind::VecI | Kind::VecB]) => Lit::Int(1),
+        ("ndims", [Kind::MatF]) => Lit::Int(2),
+        ("length" | "lastindex", [Kind::Tuple(id)]) => Lit::Int(tier::tuple_elts(*id).len() as i64),
+        ("zero", [Kind::Float]) => Lit::Float(0.0),
+        ("one", [Kind::Float]) => Lit::Float(1.0),
+        ("zero", [Kind::Int]) => Lit::Int(0),
+        ("one", [Kind::Int]) => Lit::Int(1),
+        ("zero" | "one" | "typemax" | "typemin" | "eps", [k @ Kind::Const(_)]) => {
+            let t = ty_of(*k)?;
+            match &*func.name {
+                "zero" if float(&t) => Lit::Float(0.0),
+                "one" if float(&t) => Lit::Float(1.0),
+                "zero" if int(&t) => Lit::Int(0),
+                "one" if int(&t) => Lit::Int(1),
+                "typemax" if float(&t) => Lit::Float(f64::INFINITY),
+                "typemin" if float(&t) => Lit::Float(f64::NEG_INFINITY),
+                "typemax" if int(&t) => Lit::Int(i64::MAX),
+                "typemin" if int(&t) => Lit::Int(i64::MIN),
+                "eps" if float(&t) => Lit::Float(f64::EPSILON),
+                _ => return None,
+            }
+        }
+        ("_empty_sum_ok", [Kind::Func(g)]) => Lit::Bool(tuar_vm::builtins::EMPTY_SUM_FNS.contains(&&*it.fns[*g as usize].name)),
+        ("_empty_sum_ok", [Kind::Closure(_) | Kind::Const(_)]) => Lit::Bool(false),
+        _ => {
+            let _ = lits;
+            return None;
+        }
+    })
+}
+
+/// A value of compile-time evaluation.
+#[derive(Clone)]
+enum Cv {
+    L(Lit),
+    Tuple(Rc<Vec<Cv>>),
+    Struct(u32, Rc<Vec<Cv>>),
+}
+
+impl Cv {
+    fn kind(&self) -> Kind {
+        match self {
+            Cv::L(l) => lit_kind(*l),
+            Cv::Tuple(xs) => tier::tuple_kind(&xs.iter().map(|x| x.kind()).collect::<Vec<_>>()),
+            Cv::Struct(def, _) => Kind::Struct(*def),
+        }
+    }
+    fn lit(&self) -> Option<Lit> {
+        match self {
+            Cv::L(l) => Some(*l),
+            _ => None,
+        }
+    }
+    fn bool(&self) -> Option<bool> {
+        match self {
+            Cv::L(Lit::Bool(b)) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
+/// Runs the SSA of functions on known arguments.
+struct Eval<'a> {
+    jit: &'a mut Jit,
+    it: &'a Interp,
+    fuel: u32,
+    /// Functions of the C library may differ in the last bit where the code will run.
+    math: bool,
+}
+
+/// The result of calling method `m` of `fid` on known arguments, if the call can be evaluated
+/// now.
+pub fn eval_call(jit: &mut Jit, it: &Interp, fid: u32, m: u32, args: &[Lit]) -> Option<Lit> {
+    if args.iter().any(|l| matches!(l, Lit::Arr(_))) {
+        return None;
+    }
+    let key = (fid, m, args.iter().map(|l| format!("{l:?}")).collect::<Vec<_>>().join(","));
+    if let Some(r) = jit.folded.get(&key) {
+        return *r;
+    }
+    if jit.fuel == 0 {
+        return None;
+    }
+    let math = !jit.c_only && !jit.is_aot();
+    let start = jit.fuel.min(FUEL);
+    let mut e = Eval { jit, it, fuel: start, math };
+    let r = e.call(fid, m, args.iter().map(|l| Cv::L(*l)).collect(), 0).and_then(|v| v.lit());
+    let used = start - e.fuel;
+    jit.fuel = jit.fuel.saturating_sub(used);
+    jit.folded.insert(key, r);
+    r
+}
+
+impl Eval<'_> {
+    fn call(&mut self, fid: u32, m: u32, args: Vec<Cv>, depth: u32) -> Option<Cv> {
+        if depth > DEPTH {
+            return None;
+        }
+        let lam = tier::lambda_of(self.it, fid, m);
+        let f = self.jit.ir_of(self.it, &lam).ok()?;
+        if f.inout || f.blocks[0].params.len() != args.len() {
+            return None;
+        }
+        let mut vals: HashMap<V, Cv> = HashMap::new();
+        let mut b: B = 0;
+        let mut incoming = args;
+        loop {
+            let blk = &f.blocks[b as usize];
+            for (p, a) in blk.params.iter().zip(incoming.drain(..)) {
+                vals.insert(*p, a);
+            }
+            for inst in &blk.insts {
+                self.fuel = self.fuel.checked_sub(1)?;
+                if let Some(x) = self.inst(&inst.op, &vals, depth)? {
+                    vals.insert(inst.dst, x);
+                }
+            }
+            let e = match f.term(b) {
+                Term::Unreachable => return None,
+                Term::Ret(v, _) => return vals.get(v).cloned(),
+                Term::Jump(e) => e,
+                Term::Br(c, x, y) => {
+                    if vals.get(c)?.bool()? { x } else { y }
+                }
+            };
+            // (a variable unassigned on this path is never used)
+            incoming = e.args.iter().map(|a| vals.get(a).cloned().unwrap_or(Cv::L(Lit::Nothing))).collect();
+            b = e.to;
+        }
+    }
+
+    /// `Some(None)`: no value (an undefined variable).
+    fn inst(&mut self, op: &Op, vals: &HashMap<V, Cv>, depth: u32) -> Option<Option<Cv>> {
+        let get = |v: &V| vals.get(v).cloned();
+        let lit = |v: &V| vals.get(v).and_then(|x| x.lit());
+        Some(Some(match op {
+            Op::Undef => return Some(None),
+            Op::Const(Lit::Arr(_)) => return None,
+            Op::Const(l) => Cv::L(*l),
+            Op::Bin(o, a, b) => Cv::L(fold_bin(*o, lit(a)?, lit(b)?)?),
+            Op::Neg(a) => Cv::L(match lit(a)? {
+                Lit::Int(i) => Lit::Int(i.wrapping_neg()),
+                Lit::Float(x) if !x.is_nan() => Lit::Float(-x),
+                _ => return None,
+            }),
+            Op::Not(a) => Cv::L(Lit::Bool(!get(a)?.bool()?)),
+            Op::And(a, b) => Cv::L(Lit::Bool(get(a)?.bool()? & get(b)?.bool()?)),
+            Op::Or(a, b) => Cv::L(Lit::Bool(get(a)?.bool()? | get(b)?.bool()?)),
+            Op::Select(c, a, b) => {
+                if get(c)?.bool()? {
+                    get(a)?
+                } else {
+                    get(b)?
+                }
+            }
+            Op::TypeAssert(a, t) => {
+                let x = get(a)?;
+                if !self.it.types.subtype(&x.kind().jtype(), t) {
+                    return None;
+                }
+                x
+            }
+            Op::Check(Check::StepNonzero, a) => match lit(a)? {
+                Lit::Int(0) => return None,
+                _ => Cv::L(Lit::Nothing),
+            },
+            Op::MkTuple(xs) => Cv::Tuple(Rc::new(xs.iter().map(get).collect::<Option<_>>()?)),
+            Op::Part(t, i) => match get(t)? {
+                Cv::Tuple(xs) => xs.get(*i as usize)?.clone(),
+                _ => return None,
+            },
+            Op::Index(t, idx) if idx.len() == 1 => match (get(t)?, lit(&idx[0])?) {
+                (Cv::Tuple(xs), Lit::Int(i)) if i >= 1 => xs.get(i as usize - 1)?.clone(),
+                _ => return None,
+            },
+            Op::NewStruct(def, xs) => {
+                let layout = tier::struct_layout(*def)?;
+                let mut out = Vec::new();
+                for (x, k) in xs.iter().zip(layout.iter()) {
+                    out.push(match (get(x)?, k) {
+                        (Cv::L(Lit::Int(i)), Kind::Float) => Cv::L(Lit::Float(i as f64)),
+                        (x, k) if x.kind() == *k => x,
+                        _ => return None,
+                    });
+                }
+                Cv::Struct(*def, Rc::new(out))
+            }
+            Op::GetField(o, field) => match get(o)? {
+                Cv::Struct(def, xs) => {
+                    let i = self.it.types.structs[def as usize].fields.iter().position(|f| f == field)?;
+                    xs.get(i)?.clone()
+                }
+                _ => return None,
+            },
+            Op::Call { f, args, inout: false, .. } => {
+                let xs = args.iter().map(get).collect::<Option<Vec<_>>>()?;
+                self.apply(f, xs, depth)?
+            }
+            Op::CallVal { f, args, .. } => {
+                let g = match get(f)?.kind() {
+                    Kind::Closure(_) => return None,
+                    k => tier::callable(k)?,
+                };
+                let xs = args.iter().map(get).collect::<Option<Vec<_>>>()?;
+                self.apply(&g, xs, depth)?
+            }
+            _ => return None,
+        }))
+    }
+
+    fn apply(&mut self, f: &Value, xs: Vec<Cv>, depth: u32) -> Option<Cv> {
+        let ks: Vec<Kind> = xs.iter().map(|x| x.kind()).collect();
+        let lits: Vec<Option<Lit>> = xs.iter().map(|x| x.lit()).collect();
+        if let Some(l) = fold_call(self.it, f, &ks, &lits) {
+            return Some(Cv::L(l));
+        }
+        match infer::resolve(self.it, f, &ks).ok()? {
+            Target::User { fid, m } => self.call(fid, m, xs, depth + 1),
+            Target::Intr(i) => Some(Cv::L(self.intr(i, &lits.into_iter().collect::<Option<Vec<_>>>()?)?)),
+            Target::Rt(_) => None,
+        }
+    }
+
+    fn intr(&self, i: Intr, xs: &[Lit]) -> Option<Lit> {
+        let f = |l: Lit| match l {
+            Lit::Int(i) => Some(i as f64),
+            Lit::Float(x) => Some(x),
+            _ => None,
+        };
+        let out = |x: f64| if x.is_nan() { None } else { Some(Lit::Float(x)) };
+        Some(match (i, xs) {
+            (Intr::Id, [x]) => *x,
+            (Intr::ToFloat, [x]) => return out(f(*x)?),
+            (Intr::Sqrt, [x]) if f(*x)? >= 0.0 => return out(f(*x)?.sqrt()),
+            (Intr::Abs, [Lit::Int(i)]) => Lit::Int(i.wrapping_abs()),
+            (Intr::Abs, [Lit::Float(x)]) => return out(x.abs()),
+            (Intr::Abs2, [Lit::Int(i)]) => Lit::Int(i.wrapping_mul(*i)),
+            (Intr::Abs2, [Lit::Float(x)]) => return out(x * x),
+            (Intr::IsEven, [Lit::Int(i)]) => Lit::Bool(i & 1 == 0),
+            (Intr::IsOdd, [Lit::Int(i)]) => Lit::Bool(i & 1 == 1),
+            (Intr::MinMax(max), [Lit::Int(a), Lit::Int(b)]) => Lit::Int(if max { *a.max(b) } else { *a.min(b) }),
+            (Intr::MinMax(max), [a, b]) => {
+                let (x, y) = (f(*a)?, f(*b)?);
+                // (equal or NaN: signs and bits matter)
+                if x < y {
+                    Lit::Float(if max { y } else { x })
+                } else if y < x {
+                    Lit::Float(if max { x } else { y })
+                } else {
+                    return None;
+                }
+            }
+            (Intr::Math1(k), [x]) if self.math => return out((tuar_vm::builtins::MATH1[k].1)(f(*x)?)),
+            _ => return None,
+        })
+    }
+}
+
+// -------------------------------------------------------------------------------- specialisation
+
+/// Is the operation free of effects, so that a known result replaces it?
+fn replaceable(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Bin(..) | Op::Neg(_) | Op::Not(_) | Op::And(..) | Op::Or(..) | Op::Select(..) | Op::Len(_) | Op::Elt(..) | Op::Index(..) | Op::TypeAssert(..) | Op::Part(..) | Op::GetField(..)
+    )
+}
+
+/// What `specialise` gives: the function, its types and its call targets.
+pub type Specialised = (Func, Vec<Ty>, Vec<Option<Target>>);
+
+/// Rewrite `f` with what inference found out about this specialisation (see the module
+/// documentation). `None`: nothing to do. `fold`: use known values (inference must be complete:
+/// while the result of some call is still unknown, so are the values that depend on it).
+pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Option<Specialised>> {
+    let cst = |v: V| if fold { t.cst.get(v as usize).copied().unwrap_or_default() } else { Cst::Var };
+    let known = |inst: &Inst| -> Option<Lit> {
+        let Cst::Lit(l) = cst(inst.dst) else { return None };
+        // (arrays stay where they are defined)
+        let folded = match &inst.op {
+            Op::Call { site, .. } | Op::CallVal { site, .. } => t.targets.get(*site as usize).copied().flatten().is_none(),
+            op => replaceable(op),
+        };
+        (folded && !matches!(l, Lit::Arr(_))).then_some(l)
+    };
+    let cond = |c: &V| match cst(*c) {
+        Cst::Lit(Lit::Bool(b)) => Some(b),
+        _ => None,
+    };
+    let work = f.rpo.iter().any(|&b| {
+        f.blocks[b as usize].insts.iter().any(|i| matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some())
+            || matches!(f.term(b), Term::Br(c, ..) if cond(c).is_some())
+    });
+    if !work {
+        return Ok(None);
+    }
+    let mut s = Spec { it, f: f.clone(), tys: t.tys.clone(), targets: t.targets.clone(), closures: HashMap::new(), parts: HashMap::new(), entry: Vec::new() };
+    // known branches
+    let mut pruned = false;
+    for &b in &f.rpo {
+        if let Term::Br(c, x, y) = f.term(b) {
+            if let Some(v) = cond(c) {
+                s.f.blocks[b as usize].term = Some(Term::Jump(if v { x.clone() } else { y.clone() }));
+                pruned = true;
+            }
+        }
+    }
+    s.f.compute_rpo();
+    let live: std::collections::HashSet<B> = s.f.rpo.iter().copied().collect();
+    for (b, blk) in s.f.blocks.iter_mut().enumerate() {
+        if !live.contains(&(b as B)) {
+            *blk = Block { params: vec![], insts: vec![], term: Some(Term::Unreachable) };
+        }
+    }
+    // known values: operations become constants; block parameters, and results of calls that
+    // have to run anyway, get one for their uses
+    let scalar = |v: V| match cst(v) {
+        Cst::Lit(l @ (Lit::Int(_) | Lit::Float(_) | Lit::Bool(_))) => Some(l),
+        _ => None,
+    };
+    let used = uses(&s.f);
+    let scalar = |v: V| if used[v as usize] { scalar(v) } else { None };
+    let mut subst = HashMap::new();
+    for &b in &s.f.rpo.clone() {
+        let mut insts = std::mem::take(&mut s.f.blocks[b as usize].insts);
+        let mut out = Vec::with_capacity(insts.len());
+        for p in s.f.blocks[b as usize].params.clone() {
+            if let (Some(l), true) = (scalar(p), b != 0) {
+                let d = s.val(lit_kind(l));
+                out.push(Inst { x0: insts.first().and_then(|i| i.x0), ..Inst::new(d, Op::Const(l), 0) });
+                subst.insert(p, d);
+            }
+        }
+        for mut inst in insts.drain(..) {
+            let mut after = None;
+            if let Some(l) = known(&inst) {
+                inst.op = Op::Const(l);
+            } else if let Op::MkClosure(_, xs) = &inst.op {
+                s.closures.insert(inst.dst, xs.clone());
+            } else if let (Op::Call { inout: false, .. } | Op::CallVal { .. }, Some(l)) = (&inst.op, scalar(inst.dst)) {
+                let d = s.val(lit_kind(l));
+                subst.insert(inst.dst, d);
+                after = Some(Inst { x0: inst.x0, ..Inst::new(d, Op::Const(l), inst.line) });
+            }
+            out.push(inst);
+            out.extend(after);
+        }
+        s.f.blocks[b as usize].insts = out;
+    }
+    crate::ad::apply_subst(&mut s.f, &subst);
+    if pruned {
+        crate::ad::remove_trivial_params(&mut s.f);
+    }
+    // direct calls
+    let mut loops = Vec::new();
+    for &b in &s.f.rpo.clone() {
+        let insts = std::mem::take(&mut s.f.blocks[b as usize].insts);
+        let mut out = Vec::with_capacity(insts.len());
+        for inst in insts {
+            match inst.op {
+                // (code not reached by inference)
+                Op::CallVal { f: g, .. } | Op::BcastVal { f: g, .. } if !fold && s.kind(g).is_none() => out.push(inst),
+                Op::CallVal { f: g, ref args, site } => {
+                    let (fv, mut xs) = (s.callee(g)?, args.clone());
+                    xs.extend(s.captured(g, &inst, &mut out));
+                    let name = s.name(&fv);
+                    let mut i = inst.clone();
+                    i.op = Op::Call { f: fv, name, args: xs, site, inout: false };
+                    out.push(i);
+                }
+                Op::BcastVal { f: g, ref args, .. } => {
+                    let fv = s.callee(g)?;
+                    let mut i = inst.clone();
+                    if matches!(fv, Value::Closure(_)) {
+                        let caps = s.captured(g, &inst, &mut out);
+                        let name = s.name(&fv);
+                        // a placeholder, expanded below
+                        i.op = Op::Call { f: fv, name, args: args.iter().copied().chain(caps).collect(), site: u32::MAX, inout: false };
+                        loops.push((b, i.dst, args.len()));
+                    } else {
+                        i.op = Op::Bcast { f: fv, op: None, args: args.clone() };
+                    }
+                    out.push(i);
+                }
+                _ => out.push(inst),
+            }
+        }
+        s.f.blocks[b as usize].insts = out;
+    }
+    let entry = std::mem::take(&mut s.entry);
+    s.f.blocks[0].insts.splice(0..0, entry);
+    for (b, dst, n) in loops.into_iter().rev() {
+        s.broadcast_loop(b, dst, n)?;
+    }
+    s.f.compute_rpo();
+    s.remove_unused();
+    Ok(Some((s.f, s.tys, s.targets)))
+}
+
+/// Which values are used.
+fn uses(f: &Func) -> Vec<bool> {
+    let mut used = vec![false; f.nvals as usize];
+    for &b in &f.rpo {
+        for i in &f.blocks[b as usize].insts {
+            for v in i.op.operands() {
+                used[v as usize] = true;
+            }
+            if let Op::NewVec { like, .. } = i.op {
+                used[like as usize] = true;
+            }
+            if let Some(x) = i.x0 {
+                used[x as usize] = true;
+            }
+        }
+        let t = f.term(b);
+        for v in t.uses() {
+            used[v as usize] = true;
+        }
+        for e in t.edges() {
+            for v in &e.args {
+                used[*v as usize] = true;
+            }
+        }
+    }
+    used
+}
+
+struct Spec<'a> {
+    it: &'a Interp,
+    f: Func,
+    tys: Vec<Ty>,
+    targets: Vec<Option<Target>>,
+    /// Closures made here: their captured values.
+    closures: HashMap<V, Vec<V>>,
+    /// Captured values of closures passed as arguments, taken out once, at the start.
+    parts: HashMap<V, Vec<V>>,
+    entry: Vec<Inst>,
+}
+
+impl Spec<'_> {
+    fn kind(&self, v: V) -> Option<Kind> {
+        match self.tys.get(v as usize) {
+            Some(Ty::K(k)) => Some(*k),
+            _ => None,
+        }
+    }
+
+    fn callee(&self, g: V) -> IResult<Value> {
+        match self.kind(g).and_then(tier::callable) {
+            Some(v) => Ok(v),
+            None => bail("call of a value that is not a function"),
+        }
+    }
+
+    fn name(&self, f: &Value) -> tuar_vm::value::Sym {
+        match f {
+            Value::Func(fid) => self.it.fns[*fid as usize].name.clone(),
+            Value::Closure(c) => c.lambda.name.clone(),
+            Value::Type(t) => Rc::from(self.it.types.type_name(t)),
+            _ => Rc::from("?"),
+        }
+    }
+
+    fn val(&mut self, k: Kind) -> V {
+        self.tys.push(Ty::K(k));
+        self.f.new_val(None)
+    }
+
+    /// The values closure `g` captured (none if it is no closure).
+    fn captured(&mut self, g: V, at: &Inst, out: &mut Vec<Inst>) -> Vec<V> {
+        let Some(Kind::Closure(id)) = self.kind(g) else { return vec![] };
+        if let Some(xs) = self.closures.get(&g) {
+            return xs.clone();
+        }
+        if let Some(xs) = self.parts.get(&g) {
+            return xs.clone();
+        }
+        let param = self.f.blocks[0].params.contains(&g);
+        let ks = tier::closure_parts(id).1;
+        let mut vs = Vec::with_capacity(ks.len());
+        for (i, k) in ks.iter().enumerate() {
+            let d = self.val(*k);
+            let mut inst = Inst::new(d, Op::Part(g, i as u32), at.line);
+            if param {
+                inst.x0 = if self.f.inout { self.f.blocks[0].params.first().copied() } else { None };
+                self.entry.push(inst);
+            } else {
+                inst.x0 = at.x0;
+                out.push(inst);
+            }
+            vs.push(d);
+        }
+        if param {
+            self.parts.insert(g, vs.clone());
+        }
+        vs
+    }
+
+    /// Expand the broadcast of a closure over one vector (the call `dst` in block `b`, whose
+    /// first `n` arguments are broadcast, the rest captured values) into a loop.
+    fn broadcast_loop(&mut self, b: B, dst: V, n: usize) -> IResult<()> {
+        let k = self.f.blocks[b as usize].insts.iter().position(|i| i.dst == dst).expect("broadcast");
+        let inst = self.f.blocks[b as usize].insts[k].clone();
+        let Op::Call { f: fv, name, args, .. } = &inst.op else { unreachable!() };
+        let pos = (0..n).find(|i| self.kind(args[*i]).is_some_and(|k| k.is_array()));
+        let (Some(pos), Some(kd)) = (pos, self.kind(dst)) else { return bail("broadcast of a closure") };
+        let ek = infer::elt_kind(self.kind(args[pos]).unwrap()).unwrap();
+        let yk = infer::elt_kind(kd).unwrap();
+        let tail = self.f.blocks[b as usize].insts.split_off(k + 1);
+        self.f.blocks[b as usize].insts.pop();
+        let term = self.f.blocks[b as usize].term.take();
+        let nb = self.f.blocks.len() as B;
+        let (h, body, exit) = (nb, nb + 1, nb + 2);
+        self.f.blocks.extend([Block::default(), Block::default(), Block { params: vec![], insts: tail, term }]);
+        let push = |s: &mut Self, blk: B, op: Op, k: Kind| {
+            let d = s.val(k);
+            let mut i = Inst::new(d, op, inst.line);
+            i.x0 = inst.x0;
+            s.f.blocks[blk as usize].insts.push(i);
+            d
+        };
+        let arr = args[pos];
+        let len = push(self, b, Op::Len(arr), Kind::Int);
+        let one = push(self, b, Op::Const(Lit::Int(1)), Kind::Int);
+        let y0 = push(self, b, Op::NewVec { len, like: len, any: false }, kd);
+        self.f.blocks[b as usize].term = Some(Term::Jump(Edge { to: h, args: vec![one, y0] }));
+        // the loop's array parameter stands for the result
+        let i = self.val(Kind::Int);
+        self.f.blocks[h as usize].params = vec![i, dst];
+        let c = push(self, h, Op::Bin(BinOp::Le, i, len), Kind::Bool);
+        self.f.blocks[h as usize].term = Some(Term::Br(c, Edge { to: body, args: vec![] }, Edge { to: exit, args: vec![] }));
+        let e = push(self, body, Op::Elt(arr, vec![i]), ek);
+        let cargs: Vec<V> = args.iter().enumerate().map(|(j, a)| if j == pos { e } else { *a }).collect();
+        let cks: Vec<Kind> = cargs.iter().map(|a| self.kind(*a)).collect::<Option<_>>().unwrap_or_default();
+        let target = infer::resolve(self.it, fv, &cks)?;
+        let site = self.f.ncalls;
+        self.f.ncalls += 1;
+        self.targets.push(Some(target));
+        let r = push(self, body, Op::Call { f: fv.clone(), name: name.clone(), args: cargs, site, inout: false }, yk);
+        let y2 = push(self, body, Op::SetElt(dst, vec![i], r), kd);
+        let one2 = push(self, body, Op::Const(Lit::Int(1)), Kind::Int);
+        let i2 = push(self, body, Op::Bin(BinOp::Add, i, one2), Kind::Int);
+        self.f.blocks[body as usize].term = Some(Term::Jump(Edge { to: h, args: vec![i2, y2] }));
+        Ok(())
+    }
+
+    /// Drop closures, tuples and parts nothing uses any more.
+    fn remove_unused(&mut self) {
+        loop {
+            let used = uses(&self.f);
+            let mut changed = false;
+            for &b in &self.f.rpo {
+                let insts = &mut self.f.blocks[b as usize].insts;
+                let n = insts.len();
+                insts.retain(|i| used[i.dst as usize] || !matches!(i.op, Op::MkClosure(..) | Op::MkTuple(_) | Op::Part(..)));
+                changed |= insts.len() != n;
+            }
+            if !changed {
+                return;
+            }
+        }
+    }
+}

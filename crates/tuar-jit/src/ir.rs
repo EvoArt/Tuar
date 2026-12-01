@@ -10,9 +10,10 @@
 //! (a parameter only read) or owned (holds one reference), `inc`/`dec` are explicit, and every
 //! in-place update operates on a buffer known to be unique (statically, or by a `unique`
 //! copy-on-write check just before it).
-use tuar_vm::lower::BinOp;
+use tuar_vm::lower::{BinOp, Lambda};
 use tuar_vm::value::{Sym, Type, Value};
 use std::fmt::Write;
+use std::rc::Rc;
 
 /// SSA value.
 pub type V = u32;
@@ -29,6 +30,18 @@ pub enum Lit {
     Func(u32),
     /// Another constant (a string, ...), by index into `tuar_vm::tier`'s constant pool.
     Const(u32),
+    /// An array (of a `const` global), by index into `tuar_vm::tier`'s array pool.
+    Arr(u32),
+}
+
+impl Lit {
+    /// The same constant, bit for bit.
+    pub fn same(self, o: Lit) -> bool {
+        match (self, o) {
+            (Lit::Float(a), Lit::Float(b)) => a.to_bits() == b.to_bits(),
+            (a, b) => a == b,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +74,23 @@ pub enum Op {
         site: u32,
         inout: bool,
     },
+    /// Call of a value (a parameter, a closure, ...): what it calls follows from its kind.
+    /// `comptime::specialise` turns it into a `Call` once the kind is known.
+    CallVal {
+        f: V,
+        args: Vec<V>,
+        site: u32,
+    },
+    /// `f.(args...)` of a value `f` (becomes a `Bcast`, or a loop).
+    BcastVal {
+        f: V,
+        args: Vec<V>,
+        site: u32,
+    },
+    /// A closure with its captured values; takes a reference to arrays among them.
+    MkClosure(Rc<Lambda>, Vec<V>),
+    /// Code the JIT does not support: a specialisation that can reach it stays in T0.
+    Bail(Rc<str>),
     /// The final value of the in-out argument of the call that defines the operand.
     Final(V),
     /// Number of elements of an array.
@@ -128,7 +158,7 @@ impl Op {
     /// Values the operation reads (`NewVec`'s type witness is not one).
     pub fn operands(&self) -> Vec<V> {
         match self {
-            Op::Undef | Op::Const(_) | Op::Pop(_) => vec![],
+            Op::Undef | Op::Const(_) | Op::Pop(_) | Op::Bail(_) => vec![],
             Op::Neg(a)
             | Op::Not(a)
             | Op::Len(a)
@@ -143,7 +173,8 @@ impl Op {
             | Op::Part(a, _) => vec![*a],
             Op::NewVec { len, .. } => vec![*len],
             Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) => vec![*a, *b],
-            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) | Op::MkTuple(args) => args.clone(),
+            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) | Op::MkTuple(args) | Op::MkClosure(_, args) => args.clone(),
+            Op::CallVal { f, args, .. } | Op::BcastVal { f, args, .. } => std::iter::once(*f).chain(args.iter().copied()).collect(),
             Op::Index(a, idx) | Op::Elt(a, idx) | Op::Fill(a, idx) => std::iter::once(*a).chain(idx.iter().copied()).collect(),
             Op::SetIndex(a, idx, v) | Op::SetElt(a, idx, v) => std::iter::once(*a).chain(idx.iter().copied()).chain(std::iter::once(*v)).collect(),
             Op::Select(a, i, v) => vec![*a, *i, *v],
@@ -153,7 +184,7 @@ impl Op {
 
     pub fn map_operands(&mut self, f: &mut dyn FnMut(V) -> V) {
         match self {
-            Op::Undef | Op::Const(_) | Op::Pop(_) => {}
+            Op::Undef | Op::Const(_) | Op::Pop(_) | Op::Bail(_) => {}
             Op::Neg(a)
             | Op::Not(a)
             | Op::Len(a)
@@ -171,7 +202,13 @@ impl Op {
                 *a = f(*a);
                 *b = f(*b);
             }
-            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) | Op::MkTuple(args) => args.iter_mut().for_each(|a| *a = f(*a)),
+            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) | Op::MkTuple(args) | Op::MkClosure(_, args) => {
+                args.iter_mut().for_each(|a| *a = f(*a))
+            }
+            Op::CallVal { f: g, args, .. } | Op::BcastVal { f: g, args, .. } => {
+                *g = f(*g);
+                args.iter_mut().for_each(|a| *a = f(*a));
+            }
             Op::Index(a, idx) | Op::Elt(a, idx) | Op::Fill(a, idx) => {
                 *a = f(*a);
                 idx.iter_mut().for_each(|x| *x = f(*x));
@@ -406,8 +443,10 @@ impl Func {
                             Value::Str(t) => format!("{:?}", &*t),
                             Value::Char(ch) => format!("{ch:?}"),
                             Value::Sym(t) => format!(":{t}"),
+                            Value::Type(t) => format!("{:?}", &*t),
                             _ => format!("constant#{id}"),
                         },
+                        Lit::Arr(id) => format!("array#{id}"),
                     },
                     Op::Bin(op, a, b) => format!("{} {} {}", name(*a), op.name(), name(*b)),
                     Op::Neg(a) => format!("-{}", name(*a)),
@@ -416,6 +455,10 @@ impl Func {
                     Op::Or(a, b) => format!("{} | {}", name(*a), name(*b)),
                     Op::Select(c, a, b) => format!("{} ? {} : {}", name(*c), name(*a), name(*b)),
                     Op::Call { name: f, args, inout, .. } => format!("call{} {f}({})", if *inout { " inout" } else { "" }, list(args)),
+                    Op::CallVal { f, args, .. } => format!("call {}({})", name(*f), list(args)),
+                    Op::BcastVal { f, args, .. } => format!("broadcast {}.({})", name(*f), list(args)),
+                    Op::MkClosure(lam, xs) => format!("closure {}[{}]", lam.name, list(xs)),
+                    Op::Bail(why) => format!("unsupported: {why}"),
                     Op::Final(c) => format!("final {}", name(*c)),
                     Op::Len(a) => format!("length({})", name(*a)),
                     Op::Elt(a, idx) => format!("elt {}[{}]", name(*a), list(idx)),

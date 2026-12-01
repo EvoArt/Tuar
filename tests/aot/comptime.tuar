@@ -1,0 +1,81 @@
+# Functions and closures as arguments, constant arrays and compile-time branches, compiled to C.
+
+function integ(f, a, b, n)
+    h = (b - a) / n
+    s = 0.0
+    for i in 1:n
+        s += f(a + (i - 0.5) * h)
+    end
+    s * h
+end
+sq(x) = x * x
+
+Base.@ccallable quad(a::Float64, b::Float64, n::Int)::Float64 = integ(sq, a, b, n)
+# call: quad(0.0, 2.0, 50)
+
+Base.@ccallable function weighted(w::Vector{Float64}, k::Float64)::Float64
+    g = x -> k * x + w[1]
+    integ(x -> g(x) * w[2], 0.0, 1.0, 20) + integ(g, 0.0, 1.0, 10)
+end
+# call: weighted([0.5, 2.0], 3.0)
+# call: weighted([0.5], 3.0)
+
+const WEIGHTS = [0.25, 0.5, -1.0, 4.0]
+const ORDER = [4, 3, 2, 1]
+const FLAG = [true, false, true, true]
+const GRID = [1.0 2.0; 3.0 4.0]
+
+Base.@ccallable function look(n::Int)::Float64
+    s = 0.0
+    for i in 1:n
+        s += WEIGHTS[ORDER[i % 4 + 1]] * (FLAG[i % 4 + 1] ? 1.0 : 0.5) + GRID[i % 2 + 1, 2]
+    end
+    s
+end
+# call: look(11)
+
+Base.@ccallable all_weights()::Vector{Float64} = WEIGHTS
+# call: all_weights()
+
+Base.@ccallable function changed(x::Float64)::Vector{Float64}
+    v = copy(WEIGHTS)
+    v[1] = x
+    v
+end
+# call: changed(9.0)
+# call: all_weights()
+
+Base.@ccallable past(i::Int)::Float64 = WEIGHTS[i]
+# call: past(4)
+# call: past(5)
+
+function scale(v, w)
+    s = 0.0
+    for i in eachindex(v)
+        if w === nothing
+            s += v[i]
+        else
+            s += v[i] * w[i]
+        end
+    end
+    s
+end
+Base.@ccallable plain(v::Vector{Float64})::Float64 = scale(v, nothing) + scale(v, v)
+# call: plain([1.0, 2.0, 3.0])
+
+function accumulate_as(T, v)
+    s = zero(T)
+    for x in v
+        s += T(x)
+    end
+    s
+end
+Base.@ccallable total(v::Vector{Int})::Float64 = accumulate_as(Float64, v) / accumulate_as(Int, v)
+# call: total([1, 2, 3])
+
+fact(n) = n <= 1 ? 1 : n * fact(n - 1)
+Base.@ccallable folded(n::Int)::Int = fact(6) * n + fact(n)
+# call: folded(4)
+
+Base.@ccallable sums(v::Vector{Float64}, m::Float64)::Float64 = sum(x -> (x - m)^2, v) + maximum(x -> abs(x - m), v)
+# call: sums([1.0, 2.0, 4.0], 2.0)

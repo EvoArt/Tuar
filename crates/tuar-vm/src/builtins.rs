@@ -1784,6 +1784,11 @@ fn b_typeof(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     })
 }
 
+/// Is the sum of this function over no elements known (compiled `sum(f, x)`)?
+fn b_empty_sum_ok(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::Bool(matches!(a.first(), Some(Value::Func(f)) if EMPTY_SUM_FNS.contains(&&*it.fns[*f as usize].name))))
+}
+
 fn b_isa(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "isa", a, 2, 2)?;
     match &a[1] {
@@ -4075,6 +4080,7 @@ pub fn register(it: &mut Interp) {
         ("_display_width", b_display_width),
         ("printf", b_printf),
         ("typeof", b_typeof),
+        ("_empty_sum_ok", b_empty_sum_ok),
         ("isa", b_isa),
         ("<:", b_subtype),
         ("eltype", b_eltype),

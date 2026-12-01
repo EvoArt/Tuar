@@ -1,0 +1,76 @@
+# value semantics: changing a copy does not change the constant
+const TAB = [0.1, 0.2, 0.3, 0.4]
+function shifted()
+    t = TAB
+    t[1] = 100.0
+    sum(t) + TAB[1]
+end
+println(shifted(), " ", TAB)
+bump!(v) = (v[1] += 1; v)
+function viacall()
+    w = TAB
+    bump!(w)
+    w[1] - TAB[1]
+end
+println(viacall())
+give() = TAB
+g = give()
+g[2] = -1.0
+println(g, " ", TAB, " ", give())
+# writes into a const array after compiled code has read it
+const T = [1.0, 2.0, 3.0]
+function total(n)
+    s = 0.0
+    for i in 1:n
+        s += T[(i - 1) % length(T) + 1]
+    end
+    s
+end
+println(total(6))
+T[1] = 10.0
+println(total(6))
+push!(T, 5.0)
+println(total(4))
+T .= 1.0
+println(total(4))
+for k in 1:5
+    T[1] = k
+    println(total(4))
+end
+# an array that functions write into is never a constant
+const C = zeros(2)
+setc(x) = (C[1] = x; nothing)
+function getc(n)
+    s = 0.0
+    for i in 1:n
+        s += C[1]
+    end
+    s
+end
+setc(2.0)
+println(getc(3))
+setc(5.0)
+println(getc(3))
+const D = [1.0]
+function getd(n)
+    s = 0.0
+    for i in 1:n
+        s += D[1]
+    end
+    s
+end
+println(getd(2))
+setd(x) = (D[1] = x; nothing)
+setd(7.0)
+println(getd(2))
+# a callback that writes, while compiled code runs
+const E = [1.0]
+poke(x) = (E[1] += x; x)
+function drive(f, n)
+    s = 0.0
+    for i in 1:n
+        s += f(1.0) + E[1]
+    end
+    s
+end
+println(drive(poke, 3), " ", E)

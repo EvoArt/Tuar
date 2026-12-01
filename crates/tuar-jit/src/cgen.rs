@@ -318,6 +318,9 @@ pub fn build(files: &[(String, String)], name: &str) -> Result<Lib, Vec<String>>
     c.push('\n');
     c.push_str(&protos);
     c.push('\n');
+    for id in types.arrays.keys() {
+        c.push_str(&const_array(*id));
+    }
     c.push_str(&body);
     c.push_str(&ex);
     let mut h = String::new();
@@ -496,6 +499,9 @@ pub struct Types {
     pub defs: String,
     pub structs: BTreeMap<u32, ()>,
     tuples: HashSet<u32>,
+    closures: HashSet<u32>,
+    /// Constant arrays used (`Lit::Arr`), by pool number.
+    pub arrays: BTreeMap<u32, ()>,
 }
 
 impl Types {
@@ -513,6 +519,14 @@ impl Types {
                 }
                 format!("js{def}")
             }
+            Kind::Closure(id) => {
+                if self.closures.insert(id) {
+                    let caps = tuar_vm::tier::closure_parts(id).1;
+                    let fields: Vec<String> = caps.iter().enumerate().map(|(i, e)| format!("{} e{i};", self.ctype(*e))).collect();
+                    let _ = writeln!(self.defs, "typedef struct {{ {} }} jc{id};", if fields.is_empty() { "uint8_t e_;".to_string() } else { fields.join(" ") });
+                }
+                format!("jc{id}")
+            }
             Kind::Tuple(id) => {
                 if self.tuples.insert(id) {
                     let elts = tuar_vm::tier::tuple_elts(id);
@@ -529,8 +543,8 @@ impl Types {
 fn ref_paths(k: Kind) -> Vec<String> {
     fn go(k: Kind, base: &str, out: &mut Vec<String>) {
         match k {
-            Kind::Tuple(id) => {
-                for (i, e) in tuar_vm::tier::tuple_elts(id).iter().enumerate() {
+            Kind::Tuple(_) | Kind::Closure(_) => {
+                for (i, e) in k.elts().unwrap().iter().enumerate() {
                     go(*e, &format!("{base}.e{i}"), out);
                 }
             }
@@ -541,6 +555,33 @@ fn ref_paths(k: Kind) -> Vec<String> {
     let mut out = Vec::new();
     go(k, "", &mut out);
     out
+}
+
+/// The array of a `const` global as static data.
+fn const_array(id: u32) -> String {
+    use tuar_vm::value::ArrData;
+    let a = tuar_vm::tier::const_array(id);
+    let (ty, code, vals): (&str, &str, Vec<String>) = match &a.data {
+        ArrData::F64(v) => ("double", "JRT_F64", v.iter().map(|x| c_float(*x)).collect()),
+        ArrData::I64(v) => ("int64_t", "JRT_I64", v.iter().map(|x| c_int(*x)).collect()),
+        ArrData::Bool(v) => ("uint8_t", "JRT_BOOL", v.iter().map(|x| (*x as u8).to_string()).collect()),
+        ArrData::Any(_) => ("double", "JRT_F64", vec![]),
+    };
+    let n = vals.len();
+    let mut s = format!("static const {ty} JD{id}[{}] = {{", n.max(1));
+    for (i, v) in vals.iter().enumerate() {
+        s.push_str(if i % 8 == 0 { "\n    " } else { " " });
+        s.push_str(v);
+        s.push(',');
+    }
+    if n == 0 {
+        s.push('0');
+    }
+    s.push_str("\n};\n");
+    let (d1, d2) = (a.dims[0], a.dims.get(1).copied().unwrap_or(1));
+    // (a borrowed array is never written or freed; the count only keeps it from reaching zero)
+    let _ = writeln!(s, "static jarr JA{id} = {{INT64_C(1) << 40, {code}, JRT_BORROWED, (void *)JD{id}, {}, {d1}, {d2}, {n}}};", a.dims.len());
+    s
 }
 
 fn elt_c(k: Kind) -> &'static str {
@@ -880,6 +921,10 @@ impl<'a> Em<'a> {
                     Lit::Bool(b) => (*b as u8).to_string(),
                     Lit::Int(i) => c_int(*i),
                     Lit::Float(x) => c_float(*x),
+                    Lit::Arr(id) => {
+                        self.types.arrays.insert(*id, ());
+                        format!("&JA{id}")
+                    }
                 };
                 self.set(dst, &e);
             }
@@ -907,7 +952,8 @@ impl<'a> Em<'a> {
                 let t = self.types.ctype(Kind::Struct(*def));
                 self.set(dst, &format!("({t}){{{}}}", if vals.is_empty() { "0".into() } else { vals.join(", ") }));
             }
-            Op::MkTuple(xs) => {
+            Op::CallVal { .. } | Op::BcastVal { .. } | Op::Bail(_) => self.unsupported("internal: code that was not specialised"),
+            Op::MkTuple(xs) | Op::MkClosure(_, xs) => {
                 let t = self.cty(dst);
                 let vals: Vec<String> = xs.iter().map(|x| self.v(*x)).collect();
                 self.set(dst, &format!("({t}){{{}}}", if vals.is_empty() { "0".into() } else { vals.join(", ") }));
@@ -1005,8 +1051,7 @@ impl<'a> Em<'a> {
     }
 
     fn part(&mut self, t: V, i: usize, dst: V) {
-        let Kind::Tuple(id) = self.kind(t) else { return self.unsupported("part of a non-tuple") };
-        let elts = tuar_vm::tier::tuple_elts(id);
+        let Some(elts) = self.kind(t).elts() else { return self.unsupported("part of a non-tuple") };
         let Some(e) = elts.get(i).copied() else { return self.unsupported("tuple index out of range") };
         self.set(dst, &format!("v{t}.e{i}"));
         for p in ref_paths(e) {
@@ -1326,6 +1371,10 @@ impl<'a> Em<'a> {
                 } else {
                     format!("v{d} == 1 ? v{a0}->d1 : 1")
                 };
+                self.set(dst, &e);
+            }
+            Intr::Id => {
+                let e = self.v(args[0]);
                 self.set(dst, &e);
             }
             Intr::ToFloat => {

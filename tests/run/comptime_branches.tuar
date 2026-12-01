@@ -1,0 +1,118 @@
+# branches decided by types and constants; calls folded at compile time
+function describe(x)
+    if x isa Float64
+        return 1
+    elseif x isa Vector
+        return length(x)
+    elseif x isa AbstractString
+        return length(x) + 100
+    else
+        return 0
+    end
+end
+println(describe(1.0), " ", describe([1, 2]), " ", describe("ab"), " ", describe(nothing), " ", describe(3))
+function scale(v, w=nothing)
+    s = 0.0
+    for i in eachindex(v)
+        if w === nothing
+            s += v[i]
+        else
+            s += v[i] * w[i]
+        end
+    end
+    s
+end
+println(scale([1.0, 2.0]), " ", scale([1.0, 2.0], [3.0, 4.0]), " ", scale([1, 2], [3, 4]))
+function kernel(v, mode)
+    T = eltype(v)
+    s = zero(T)
+    for x in v
+        if T === Int
+            s += x ÷ 2
+        else
+            s += x / 2
+        end
+        mode == :square && (s += x * x)
+    end
+    s
+end
+println(kernel([1, 2, 3], :plain), " ", kernel([1.0, 2.0, 3.0], :square))
+typed(x::T) where T = T === Float64 ? x + 0.5 : x
+function loopt(x, n)
+    s = x
+    for i in 1:n
+        s = typed(s)
+    end
+    s
+end
+println(loopt(1.0, 3), " ", loopt(1, 3))
+const DEBUG = false
+const ORDER = 3
+function work(n)
+    s = 0.0
+    for i in 1:n
+        if DEBUG
+            println("at ", i, " with ", Dict("a" => i))
+        end
+        s += ORDER == 3 ? i^3 : i
+    end
+    s
+end
+println(work(10))
+fact(n) = n <= 1 ? 1 : n * fact(n - 1)
+binom(n, k) = fact(n) ÷ (fact(k) * fact(n - k))
+function coeffs(n)
+    s = 0
+    for i in 1:n
+        s += binom(6, 2) * i + fact(5)
+    end
+    s
+end
+println(coeffs(4))
+nothing_or(x) = isnothing(x) ? 0.0 : x
+function f2(n)
+    s = 0.0
+    for i in 1:n
+        s += nothing_or(nothing) + nothing_or(1.5)
+    end
+    s
+end
+println(f2(3))
+function pick(f, x)
+    f === sin ? f(x) : f(x) + 1
+end
+println(pick(sin, 0.0), " ", pick(cos, 0.0))
+spin(n) = n == 0 ? 0 : spin(n - 1)
+deep() = spin(500) + spin(3)
+println(deep())
+wrap(x) = x + typemax(Int)
+overflow() = 1 + typemax(Int)
+println(wrap(1) == typemin(Int), " ", overflow() == typemin(Int))
+divz(a) = try a ÷ 0 catch e; "caught" end
+println(divz(1))
+const ZERO = 0
+dz(n) = n ÷ ZERO
+println(try dz(4) catch e; "caught" end)
+# a variable that is constant on some paths only
+function partly(n)
+    k = 2
+    s = 0
+    for i in 1:n
+        s += k
+        if i == 3
+            k = 10
+        end
+    end
+    s
+end
+println(partly(2), " ", partly(5))
+function early(n)
+    done = false
+    c = 0
+    while !done
+        c += 1
+        c >= n && (done = true)
+    end
+    c
+end
+println(early(7))

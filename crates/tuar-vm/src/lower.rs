@@ -233,6 +233,8 @@ pub struct Lambda {
     pub line: u32,
     /// The file it was defined in (empty in the standard library).
     pub file: Sym,
+    /// Tier state per argument-type key (see `tier.rs`).
+    pub tier: std::cell::RefCell<Vec<crate::tier::TierSlot>>,
 }
 
 pub const KNOWN_MODULES: &[&str] = &[
@@ -421,6 +423,7 @@ impl<'a> Lowerer<'a> {
             slot_names: sc.slot_names,
             line,
             file: self.it.file_sym(),
+            tier: Default::default(),
         })
     }
 
@@ -521,6 +524,7 @@ impl<'a> Lowerer<'a> {
             slot_names: sc.slot_names,
             line,
             file: self.it.file_sym(),
+            tier: Default::default(),
         };
         Ok((lam, cap_nodes))
     }
@@ -607,13 +611,21 @@ impl<'a> Lowerer<'a> {
             return Ok(LValue::Global(self.it.global_ref(name)));
         }
         let f = self.cur();
-        if f.globals.contains(name) {
-            return Ok(LValue::Global(self.it.global_ref(name)));
+        if !f.globals.contains(name) {
+            if let Some(s) = f.scopes.iter().rev().find_map(|sc| sc.get(name).copied()) {
+                return Ok(LValue::Local(s));
+            }
         }
-        if let Some(s) = f.scopes.iter().rev().find_map(|sc| sc.get(name).copied()) {
-            return Ok(LValue::Local(s));
+        let g = self.it.global_ref(name);
+        self.note_write(g);
+        Ok(LValue::Global(g))
+    }
+
+    /// A function writes into global `g`: compiled code must not treat its array as a constant.
+    fn note_write(&mut self, g: u32) {
+        if !self.fns.iter().all(|f| f.toplevel) {
+            self.it.written_in_function(g);
         }
-        Ok(LValue::Global(self.it.global_ref(name)))
     }
 
     /// Is `name` a variable of an enclosing function (which a closure sees as its own copy)?
@@ -632,6 +644,7 @@ impl<'a> Lowerer<'a> {
             Expr::Sym(s) => Ok((PathRoot::Var(self.index_target(s)?), Vec::new())),
             Expr::Node(h, a) if h == "." && a.len() == 2 && a[1].is_head("inert") => {
                 if let Some(Node::Global(g)) = self.module_member(e) {
+                    self.note_write(g);
                     return Ok((PathRoot::Var(LValue::Global(g)), Vec::new()));
                 }
                 if a[0].as_sym().is_some_and(|m| KNOWN_MODULES.contains(&m) && self.fns.last().is_none_or(|sc| sc.lookup(m).is_none())) {

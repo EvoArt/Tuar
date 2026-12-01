@@ -53,13 +53,11 @@ pub struct Method {
     pub sig: Vec<Type>,
     pub vararg: bool,
     pub lambda: Rc<Lambda>,
-    /// Tier state per argument-type key (see `tier.rs`).
-    pub tier: std::cell::RefCell<Vec<crate::tier::TierSlot>>,
 }
 
 impl Method {
     pub fn new(sig: Vec<Type>, vararg: bool, lambda: Rc<Lambda>) -> Method {
-        Method { sig, vararg, lambda, tier: Default::default() }
+        Method { sig, vararg, lambda }
     }
 }
 
@@ -145,7 +143,24 @@ pub struct Interp {
     pub warnings: Vec<(String, u32)>,
     /// Globals below this are the builtins' and the prelude's.
     base_globals: usize,
+    /// Constant globals whose arrays compiled code holds (`embed_global`).
+    embedded: std::cell::RefCell<Embedded>,
+    any_embedded: Cell<bool>,
 }
+
+/// Compiled code treats the array of a `const` global as a constant. Its contents may change
+/// though (`C[1] = x`): a write at top level then drops all compiled code (`unembed`), and an
+/// array that functions write into is never a constant.
+#[derive(Default)]
+struct Embedded {
+    live: std::collections::HashSet<u32>,
+    /// Writes after compiled code held the array.
+    writes: HashMap<u32, u32>,
+    in_functions: std::collections::HashSet<u32>,
+}
+
+/// After this many writes to an embedded array, code that reads it stays in T0.
+const MAX_EMBED_WRITES: u32 = 3;
 
 mod stdlib_index {
     include!(concat!(env!("OUT_DIR"), "/stdlib_index.rs"));
@@ -202,6 +217,8 @@ impl Interp {
             pkg_start: None,
             warnings: Vec::new(),
             base_globals: 0,
+            embedded: Default::default(),
+            any_embedded: Cell::new(false),
         };
         crate::tier::clear_struct_layouts();
         crate::builtins::register(&mut it);
@@ -278,7 +295,38 @@ impl Interp {
 
     pub fn set_global(&mut self, name: &str, v: Value) {
         let id = self.global_id(name);
+        if self.any_embedded.get() {
+            self.unembed(id);
+        }
         self.globals[id as usize] = v;
+    }
+
+    /// Compiled code is about to hold the value of constant global `g`. False: it must not.
+    pub fn embed_global(&self, g: u32) -> bool {
+        let mut e = self.embedded.borrow_mut();
+        if e.in_functions.contains(&g) || e.writes.get(&g).is_some_and(|n| *n >= MAX_EMBED_WRITES) {
+            return false;
+        }
+        e.live.insert(g);
+        self.any_embedded.set(true);
+        true
+    }
+
+    /// Global `g` is about to change: forget compiled code that holds its value.
+    #[cold]
+    fn unembed(&mut self, g: u32) {
+        let e = self.embedded.get_mut();
+        if e.live.remove(&g) {
+            *e.writes.entry(g).or_default() += 1;
+            self.any_embedded.set(!e.live.is_empty());
+            self.epoch += 1;
+        }
+    }
+
+    /// A function being defined writes into global `g`.
+    pub(crate) fn written_in_function(&mut self, g: u32) {
+        self.unembed(g);
+        self.embedded.get_mut().in_functions.insert(g);
     }
 
     pub fn def_builtin(&mut self, name: &str, f: Builtin) -> u32 {
@@ -735,6 +783,7 @@ impl Interp {
             slot_names: fields.clone(),
             line,
             file: self.file_sym(),
+            tier: Default::default(),
         };
         // With inner constructors there is no default constructor: `new(...)` in their bodies
         // calls a hidden field-wise constructor instead.
@@ -964,6 +1013,18 @@ impl Interp {
             Value::Func(fid) => self.call_fid(*fid, args, kw, cache),
             Value::Closure(c) => {
                 let c = c.clone();
+                let lam = &c.lambda;
+                if self.jit_mode != crate::tier::JitMode::Off && kw.is_empty() && !lam.inout && !lam.vararg && args.len() == lam.nparams {
+                    let (key, caps) = (arg_key(args), c.kind_id());
+                    if key != 0 && caps != 1 {
+                        let n = args.len();
+                        args.extend(c.captures.iter().cloned());
+                        if let Some(r) = self.tier_call_closure(&c, key, caps, args) {
+                            return r;
+                        }
+                        args.truncate(n);
+                    }
+                }
                 self.invoke(&c.lambda, args, kw, &c.captures)
             }
             Value::Type(t) => {
@@ -1284,7 +1345,12 @@ impl Interp {
     fn lv_slot(&mut self, lv: LValue) -> &mut Value {
         match lv {
             LValue::Local(s) => &mut self.stack[self.base + s as usize],
-            LValue::Global(g) => &mut self.globals[g as usize],
+            LValue::Global(g) => {
+                if self.any_embedded.get() {
+                    self.unembed(g);
+                }
+                &mut self.globals[g as usize]
+            }
         }
     }
 
@@ -1378,8 +1444,30 @@ impl Interp {
         if self.lazy.is_empty() {
             return;
         }
-        let lam = self.fns[fid as usize].methods[m as usize].lambda.clone();
+        let lam = crate::tier::lambda_of(self, fid, m);
         self.preload_lambda(&lam);
+    }
+
+    /// `preload_for_jit` for a function passed as an argument.
+    pub fn preload_value(&mut self, v: &Value) {
+        if self.lazy.is_empty() {
+            return;
+        }
+        match v {
+            Value::Func(f) => {
+                let lams: Vec<Rc<Lambda>> = self.fns[*f as usize].methods.iter().map(|m| m.lambda.clone()).collect();
+                for l in lams {
+                    self.preload_lambda(&l);
+                }
+            }
+            Value::Closure(c) => {
+                self.preload_lambda(&c.lambda);
+                for x in &c.captures {
+                    self.preload_value(x);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// `preload_for_jit` for a lambda (a method body or a closure's).
@@ -1407,8 +1495,10 @@ impl Interp {
             }
             let mut globals = Vec::new();
             fn walk(n: &Node, out: &mut Vec<u32>) {
-                if let Node::Global(g) = n {
-                    out.push(*g);
+                match n {
+                    Node::Global(g) => out.push(*g),
+                    Node::MakeClosure { lam, .. } => walk(&lam.body, out),
+                    _ => {}
                 }
                 n.for_each_child(&mut |c| walk(c, out));
             }
@@ -2180,7 +2270,7 @@ impl Interp {
                 for c in captures {
                     caps.push(self.eval(c)?);
                 }
-                Ok(Value::Closure(Rc::new(Closure { lambda: lam.clone(), captures: caps })))
+                Ok(Value::Closure(Rc::new(Closure::new(lam.clone(), caps))))
             }
             Node::StrCat(parts) => {
                 let mut s = String::new();
@@ -3035,18 +3125,23 @@ fn arg_key_packed(args: &[Value]) -> u64 {
                 Range::Int { .. } => 14,
                 Range::Float { .. } => 15,
             },
-            Value::Func(_) => 16,
-            Value::Closure(_) => 17,
+            // functions, types and closures by which they are: compiled code is particular to them
+            Value::Func(_) | Value::Type(_) | Value::Closure(_) => match crate::tier::Kind::of(a).map(crate::tier::kind_code) {
+                Some(code) if code != 0 => code as u64,
+                _ => return 0,
+            },
             Value::Struct(s) => 100 + s.def as u64,
             Value::MStruct(s) => 100 + s.borrow().def as u64,
             // tuples by their interned kind (one id per element-kind list)
             Value::Tuple(_) => match crate::tier::Kind::of(a) {
-                Some(crate::tier::Kind::Tuple(id)) if id < 0x3fff => 0xc000 | id as u64,
+                Some(crate::tier::Kind::Tuple(id)) if id < 0x3000 => 0xc000 | id as u64,
                 _ => return 0,
             },
             _ => return 0,
         };
-        if t > 0xffff {
+        // (the fourth code shares its top bits with the count, 0x4: the ranges 0.., 0x6000..
+        // and 0xc000.. stay apart)
+        if t > 0xffff || (0x2000..0x6000).contains(&t) {
             return 0;
         }
         key |= t << (16 * i);

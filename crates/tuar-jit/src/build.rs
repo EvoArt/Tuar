@@ -12,7 +12,7 @@
 //! - updated parameters: values connected by in-place updates, in-out calls and block arguments
 //!   share one buffer ("class"). A parameter whose class is updated is owned by the callee;
 //! - bounds checks: `a[i]` in `for i in eachindex(a)` (or `1:length(a)`) needs none.
-use crate::infer::{IResult, bail, callee_value, eachindex_arg, node_name};
+use crate::infer::{Bail, IResult, bail, callee_value, eachindex_arg, node_name};
 use crate::ir::*;
 use tuar_vm::interp::Interp;
 use tuar_vm::lower::{Arg, BinOp, LValue, Lambda, Node, Pattern};
@@ -24,13 +24,12 @@ pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
     build_with(it, lam, false)
 }
 
-/// `data`: build for derivative code (`ad`), which takes as data arguments, after the function's
-/// own parameters, a closure's captured variables and then the non-constant globals it reads
-/// (`Func::globals`). Otherwise closures and such globals are not compiled.
+/// A closure's captured values are parameters after its own. `data`: build for derivative code
+/// (`ad`), which takes the non-constant globals the function reads as data arguments after those
+/// (`Func::globals`). Otherwise functions reading such globals are not compiled.
 pub fn build_with(it: &Interp, lam: &Lambda, data: bool) -> IResult<Func> {
-    let captures = data;
-    if (!captures && !lam.capture_slots.is_empty()) || lam.vararg {
-        return bail("varargs or captures");
+    if lam.vararg {
+        return bail("varargs");
     }
     let mut b = Builder {
         it,
@@ -53,6 +52,8 @@ pub fn build_with(it: &Interp, lam: &Lambda, data: bool) -> IResult<Func> {
         unchecked: HashSet::new(),
         unrolled: Vec::new(),
         globals: data.then(Vec::new),
+        prelude: Vec::new(),
+        const_arrays: HashMap::new(),
     };
     let entry = b.new_block();
     b.seal(entry);
@@ -61,12 +62,10 @@ pub fn build_with(it: &Interp, lam: &Lambda, data: bool) -> IResult<Func> {
         b.blocks[0].params.push(p);
         b.write(i as u32, entry, p);
     }
-    if captures {
-        for &s in &lam.capture_slots {
-            let p = b.new_val(Some(b.slot_name(s)));
-            b.blocks[0].params.push(p);
-            b.write(s, entry, p);
-        }
+    for &s in &lam.capture_slots {
+        let p = b.new_val(Some(b.slot_name(s)));
+        b.blocks[0].params.push(p);
+        b.write(s, entry, p);
     }
     // keyword parameters: compiled code is entered without keyword arguments (T0 runs calls
     // that pass some), so each takes its default, in order, as T0's `invoke`
@@ -130,6 +129,10 @@ struct Builder<'a> {
     unrolled: Vec<Unrolled>,
     /// Building for derivative code: non-constant globals read, each an entry parameter.
     globals: Option<Vec<(u32, V)>>,
+    /// Constant arrays, defined at the start of the entry block (one value per global, so bounds
+    /// checks of its indices can be removed).
+    prelude: Vec<Inst>,
+    const_arrays: HashMap<u32, V>,
 }
 
 impl<'a> Builder<'a> {
@@ -301,14 +304,9 @@ impl<'a> Builder<'a> {
     fn emit(&mut self, n: &Node, want: bool) -> IResult<Option<V>> {
         use Node::*;
         Ok(Some(match n {
-            Const(v) => match v {
-                Value::Int(i) => self.lit(Lit::Int(*i)),
-                Value::Float(x) => self.lit(Lit::Float(*x)),
-                Value::Bool(x) => self.lit(Lit::Bool(*x)),
-                Value::Nothing => self.nothing(),
-                Value::Func(fid) => self.lit(Lit::Func(*fid)),
-                Value::Str(_) | Value::Char(_) | Value::Sym(_) | Value::Type(_) => self.lit(Lit::Const(tuar_vm::tier::const_id(v))),
-                _ => return bail("constant of unsupported type"),
+            Const(v) => match self.constant(v) {
+                Some(x) => x,
+                None => return bail("constant of unsupported type"),
             },
             Local(s) => self.read(*s, self.cur),
             SetLocal(s, v) => {
@@ -322,6 +320,7 @@ impl<'a> Builder<'a> {
                     (Value::Int(i), true) => self.lit(Lit::Int(*i)),
                     (Value::Float(x), true) => self.lit(Lit::Float(*x)),
                     (Value::Bool(x), true) => self.lit(Lit::Bool(*x)),
+                    (Value::Nothing, _) if &*self.it.global_names[g] == "nothing" => self.nothing(),
                     // function bindings are constants for compiled code (rebinding one recompiles)
                     (Value::Func(fid), _) => self.lit(Lit::Func(*fid)),
                     // a type passed as a value (`floor(Int, x)`); type bindings are constants
@@ -336,6 +335,22 @@ impl<'a> Builder<'a> {
                                 self.globals.as_mut().unwrap().push((g as u32, p));
                                 p
                             }
+                        }
+                    }
+                    (v @ Value::Arr(a), true) if tuar_vm::tier::Kind::of(v).is_some() && self.it.embed_global(g as u32) => match self.const_arrays.get(&(g as u32)) {
+                        Some(x) => *x,
+                        None => {
+                            let x = self.new_val(Some(self.it.global_names[g].clone()));
+                            self.prelude.push(Inst::new(x, Op::Const(Lit::Arr(tuar_vm::tier::const_array_id(a))), self.lam.line));
+                            self.const_arrays.insert(g as u32, x);
+                            x
+                        }
+                    },
+                    (Value::Str(_) | Value::Char(_) | Value::Sym(_) | Value::Struct(_) | Value::Tuple(_) | Value::Closure(_), true) => {
+                        let v = self.it.globals[g].clone();
+                        match self.constant(&v) {
+                            Some(x) => x,
+                            None => return bail(format!("global `{}`", self.it.global_names[g])),
                         }
                     }
                     _ => return bail(format!("global `{}`", self.it.global_names[g])),
@@ -430,7 +445,15 @@ impl<'a> Builder<'a> {
                 if !kw.is_empty() {
                     return bail("keyword arguments");
                 }
-                let Some(fv) = callee_value(self.it, f) else { return bail(format!("call of a non-constant function{}", self.callee_desc(f))) };
+                let Some(fv) = callee_value(self.it, f) else {
+                    // a parameter, a closure, ...: what it calls follows from its kind
+                    let Some(g) = self.emit(f, true)? else { return Ok(None) };
+                    let Some(xs) = self.emit_args(args)? else { return Ok(None) };
+                    self.calls_user = true;
+                    let site = self.ncalls;
+                    self.ncalls += 1;
+                    return Ok(Some(self.push(Op::CallVal { f: g, args: xs, site })));
+                };
                 if let Some(r) = self.emit_constructor(&fv, args)? {
                     return Ok(r);
                 }
@@ -498,7 +521,14 @@ impl<'a> Builder<'a> {
                 if !kw.is_empty() {
                     return bail("broadcast with keyword arguments");
                 }
-                let Some(fv) = callee_value(self.it, f) else { return bail(format!("broadcast of a non-constant function{}", self.callee_desc(f))) };
+                let Some(fv) = callee_value(self.it, f) else {
+                    let Some(g) = self.emit(f, true)? else { return Ok(None) };
+                    let Some(xs) = self.emit_all(&args.iter().collect::<Vec<_>>())? else { return Ok(None) };
+                    self.calls_user = true;
+                    let site = self.ncalls;
+                    self.ncalls += 1;
+                    return Ok(Some(self.push(Op::BcastVal { f: g, args: xs, site })));
+                };
                 let Some(xs) = self.emit_all(&args.iter().collect::<Vec<_>>())? else { return Ok(None) };
                 self.push(Op::Bcast { f: fv, op: *op, args: xs })
             }
@@ -544,9 +574,70 @@ impl<'a> Builder<'a> {
                 let n = self.lit(Lit::Int(0));
                 self.push(Op::Fill(x, vec![n]))
             }
+            MakeClosure { lam, captures } => {
+                let Some(xs) = self.emit_all(&captures.iter().collect::<Vec<_>>())? else { return Ok(None) };
+                self.push(Op::MkClosure(lam.clone(), xs))
+            }
             TypeVal(t) => self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Type(Rc::new(t.clone()))))),
             other => return bail(format!("unsupported construct {}", node_name(other))),
         }))
+    }
+
+    /// A value known when the code is built: a scalar, a string, a function, or an immutable
+    /// struct, tuple or closure of such values.
+    fn constant(&mut self, v: &Value) -> Option<V> {
+        Some(match v {
+            Value::Int(i) => self.lit(Lit::Int(*i)),
+            Value::Float(x) => self.lit(Lit::Float(*x)),
+            Value::Bool(x) => self.lit(Lit::Bool(*x)),
+            Value::Nothing => self.nothing(),
+            Value::Func(fid) => self.lit(Lit::Func(*fid)),
+            Value::Str(_) | Value::Char(_) | Value::Sym(_) | Value::Type(_) => self.lit(Lit::Const(tuar_vm::tier::const_id(v))),
+            Value::Struct(s) if tuar_vm::tier::struct_layout(s.def).is_some() => {
+                let xs = s.fields.iter().map(|x| self.constant(x)).collect::<Option<Vec<_>>>()?;
+                self.push(Op::NewStruct(s.def, xs))
+            }
+            Value::Tuple(t) => {
+                let xs = t.iter().map(|x| self.constant(x)).collect::<Option<Vec<_>>>()?;
+                self.push(Op::MkTuple(xs))
+            }
+            Value::Closure(c) => {
+                let xs = c.captures.iter().map(|x| self.constant(x)).collect::<Option<Vec<_>>>()?;
+                self.push(Op::MkClosure(c.lambda.clone(), xs))
+            }
+            _ => return None,
+        })
+    }
+
+    /// `emit` a branch of a conditional. Code the JIT does not support becomes `Op::Bail` at the
+    /// start of the branch (the current block): specialisations that cannot take the branch
+    /// compile without it.
+    fn emit_branch(&mut self, n: &Node, want: bool) -> IResult<Option<V>> {
+        let (start, nblocks, nloops, nbounds) = (self.cur, self.blocks.len(), self.loops.len(), self.in_bounds.len());
+        let (counter, unchecked) = (self.counter, self.unchecked.clone());
+        match self.emit(n, want) {
+            Ok(r) => Ok(r),
+            Err(Bail(why)) => {
+                let d = self.new_val(None);
+                let line = self.line;
+                self.blocks[start as usize].insts.insert(0, Inst::new(d, Op::Bail(Rc::from(why.as_str())), line));
+                for b in nblocks..self.blocks.len() {
+                    if !self.sealed[b] {
+                        self.seal(b as B);
+                    }
+                }
+                for b in std::iter::once(start as usize).chain(nblocks..self.blocks.len()) {
+                    if self.blocks[b].term.is_none() {
+                        self.blocks[b].term = Some(Term::Unreachable);
+                    }
+                }
+                self.loops.truncate(nloops);
+                self.in_bounds.truncate(nbounds);
+                self.counter = counter;
+                self.unchecked = unchecked;
+                Ok(None)
+            }
+        }
     }
 
     /// ` `name`` of a callee node, for messages.
@@ -634,10 +725,27 @@ impl<'a> Builder<'a> {
         if !matches!(&*func.name, "sum" | "prod" | "maximum" | "minimum") {
             return Ok(None);
         }
-        let Some(g @ Value::Func(_)) = callee_value(self.it, &args[0].node) else { return Ok(None) };
+        let g = match callee_value(self.it, &args[0].node) {
+            Some(g @ Value::Func(_)) => Node::Const(g),
+            Some(_) => return Ok(None),
+            None => match &args[0].node {
+                n @ (Node::Local(_) | Node::MakeClosure { .. }) => {
+                    let Some(f) = self.emit(n, true)? else { return Ok(Some(None)) };
+                    let fs = self.nslots;
+                    self.nslots += 1;
+                    self.write(fs, self.cur, f);
+                    Node::Local(fs)
+                }
+                _ => return Ok(None),
+            },
+        };
+        let fnode = match &g {
+            Node::Local(s) => Some(Node::Local(*s)),
+            _ => None,
+        };
         let slot = self.nslots;
         self.nslots += 1;
-        let body = Node::Call { f: Box::new(Node::Const(g)), args: vec![Arg { node: Node::Local(slot), splat: false }], kw: vec![], cache: Default::default() };
+        let body = Node::Call { f: Box::new(g), args: vec![Arg { node: Node::Local(slot), splat: false }], kw: vec![], cache: Default::default() };
         let name = self.it.fns[*fid as usize].name.clone();
         let known = match callee_value(self.it, &args[0].node) {
             Some(Value::Func(g)) => tuar_vm::builtins::EMPTY_SUM_FNS.contains(&&*self.it.fns[g as usize].name),
@@ -656,7 +764,11 @@ impl<'a> Builder<'a> {
                 kw: vec![],
                 cache: Default::default(),
             };
-            let cond = call(isempty, Node::Local(tmp));
+            let mut cond = call(isempty, Node::Local(tmp));
+            if let Some(f) = fnode {
+                let Some(ok) = self.it.builtin_id("_empty_sum_ok") else { return bail("sum(f, x)") };
+                cond = Node::And(Box::new(cond), Box::new(Node::Not(Box::new(call(ok, f)))));
+            }
             let raise = call(error, Node::Const(Value::str(tuar_vm::builtins::EMPTY_SUM)));
             if self.emit(&Node::If(Box::new(cond), Box::new(raise), Box::new(Node::Const(Value::Nothing))), false)?.is_none() {
                 return Ok(Some(None));
@@ -740,7 +852,7 @@ impl<'a> Builder<'a> {
         for (blk, node) in [(tb, a), (eb, b)] {
             self.seal(blk);
             self.cur = blk;
-            if let Some(x) = self.emit(node, want)? {
+            if let Some(x) = self.emit_branch(node, want)? {
                 self.jump(merge, if want { vec![x] } else { vec![] });
             }
         }
@@ -769,7 +881,7 @@ impl<'a> Builder<'a> {
         }
         self.seal(rhs);
         self.cur = rhs;
-        if let Some(bv) = self.emit(b, true)? {
+        if let Some(bv) = self.emit_branch(b, true)? {
             self.jump(merge, vec![bv]);
         }
         self.seal(merge);
@@ -929,13 +1041,19 @@ impl<'a> Builder<'a> {
             b
         };
         let mut ok = self.push(Op::Bin(BinOp::Le, lim, b));
-        let mut seen: Vec<(u32, &Vec<Form>)> = Vec::new();
+        let mut seen: Vec<(Base, &Vec<Form>)> = Vec::new();
         for (_, slot, forms) in &plan.proven {
             if seen.contains(&(*slot, forms)) {
                 continue;
             }
             seen.push((*slot, forms));
-            let arr = self.read(*slot, self.cur);
+            let arr = match *slot {
+                Base::Local(s) => self.read(s, self.cur),
+                Base::Global(g) => match self.emit(&Node::Global(g), true)? {
+                    Some(x) => x,
+                    None => return bail("global"),
+                },
+            };
             let mut ranges = Vec::new();
             for f in forms.iter() {
                 ranges.push(match *f {
@@ -1029,7 +1147,8 @@ impl<'a> Builder<'a> {
     // ------------------------------------------------------------------------- finishing
 
     fn finish(self) -> IResult<Func> {
-        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, globals, .. } = self;
+        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, globals, prelude, .. } = self;
+        blocks[0].insts.splice(0..0, prelude);
         let nvals = var.len();
         let nparams = blocks[0].params.len();
         let mut f = Func {
@@ -1182,10 +1301,17 @@ enum Form {
     Const(i64),
 }
 
+/// The array of an indexing expression: a variable, or a constant global.
+#[derive(Clone, Copy, PartialEq)]
+enum Base {
+    Local(u32),
+    Global(u32),
+}
+
 /// The fast copy of an innermost counted loop (`Builder::emit_fast_loop`).
 struct Plan {
-    /// `Index`/`SetIndex` nodes the guard proves in bounds: (node, array variable, index forms).
-    proven: Vec<(*const Node, u32, Vec<Form>)>,
+    /// `Index`/`SetIndex` nodes the guard proves in bounds: (node, array, index forms).
+    proven: Vec<(*const Node, Base, Vec<Form>)>,
     /// Iterations per trip through the copy.
     unroll: usize,
 }
@@ -1211,7 +1337,7 @@ struct Scan<'n> {
     jumps: bool,
     nodes: usize,
     /// (node, array variable, index nodes) of `x[...]` and `x[...] = v` with `x` a variable.
-    accesses: Vec<(&'n Node, u32, Vec<&'n Node>)>,
+    accesses: Vec<(&'n Node, Base, Vec<&'n Node>)>,
     /// Is the callee node one of `CHEAP_CALLS`?
     cheap: Option<&'n dyn Fn(&Node) -> bool>,
 }
@@ -1274,15 +1400,17 @@ fn scan<'n>(n: &'n Node, s: &mut Scan<'n>) {
         Index(base, idx) => {
             scan(base, s);
             idx.iter().for_each(|x| scan(x, s));
-            if let Local(v) = **base {
-                s.accesses.push((n, v, idx.iter().collect()));
+            match **base {
+                Local(v) => s.accesses.push((n, Base::Local(v), idx.iter().collect())),
+                Global(g) => s.accesses.push((n, Base::Global(g), idx.iter().collect())),
+                _ => {}
             }
         }
         SetIndex { target, idx, val, broadcast } => {
             scan(val, s);
             idx.iter().for_each(|x| scan(x, s));
             match target {
-                LValue::Local(v) if !*broadcast => s.accesses.push((n, *v, idx.iter().collect())),
+                LValue::Local(v) if !*broadcast => s.accesses.push((n, Base::Local(*v), idx.iter().collect())),
                 LValue::Local(v) => {
                     s.assigned.insert(*v);
                 }
@@ -1359,7 +1487,11 @@ fn plan_loop(it: &Interp, body: &Node, bind: Bind) -> Option<Plan> {
     let mut proven = Vec::new();
     for (node, arr, idx) in &s.accesses {
         // only indexed assignment may change the array, and it keeps its length
-        if s.assigned.contains(arr) || idx.is_empty() || idx.len() > 2 {
+        let fixed = match arr {
+            Base::Local(v) => !s.assigned.contains(v),
+            Base::Global(g) => it.global_const[*g as usize] && matches!(it.globals[*g as usize], Value::Arr(_)),
+        };
+        if !fixed || idx.is_empty() || idx.len() > 2 {
             continue;
         }
         let forms: Option<Vec<Form>> = idx.iter().map(|x| index_form(x, var, &s)).collect();
@@ -1471,7 +1603,7 @@ impl Classes {
                 match &inst.op {
                     Op::SetIndex(a, ..) | Op::SetElt(a, ..) | Op::TypeAssert(a, _) | Op::Unique(a) | Op::Part(a, _) => c.union(*a, inst.dst),
                     // a tuple shares its arrays' buffers
-                    Op::MkTuple(xs) => xs.iter().for_each(|x| c.union(*x, inst.dst)),
+                    Op::MkTuple(xs) | Op::MkClosure(_, xs) => xs.iter().for_each(|x| c.union(*x, inst.dst)),
                     Op::Call { args, inout: true, .. } => {
                         first_arg.insert(inst.dst, args[0]);
                     }

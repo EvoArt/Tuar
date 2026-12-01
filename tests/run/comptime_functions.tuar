@@ -1,0 +1,111 @@
+# functions, types and closures as arguments (compiled code is specialised on them)
+function integ(f, a, b, n)
+    h = (b - a) / n
+    s = 0.0
+    for i in 1:n
+        s += f(a + (i - 0.5) * h)
+    end
+    s * h
+end
+sq(x) = x * x
+cube(x::Float64) = x * x * x
+cube(x::Int) = x * x * x + 1
+run1(n) = integ(sq, 0.0, 1.0, n)
+println(run1(1000))
+println(integ(sq, 0.0, 1.0, 100), " ", integ(cube, 0.0, 1.0, 100), " ", integ(sin, 0.0, 1.0, 100), " ", integ(x -> x + 1, 0.0, 2.0, 100))
+# closures with captured values: scalars, arrays, functions, other closures
+function area(k, w)
+    g = x -> k * x + w[1] * x^2
+    integ(g, 0.0, 1.0, 200) + integ(x -> g(x) + w[2], 0.0, 1.0, 200)
+end
+println(area(2.0, [1.0, 0.5]), " ", area(3, [2, 4]))
+compose(f, g) = x -> f(g(x))
+function iterate_map(f, x, n)
+    for _ in 1:n
+        x = f(x)
+    end
+    x
+end
+println(iterate_map(compose(sqrt, abs2), 3.0, 10), " ", iterate_map(compose(cos, sin), 0.3, 25))
+println(iterate_map(x -> x + 1, 0, 10), " ", iterate_map(x -> 2x, 1, 10))
+# closures made in compiled code and returned
+make_adder(a) = x -> x + a
+function adders(n)
+    s = 0
+    for i in 1:n
+        f = make_adder(i)
+        s += f(10)
+    end
+    s
+end
+println(adders(100))
+# sum, prod, maximum, minimum with closures
+function moments(v, m)
+    (sum(x -> (x - m)^2, v), maximum(x -> abs(x - m), v), minimum(x -> x * m, v), prod(x -> x + m, v))
+end
+println(moments([1.0, 2.0, 4.0, 8.0], 3.0), " ", moments([1, 2, 4], 1))
+function total(f, v)
+    sum(f, v) + sum(f, v .+ 1)
+end
+println(total(abs2, [1.0, 2.0]), " ", total(x -> x / 2, [1.0, 2.0]), " ", total(abs2, Float64[]), " ", total(abs, Int[]))
+println(try total(x -> x / 2, Float64[]) catch e; "error: empty" end)
+# broadcasts of function arguments and closures
+bc(f, v, c) = sum(f.(v) .+ c)
+println(bc(sin, [0.1, 0.2], 1.0), " ", bc(x -> x^2 + 1, [1.0, 2.0, 3.0], 0.5), " ", bc(x -> x + 1, [1, 2], 3))
+bc2(v, a) = ((x, y) -> x * y + a).(v, 2.0)
+println(bc2([1.0, 2.0], 0.5))
+# types as arguments
+function accumulate_as(T, v)
+    s = zero(T)
+    for x in v
+        s += T(x)
+    end
+    s
+end
+println(accumulate_as(Float64, [1, 2, 3]), " ", accumulate_as(Int, [1, 2, 3]), " ", typeof(accumulate_as(Float64, [1])))
+fresh(::Type{T}, n) where T = zeros(T, n)
+function fill_all(T, n)
+    v = fresh(T, n)
+    for i in 1:n
+        v[i] = T(i)
+    end
+    sum(v)
+end
+println(fill_all(Float64, 4), " ", fill_all(Int, 4))
+# errors inside a function passed as an argument
+bad(x) = x > 2.4 ? sqrt(-x) : x
+println(try integ(bad, 0.0, 3.0, 3) catch e; typeof(e) end)
+# recursion with a function argument
+function bisect(f, lo, hi, depth)
+    mid = (lo + hi) / 2
+    depth == 0 && return mid
+    f(mid) > 0 ? bisect(f, lo, mid, depth - 1) : bisect(f, mid, hi, depth - 1)
+end
+println(bisect(x -> x^2 - 2, 0.0, 2.0, 50))
+# functions in tuples
+function apply_all(fs, x)
+    a, b = fs
+    a(x) + b(x)
+end
+println(apply_all((sin, cos), 0.5), " ", apply_all((x -> x + 1, abs), -2))
+# the same closure, many calls
+function many(n)
+    s = 0.0
+    f = x -> x * 0.5 + n
+    for i in 1:n
+        s += f(i)
+    end
+    s
+end
+println(many(1000))
+map_it(v, k) = map(x -> x * k, v)
+println(map_it([1.0, 2.0], 3.0), " ", map_it([1, 2], 3), " ", count(x -> x > 1, [1, 2, 3]), " ", any(x -> x > 5, [1, 2]))
+# redefining a function that was passed
+step1(x) = x + 1
+println(iterate_map(step1, 0, 5))
+step1(x) = x + 2
+println(iterate_map(step1, 0, 5))
+# different functions at one call site
+for f in (sin, cos, sq, x -> x - 1)
+    println(integ(f, 0.0, 1.0, 10))
+end

@@ -47,7 +47,7 @@ fn kind_types(k: Kind) -> Vec<Type> {
         Kind::VecF | Kind::VecI | Kind::VecB => vec![types::I64; 3],
         Kind::MatF => vec![types::I64; 4],
         Kind::Struct(def) => tuar_vm::tier::struct_layout(def).expect("struct layout").iter().flat_map(|f| kind_types(*f)).collect(),
-        Kind::Tuple(id) => tuar_vm::tier::tuple_elts(id).iter().flat_map(|e| kind_types(*e)).collect(),
+        Kind::Tuple(_) | Kind::Closure(_) => k.elts().unwrap().iter().flat_map(|e| kind_types(*e)).collect(),
     }
 }
 
@@ -602,8 +602,7 @@ impl<'a, 'b> Gen<'a, 'b> {
 
     /// Element `i` of tuple `t`: its words, with a reference to each array in it.
     fn part(&mut self, t: V, i: usize) -> IResult<Vec<Cv>> {
-        let Kind::Tuple(id) = self.kind(t) else { return Err(Bail("part of a non-tuple".into())) };
-        let elts = tuar_vm::tier::tuple_elts(id);
+        let Some(elts) = self.kind(t).elts() else { return Err(Bail("part of a non-tuple".into())) };
         let e = *elts.get(i).ok_or_else(|| Bail("tuple index".into()))?;
         let off: usize = elts[..i].iter().map(|k| k.words()).sum();
         let ws = self.vals[t as usize][off..off + e.words()].to_vec();
@@ -638,7 +637,17 @@ impl<'a, 'b> Gen<'a, 'b> {
                 Lit::Float(x) => vec![self.b.ins().f64const(*x)],
                 Lit::Bool(x) => vec![self.b.ins().iconst(types::I8, *x as i64)],
                 Lit::Func(_) | Lit::Const(_) => vec![],
+                // (never freed or changed: the pool keeps a reference)
+                Lit::Arr(id) => {
+                    let a = tuar_vm::tier::const_array(*id);
+                    let mut ws = vec![self.iconst(std::rc::Rc::as_ptr(&a) as i64), self.iconst(tuar_vm::tier::arr_data_ptr(&a) as i64)];
+                    for d in &a.dims {
+                        ws.push(self.iconst(*d as i64));
+                    }
+                    ws
+                }
             },
+            Op::CallVal { .. } | Op::BcastVal { .. } | Op::Bail(_) => return Err(Bail("not specialised".into())),
             Op::Bin(op, a, b) if self.kind(*a).is_array() || self.kind(*b).is_array() => {
                 let fid = *self.op_fids.get(op).ok_or_else(|| Bail(format!("operator {}", op.name())))?;
                 self.emit_rt(RtFn::Builtin(fid), &[*a, *b], dst, false)
@@ -674,7 +683,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 }
                 out
             }
-            Op::MkTuple(xs) => xs.iter().flat_map(|x| self.vals[*x as usize].clone()).collect(),
+            Op::MkTuple(xs) | Op::MkClosure(_, xs) => xs.iter().flat_map(|x| self.vals[*x as usize].clone()).collect(),
             Op::Part(t, i) => self.part(*t, *i as usize)?,
             Op::GetField(o, field) => {
                 let Kind::Struct(def) = self.kind(*o) else { return Err(Bail("field access".into())) };
@@ -1202,6 +1211,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 r
             }
             Intr::ToFloat => self.to_f64(k0, args[0]),
+            Intr::Id => args[0],
             Intr::IsEven | Intr::IsOdd => {
                 let bit = self.b.ins().band_imm_u(args[0], 1);
                 let cc = if i == Intr::IsEven { IntCC::Equal } else { IntCC::NotEqual };

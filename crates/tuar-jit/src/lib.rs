@@ -13,6 +13,7 @@ pub mod aot;
 pub mod build;
 pub mod cgen;
 mod codegen;
+pub mod comptime;
 pub mod fuse;
 pub mod infer;
 pub mod ir;
@@ -98,7 +99,15 @@ pub struct Jit {
     /// counting) but generate no machine code, and never use the precompiled image (C needs the
     /// IR of standard-library functions too).
     pub c_only: bool,
+    /// Calls evaluated at compile time (`comptime::eval_call`), and what is left of the step
+    /// budget of the current compile request.
+    pub(crate) folded: HashMap<(u32, u32, String), Option<ir::Lit>>,
+    pub(crate) fuel: u32,
 }
+
+/// Specialisations of one method for particular functions, types or closures: more than this
+/// many and calls with others stay in T0.
+const MAX_COMPTIME_SPECS: usize = 64;
 
 pub const PASSES: [&str; 5] = ["build", "infer", "rc", "codegen", "cranelift"];
 
@@ -161,7 +170,22 @@ impl Jit {
             dump: std::env::var("TUAR_JIT_LOG").is_ok_and(|v| v == "ir"),
             times: [0.0; 5],
             c_only: false,
+            folded: HashMap::new(),
+            fuel: comptime::TOTAL_FUEL,
         }
+    }
+
+    /// Building the precompiled image?
+    pub fn is_aot(&self) -> bool {
+        self.aot.is_some()
+    }
+
+    /// The SSA of a method or closure body (shared by its specialisations).
+    pub(crate) fn ir_of(&mut self, it: &Interp, lam: &Rc<Lambda>) -> Result<Rc<ir::Func>, String> {
+        let t0 = std::time::Instant::now();
+        let r = self.irs.entry(Rc::as_ptr(lam)).or_insert_with(|| build::build(it, lam).map(Rc::new).map_err(|Bail(why)| why)).clone();
+        self.times[0] += t0.elapsed().as_secs_f64();
+        r
     }
 
     /// Get or create the specialisation of method `m` of `fid` for `params`.
@@ -169,16 +193,21 @@ impl Jit {
         if let Some(&sid) = self.map.get(&(fid, m, params.clone())) {
             return Ok(sid);
         }
-        let method = &it.fns[fid as usize].methods[m as usize];
-        let lam = method.lambda.clone();
+        let lam = tuar_vm::tier::lambda_of(it, fid, m);
         if self.aot.is_none() && !self.c_only {
             if let Some(sid) = self.spec_precompiled(it, fid, m, &params, &lam) {
                 return Ok(sid);
             }
         }
-        let t0 = std::time::Instant::now();
-        let built = self.irs.entry(Rc::as_ptr(&lam)).or_insert_with(|| build::build(it, &lam).map(Rc::new).map_err(|Bail(why)| why)).clone();
-        self.times[0] += t0.elapsed().as_secs_f64();
+        let mut built = self.ir_of(it, &lam);
+        if params.iter().any(|k| k.is_comptime()) {
+            let n = self.specs.iter().filter(|s| s.fid == fid && s.m == m && s.params.iter().any(|k| k.is_comptime())).count();
+            if n >= MAX_COMPTIME_SPECS {
+                built = Err("too many specialisations for particular functions or types".into());
+            } else if self.aot.is_some() && aot::spec_key(it, fid, m, &params).is_none() {
+                built = Err("specialisation cannot be named".into());
+            }
+        }
         let (ir, state) = match built {
             Ok(ir) => (Some(ir), SpecState::Pending),
             Err(why) => (None, SpecState::Failed(why)),
@@ -195,7 +224,7 @@ impl Jit {
             name: lam.name.clone(),
             lam,
             ir,
-            t: Typed { tys: Vec::new(), ret: Ty::Bottom, targets: Vec::new() },
+            t: Typed::default(),
             owned,
             code: None,
             ctys: Vec::new(),
@@ -210,7 +239,7 @@ impl Jit {
 
     /// A specialisation from the precompiled image: compiled, callable through its symbol.
     fn spec_precompiled(&mut self, it: &Interp, fid: u32, m: u32, params: &[Kind], lam: &Rc<Lambda>) -> Option<usize> {
-        if !it.fns[fid as usize].base {
+        if fid & tuar_vm::tier::CLOSURE_FID != 0 || !it.fns[fid as usize].base {
             return None;
         }
         let img = aot::loaded()?;
@@ -225,7 +254,7 @@ impl Jit {
             name: lam.name.clone(),
             lam: lam.clone(),
             ir: None,
-            t: Typed { tys: Vec::new(), ret: Ty::K(ret), targets: Vec::new() },
+            t: Typed { ret: Ty::K(ret), ..Typed::default() },
             owned: a.owned.clone(),
             code: None,
             ctys: Vec::new(),
@@ -301,6 +330,7 @@ impl Jit {
             SpecState::Pending => {}
         }
         let first = root;
+        self.fuel = comptime::TOTAL_FUEL;
         // fixpoint over the group of new specialisations
         let mut rounds = 0;
         loop {
@@ -391,10 +421,17 @@ impl Jit {
         for &sid in group {
             let s = &self.specs[sid];
             let mut f = s.ir.clone().expect("compiling a specialisation without IR");
-            // compiled, fused broadcasts and reductions (`fuse.rs`)
             let mut tys = None;
+            // direct calls, known values, unreachable code (`comptime.rs`)
+            if let Some((nf, ntys, ntargets)) = comptime::specialise(it, &f, &s.t, true)? {
+                f = Rc::new(nf);
+                tys = Some(ntys);
+                self.specs[sid].t.targets = ntargets;
+            }
+            let s = &self.specs[sid];
+            // compiled, fused broadcasts and reductions (`fuse.rs`)
             let ret_of = |fid: u32, m: u32, ks: &[Kind]| self.map.get(&(fid, m, ks.to_vec())).map(|&c| self.specs[c].t.ret);
-            if let Some((nf, ntys, ntargets)) = fuse::fuse(it, &f, &s.t.tys, &s.t.targets, &ret_of) {
+            if let Some((nf, ntys, ntargets)) = fuse::fuse(it, &f, tys.as_deref().unwrap_or(&s.t.tys), &s.t.targets, &ret_of) {
                 f = Rc::new(nf);
                 tys = Some(ntys);
                 self.specs[sid].t.targets = ntargets;
@@ -538,6 +575,7 @@ impl Jit {
             self.map.clear();
             self.ad_map.clear();
             self.irs.clear();
+            self.folded.clear();
             self.epoch = it.epoch;
         }
     }
@@ -591,7 +629,7 @@ impl Jit {
             lam: lam.clone(),
             name,
             ir: Some(Rc::new(f)),
-            t: Typed { tys: Vec::new(), ret: Ty::Bottom, targets: Vec::new() },
+            t: Typed::default(),
             owned,
             code: None,
             ctys: Vec::new(),

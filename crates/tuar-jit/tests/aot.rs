@@ -124,7 +124,7 @@ fn c_print(lib: &Lib, k: Kind, e: &str, out: &mut String) {
             }
             out.push_str(if elts.len() == 1 { "    fputs(\",)\", stdout);\n" } else { "    fputs(\")\", stdout);\n" });
         }
-        Kind::Func(_) | Kind::Const(_) => {}
+        Kind::Func(_) | Kind::Const(_) | Kind::Closure(_) => {}
     }
 }
 

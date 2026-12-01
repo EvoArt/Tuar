@@ -1,0 +1,32 @@
+# derivatives through function arguments, closures, constant arrays and compile-time branches
+function loop1(f, n)
+    s = 0.0
+    for i in 1:n
+        s += f(i)
+    end
+    s
+end
+println(gradient(p -> loop1(x -> p[1] * x + p[2], 4), [1.0, 2.0]))
+once(f, x) = f(x)
+println(gradient(p -> once(x -> p[1] * x + p[2], 3.0), [1.0, 2.0]))
+println(derivative(b -> once(sin, b), 0.0))
+const TAB = [0.5, 0.25, 2.0]
+f(x) = sum(x .* TAB)
+println(gradient(f, [1.0, 2.0, 3.0]))
+function g(x)
+    s = 0.0
+    for i in eachindex(TAB)
+        s += TAB[i] * x[i]^2
+    end
+    s
+end
+println(gradient(g, [1.0, 2.0, 3.0]), " ", hessian(g, [1.0, 2.0, 3.0]))
+h(x, w=nothing) = w === nothing ? sum(abs2, x) : sum(x .* w)
+println(gradient(x -> h(x), [1.0, 2.0]), " ", gradient(x -> h(x, [3.0, 4.0]), [1.0, 2.0]))
+link(f, x) = f.(x)
+println(gradient(x -> sum(link(abs2, x)), [0.5, 1.0]))
+println(gradient(x -> sum(v -> v^2, x), [0.5, 1.0]))
+obj(fs, x) = fs[1](x[1]) + fs[2](x[2])
+println(gradient(x -> obj((abs2, sin), x), [0.5, 0.0]))
+twice(f) = x -> f(f(x))
+println(derivative(x -> twice(y -> 3y)(x), 1.0), " ", derivative(x -> twice(y -> y^2)(x), 2.0))
