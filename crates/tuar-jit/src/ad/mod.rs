@@ -963,6 +963,7 @@ impl<'a> Gen<'a> {
         self.f.inout = false;
         self.f.calls_user = false;
         self.f.unrolled.clear();
+        self.f.asserts.clear();
         self.f.compute_rpo();
         self.f.updated = build::updated_params(&self.f);
         self.f

@@ -1,0 +1,22 @@
+2
+1 + 2 3 call Any[:+, 1, 2]
+foo1bar2
+x + 1
+1 + 2 * 3 1 + 2 3
+y + 1 = 4
+(6, 103)
+27 37
+5
+18
+(1, 2)
+6
+56
+2 true true block
+f(x, y; k = 1) a[1] x.y a && b (a, b) [1, 2] -x !x true
+2 * (a + b) a - (b - c) a ^ (b + 1) x::Int Vector{Int} "a $(b)"
+:(a + b) :a true false
+ABC
+new
+8
+1 + 2 = 3
+1 + 1 == 3

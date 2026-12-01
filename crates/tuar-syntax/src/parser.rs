@@ -664,7 +664,7 @@ impl Parser {
         let Tok::Op(op) = &t.tok else { return self.parse_factor() };
         let unary_ok = matches!(
             op.as_str(),
-            "-" | "+" | "!" | "~" | "¬" | "√" | "∛" | "∜" | ".-" | ".+" | ".!" | ".~" | "<:" | ">:" | "&" | "$" | "±" | "∓"
+            "-" | "+" | "!" | "~" | "¬" | "√" | "∛" | "∜" | ".-" | ".+" | ".!" | ".~" | "<:" | ">:" | "&" | "±" | "∓"
         );
         if !unary_ok {
             return self.parse_factor();
@@ -715,7 +715,7 @@ impl Parser {
         if op == "<:" || op == ">:" {
             return Ok(Expr::Node(op.clone(), vec![arg]));
         }
-        if op == "&" || op == "$" {
+        if op == "&" {
             return Ok(Expr::Node(op.clone(), vec![arg]));
         }
         Ok(Expr::Node("call".into(), vec![Expr::Sym(op.clone()), arg]))
@@ -1105,6 +1105,16 @@ impl Parser {
             Tok::LBracket => {
                 self.next();
                 self.parse_bracket()
+            }
+            // interpolation: `$x`, `$(x)`, `$(xs...)`, as tight as a name (`$f(x)` calls `$f`)
+            Tok::Op(o) if o == "$" && !matches!(self.toks[self.pos + 1].tok, Tok::RParen | Tok::Comma | Tok::Eof | Tok::Newline) => {
+                self.next();
+                let a = self.parse_atom()?;
+                let a = match a {
+                    Expr::Node(h, mut v) if h == "tuple" && v.len() == 1 && v[0].is_head("...") => v.pop().unwrap(),
+                    a => a,
+                };
+                Ok(Expr::node("$", vec![a]))
             }
             Tok::Op(o) if o == ":" => {
                 self.next();

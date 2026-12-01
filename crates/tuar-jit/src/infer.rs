@@ -468,7 +468,7 @@ fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Ki
 }
 
 /// Kind of a `TypeAssert` target, if it is a kind.
-fn type_kind(t: &Type) -> Option<Kind> {
+pub fn type_kind(t: &Type) -> Option<Kind> {
     Some(match t {
         Type::Int64 => Kind::Int,
         Type::Float64 => Kind::Float,
@@ -579,6 +579,14 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
             }
         }
         if !changed {
+            for (v, want) in &f.asserts {
+                if let Ty::K(k) = t.tys[*v as usize] {
+                    let array = matches!(k, Kind::Int | Kind::Float | Kind::Bool | Kind::Nothing) || k.is_array();
+                    if k.jtype() != *want && !(array && it.types.subtype(&k.jtype(), want)) {
+                        return bail(format!("{} where {} is required", k.name(), it.types.type_name(want)));
+                    }
+                }
+            }
             return Ok(t);
         }
     }

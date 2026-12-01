@@ -1,0 +1,7 @@
+# Parametric structs: display, `new{T}`, constructors and methods by parameter.
+struct P{T}; x::T; y::T; end; println(P(1,2)); println(P{Float64}(1,2)); println([P(1,2)]); println(typeof(P(1.0,2.0)))
+struct Q{T<:Real}; v::Vector{T}; Q{T}(n::Int) where {T} = new{T}(zeros(T, n)); end; println(Q{Float64}(2).v); Q(v::Vector{T}) where T = Q{T}(length(v)); println(Q([1,2]).v)
+struct R{A,B}; a::A; b::B; end; println(R(1, "x")); r = R{Int,Any}(1, 2); println(r.a); fr(r::R{Int}) = 1; println(fr(R(1,2))); fr(r::R{Float64}) = 2; println(fr(R(1.5, 1)), fr(R(2, 1)))
+struct E end; println(E(), E() === E()); mutable struct MM{T}; a::T; MM(a) = new{typeof(a)}(a); end; m = MM(2); m.a = 5; println(m.a)
+struct W{T<:Real}; v::Vector{T}; n::Int; end; W(v) = W(v, length(v)); gw(w::W{T}) where {T} = T; println(W([1.5, 2.0]), gw(W([1])), gw(W([2.5])))
+for k in 1:3; println(gw(W([1])), gw(W([1.5]))); end

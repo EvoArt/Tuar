@@ -14,6 +14,9 @@ use std::collections::HashSet;
 use tuar_syntax::Expr;
 
 pub fn check_function(it: &mut Interp, name: &str, params: &[ParamSpec], body: &Expr, line: u32) {
+    if name.starts_with('@') {
+        return;
+    }
     let mut ck = Check { it, writes: Vec::new(), views: HashSet::new(), view_writes: Vec::new() };
     ck.walk(body, false);
     let (writes, view_writes) = (std::mem::take(&mut ck.writes), std::mem::take(&mut ck.view_writes));
@@ -42,7 +45,7 @@ pub fn check_function(it: &mut Interp, name: &str, params: &[ParamSpec], body: &
 }
 
 /// Record a warning (and print it, unless `TUAR_WARN=0` or the embedder collects output).
-fn warn(it: &mut Interp, line: u32, msg: String) {
+pub fn warn(it: &mut Interp, line: u32, msg: String) {
     let file = it.file.clone();
     let w = (msg, line);
     if it.warnings.contains(&w) {

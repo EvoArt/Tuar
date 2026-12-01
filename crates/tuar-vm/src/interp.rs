@@ -145,6 +145,12 @@ pub struct Interp {
     pub warnings: Vec<(String, u32)>,
     /// Globals below this are the builtins' and the prelude's.
     base_globals: usize,
+    /// User macros (`meta.rs`): function id -> module that defines it.
+    pub macro_modules: HashMap<u32, usize>,
+    /// Templates of quoted expressions.
+    pub quotes: Vec<Rc<Expr>>,
+    /// Counter for generated names.
+    pub gensym: u32,
 }
 
 mod stdlib_index {
@@ -202,6 +208,9 @@ impl Interp {
             pkg_start: None,
             warnings: Vec::new(),
             base_globals: 0,
+            macro_modules: HashMap::new(),
+            quotes: Vec::new(),
+            gensym: 0,
         };
         crate::tier::clear_struct_layouts();
         crate::builtins::register(&mut it);
@@ -246,6 +255,12 @@ impl Interp {
         for k in eager {
             if let Err(e) = it.load_stmt(k) {
                 panic!("Tuar standard library failed to load: {}", e.msg);
+            }
+        }
+        if let (Some(Value::Type(e)), Some(Value::Type(x))) = (it.global_value("ErrorException").cloned(), it.global_value("Exception").cloned()) {
+            if let (Type::Struct(e), Type::Abstract(x)) = (&*e, &*x) {
+                it.types.structs[*e as usize].supertype = Some(*x);
+                set_supertype(true, *e, Some(*x));
             }
         }
         it.base_globals = it.globals.len();
@@ -437,6 +452,43 @@ impl Interp {
                 Some(def) => self.run_stmt(def, line),
                 None => Ok(Value::Nothing),
             },
+            Expr::Node(h, a) if h == "macro" => crate::meta::define_macro(self, a, line),
+            Expr::Node(h, a) if h == "macrocall" && crate::meta::find_macro(self, &a[0]).is_some() => {
+                let (f, m) = crate::meta::find_macro(self, &a[0]).unwrap();
+                let e = crate::meta::expand(self, f, m, &a[1..], line)?;
+                self.prescan_toplevel(&Expr::node("toplevel", vec![e.clone()]));
+                self.run_stmt(&e, line)
+            }
+            Expr::Node(h, a) if h == "macrocall" && macro_is(&a[0], "@enum") => self.define_enum(&a[1..], line),
+            // `@static if cond ... end`: only the branch taken exists
+            Expr::Node(h, a) if h == "macrocall" && macro_is(&a[0], "@static") => match a[1..].iter().find(|x| !matches!(x, Expr::Line(_))) {
+                Some(s) => self.run_stmt(s, line),
+                None => Ok(Value::Nothing),
+            },
+            // a block at top level is its statements (which may be definitions)
+            Expr::Node(h, a) if h == "block" => {
+                let mut last = Value::Nothing;
+                let mut l = line;
+                for x in a {
+                    if let Expr::Line(n) = x {
+                        l = *n;
+                        continue;
+                    }
+                    last = self.run_stmt(x, l)?;
+                }
+                Ok(last)
+            }
+            Expr::Node(h, a) if (h == "if" || h == "elseif") && a[1..].iter().any(has_definition) => {
+                let c = self.run_stmt(&a[0], line)?;
+                match c {
+                    Value::Bool(true) => self.run_stmt(&a[1], line),
+                    Value::Bool(false) => match a.get(2) {
+                        Some(e) => self.run_stmt(e, line),
+                        None => Ok(Value::Nothing),
+                    },
+                    v => Err(self.ctrl_to_error(self.non_boolean(&v))),
+                }
+            }
             Expr::Node(h, a) if h == "macrocall" && macro_is(&a[0], "@kwdef") => match a[1..].iter().find(|x| x.is_head("struct")) {
                 Some(def) => {
                     let (def, ctor) = kwdef(def).ok_or_else(|| TuarError::new("@kwdef: invalid struct definition", line))?;
@@ -489,6 +541,60 @@ impl Interp {
         }
     }
 
+    /// `@enum Name a b=3 c` (or with a block): a struct with the constants.
+    fn define_enum(&mut self, a: &[Expr], line: u32) -> Result<Value, TuarError> {
+        let mut items: Vec<&Expr> = Vec::new();
+        for x in a {
+            match x {
+                Expr::Line(_) => {}
+                Expr::Node(h, b) if h == "block" => items.extend(b.iter().filter(|e| !matches!(e, Expr::Line(_)))),
+                e => items.push(e),
+            }
+        }
+        let bad = || TuarError::new("invalid @enum definition", line);
+        let name = match items.first() {
+            Some(Expr::Sym(s)) => s.clone(),
+            Some(Expr::Node(h, b)) if h == "::" => b[0].as_sym().ok_or_else(bad)?.to_string(),
+            _ => return Err(bad()),
+        };
+        let mut members: Vec<(String, i64)> = Vec::new();
+        let mut next = 0;
+        for x in &items[1..] {
+            let (n, v) = match x {
+                Expr::Sym(s) => (s.clone(), next),
+                Expr::Node(h, b) if (h == "=" || h == "kw") && b.len() == 2 => {
+                    let v = self.run_stmt(&b[1], line)?;
+                    (b[0].as_sym().ok_or_else(bad)?.to_string(), v.as_i64().ok_or_else(bad)?)
+                }
+                _ => return Err(bad()),
+            };
+            next = v + 1;
+            members.push((n, v));
+        }
+        let vals = members.iter().map(|m| m.1.to_string()).collect::<Vec<_>>().join(", ");
+        let names = members.iter().map(|m| format!(":{}", m.0)).collect::<Vec<_>>().join(", ");
+        let mut src = format!(
+            "struct {name} <: Enum\n    _enum::Int\n    {name}(x::Int) = x in ({vals},) ? new(x) : throw(ArgumentError(\"invalid value for Enum {name}: $x\"))\nend\n\
+             Base.show(io::IO, x::{name}) = print(io, ({names},)[findfirst(==(x._enum), [{vals}])])\n\
+             Base.isless(a::{name}, b::{name}) = a._enum < b._enum\n\
+             Base.instances(::Type{{{name}}}) = ({},)\n\
+             Base.Symbol(x::{name}) = ({names},)[findfirst(==(x._enum), [{vals}])]\n",
+            members.iter().map(|m| format!("{name}({})", m.1)).collect::<Vec<_>>().join(", ")
+        );
+        // (`Symbol(x)` is built in)
+        src = src.lines().filter(|l| !l.starts_with("Base.Symbol")).map(|l| format!("{l}\n")).collect();
+        for (n, v) in &members {
+            src.push_str(&format!("const {n} = {name}({v})\n"));
+        }
+        let ast = tuar_syntax::parse_toplevel(&src).map_err(|e| TuarError::new(e.msg, line))?;
+        self.run_toplevel(&ast)?;
+        Ok(Value::Nothing)
+    }
+
+    pub(crate) fn define_method_pub(&mut self, sig: &Expr, body: &Expr, line: u32) -> Result<Value, TuarError> {
+        self.define_method(sig, body, line)
+    }
+
     /// The function bound to global `key` (displayed as `name`), creating it if needed.
     fn user_fid(&mut self, key: &str, name: &str, line: u32) -> Result<u32, TuarError> {
         match self.global_value(key).cloned() {
@@ -508,7 +614,34 @@ impl Interp {
     }
 
     fn define_method(&mut self, sig_e: &Expr, body: &Expr, line: u32) -> Result<Value, TuarError> {
-        let sig = crate::lower::parse_signature(sig_e, line)?;
+        let mut sig = crate::lower::parse_signature(sig_e, line)?;
+        // `hash(x::T, h::UInt)`: Tuar's hashes are Int64; Dict and Set do not call it
+        if sig.name == "hash" && !self.base_mode {
+            for p in sig.params.iter_mut() {
+                if p.ty.as_ref().and_then(|t| t.as_sym()) == Some("UInt") {
+                    p.ty = Some(Expr::sym("Int"));
+                }
+            }
+            crate::warn::warn(self, line, "`hash` methods are not used by `Dict` and `Set` yet: they compare structs field by field.".into());
+        }
+        // `P{T}(x) where T = ...`: a method of P's hidden `#curly#` function, with the parameters'
+        // types as its first arguments
+        if !sig.curly.is_empty() {
+            if let Some(Value::Type(t)) = self.global_value_in(&sig.name).cloned() {
+                if let Type::Struct(id) = *t {
+                    let name = format!("#curly#{id}");
+                    let mut params: Vec<crate::lower::ParamSpec> = sig
+                        .curly
+                        .iter()
+                        .map(|e| crate::lower::ParamSpec { name: None, ty: Some(Expr::node("curly", vec![Expr::sym("Type"), e.clone()])), default: None, vararg: false, pattern: None })
+                        .collect();
+                    params.append(&mut sig.params);
+                    sig.params = params;
+                    sig.name = name;
+                    sig.qual = Some(Expr::sym("Base"));
+                }
+            }
+        }
         // `Base.f(...)` extends the standard library's `f`; `M.f(...)` module M's; plain `f(...)`
         // the current module's own `f` (or one it imported)
         let key = match &sig.qual {
@@ -633,7 +766,7 @@ impl Interp {
             for types in &combos {
                 let (lam, _caps) = {
                     let mut lw = Lowerer::new(self);
-                    lw.lower_lambda(&sig.name, &params, &sig.kwparams, &body_e, line)?
+                    lw.lower_lambda_ret(&sig.name, &params, &sig.kwparams, &body_e, if k == total { sig.ret.as_ref() } else { None }, line)?
                 };
                 let m = Method::new(types[..k].to_vec(), params.last().is_some_and(|p| p.vararg), Rc::new(lam));
                 let f = &mut self.fns[fid as usize];
@@ -650,7 +783,7 @@ impl Interp {
 
     fn involves_user_type(&self, t: &Type) -> bool {
         match t {
-            Type::Struct(_) | Type::Abstract(_) => true,
+            Type::Struct(_) | Type::StructP(..) | Type::Abstract(_) => true,
             Type::Array(Some(e), _) | Type::TypeOf(e) | Type::TypeSub(e) => self.involves_user_type(e),
             Type::Param(_, ps) => ps.iter().flatten().any(|t| self.involves_user_type(t)),
             Type::Tuple(Some(ts)) => ts.iter().any(|t| self.involves_user_type(t)),
@@ -686,16 +819,25 @@ impl Interp {
         let key = self.def_var_key(&name);
         let mut fields = Vec::new();
         let mut ftypes = Vec::new();
+        let mut annotations: Vec<Option<Expr>> = Vec::new();
         let mut inner: Vec<Expr> = Vec::new();
         for f in a[2].args() {
+            // `const x::T` in a mutable struct, a documented field
+            let f = match f {
+                Expr::Node(h, b) if h == "const" => &b[0],
+                Expr::Node(h, b) if h == "macrocall" && b[0].as_sym() == Some("Core.@doc") && b.len() > 2 && (b[2].is_head("::") || b[2].as_sym().is_some()) => &b[2],
+                f => f,
+            };
             match f {
                 Expr::Line(_) => {}
                 Expr::Sym(s) => {
                     fields.push(Rc::from(s.as_str()));
                     ftypes.push(Type::Any);
+                    annotations.push(None);
                 }
                 Expr::Node(h, b) if h == "::" => {
                     fields.push(Rc::from(b[0].as_sym().unwrap_or("?")));
+                    annotations.push(Some(b[1].clone()));
                     ftypes.push(self.resolve_type(&b[1], &params, line)?);
                 }
                 Expr::Str(_) => {}
@@ -721,6 +863,28 @@ impl Interp {
         set_supertype(true, sid, supertype);
         let ctor = self.fns.len() as u32;
         self.fns.push(Function::new(Rc::from(name.as_str()), self.base_mode));
+        // where each type parameter shows in the fields
+        let mut convs = Vec::new();
+        for (k, (p, _)) in params.iter().enumerate() {
+            let is_p = |e: &Expr| e.as_sym() == Some(p);
+            for (i, t) in annotations.iter().enumerate() {
+                let how = match t {
+                    Some(e) if is_p(e) => Some(ParamOf::Type),
+                    Some(Expr::Node(h, b)) if h == "curly" && b.len() > 1 => match b[0].as_sym() {
+                        Some("Vector" | "Matrix" | "Array" | "AbstractVector" | "AbstractMatrix" | "AbstractArray" | "Set") if is_p(&b[1]) => Some(ParamOf::Elt),
+                        Some("Dict" | "AbstractDict") if is_p(&b[1]) => Some(ParamOf::Key),
+                        Some("Dict" | "AbstractDict") if b.len() > 2 && is_p(&b[2]) => Some(ParamOf::Val),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(how) = how {
+                    convs.push((k, i, how));
+                }
+            }
+        }
+        set_struct_params(sid, (0..params.len()).map(|k| convs.iter().find(|c| c.0 == k).map(|c| (c.1, c.2))).collect());
+        set_struct_conversions(sid, convs);
         let n = fields.len();
         let lam = Lambda {
             name: Rc::from(name.as_str()),
@@ -739,6 +903,7 @@ impl Interp {
         // With inner constructors there is no default constructor: `new(...)` in their bodies
         // calls a hidden field-wise constructor instead.
         let new_name = format!("#new#{key}");
+        let mut newf = ctor;
         if inner.is_empty() {
             self.fns[ctor as usize].methods.push(Method::new(vec![Type::Any; n], false, Rc::new(lam)));
         } else {
@@ -746,6 +911,7 @@ impl Interp {
             let mut f = Function::new(Rc::from(name.as_str()), self.base_mode);
             f.methods.push(Method::new(vec![Type::Any; n], false, Rc::new(lam)));
             self.fns.push(f);
+            newf = nf;
             self.set_global(&new_name, Value::Func(nf));
         }
         // compiled code holds immutable structs of Float64 / Int64 / Bool fields unboxed
@@ -763,11 +929,11 @@ impl Interp {
                 .collect()
         };
         crate::tier::set_struct_layout(sid, layout);
-        self.types.structs.push(StructDef { name: Rc::from(name.as_str()), fields, types: ftypes, mutable, supertype, ctor });
+        self.types.structs.push(StructDef { name: Rc::from(name.as_str()), fields, types: ftypes, mutable, supertype, ctor, newf });
         self.set_global(&key, Value::Type(Rc::new(Type::Struct(sid))));
         self.epoch += 1;
         for f in &inner {
-            let f = rename_new(f, &new_name);
+            let f = rename_new(f, &new_name, sid);
             let (sig, body) = (&f.args()[0], &f.args()[1]);
             self.define_method(sig, body, line)?;
         }
@@ -904,11 +1070,23 @@ impl Interp {
                             self.load_stdlib_name(base)?;
                         }
                         match self.global_value_in(base) {
-                            Some(Value::Type(t)) => (**t).clone(),
+                            Some(Value::Type(t)) => match **t {
+                                Type::Struct(id) if struct_params(id).is_some() && ps.iter().any(|p| p.is_some()) => {
+                                    PARAM_DISPATCH.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    Type::StructP(id, ps)
+                                }
+                                _ => (**t).clone(),
+                            },
                             _ => return Err(TuarError::new(format!("UndefVarError: type `{base}` not defined"), line)),
                         }
                     }
                 }))
+            }
+            // `MIME"text/plain"`
+            Expr::Node(h, a) if h == "macrocall" && a[0].as_sym() == Some("@MIME_str") => {
+                let plain = a.iter().any(|x| matches!(x, Expr::Str(s) if s == "text/plain"));
+                let t = Expr::sym(if plain { "_MIMEText" } else { "_MIMEOther" });
+                self.resolve_type_inner(&t, &[], line, false)
             }
             Expr::Node(h, a) if h == "." => {
                 // Base.Float64 etc.; `M.T` is module M's T
@@ -1143,7 +1321,12 @@ impl Interp {
                 continue;
             }
             // `f(::Type{T})`: the types say a type was passed, not which
-            if tys.iter().enumerate().any(|(k, t)| *t == Type::DataType && matches!(if k < n { &m.sig[k] } else { &m.sig[n - 1] }, Type::TypeOf(_) | Type::TypeSub(_))) {
+            // (nor, for a parametric struct, its parameters)
+            if tys.iter().enumerate().any(|(k, t)| match if k < n { &m.sig[k] } else { &m.sig[n - 1] } {
+                Type::TypeOf(_) | Type::TypeSub(_) => *t == Type::DataType,
+                Type::StructP(i, _) => *t == Type::Struct(*i),
+                _ => false,
+            }) {
                 return None;
             }
             let ok = tys.iter().enumerate().all(|(k, t)| self.types.subtype(t, if k < n { &m.sig[k] } else { &m.sig[n - 1] }));
@@ -2218,10 +2401,14 @@ impl Interp {
                 }
                 Ok(v)
             }
-            Node::TypeAssert(v, t) => {
+            Node::TypeAssert(v, t, convert) => {
                 let x = self.eval(v)?;
                 if self.types.isa(&x, t) {
                     return Ok(x);
+                }
+                if !convert {
+                    let (want, got) = (self.types.type_name(t), self.type_name_of(&x));
+                    return Err(self.err(format!("TypeError: in typeassert, expected {want}, got a value of type {got}")));
                 }
                 crate::builtins::convert_to(self, t, x)
             }
@@ -2897,6 +3084,20 @@ pub fn pow_int(x: f64, n: i64) -> f64 {
     crate::jmath::pow_int(x, n)
 }
 
+/// Does a top-level branch define something (so that it must run as top-level statements)?
+fn has_definition(e: &Expr) -> bool {
+    match e {
+        Expr::Node(h, a) => match h.as_str() {
+            "function" | "struct" | "abstract" | "macro" | "module" | "using" | "import" | "const" | "export" => true,
+            "=" => is_method_def(&a[0]),
+            "block" | "if" | "elseif" | "toplevel" => a.iter().any(has_definition),
+            "macrocall" => a[1..].iter().any(has_definition) || macro_is(&a[0], "@enum"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// `@ccallable` or `Base.@ccallable` (parsed as `(. Base (inert @ccallable))`).
 fn is_ccallable(m: &Expr) -> bool {
     macro_is(m, "@ccallable")
@@ -2963,15 +3164,22 @@ fn is_method_def(lhs: &Expr) -> bool {
     }
 }
 
-/// Replace calls to `new(...)` with calls to `new_name(...)` (inner constructors).
-fn rename_new(e: &Expr, new_name: &str) -> Expr {
+/// Replace calls to `new(...)` with calls to `new_name(...)`, and `new{T}(...)` with
+/// `#param_new(sid, (T,), ...)` (inner constructors).
+fn rename_new(e: &Expr, new_name: &str, sid: u32) -> Expr {
     match e {
         Expr::Node(h, a) if h == "call" && a.first().and_then(|x| x.as_sym()) == Some("new") => {
-            let mut a: Vec<Expr> = a.iter().map(|x| rename_new(x, new_name)).collect();
+            let mut a: Vec<Expr> = a.iter().map(|x| rename_new(x, new_name, sid)).collect();
             a[0] = Expr::Sym(new_name.to_string());
             Expr::Node(h.clone(), a)
         }
-        Expr::Node(h, a) => Expr::Node(h.clone(), a.iter().map(|x| rename_new(x, new_name)).collect()),
+        Expr::Node(h, a) if h == "call" && a.first().is_some_and(|f| f.is_head("curly") && f.args()[0].as_sym() == Some("new")) => {
+            let types = Expr::node("tuple", a[0].args()[1..].to_vec());
+            let mut v = vec![Expr::sym("#param_new"), Expr::Int(sid as i64), types];
+            v.extend(a[1..].iter().map(|x| rename_new(x, new_name, sid)));
+            Expr::Node(h.clone(), v)
+        }
+        Expr::Node(h, a) => Expr::Node(h.clone(), a.iter().map(|x| rename_new(x, new_name, sid)).collect()),
         _ => e.clone(),
     }
 }
@@ -3037,6 +3245,8 @@ fn arg_key_packed(args: &[Value]) -> u64 {
             },
             Value::Func(_) => 16,
             Value::Closure(_) => 17,
+            // (methods on `P{Int}`: the struct does not tell the method)
+            Value::Struct(_) | Value::MStruct(_) if PARAM_DISPATCH.load(std::sync::atomic::Ordering::Relaxed) && has_params(a) => return 0,
             Value::Struct(s) => 100 + s.def as u64,
             Value::MStruct(s) => 100 + s.borrow().def as u64,
             // tuples by their interned kind (one id per element-kind list)
@@ -3052,6 +3262,17 @@ fn arg_key_packed(args: &[Value]) -> u64 {
         key |= t << (16 * i);
     }
     key | ((args.len() as u64) << 60)
+}
+
+/// Has some method dispatched on a parametric struct's parameters?
+static PARAM_DISPATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn has_params(v: &Value) -> bool {
+    match v {
+        Value::Struct(s) => struct_params(s.def).is_some(),
+        Value::MStruct(s) => struct_params(s.borrow().def).is_some(),
+        _ => false,
+    }
 }
 
 /// Random-access view over something iterable.

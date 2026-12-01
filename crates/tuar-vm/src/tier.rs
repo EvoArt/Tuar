@@ -703,7 +703,7 @@ impl Node {
         use Node::*;
         match self {
             Const(_) | Local(_) | Global(_) | Line(_) | Break | Continue | NewStruct(..) | TypeVal(_) => {}
-            SetLocal(_, v) | SetGlobal(_, v) | Not(v) | Return(v) | Neg(_, v) | GetField(v, _, _) | TypeAssert(v, _) | Measure(_, v) | Assert(v, _) | Show(_, v) => f(v),
+            SetLocal(_, v) | SetGlobal(_, v) | Not(v) | Return(v) | Neg(_, v) | GetField(v, _, _) | TypeAssert(v, ..) | Measure(_, v) | Assert(v, _) | Show(_, v) => f(v),
             BroadcastAssign { val, .. } | Destructure { val, .. } => f(val),
             Block(ns) | HCat(ns) | StrCat(ns) => ns.iter().for_each(|n| f(n)),
             If(a, b, c) => {

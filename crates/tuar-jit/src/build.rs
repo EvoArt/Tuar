@@ -52,6 +52,7 @@ pub fn build_with(it: &Interp, lam: &Lambda, data: bool) -> IResult<Func> {
         in_bounds: Vec::new(),
         unchecked: HashSet::new(),
         unrolled: Vec::new(),
+        asserts: Vec::new(),
         globals: data.then(Vec::new),
     };
     let entry = b.new_block();
@@ -128,6 +129,7 @@ struct Builder<'a> {
     /// bounds (by address: the nodes of the loop body).
     unchecked: HashSet<*const Node>,
     unrolled: Vec<Unrolled>,
+    asserts: Vec<(V, Type)>,
     /// Building for derivative code: non-constant globals read, each an entry parameter.
     globals: Option<Vec<(u32, V)>>,
 }
@@ -481,9 +483,15 @@ impl<'a> Builder<'a> {
                 self.write(*s, self.cur, a2);
                 v
             }
-            TypeAssert(v, t) => {
+            TypeAssert(v, t, _) => {
                 let Some(x) = self.emit(v, want)? else { return Ok(None) };
-                self.push(Op::TypeAssert(x, t.clone()))
+                if crate::infer::type_kind(t).is_none() {
+                    // (an array or tuple passes through: its ownership does not change hands)
+                    self.asserts.push((x, t.clone()));
+                    x
+                } else {
+                    self.push(Op::TypeAssert(x, t.clone()))
+                }
             }
             NewStruct(def, n) => {
                 // the constructor's body: its parameters are the fields
@@ -1029,7 +1037,7 @@ impl<'a> Builder<'a> {
     // ------------------------------------------------------------------------- finishing
 
     fn finish(self) -> IResult<Func> {
-        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, globals, .. } = self;
+        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, globals, asserts, .. } = self;
         let nvals = var.len();
         let nparams = blocks[0].params.len();
         let mut f = Func {
@@ -1044,6 +1052,7 @@ impl<'a> Builder<'a> {
             calls_user,
             inout: lam.inout,
             unrolled,
+            asserts,
             globals: globals.unwrap_or_default().into_iter().map(|(g, _)| g).collect(),
         };
         std::mem::swap(&mut f.blocks, &mut blocks);
@@ -1237,7 +1246,7 @@ fn scan<'n>(n: &'n Node, s: &mut Scan<'n>) {
             s.assigned.insert(*v);
             scan(x, s);
         }
-        SetGlobal(_, x) | Not(x) | Return(x) | Neg(_, x) | GetField(x, ..) | TypeAssert(x, _) | Assert(x, _) | Show(_, x) => scan(x, s),
+        SetGlobal(_, x) | Not(x) | Return(x) | Neg(_, x) | GetField(x, ..) | TypeAssert(x, ..) | Assert(x, _) | Show(_, x) => scan(x, s),
         Block(xs) | HCat(xs) | StrCat(xs) => xs.iter().for_each(|x| scan(x, s)),
         If(a, b, c) => {
             scan(a, s);

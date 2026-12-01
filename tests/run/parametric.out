@@ -1,0 +1,16 @@
+P{Int64}(1, 2)
+P{Float64}(1.0, 2.0)
+P{Int64}[P{Int64}(1, 2)]
+P{Float64}
+[0.0, 0.0]
+[0, 0]
+R{Int64, String}(1, "x")
+1
+1
+21
+E()true
+5
+W{Float64}([1.5, 2.0], 2)Int64Float64
+Int64Float64
+Int64Float64
+Int64Float64

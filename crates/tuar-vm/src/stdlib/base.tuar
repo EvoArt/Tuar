@@ -142,3 +142,80 @@ nthreads() = 1
 threadid() = 1
 
 showerror(io::IO, e) = print(io, _error_text(e))
+
+# small functions
+_iswindows() = _os_name() == "windows"
+_islinux() = _os_name() == "linux"
+_isapple() = _os_name() == "macos"
+_isunix() = !_iswindows()
+isinteractive() = false
+divrem(a, b) = (div(a, b), rem(a, b))
+fldmod(a, b) = (fld(a, b), mod(a, b))
+function powermod(x::Int, p::Int, m::Int)
+    r = mod(1, m)
+    x = mod(x, m)
+    while p > 0
+        isodd(p) && (r = mod(r * x, m))
+        x = mod(x * x, m)
+        p = p >> 1
+    end
+    r
+end
+function digits(n::Int; base::Int = 10, pad::Int = 1)
+    out = Int[]
+    while n != 0 || length(out) < pad
+        push!(out, rem(n, base))
+        n = div(n, base)
+    end
+    out
+end
+trailing_zeros(x::Int) = x == 0 ? 64 : count_ones((x & -x) - 1)
+leading_zeros(x::Int) = x < 0 ? 0 : 64 - ndigits(x, base = 2) + (x == 0 ? 1 : 0)
+function ndigits(n::Int; base::Int = 10)
+    k = 1
+    n = abs(n)
+    while n >= base
+        n = div(n, base)
+        k += 1
+    end
+    k
+end
+function findnext(p, v, i::Int)
+    for k in i:length(v)
+        p(v[k]) && return k
+    end
+    nothing
+end
+function findprev(p, v, i::Int)
+    for k in i:-1:1
+        p(v[k]) && return k
+    end
+    nothing
+end
+function searchsortedfirst(v, x)
+    lo, hi = 1, length(v) + 1
+    while lo < hi
+        m = div(lo + hi, 2)
+        isless(v[m], x) ? (lo = m + 1) : (hi = m)
+    end
+    lo
+end
+function searchsortedlast(v, x)
+    lo, hi = 0, length(v)
+    while lo < hi
+        m = div(lo + hi + 1, 2)
+        isless(x, v[m]) ? (hi = m - 1) : (lo = m)
+    end
+    lo
+end
+searchsorted(v, x) = searchsortedfirst(v, x):searchsortedlast(v, x)
+insorted(x, v) = (i = searchsortedfirst(v, x); i <= length(v) && isequal(v[i], x))
+function circshift(v::AbstractVector, k::Int)
+    n = length(v)
+    [v[mod1(i - k, n)] for i in 1:n]
+end
+partialsort(v, k) = sort(v)[k]
+eachline(f) = readlines(f)
+countlines(f) = length(readlines(f))
+cmp(a, b) = isless(a, b) ? -1 : isless(b, a) ? 1 : 0
+getkey(d::Dict, k, default) = haskey(d, k) ? k : default
