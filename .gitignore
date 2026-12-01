@@ -12,3 +12,8 @@
 /interop/R/JCall/src/*.so
 /interop/R/JCall/src/*.dll
 /interop/JCall.jl/Manifest.toml
+# notes and documentation are kept out of the repository
+*.md
+*.MD
+/docs/
+/deliverables/
