@@ -1878,6 +1878,17 @@ impl<'a> Lowerer<'a> {
                 }
                 None => err(line, "@macroexpand needs an expression"),
             },
+            "@gensym" => {
+                let mut out = Vec::new();
+                for x in args {
+                    if let Expr::Sym(s) = x {
+                        let call = Expr::call("gensym", vec![Expr::node("inert", vec![x.clone()])]);
+                        out.push(self.lower_assign(&Expr::sym(s), &call)?);
+                    }
+                }
+                Ok(Node::Block(out))
+            }
+            "@doc" => Ok(Node::Const(Value::Nothing)),
             "@raw_str" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
                 Some(e) => self.lower(e),
                 None => err(line, "invalid raw string"),
@@ -1958,7 +1969,7 @@ impl<'a> Lowerer<'a> {
                 Some(Expr::Node(h, r)) if h == "ref" => self.lower_ref(r),
                 _ => err(line, "@view needs an indexing expression `x[...]`"),
             },
-            "@inbounds" | "@simd" | "@inline" | "@noinline" | "@fastmath" | "@interpret" | "@propagate_inbounds" | "@nospecialize" | "@static" => {
+            "@pure" | "@boundscheck" | "@inbounds" | "@simd" | "@inline" | "@noinline" | "@fastmath" | "@interpret" | "@propagate_inbounds" | "@nospecialize" | "@static" => {
                 // performance annotations are not needed in Tuar (the compiler decides)
                 self.lower_block(args)
             }
@@ -2058,6 +2069,10 @@ pub struct Signature {
 pub fn parse_param(p: &Expr, line: u32) -> LResult<ParamSpec> {
     match p {
         Expr::Sym(s) => Ok(ParamSpec { name: Some(s.clone()), ty: None, default: None, vararg: false, pattern: None }),
+        Expr::Node(h, a) if h == "macrocall" && crate::interp::macro_is(&a[0], "@nospecialize") => match a[1..].iter().find(|x| !matches!(x, Expr::Line(_))) {
+            Some(x) => parse_param(x, line),
+            None => err(line, "invalid @nospecialize"),
+        },
         Expr::Node(h, _) if h == "tuple" => {
             thread_local! { static N: Cell<u32> = const { Cell::new(0) }; }
             let n = N.with(|n| n.replace(n.get() + 1));

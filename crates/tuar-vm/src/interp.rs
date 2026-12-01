@@ -445,7 +445,12 @@ impl Interp {
             Expr::Node(h, a) if h == "=" && is_method_def(&a[0]) => self.define_method(&a[0], &a[1], line),
             Expr::Node(h, a) if h == "struct" => self.define_struct(a, line),
             Expr::Node(h, a) if h == "abstract" => self.define_abstract(&a[0], line),
-            Expr::Node(h, a) if h == "macrocall" && a[0].as_sym() == Some("Core.@doc") => self.run_stmt(&a[2], line),
+            Expr::Node(h, a) if h == "macrocall" && a[0].as_sym() == Some("Core.@doc") => match &a[2] {
+                // a docstring for a name or a signature `f(x)`: nothing to run
+                Expr::Sym(_) => Ok(Value::Nothing),
+                Expr::Node(h2, _) if matches!(h2.as_str(), "call" | "." | "where" | "::") => Ok(Value::Nothing),
+                s => self.run_stmt(s, line),
+            },
             // `Base.@ccallable function f(...)::R`: an export of a library compiled ahead of time
             // (`tuar build`); here, the plain definition
             Expr::Node(h, a) if h == "macrocall" && is_ccallable(&a[0]) => match a[1..].iter().find(|x| !matches!(x, Expr::Line(_))) {
@@ -796,7 +801,15 @@ impl Interp {
         let mut name_e = &a[1];
         let mut supertype = None;
         if name_e.is_head("<:") {
-            let sup = self.resolve_type(&name_e.args()[1], &[], line)?;
+            // (the parameters may appear in the supertype)
+            let mut vars: Vec<(String, Option<Type>)> = Vec::new();
+            if name_e.args()[0].is_head("curly") {
+                for p in &name_e.args()[0].args()[1..] {
+                    let p = if p.is_head("<:") { &p.args()[0] } else { p };
+                    vars.extend(p.as_sym().map(|s| (s.to_string(), None)));
+                }
+            }
+            let sup = self.resolve_type(&name_e.args()[1], &vars, line)?;
             match sup {
                 Type::Abstract(id) => supertype = Some(id),
                 Type::Any => {}
@@ -999,6 +1012,9 @@ impl Interp {
                     "Array" => Type::Array(None, None),
                     "Tuple" => Type::Tuple(None),
                     "NamedTuple" => Type::NamedTuple,
+                    "NTuple" => Type::Tuple(None),
+                    "Module" => Type::Symbol,
+                    "BitInteger" => Type::Integer,
                     "Function" => Type::Function,
                     "AbstractRange" | "UnitRange" | "StepRange" | "StepRangeLen" | "OrdinalRange" => Type::Range,
                     "DataType" | "Type" => Type::DataType,
@@ -1039,6 +1055,10 @@ impl Interp {
                     "Vector" | "AbstractVector" => Type::Array(elt(0), Some(1)),
                     "Matrix" | "AbstractMatrix" => Type::Array(elt(0), Some(2)),
                     "Array" | "AbstractArray" => Type::Array(elt(0), int_param(2)),
+                    "NTuple" => Type::Tuple(match (int_param(1), ps.get(1).cloned().flatten()) {
+                        (Some(n), Some(t)) => Some(vec![t; n as usize]),
+                        _ => None,
+                    }),
                     "Tuple" => Type::Tuple(if ps.iter().all(|p| p.is_some()) { Some(ps.into_iter().flatten().collect()) } else { None }),
                     "UnitRange" | "AbstractRange" | "StepRange" => Type::Range,
                     "Type" => match (&a[1], ps.first().cloned().flatten()) {
@@ -1081,6 +1101,39 @@ impl Interp {
                         }
                     }
                 }))
+            }
+            // `typeof(f)` of a function
+            Expr::Node(h, a) if h == "call" && a.len() == 2 && a[0].as_sym() == Some("typeof") => {
+                let f = match &a[1] {
+                    Expr::Sym(s) => {
+                        if self.global_value_in(s).is_none() {
+                            self.load_stdlib_name(s)?;
+                        }
+                        self.global_value_in(s).cloned()
+                    }
+                    Expr::Node(h, p) if h == "." => match p.get(1) {
+                        Some(Expr::Node(q, n)) if q == "inert" => {
+                            let name = n[0].as_sym().unwrap_or("").to_string();
+                            let known = p[0].as_sym().is_some_and(|s| crate::lower::KNOWN_MODULES.contains(&s));
+                            let key = match self.module_of_expr(&p[0]) {
+                                Some(m) if !known => self.member_key(m, &name),
+                                _ => name,
+                            };
+                            self.global_value(&key).cloned()
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match f {
+                    Some(Value::Func(f)) => {
+                        PARAM_DISPATCH.store(true, std::sync::atomic::Ordering::Relaxed);
+                        Ok(Some(Type::FnOf(f)))
+                    }
+                    Some(Value::Type(t)) => Ok(Some(Type::TypeOf(Box::new((*t).clone())))),
+                    Some(v) => Ok(Some(type_of_simple(&v))),
+                    None => Err(TuarError::new("invalid type expression: `typeof` of something not defined", line)),
+                }
             }
             // `MIME"text/plain"`
             Expr::Node(h, a) if h == "macrocall" && a[0].as_sym() == Some("@MIME_str") => {
@@ -1325,6 +1378,7 @@ impl Interp {
             if tys.iter().enumerate().any(|(k, t)| match if k < n { &m.sig[k] } else { &m.sig[n - 1] } {
                 Type::TypeOf(_) | Type::TypeSub(_) => *t == Type::DataType,
                 Type::StructP(i, _) => *t == Type::Struct(*i),
+                Type::FnOf(_) => *t == Type::Function,
                 _ => false,
             }) {
                 return None;
@@ -3243,6 +3297,8 @@ fn arg_key_packed(args: &[Value]) -> u64 {
                 Range::Int { .. } => 14,
                 Range::Float { .. } => 15,
             },
+            // (methods on `typeof(f)`)
+            Value::Func(_) if PARAM_DISPATCH.load(std::sync::atomic::Ordering::Relaxed) => return 0,
             Value::Func(_) => 16,
             Value::Closure(_) => 17,
             // (methods on `P{Int}`: the struct does not tell the method)

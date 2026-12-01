@@ -299,6 +299,8 @@ pub enum Type {
     TypeOf(Box<Type>),
     /// `Type{<:T}`
     TypeSub(Box<Type>),
+    /// `typeof(f)` of a function
+    FnOf(u32),
     Struct(u32),
     /// A parametric struct with its parameters (`P{Int64}`; `None`: unconstrained), which a value's
     /// fields determine (see [`struct_type`]).
@@ -612,6 +614,7 @@ impl TypeRegistry {
             Type::DataType => "DataType".into(),
             Type::TypeOf(t) => format!("Type{{{}}}", self.type_name(t)),
             Type::TypeSub(t) => format!("Type{{<:{}}}", self.type_name(t)),
+            Type::FnOf(_) => "Function".into(),
             Type::Struct(i) => self.structs[*i as usize].name.to_string(),
             Type::StructP(i, ps) => {
                 let ps: Vec<String> = ps.iter().map(|p| p.as_ref().map_or("Any".into(), |t| self.type_name(t))).collect();
@@ -703,6 +706,7 @@ impl TypeRegistry {
                 g == h && ys.iter().enumerate().all(|(i, y)| y.is_none() || xs.get(i).is_some_and(|x| x == y))
             }
             (Type::TypeOf(_) | Type::TypeSub(_), Type::DataType) => true,
+            (Type::FnOf(_), Type::Function) => true,
             (Type::TypeOf(x) | Type::TypeSub(x), Type::TypeSub(y)) => self.subtype(x, y),
             (Type::Tuple(_), Type::Tuple(None)) => true,
             (Type::Tuple(Some(xs)), Type::Tuple(Some(ys))) => {
@@ -742,6 +746,7 @@ impl TypeRegistry {
             (Value::Struct(s), Type::Abstract(_)) => self.subtype(&Type::Struct(s.def), t),
             (Value::MStruct(s), Type::Abstract(_)) => self.subtype(&Type::Struct(s.borrow().def), t),
             (_, Type::Union(ts)) => ts.iter().any(|t| self.isa(v, t)),
+            (Value::Func(f), Type::FnOf(g)) => f == g,
             (Value::Type(t), Type::TypeOf(x)) => **t == **x,
             (Value::Type(t), Type::TypeSub(x)) => self.subtype(t, x),
             (Value::Range(_), Type::Array(e, n)) => {
