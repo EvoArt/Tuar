@@ -1,0 +1,16 @@
+# A loop reading a global `const` table.
+const TAB = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+function look(n)
+    s = 0.0
+    for i in 1:n
+        s += TAB[i % 8 + 1] * i
+    end
+    s
+end
+tf0 = time_ns()
+look(10)
+tf = (time_ns() - tf0) / 1e9
+t0 = time_ns()
+r = look(5_000_000)
+t1 = time_ns()
+println("RESULT const_table ", (t1 - t0) / 1e9, " ", r, " ", tf)

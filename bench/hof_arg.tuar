@@ -1,0 +1,18 @@
+# A loop calling a function passed as an argument (midpoint rule).
+function integ(f, a, b, n)
+    h = (b - a) / n
+    s = 0.0
+    for i in 1:n
+        s += f(a + (i - 0.5) * h)
+    end
+    s * h
+end
+g(x) = x * x / (1.0 + x)
+run(n) = integ(g, 0.0, 1.0, n) + integ(x -> 2.0 * x, 0.0, 1.0, n)
+tf0 = time_ns()
+run(10)
+tf = (time_ns() - tf0) / 1e9
+t0 = time_ns()
+r = run(5_000_000)
+t1 = time_ns()
+println("RESULT hof_arg ", (t1 - t0) / 1e9, " ", r, " ", tf)
