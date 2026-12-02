@@ -20,7 +20,7 @@ use std::rc::Rc;
 use tuar_vm::interp::Interp;
 use tuar_vm::lower::BinOp;
 use tuar_vm::tier::{self, Kind};
-use tuar_vm::value::{Type, Value};
+use tuar_vm::value::{Type, ValP, Value};
 
 /// SSA instructions evaluated for one call before giving up, and for all calls of one compile
 /// request: folding must not cost more than compiling.
@@ -127,8 +127,41 @@ pub fn fold_bin(op: BinOp, a: Lit, b: Lit) -> Option<Lit> {
     })
 }
 
+/// The value of a literal.
+fn lit_value(l: Lit) -> Option<Value> {
+    Some(match l {
+        Lit::Nothing => Value::Nothing,
+        Lit::Bool(b) => Value::Bool(b),
+        Lit::Int(i) => Value::Int(i),
+        Lit::Float(x) => Value::Float(x),
+        Lit::Const(c) => tier::const_value(c),
+        Lit::Func(_) | Lit::Arr(_) => return None,
+    })
+}
+
+/// A value as a literal: scalars as themselves, types, symbols and `Val`s as pooled constants.
+fn value_lit(v: Value) -> Option<Lit> {
+    Some(match v {
+        Value::Nothing => Lit::Nothing,
+        Value::Bool(b) => Lit::Bool(b),
+        Value::Int(i) => Lit::Int(i),
+        Value::Float(x) => Lit::Float(x),
+        Value::Type(_) | Value::Sym(_) | Value::Val(_) => Lit::Const(tier::const_id(&v)),
+        _ => return None,
+    })
+}
+
 /// A builtin whose result follows from the kinds of its arguments, or from their values.
 pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> Option<Lit> {
+    // `Val(x)` of a known `x`, `Val{x}()`
+    if let Value::Type(t) = f {
+        let p = match (&**t, lits) {
+            (Type::Val(None), [Some(l)]) => ValP::of(&lit_value(*l)?)?,
+            (Type::Val(Some(p)), []) => p.clone(),
+            _ => return None,
+        };
+        return value_lit(Value::Val(Rc::new(p)));
+    }
     let Value::Func(fid) = f else { return None };
     let func = it.fns.get(*fid as usize)?;
     func.builtin?;
@@ -195,6 +228,11 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
                 _ => return None,
             }
         }
+        // `f(::Val{N}) where N`
+        ("#typeparam", [Kind::Const(c), _]) => match tier::const_value(*c) {
+            Value::Val(p) => value_lit(p.value())?,
+            _ => return None,
+        },
         ("_empty_sum_ok", [Kind::Func(g)]) => Lit::Bool(tuar_vm::builtins::EMPTY_SUM_FNS.contains(&&*it.fns[*g as usize].name)),
         ("_empty_sum_ok", [Kind::Closure(_) | Kind::Const(_)]) => Lit::Bool(false),
         _ => {
@@ -202,6 +240,49 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
             return None;
         }
     })
+}
+
+/// Most calls an unrolled `ntuple` writes out.
+const UNROLL: i64 = 32;
+
+/// `ntuple` or `map` as builtins (not a user's own methods).
+pub(crate) fn unrolled_name(it: &Interp, f: &Value) -> Option<&'static str> {
+    let Value::Func(fid) = f else { return None };
+    let func = it.fns.get(*fid as usize)?;
+    if func.builtin.is_none() || !func.methods.is_empty() {
+        return None;
+    }
+    match &*func.name {
+        "ntuple" => Some("ntuple"),
+        "map" => Some("map"),
+        _ => None,
+    }
+}
+
+/// `ntuple(f, Val(N))`, `ntuple(f, N)` with `N` known, and `map(f, t)` of one tuple: calls of `f` that
+/// [`specialise`] writes out one by one (Zig's `inline for`). The argument kinds of each call.
+pub fn unroll_args(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> Option<Vec<Vec<Kind>>> {
+    let name = unrolled_name(it, f)?;
+    let [fk, x] = ks else { return None };
+    tier::callable(*fk)?;
+    if name == "map" {
+        return match x {
+            Kind::Tuple(id) => Some(tier::tuple_elts(*id).iter().map(|e| vec![*e]).collect()),
+            _ => None,
+        };
+    }
+    let n = match (x, lits.get(1).copied().flatten()) {
+        (_, Some(Lit::Int(n))) => n,
+        (Kind::Const(c), _) => match tier::const_value(*c) {
+            Value::Val(p) => match *p {
+                ValP::Int(n) => n,
+                _ => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (0..=UNROLL).contains(&n).then(|| vec![vec![Kind::Int]; n as usize])
 }
 
 /// A value of compile-time evaluation.
@@ -462,8 +543,15 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
         Cst::Lit(Lit::Bool(b)) => Some(b),
         _ => None,
     };
+    let tuple = |v: V| matches!(t.tys.get(v as usize), Some(Ty::K(Kind::Tuple(_))));
+    let unrolled = |i: &Inst| match &i.op {
+        Op::Call { f: g, site, inout: false, .. } => unrolled_name(it, g).is_some() && t.targets.get(*site as usize).copied().flatten().is_none() && tuple(i.dst),
+        _ => false,
+    };
     let work = f.rpo.iter().any(|&b| {
-        f.blocks[b as usize].insts.iter().any(|i| matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some())
+        f.blocks[b as usize].insts.iter().any(|i| {
+            matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some() || unrolled(i) || matches!(i.op, Op::Len(a) | Op::Elt(a, _) if tuple(a))
+        })
             || matches!(f.term(b), Term::Br(c, ..) if cond(c).is_some())
     });
     if !work {
@@ -557,6 +645,63 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
                     }
                     out.push(i);
                 }
+                // `ntuple`, `map` over a tuple: one call per element
+                Op::Call { ref args, .. } if unrolled(&inst) && s.kind(args[0]).is_some() => {
+                    let Op::Call { f: ref h, .. } = inst.op else { unreachable!() };
+                    let is_map = unrolled_name(it, h) == Some("map");
+                    let (g, src) = (args[0], args[1]);
+                    let rets = s.kind(inst.dst).and_then(Kind::elts).expect("tuple");
+                    let fv = s.callee(g)?;
+                    let caps = s.captured(g, &inst, &mut out);
+                    let name = s.name(&fv);
+                    let mut xs = Vec::with_capacity(rets.len());
+                    for (j, rk) in rets.iter().enumerate() {
+                        let x = if is_map {
+                            let ek = s.kind(src).and_then(Kind::elts).expect("tuple")[j];
+                            s.emit(&mut out, &inst, Op::Part(src, j as u32), ek)
+                        } else {
+                            s.emit(&mut out, &inst, Op::Const(Lit::Int(j as i64 + 1)), Kind::Int)
+                        };
+                        let cargs: Vec<V> = std::iter::once(x).chain(caps.iter().copied()).collect();
+                        let cks: Vec<Kind> = cargs.iter().map(|a| s.kind(*a).expect("inferred")).collect();
+                        let target = infer::resolve(it, &fv, &cks)?;
+                        let site = s.f.ncalls;
+                        s.f.ncalls += 1;
+                        s.targets.push(Some(target));
+                        xs.push(s.emit(&mut out, &inst, Op::Call { f: fv.clone(), name: name.clone(), args: cargs, site, inout: false }, *rk));
+                    }
+                    let mut i = inst.clone();
+                    i.op = Op::MkTuple(xs);
+                    out.push(i);
+                }
+                // a loop over a tuple
+                Op::Len(a) if matches!(s.kind(a), Some(Kind::Tuple(_))) => {
+                    let n = s.kind(a).and_then(Kind::elts).unwrap().len();
+                    let mut i = inst.clone();
+                    i.op = Op::Const(Lit::Int(n as i64));
+                    out.push(i);
+                }
+                Op::Elt(a, ref idx) if matches!(s.kind(a), Some(Kind::Tuple(_))) && idx.len() == 1 => {
+                    let k = s.kind(a).unwrap();
+                    let n = k.elts().unwrap().len() as u32;
+                    let mut i = inst.clone();
+                    match cst(idx[0]) {
+                        Cst::Lit(Lit::Int(j)) if (1..=n as i64).contains(&j) => i.op = Op::Part(a, (j - 1) as u32),
+                        _ => {
+                            // the index is in bounds: compare it with 1, ..., n - 1
+                            let Some(e) = infer::uniform_scalar(k) else { return bail("tuple index that is not a constant") };
+                            i.op = Op::Part(a, n - 1);
+                            for j in (0..n - 1).rev() {
+                                let acc = s.emit(&mut out, &inst, std::mem::replace(&mut i.op, Op::Undef), e);
+                                let p = s.emit(&mut out, &inst, Op::Part(a, j), e);
+                                let c = s.emit(&mut out, &inst, Op::Const(Lit::Int(j as i64 + 1)), Kind::Int);
+                                let eq = s.emit(&mut out, &inst, Op::Bin(BinOp::Eq, idx[0], c), Kind::Bool);
+                                i.op = Op::Select(eq, p, acc);
+                            }
+                        }
+                    }
+                    out.push(i);
+                }
                 _ => out.push(inst),
             }
         }
@@ -639,6 +784,15 @@ impl Spec<'_> {
     fn val(&mut self, k: Kind) -> V {
         self.tys.push(Ty::K(k));
         self.f.new_val(None)
+    }
+
+    /// A new instruction before `at` (same line and in-out context).
+    fn emit(&mut self, out: &mut Vec<Inst>, at: &Inst, op: Op, k: Kind) -> V {
+        let d = self.val(k);
+        let mut i = Inst::new(d, op, at.line);
+        i.x0 = at.x0;
+        out.push(i);
+        d
     }
 
     /// The values closure `g` captured (none if it is no closure).

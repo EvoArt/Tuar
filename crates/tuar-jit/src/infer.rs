@@ -365,6 +365,33 @@ pub fn elt_kind(k: Kind) -> Option<Kind> {
 
 /// Result type of calling the constant function `f` on scalars of kinds `elts` (the function a
 /// broadcast, `map` or `sum(f, x)` applies to each element). A closure's captured kinds follow.
+/// The tuple an unrolled `ntuple`/`map` gives (`comptime::unroll_args`): `fk` is the function's kind,
+/// `per` the argument kinds of each call.
+fn unrolled_ty(it: &Interp, jit: &mut Jit, fk: Kind, per: Vec<Vec<Kind>>) -> IResult<Ty> {
+    let fv = tuar_vm::tier::callable(fk).expect("unroll_args checks");
+    let caps: Vec<Kind> = fk.elts().map(|c| c.to_vec()).unwrap_or_default();
+    let mut rets = Vec::with_capacity(per.len());
+    for mut a in per {
+        a.extend(caps.iter().copied());
+        match elt_call(it, jit, &fv, &a)? {
+            Ty::K(k) => rets.push(k),
+            Ty::Bottom => return Ok(Ty::Bottom),
+        }
+    }
+    if jit.is_aot() && rets.iter().any(|k| k.is_comptime()) {
+        return bail("tuple of functions or strings");
+    }
+    Ok(Ty::K(tuar_vm::tier::tuple_kind(&rets)))
+}
+
+/// The kind all elements of a tuple share, if they are all `Int`, all `Float` or all `Bool`:
+/// such a tuple can be indexed with a value known only at run time.
+pub fn uniform_scalar(k: Kind) -> Option<Kind> {
+    let elts = k.elts()?;
+    let e = *elts.first()?;
+    (matches!(e, Kind::Int | Kind::Float | Kind::Bool) && elts.iter().all(|x| *x == e) && matches!(k, Kind::Tuple(_))).then_some(e)
+}
+
 fn elt_call(it: &Interp, jit: &mut Jit, f: &Value, elts: &[Kind]) -> IResult<Ty> {
     match resolve(it, f, elts)? {
         Target::Intr(i) => Ok(Ty::K(intr_kind(i, elts))),
@@ -615,8 +642,11 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
             for inst in &blk.insts {
                 let (ty, c) = op_ty(it, jit, &inst.op, &mut t, &finals)?;
                 let d = inst.dst as usize;
-                if ty != t.tys[d] {
-                    t.tys[d] = join(t.tys[d], ty).ok_or_else(|| Bail("expression changes type".into()))?;
+                // (compare after joining: a call evaluated at compile time in one round can give
+                // `Bottom` in the next, once the fuel is used up and its callee is still being inferred)
+                let j = join(t.tys[d], ty).ok_or_else(|| Bail("expression changes type".into()))?;
+                if j != t.tys[d] {
+                    t.tys[d] = j;
                     changed = true;
                 }
                 let c = match (c, t.tys[d]) {
@@ -757,6 +787,13 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
         Op::Call { f, args, site, inout, .. } => {
             let Some(ks) = kinds(t, args) else { return Ok((Ty::Bottom, Cst::Unk)) };
             let ls = lits(t, args);
+            if !*inout {
+                if let Some(per) = comptime::unroll_args(it, f, &ks, &ls) {
+                    let ty = unrolled_ty(it, jit, ks[0], per)?;
+                    t.targets[*site as usize] = None;
+                    return Ok((ty, Cst::Var));
+                }
+            }
             return call_ty(it, jit, f, ks, &ls, *site, *inout, t);
         }
         Op::CallVal { f, args, site } => {
@@ -829,6 +866,10 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
             _ => Cst::Lit(Lit::Bool(true)),
         },
         Op::Len(a) => match c(a) {
+            _ if matches!(t.tys[*a as usize], Ty::K(Kind::Tuple(_))) => match t.tys[*a as usize] {
+                Ty::K(k) => Cst::Lit(Lit::Int(k.elts().unwrap().len() as i64)),
+                _ => unreachable!(),
+            },
             Cst::Lit(Lit::Arr(id)) => Cst::Lit(Lit::Int(tuar_vm::tier::const_array(id).len() as i64)),
             Cst::Unk => Cst::Unk,
             _ => Cst::Var,
@@ -1057,6 +1098,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
         Op::Unique(a) => ty(a),
         Op::Len(a) => match ty(a) {
             Ty::K(k) if k.is_array() => Ty::K(Kind::Int),
+            // (a loop over a tuple: `comptime::specialise` puts in the length)
+            Ty::K(Kind::Tuple(_)) => Ty::K(Kind::Int),
             Ty::Bottom => Ty::Bottom,
             Ty::K(k) => return bail(format!("loop over {}", k.name())),
         },
@@ -1066,6 +1109,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 (Ty::K(k @ Kind::Tuple(_)), 1) => match t.cst[idx[0] as usize] {
                     Cst::Lit(Lit::Int(i)) => Ty::K(tuple_elt(k, i - 1)?),
                     Cst::Unk => Ty::Bottom,
+                    // in bounds (a loop over the tuple): a chain of selects (`comptime::specialise`)
+                    _ if matches!(op, Op::Elt(..)) && uniform_scalar(k).is_some() => Ty::K(uniform_scalar(k).unwrap()),
                     _ => return bail("tuple index that is not a constant"),
                 },
                 (Ty::K(Kind::VecF), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Float),

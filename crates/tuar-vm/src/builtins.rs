@@ -272,6 +272,7 @@ pub fn egal(a: &Value, b: &Value) -> bool {
         (Value::MStruct(x), Value::MStruct(y)) => Rc::ptr_eq(x, y),
         (Value::Func(x), Value::Func(y)) => x == y,
         (Value::Type(x), Value::Type(y)) => x == y,
+        (Value::Val(x), Value::Val(y)) => x == y,
         (Value::Range(x), Value::Range(y)) => x == y,
         (Value::Foreign(x), Value::Foreign(y)) => Rc::ptr_eq(x, y) || (x.rt == y.rt && x.id == y.id),
         _ => false,
@@ -593,6 +594,15 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
         }
         Type::Missing if args.is_empty() => Ok(Value::Missing),
         Type::Nothing if args.is_empty() => Ok(Value::Nothing),
+        // `Val(x)`, `Val{x}()`
+        Type::Val(None) if args.len() == 1 => match ValP::of(&args[0]) {
+            Some(p) => Ok(Value::Val(Rc::new(p))),
+            None => {
+                let t = it.type_name_of(&args[0]);
+                Err(it.err(format!("TypeError: in Type, in parameter, expected Type, got a value of type {t}")))
+            }
+        },
+        Type::Val(Some(p)) if args.is_empty() => Ok(Value::Val(Rc::new(p.clone()))),
         Type::Array(e, nd) => {
             if matches!(args.first(), Some(Value::Sym(s)) if &**s == "undef") {
                 let dims = dims_from(it, &args[1..])?;
@@ -3223,6 +3233,10 @@ fn b_param_new(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 /// Parameter `i` of a parametric struct's type (`f(p::P{T}) where T`).
 fn b_typeparam(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let i = to_i64(it, &a[1])? as usize;
+    // `f(::Val{N}) where N`: the value itself
+    if let Value::Val(p) = &a[0] {
+        return Ok(p.value());
+    }
     Ok(Value::Type(Rc::new(match type_of_simple(&a[0]) {
         Type::StructP(_, ps) => ps.get(i).cloned().flatten().unwrap_or(Type::Any),
         _ => Type::Any,
@@ -3330,6 +3344,15 @@ fn b_apply_type(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         Value::Str(s) => s.to_string(),
         _ => return Err(no_method(it, "#apply_type", a)),
     };
+    if name == "Val" && a.len() == 2 {
+        return match ValP::of(&a[1]) {
+            Some(p) => Ok(Value::Type(Rc::new(Type::Val(Some(p))))),
+            None => {
+                let t = it.type_name_of(&a[1]);
+                Err(it.err(format!("TypeError: in Type, in parameter, expected Type, got a value of type {t}")))
+            }
+        };
+    }
     let mut ps: Vec<Option<Type>> = Vec::new();
     let mut dims = None;
     for x in &a[1..] {
@@ -3835,7 +3858,11 @@ fn b_norm(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn b_ntuple(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "ntuple", a, 2, 2)?;
     let f = a[0].clone();
-    let n = to_i64(it, &a[1])?;
+    // `ntuple(f, Val(N))`
+    let n = match &a[1] {
+        Value::Val(p) => to_i64(it, &p.value())?,
+        x => to_i64(it, x)?,
+    };
     let mut out = Vec::new();
     for i in 1..=n {
         out.push(it.call1(&f, Value::Int(i))?);
@@ -4160,6 +4187,7 @@ pub fn register(it: &mut Interp) {
         ("AbstractRange", Type::Range),
         ("UnitRange", Type::Range),
         ("DataType", Type::DataType),
+        ("Val", Type::Val(None)),
     ] {
         it.set_global(name, Value::Type(Rc::new(t)));
     }

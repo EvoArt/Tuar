@@ -139,6 +139,12 @@ pub fn hash(v: &Value, h: u64) -> u64 {
             t.hash(&mut s);
             hash_object(s.finish(), h)
         }
+        Value::Val(p) => {
+            use std::hash::{Hash, Hasher};
+            let mut s = std::collections::hash_map::DefaultHasher::new();
+            p.hash(&mut s);
+            hash_object(s.finish() ^ 4, h)
+        }
         // order-independent
         Value::Dict(d) => d.iter().fold(hash_object(3, h), |acc, (k, v)| acc ^ hash(v, hash(k, 0))),
         Value::Foreign(f) => hash_object(f.id as u64, h),

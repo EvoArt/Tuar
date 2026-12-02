@@ -225,7 +225,7 @@ pub fn encode(it: &Interp, w: &mut Writer, v: &Value, dest: u8) {
         },
         Value::Struct(s) if is_dataframe(it, s.def) => encode_dataframe(it, w, s, dest),
         Value::Foreign(f) if f.rt == dest => w.handle(f.rt, f.id, f.callable, &f.type_name),
-        Value::Struct(_) | Value::MStruct(_) | Value::Func(_) | Value::Closure(_) | Value::Type(_) | Value::Foreign(_) | Value::Dict(_) | Value::Cell(_) => encode_handle(it, w, v),
+        Value::Struct(_) | Value::MStruct(_) | Value::Func(_) | Value::Closure(_) | Value::Type(_) | Value::Val(_) | Value::Foreign(_) | Value::Dict(_) | Value::Cell(_) => encode_handle(it, w, v),
     }
 }
 

@@ -276,7 +276,7 @@ impl Kind {
             Value::Struct(st) if struct_layout(st.def).is_some() => Kind::Struct(st.def),
             Value::Tuple(t) => tuple_kind(&t.iter().map(Kind::of).collect::<Option<Vec<_>>>()?),
             Value::Func(f) => Kind::Func(*f),
-            Value::Type(_) => Kind::Const(const_id(v)),
+            Value::Type(_) | Value::Val(_) => Kind::Const(const_id(v)),
             Value::Closure(c) => c.kind()?,
             _ => return None,
         })

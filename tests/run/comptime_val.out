@@ -1,0 +1,15 @@
+Val{3}() Val{3} Val{:a}() Val{true}() Val{Int64}() Val{1.5}() Val{(1, 2)}() Val{'c'}() Val{nothing}()
+true true false true false
+true true false true false Val{:a}
+Val{2}() Val{:x}() in a string: Val{5}() Val[Val{1}(), Val{2}()] (Val{1}(), 2)
+Val{7}()
+Val{(1, :b)} Val{-1}() Val{Float64}()
+3 a yes 11
+11.5 4.0
+11.5 4.0
+11.5 4.0
+Val{4}() one two many many
+0.0 0
+(1, 4, 9) (1, 2, 3, 4) ()
+27500.0
+TypeError

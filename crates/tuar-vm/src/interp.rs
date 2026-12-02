@@ -1030,6 +1030,34 @@ impl Interp {
     }
 
     /// Returns `None` for an unconstrained type variable (meaningful in eltype position).
+    /// The parameter of `Val{x}` (`None`: a type variable).
+    fn val_param(&mut self, e: &Expr, vars: &[(String, Option<Type>)], line: u32) -> Result<Option<ValP>, TuarError> {
+        Ok(Some(match e {
+            Expr::Int(i) => ValP::Int(*i),
+            Expr::Float(x) => ValP::Float(x.to_bits()),
+            Expr::Bool(b) => ValP::Bool(*b),
+            Expr::Char(c) => ValP::Char(*c),
+            Expr::Nothing => ValP::Nothing,
+            Expr::Sym(s) if s == "nothing" => ValP::Nothing,
+            Expr::Sym(s) if vars.iter().any(|(v, _)| v == s) => return Ok(None),
+            Expr::Node(h, a) if (h == "inert" || h == "quote") && a.len() == 1 && a[0].as_sym().is_some() => ValP::Sym(Rc::from(a[0].as_sym().unwrap())),
+            Expr::Node(h, a) if h == "tuple" => {
+                let mut ps = Vec::with_capacity(a.len());
+                for x in a {
+                    match self.val_param(x, vars, line)? {
+                        Some(p) => ps.push(p),
+                        None => return Ok(None),
+                    }
+                }
+                ValP::Tuple(ps)
+            }
+            _ => match self.resolve_type_inner(e, vars, line, false)? {
+                Some(t) => ValP::Type(Box::new(t)),
+                None => return Ok(None),
+            },
+        }))
+    }
+
     fn resolve_type_inner(&mut self, e: &Expr, vars: &[(String, Option<Type>)], line: u32, param: bool) -> Result<Option<Type>, TuarError> {
         match e {
             Expr::Sym(s) => {
@@ -1085,6 +1113,9 @@ impl Interp {
             }
             Expr::Node(h, a) if h == "curly" => {
                 let base = a[0].as_sym().unwrap_or("");
+                if base == "Val" && a.len() == 2 && self.global_value_in("Val").is_some_and(|v| matches!(v, Value::Type(t) if **t == Type::Val(None))) {
+                    return Ok(Some(Type::Val(self.val_param(&a[1], vars, line)?)));
+                }
                 let ps: Vec<Option<Type>> = a[1..]
                     .iter()
                     .map(|p| match p {
@@ -3388,7 +3419,7 @@ fn arg_key_packed(args: &[Value]) -> u64 {
                 Range::Float { .. } => 15,
             },
             // functions, types and closures by which they are: compiled code is particular to them
-            Value::Func(_) | Value::Type(_) | Value::Closure(_) => match crate::tier::Kind::of(a).map(crate::tier::kind_code) {
+            Value::Func(_) | Value::Type(_) | Value::Val(_) | Value::Closure(_) => match crate::tier::Kind::of(a).map(crate::tier::kind_code) {
                 Some(code) if code != 0 => code as u64,
                 _ => return 0,
             },

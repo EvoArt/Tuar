@@ -35,6 +35,52 @@ pub enum Value {
     Type(Rc<Type>),
     /// An object owned by another runtime (Julia, R, a host program): see `foreign.rs`.
     Foreign(Rc<crate::foreign::Foreign>),
+    /// `Val(x)`: a value carried in its type (`Val{3}()`), for dispatch and compile-time constants.
+    Val(Rc<ValP>),
+}
+
+/// A value that can be a type parameter (`Val{3}`, `Val{:a}`, `Val{Int64}`, `Val{(1, 2)}`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ValP {
+    Nothing,
+    Bool(bool),
+    Int(i64),
+    /// (by its bits, as `===` compares)
+    Float(u64),
+    Char(char),
+    Sym(Sym),
+    Type(Box<Type>),
+    Tuple(Vec<ValP>),
+}
+
+impl ValP {
+    /// `x` as a type parameter (`None`: Julia would raise a `TypeError`).
+    pub fn of(v: &Value) -> Option<ValP> {
+        Some(match v {
+            Value::Nothing => ValP::Nothing,
+            Value::Bool(b) => ValP::Bool(*b),
+            Value::Int(i) => ValP::Int(*i),
+            Value::Float(x) => ValP::Float(x.to_bits()),
+            Value::Char(c) => ValP::Char(*c),
+            Value::Sym(s) => ValP::Sym(s.clone()),
+            Value::Type(t) => ValP::Type(Box::new((**t).clone())),
+            Value::Tuple(t) => ValP::Tuple(t.iter().map(ValP::of).collect::<Option<_>>()?),
+            _ => return None,
+        })
+    }
+
+    pub fn value(&self) -> Value {
+        match self {
+            ValP::Nothing => Value::Nothing,
+            ValP::Bool(b) => Value::Bool(*b),
+            ValP::Int(i) => Value::Int(*i),
+            ValP::Float(x) => Value::Float(f64::from_bits(*x)),
+            ValP::Char(c) => Value::Char(*c),
+            ValP::Sym(s) => Value::Sym(s.clone()),
+            ValP::Type(t) => Value::Type(Rc::new((**t).clone())),
+            ValP::Tuple(t) => Value::tuple(t.iter().map(ValP::value).collect()),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -339,6 +385,8 @@ pub enum Type {
     /// `Union{A, B, ...}`, for `isa`, `<:`, dispatch and element types: no member a subtype of
     /// another, in Julia's printing order (built by `TypeRegistry::union`); empty = `Union{}`.
     Union(Vec<Type>),
+    /// `Val{x}` (`None`: `Val`, any parameter)
+    Val(Option<ValP>),
 }
 
 /// The built-in generic types of `dict.rs`.
@@ -515,6 +563,7 @@ pub fn typejoin(a: &Type, b: &Type) -> Type {
             Type::Param(*g, if ps.iter().all(|p| p.is_none()) { vec![] } else { ps })
         }
         (Type::Array(_, n), Type::Array(_, m)) if n == m => Type::Any,
+        (Type::Val(_), Type::Val(_)) => Type::Val(None),
         _ => [Type::Integer, Type::Real, Type::Number].into_iter().find(|t| reg.subtype(a, t) && reg.subtype(b, t)).unwrap_or(Type::Any),
     }
 }
@@ -555,6 +604,7 @@ pub fn type_of_simple(v: &Value) -> Type {
         Value::Func(_) | Value::Closure(_) => Type::Function,
         Value::Type(_) => Type::DataType,
         Value::Foreign(_) => Type::Foreign,
+        Value::Val(p) => Type::Val(Some((**p).clone())),
     }
 }
 
@@ -651,6 +701,8 @@ impl TypeRegistry {
             Type::Abstract(i) => self.abstracts[*i as usize].name.to_string(),
             Type::Foreign => "ForeignObject".into(),
             Type::Union(ts) => format!("Union{{{}}}", ts.iter().map(|t| self.type_name(t)).collect::<Vec<_>>().join(", ")),
+            Type::Val(None) => "Val".into(),
+            Type::Val(Some(p)) => format!("Val{{{}}}", self.show(&p.value())),
         }
     }
 
@@ -740,6 +792,7 @@ impl TypeRegistry {
             (Type::Tuple(Some(xs)), Type::Tuple(Some(ys))) => {
                 xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.subtype(x, y))
             }
+            (Type::Val(Some(_)), Type::Val(None)) => true,
             (Type::StructP(i, _), Type::Struct(j)) => i == j,
             (Type::StructP(i, xs), Type::StructP(j, ys)) => i == j && ys.iter().zip(xs).all(|(y, x)| y.is_none() || x == y),
             (Type::Struct(i) | Type::StructP(i, _), Type::Abstract(_)) => {
@@ -897,6 +950,10 @@ impl TypeRegistry {
             Value::Func(_) | Value::Closure(_) => out.push_str("#<function>"),
             Value::Type(t) => out.push_str(&self.type_name(t)),
             Value::Foreign(f) => out.push_str(&crate::foreign::show(f, false)),
+            Value::Val(p) => {
+                out.push_str(&self.type_name(&Type::Val(Some((**p).clone()))));
+                out.push_str("()");
+            }
         }
         let _ = in_container;
     }

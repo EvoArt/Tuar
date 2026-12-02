@@ -138,6 +138,8 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         // direct calls of functions and closures, known values, unreachable code
         let pending = f.rpo.iter().filter(|b| t.reach[**b as usize]).any(|b| {
             f.blocks[*b as usize].insts.iter().any(|i| match &i.op {
+                // an `ntuple` or `map` to unroll
+                Op::Call { f: g, site, .. } if t.targets[*site as usize].is_none() && crate::comptime::unrolled_name(it, g).is_some() => t.tys[i.dst as usize] == Ty::Bottom,
                 Op::Call { site, .. } | Op::CallVal { site, .. } => {
                     let returns = match t.targets[*site as usize] {
                         Some(Target::User { .. }) => true,

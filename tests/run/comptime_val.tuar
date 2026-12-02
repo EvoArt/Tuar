@@ -1,0 +1,64 @@
+# Val{x}: values carried in types, for dispatch and compile-time constants.
+println(Val(3), " ", typeof(Val(3)), " ", Val{:a}(), " ", Val(true), " ", Val(Int), " ", Val(1.5), " ", Val((1, 2)), " ", Val('c'), " ", Val(nothing))
+println(Val{3} === Val{3}, " ", Val(3) === Val(3), " ", Val(3) === Val(4), " ", Val(3) == Val(3), " ", Val(1) === Val(1.0))
+println(Val(3) isa Val, " ", Val(3) isa Val{3}, " ", Val(3) isa Val{4}, " ", Val{3} <: Val, " ", Val <: Val{3}, " ", typeof(Val(:a)))
+println(repr(Val(2)), " ", string(Val(:x)), " ", "in a string: $(Val(5))", " ", [Val(1), Val(2)], " ", (Val(1), 2))
+display(Val(7))
+println(typeof(Val{(1, :b)}()), " ", Val{-1}(), " ", Val{Float64}())
+
+h(::Val{N}) where N = N + 1
+h(::Val{:a}) = "a"
+h(::Val{true}) = "yes"
+println(h(Val(2)), " ", h(Val(:a)), " ", h(Val(true)), " ", h(Val(10)))
+
+# a parameter used as a loop bound and in arithmetic
+function powsum(x, ::Val{N}) where N
+    s = 0.0
+    for v in x
+        p = 1.0
+        for k in 1:N
+            p *= v
+        end
+        s += p
+    end
+    s
+end
+xs = [0.5, 1.5, 2.0]
+for i in 1:3
+    println(powsum(xs, Val(3)), " ", powsum(xs, Val(1)))
+end
+
+# the type picked by a value
+mk(n) = Val{n}()
+pick(::Val{1}) = "one"
+pick(::Val{2}) = "two"
+pick(::Val) = "many"
+println(mk(4), " ", pick(mk(1)), " ", pick(mk(2)), " ", pick(mk(9)), " ", pick(Val(:z)))
+
+# types as parameters
+zeroof(::Val{T}) where T = zero(T)
+println(zeroof(Val(Float64)), " ", zeroof(Val(Int)))
+
+println(ntuple(i -> i^2, Val(3)), " ", ntuple(identity, 4), " ", ntuple(i -> 2i, Val(0)))
+
+# in a hot loop: N known when compiled
+function scaled(x, ::Val{N}) where N
+    s = 0.0
+    for i in eachindex(x)
+        s += x[i] * N
+    end
+    s
+end
+function runs(x)
+    t = 0.0
+    for r in 1:100
+        t += scaled(x, Val(2)) + scaled(x, Val(3))
+    end
+    t
+end
+println(runs(collect(1.0:10.0)))
+try
+    Val([1, 2])
+catch e
+    println(typeof(e))
+end
