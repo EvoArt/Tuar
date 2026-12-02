@@ -1210,6 +1210,8 @@ impl<'a> Lowerer<'a> {
             },
             "quote" => self.lower_quote(&a[0]),
             "escape" => self.lower(&a[0]),
+            // compiler hints in generated code: `Expr(:meta, :inline)`, `Expr(:inbounds, true)`
+            "meta" | "inbounds" | "loopinfo" => Ok(Node::Const(Value::Nothing)),
             "$" => err(line, "`$` is only allowed in a quoted expression"),
             "toplevel_unused" => err(line, ""),
             "curly" => {
@@ -1956,6 +1958,9 @@ impl<'a> Lowerer<'a> {
                 None => err(line, "invalid MIME string"),
             },
             "@enum" => err(line, "`@enum` is only allowed at top level"),
+            // `if @generated ... else ... end` (an optionally generated function): the plain branch
+            "@generated" if args.iter().all(|e| matches!(e, Expr::Line(_))) => Ok(Node::Const(Value::Bool(false))),
+            "@generated" => err(line, "`@generated` functions are only allowed at top level"),
             // exported entry point of a library compiled ahead of time (`tuar build`, tuar-jit cgen.rs);
             // when the file just runs, it is the plain definition
             "@ccallable" => self.lower_block(args),
@@ -2050,6 +2055,22 @@ impl<'a> Lowerer<'a> {
                 }
                 _ => err(line, "invalid version literal"),
             },
+            // `r"..."flags` and `s"..."` (regex.rs)
+            "@r_str" | "@s_str" => {
+                let xs: Vec<&Expr> = args.iter().filter(|e| !matches!(e, Expr::Line(_))).collect();
+                let (ty, mut cargs) = if name == "@r_str" { ("Regex", Vec::new()) } else { ("SubstitutionString", Vec::new()) };
+                match (&xs[..], name.as_str()) {
+                    ([Expr::Str(p)], _) => cargs.push(Value::str(p)),
+                    ([Expr::Str(p), Expr::Str(f)], "@r_str") => {
+                        cargs.push(Value::str(p));
+                        cargs.push(Value::str(f));
+                    }
+                    _ => return err(line, format!("invalid {} literal", if name == "@r_str" { "regex" } else { "substitution string" })),
+                }
+                let f = self.it.global_id(ty);
+                let args = cargs.into_iter().map(|v| Arg { node: Node::Const(v), splat: false }).collect();
+                Ok(Node::Call { f: Box::new(Node::Global(f)), args, kw: vec![], cache: CallCache::default() })
+            }
             "@__MODULE__" => {
                 let m = self.it.modules[self.it.cur_module].name.clone();
                 Ok(Node::Const(Value::Sym(m)))

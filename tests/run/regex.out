@@ -1,0 +1,29 @@
+r"a+" r"x"i r"q\"q" r"b(c)" a+
+true false true
+true true false true
+RegexMatch("12-345", 1="12", 2="345")
+12-345 5 12 345 [5, 8]
+12 345 2
+true 4
+RegexMatch("2024-05", year="2024", month="05") 2024 05 true false
+RegexMatch("b", 1=nothing, 2="b")
+3:4 true 1:0
+2:2 3:3 6:6 7:7; 1:2 3:4; 1:2 2:3 3:4
+4 3
+1|22|333
+|x||
+3
+a#b#c#
+-a-b-c-
+Smith, John
+17/05/2024
+hellO wOrld bba
+a|b|c|d
+a|b|c|d
+a|b|c 1
+|a||b| a|b a|b2c3
+true false 12
+45
+snakeCaseName
+true
+true true

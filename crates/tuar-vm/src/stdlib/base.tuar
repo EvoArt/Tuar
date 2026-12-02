@@ -258,3 +258,56 @@ include_dependency(path; track_content = true) = nothing
 
 # Julia's method objects (`methods(f)`): Tuar has none, so methods for them never apply
 abstract type Method end
+
+# regular expressions (regex.rs; Julia's fields are the compiled PCRE pattern and options)
+struct Regex
+    pattern::String
+    flags::String
+    function Regex(pattern::AbstractString, flags::AbstractString)
+        _regex_check(pattern, flags)
+        new(pattern, flags)
+    end
+end
+Regex(pattern::AbstractString) = Regex(pattern, "")
+show(io::IO, r::Regex) = print(io, _regex_show(r))
+
+struct RegexMatch
+    match::String
+    captures
+    offset::Int
+    offsets
+    regex::Regex
+end
+keys(m::RegexMatch) = Any[n === nothing ? i : n for (i, n) in enumerate(_regex_names(m.regex))]
+function show(io::IO, m::RegexMatch)
+    print(io, "RegexMatch(")
+    show(io, m.match)
+    ks = keys(m)
+    if !isempty(ks)
+        print(io, ", ")
+        for (i, k) in enumerate(ks)
+            print(io, k, "=")
+            show(io, m.captures[i])
+            if i < length(ks)
+                print(io, ", ")
+            end
+        end
+    end
+    print(io, ")")
+end
+getindex(m::RegexMatch, i::Integer) = m.captures[i]
+function getindex(m::RegexMatch, name::Union{AbstractString, Symbol})
+    i = findfirst(==(string(name)), _regex_names(m.regex))
+    i === nothing && error("no capture group named $name found in regex")
+    m.captures[i]
+end
+haskey(m::RegexMatch, i::Integer) = 1 <= i <= length(m.captures)
+haskey(m::RegexMatch, name::Union{AbstractString, Symbol}) = findfirst(==(string(name)), _regex_names(m.regex)) !== nothing
+length(m::RegexMatch) = length(m.captures)
+iterate(m::RegexMatch) = iterate(m, 1)
+iterate(m::RegexMatch, i::Int) = i > length(m.captures) ? nothing : (m.captures[i], i + 1)
+
+# `s"\1"`: a replacement that refers to capture groups
+struct SubstitutionString
+    string::String
+end

@@ -16,6 +16,7 @@ pub mod meta;
 pub mod modules;
 pub mod pkg;
 pub mod prof;
+pub mod regex;
 pub mod plot;
 pub mod rng;
 pub mod specfun;

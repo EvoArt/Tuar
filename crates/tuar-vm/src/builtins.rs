@@ -1922,7 +1922,7 @@ fn b_sprintf(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 // ------------------------------------------------------------------------------ reflection
 
-fn b_typeof(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+pub(crate) fn b_typeof(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "typeof", a, 1, 1)?;
     Ok(match &a[0] {
         Value::Range(r) => match **r {
@@ -3033,7 +3033,10 @@ fn b_all(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let (t, n) = truthy_count(it, a, "all")?;
     Ok(Value::Bool(t == n))
 }
-fn b_count(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_count(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = crate::regex::string_fn(it, "count", a, kw) {
+        return r;
+    }
     let (t, _) = truthy_count(it, a, "count")?;
     Ok(Value::Int(t as i64))
 }
@@ -3075,7 +3078,10 @@ fn find_substring(a: &[Value], last: bool) -> Option<Value> {
     })
 }
 
-fn b_findfirst(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_findfirst(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = crate::regex::string_fn(it, "findfirst", a, kw) {
+        return r;
+    }
     if let Some(r) = find_substring(a, false) {
         return Ok(r);
     }
@@ -3089,7 +3095,10 @@ fn b_findlast(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let (m, idx) = find_pred(it, a, "findlast")?;
     Ok(m.iter().rposition(|b| *b).map(|i| Value::Int(idx[i])).unwrap_or(Value::Nothing))
 }
-fn b_findall(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_findall(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = crate::regex::string_fn(it, "findall", a, kw) {
+        return r;
+    }
     let (m, idx) = find_pred(it, a, "findall")?;
     Ok(Value::arr(Array::vec_i64(m.iter().zip(&idx).filter(|(b, _)| **b).map(|(_, i)| *i).collect())))
 }
@@ -4124,7 +4133,10 @@ fn b_lowercase(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }
 }
 
-fn b_split(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_split(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = crate::regex::string_fn(it, "split", a, kw) {
+        return r;
+    }
     nargs(it, "split", a, 1, 2)?;
     let s = str_arg(it, &a[0], "split")?.to_string();
     let parts: Vec<Value> = match a.get(1) {
@@ -4160,6 +4172,9 @@ fn b_join(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 }
 
 fn b_replace(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = crate::regex::string_fn(it, "replace", a, kw) {
+        return r;
+    }
     nargs(it, "replace", a, 2, 8)?;
     let count = match kwarg(kw, "count") {
         Some(n) => to_i64(it, n)?.max(0) as usize,
@@ -4210,22 +4225,34 @@ fn two_strs(it: &Interp, a: &[Value], name: &str) -> Result<(String, String), Ct
     Ok((s, p))
 }
 
-fn b_startswith(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_startswith(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = crate::regex::string_fn(it, "startswith", a, kw) {
+        return r;
+    }
     let (s, p) = two_strs(it, a, "startswith")?;
     Ok(Value::Bool(s.starts_with(&p)))
 }
-fn b_endswith(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_endswith(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = crate::regex::string_fn(it, "endswith", a, kw) {
+        return r;
+    }
     let (s, p) = two_strs(it, a, "endswith")?;
     Ok(Value::Bool(s.ends_with(&p)))
 }
-fn b_occursin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_occursin(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = crate::regex::string_fn(it, "occursin", a, kw) {
+        return r;
+    }
     nargs(it, "occursin", a, 2, 2)?;
     let mut b = vec![a[1].clone(), a[0].clone()];
     let (s, p) = two_strs(it, &b, "occursin")?;
     b.clear();
     Ok(Value::Bool(s.contains(&p)))
 }
-fn b_contains(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_contains(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = crate::regex::string_fn(it, "contains", a, kw) {
+        return r;
+    }
     let (s, p) = two_strs(it, a, "contains")?;
     Ok(Value::Bool(s.contains(&p)))
 }
@@ -4436,6 +4463,7 @@ pub fn register(it: &mut Interp) {
     it.set_global("NaN", Value::Float(f64::NAN));
     crate::dict::register(it);
     crate::meta::register(it);
+    crate::regex::register(it);
     // the CLI sets it
     it.set_global("ARGS", Value::arr(Array::from_values(vec![], vec![0])));
     for name in ["pi", "π", "ℯ", "Inf", "NaN", "nothing"] {

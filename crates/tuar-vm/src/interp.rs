@@ -152,6 +152,8 @@ pub struct Interp {
     pub quotes: Vec<Rc<Expr>>,
     /// Counter for generated names.
     pub gensym: u32,
+    /// `@generated` functions (`meta.rs`), by the id their methods pass to `#gencall`.
+    pub generated: Vec<crate::meta::Generated>,
 }
 
 /// Compiled code treats the array of a `const` global as a constant. Its contents may change
@@ -228,6 +230,7 @@ impl Interp {
             macro_modules: HashMap::new(),
             quotes: Vec::new(),
             gensym: 0,
+            generated: Vec::new(),
         };
         crate::tier::clear_struct_layouts();
         crate::builtins::register(&mut it);
@@ -513,6 +516,10 @@ impl Interp {
                 self.run_stmt(&e, line)
             }
             Expr::Node(h, a) if h == "macrocall" && macro_is(&a[0], "@enum") => self.define_enum(&a[1..], line),
+            Expr::Node(h, a) if h == "macrocall" && macro_is(&a[0], "@generated") && a[1..].iter().any(|x| x.is_head("function") || x.is_head("=")) => {
+                let def = a[1..].iter().find(|x| x.is_head("function") || x.is_head("=")).unwrap();
+                crate::meta::define_generated(self, def, line)
+            }
             // `@deprecate old new`: `old` calls `new` (Julia's warning is off by default)
             Expr::Node(h, a) if h == "macrocall" && macro_is(&a[0], "@deprecate") => {
                 let xs: Vec<&Expr> = a[1..].iter().filter(|x| !matches!(x, Expr::Line(_))).collect();

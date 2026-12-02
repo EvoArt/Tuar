@@ -15,7 +15,23 @@ isequal(x) = y -> isequal(y, x)
 in(xs) = y -> y in xs
 !(f::Function) = (args...) -> !f(args...)
 |>(x, f) = f(x)
-∘(f, g) = (args...) -> f(g(args...))
+# `f ∘ g`, as in Julia: a callable object whose parts packages read (`c.outer`, `c.inner`) and
+# dispatch on (`inverse(f::ComposedFunction)`)
+struct ComposedFunction{O, I} <: Function
+    outer::O
+    inner::I
+end
+(c::ComposedFunction)(x...; kw...) = c.outer(c.inner(x...; kw...))
+∘(f) = f
+∘(f, g) = ComposedFunction(f, g)
+∘(f, g, h...) = ∘(ComposedFunction(f, g), h...)
+function show(io::IO, c::ComposedFunction)
+    c.outer isa ComposedFunction ? show(io, c.outer) : _showcomposed(io, c.outer)
+    print(io, " ∘ ")
+    _showcomposed(io, c.inner)
+end
+_showcomposed(io::IO, f) = show(io, f)
+_showcomposed(io::IO, f::ComposedFunction) = (print(io, '('); show(io, f); print(io, ')'))
 
 # random number generators (state lives in Rust; see stats.rs)
 copy(r::Xoshiro) = _copy_rng(r)

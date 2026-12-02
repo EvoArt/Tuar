@@ -759,6 +759,188 @@ pub fn show_code(it: &Interp, v: &Value, print: bool) -> Option<String> {
     }
 }
 
+// ------------------------------------------------------------------------- @generated functions
+
+/// A `@generated` function: its generator, run once per tuple of argument types, returns the
+/// body of the method for those types. That method is defined as a hidden function in the
+/// defining module, with the `where` variables as its first parameters, and cached.
+pub struct Generated {
+    name: String,
+    module: usize,
+    /// a closure: (where variables..., argument types...) -> code
+    generator: Value,
+    statics: Vec<String>,
+    /// the generated method's parameters, after the `where` variables: the original ones without
+    /// types (destructuring kept)
+    params: Vec<Expr>,
+    nfixed: usize,
+    vararg: bool,
+    cache: HashMap<String, Value>,
+}
+
+/// One parameter of a `@generated` signature: (name, vararg, parameter for the method that calls
+/// the generator, parameter for the generated method).
+fn gen_param(it: &mut Interp, p: &Expr) -> Option<(String, bool, Expr, Expr)> {
+    let mut fresh = |it: &mut Interp| {
+        it.gensym += 1;
+        format!("#garg{}", it.gensym)
+    };
+    match p {
+        Expr::Sym(s) => Some((s.clone(), false, p.clone(), p.clone())),
+        Expr::Node(h, a) if h == "::" && a.len() == 1 => {
+            let g = fresh(it);
+            Some((g.clone(), false, Expr::node("::", vec![Expr::sym(&g), a[0].clone()]), Expr::sym(&g)))
+        }
+        Expr::Node(h, a) if h == "::" => {
+            let (n, va, s, g) = gen_param(it, &a[0])?;
+            Some((n, va, Expr::node("::", vec![s, a[1].clone()]), g))
+        }
+        Expr::Node(h, a) if h == "..." => {
+            let (n, _, s, g) = gen_param(it, &a[0])?;
+            Some((n, true, Expr::node("...", vec![s]), Expr::node("...", vec![g])))
+        }
+        Expr::Node(h, a) if h == "kw" || h == "=" => {
+            let (n, va, s, g) = gen_param(it, &a[0])?;
+            Some((n, va, Expr::node(h, vec![s, a[1].clone()]), g))
+        }
+        Expr::Node(h, _) if h == "tuple" => {
+            let g = fresh(it);
+            Some((g.clone(), false, Expr::sym(&g), p.clone()))
+        }
+        Expr::Node(h, a) if h == "macrocall" => gen_param(it, a[1..].iter().find(|x| !matches!(x, Expr::Line(_)))?),
+        _ => None,
+    }
+}
+
+/// `@generated function f(x::T, ...) where {T} body end`
+pub fn define_generated(it: &mut Interp, def: &Expr, line: u32) -> Res<Value> {
+    let bad = |m: &str| TuarError::new(format!("@generated: {m}"), line);
+    let (sig, body) = match def {
+        Expr::Node(h, a) if (h == "function" || h == "=") && a.len() == 2 => (&a[0], &a[1]),
+        _ => return Err(bad("needs a function definition")),
+    };
+    // the call under `where` clauses and a return type; the where variables, outermost last
+    let mut statics: Vec<String> = Vec::new();
+    let mut s = sig;
+    let mut wraps: Vec<(String, Vec<Expr>)> = Vec::new();
+    loop {
+        match s {
+            Expr::Node(h, a) if h == "where" || (h == "::" && a.len() == 2 && (a[0].is_head("call") || a[0].is_head("where"))) => {
+                if h == "where" {
+                    for v in &a[1..] {
+                        match v {
+                            Expr::Sym(n) => statics.push(n.clone()),
+                            Expr::Node(h2, b) if h2 == "<:" || h2 == ">:" => statics.extend(b[0].as_sym().map(String::from)),
+                            _ => {}
+                        }
+                    }
+                }
+                wraps.push((h.clone(), a[1..].to_vec()));
+                s = &a[0];
+            }
+            _ => break,
+        }
+    }
+    let Expr::Node(h, call) = s else { return Err(bad("invalid signature")) };
+    if h != "call" || call.is_empty() {
+        return Err(bad("invalid signature"));
+    }
+    // `(f::F)(args...)`: the object is the first parameter
+    let functor = call[0].is_head("::");
+    let mut new_call = Vec::new();
+    let (mut names, mut gparams, mut nfixed, mut vararg) = (Vec::new(), Vec::new(), 0, false);
+    for (i, p) in call.iter().enumerate() {
+        if (i == 0 && !functor) || p.is_head("parameters") {
+            new_call.push(p.clone());
+            continue;
+        }
+        let (n, va, sp, gp) = gen_param(it, p).ok_or_else(|| bad(&format!("unsupported parameter `{}`", code_of(it, p))))?;
+        if va {
+            vararg = true;
+        } else {
+            nfixed += 1;
+        }
+        names.push(n);
+        new_call.push(sp);
+        gparams.push(gp);
+    }
+    let name = match &call[0] {
+        Expr::Sym(n) => n.clone(),
+        Expr::Node(h, x) if h == "." => x.last().and_then(|e| if let Expr::Node(_, y) = e { y.first().and_then(|z| z.as_sym()) } else { e.as_sym() }).unwrap_or("f").to_string(),
+        _ => "functor".to_string(),
+    };
+    // the generator: argument names stand for the arguments' types
+    let gen_params: Vec<Expr> = statics.iter().chain(names.iter()).map(|n| Expr::sym(n)).collect();
+    let generator = eval_expr(it, it.cur_module, &Expr::node("->", vec![Expr::node("tuple", gen_params), body.clone()])).map_err(|c| it.ctrl_to_error(c))?;
+    let id = it.generated.len();
+    it.generated.push(Generated { name, module: it.cur_module, generator, statics: statics.clone(), params: gparams, nfixed, vararg, cache: HashMap::new() });
+    // the method: `#gencall(id, (where variables...), (arguments...))`
+    if it.global_value("#gencall").is_none() {
+        let f = it.builtin_fid("#gencall");
+        it.set_global("#gencall", Value::Func(f));
+    }
+    let args: Vec<Expr> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| if vararg && i == names.len() - 1 { Expr::node("...", vec![Expr::sym(n)]) } else { Expr::sym(n) })
+        .collect();
+    let statics_t = Expr::node("tuple", statics.iter().map(|n| Expr::sym(n)).collect());
+    let gbody = Expr::call(&format!("{GREF}#gencall"), vec![Expr::Int(id as i64), statics_t, Expr::node("tuple", args)]);
+    let mut new_sig = Expr::Node("call".into(), new_call);
+    for (h, rest) in wraps.into_iter().rev() {
+        let mut a = vec![new_sig];
+        a.extend(rest);
+        new_sig = Expr::Node(h, a);
+    }
+    it.define_method_pub(&new_sig, &gbody, line)
+}
+
+/// `#gencall(id, (where variables...), (arguments...))`: run `@generated` function `id`.
+fn b_gencall(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let id = crate::builtins::to_i64(it, &a[0])? as usize;
+    let (Value::Tuple(statics), Value::Tuple(args)) = (&a[1], &a[2]) else { return Err(it.err("internal error: #gencall")) };
+    let (statics, args) = (statics.to_vec(), args.to_vec());
+    let (nfixed, vararg) = (it.generated[id].nfixed, it.generated[id].vararg);
+    let mut types = Vec::with_capacity(nfixed + 1);
+    for v in &args[..nfixed.min(args.len())] {
+        types.push(crate::builtins::b_typeof(it, &mut vec![v.clone()], &[])?);
+    }
+    if vararg {
+        let mut rest = Vec::new();
+        for v in &args[nfixed.min(args.len())..] {
+            rest.push(crate::builtins::b_typeof(it, &mut vec![v.clone()], &[])?);
+        }
+        types.push(Value::tuple(rest));
+    }
+    let mut key = String::new();
+    for v in statics.iter().chain(types.iter()) {
+        key.push_str(&crate::builtins::show_string(it, v)?);
+        key.push('\u{1}');
+    }
+    let f = match it.generated[id].cache.get(&key) {
+        Some(f) => f.clone(),
+        None => {
+            let generator = it.generated[id].generator.clone();
+            let mut gargs: Vec<Value> = statics.iter().cloned().chain(types).collect();
+            let code = it.call_value(&generator, &mut gargs, &[])?;
+            let body = from_value(it, &code);
+            let g = &it.generated[id];
+            let fname = format!("#{}#generated{}", g.name, g.cache.len() + 1);
+            let mut params: Vec<Expr> = vec![Expr::sym(&fname)];
+            params.extend(g.statics.iter().map(|n| Expr::sym(n)));
+            params.extend(g.params.iter().cloned());
+            let module = g.module;
+            let def = Expr::node("function", vec![Expr::Node("call".into(), params), body]);
+            let f = eval_expr(it, module, &def)?;
+            it.generated[id].cache.insert(key, f.clone());
+            f
+        }
+    };
+    let mut cargs: Vec<Value> = statics;
+    cargs.extend(args);
+    it.call_value(&f, &mut cargs, &[])
+}
+
 // --------------------------------------------------------------------------------- builtins
 
 /// `#quote(k, values...)`: the `Expr` of template `k`.
@@ -902,6 +1084,7 @@ pub fn register(it: &mut Interp) {
         ("esc", b_esc),
         ("macroexpand", b_macroexpand),
         ("names", b_names),
+        ("#gencall", b_gencall),
     ] {
         it.def_builtin(name, f);
     }

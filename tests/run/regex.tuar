@@ -1,0 +1,41 @@
+# Regular expressions: r"..." literals, match, eachmatch and the string functions' regex methods.
+r = r"a+"
+println(r, " ", r"x"i, " ", r"q\"q", " ", Regex("b(c)"), " ", r.pattern)
+println(occursin(r"a+", "baa"), " ", occursin(r"^a", "baa"), " ", contains("xyz", r"y."))
+println(occursin(r"HELLO"i, "say hello"), " ", startswith("abc", r"a."), " ", startswith("abc", r"b"), " ", endswith("abc", r"b?c"))
+
+m = match(r"(\d+)-(\d+)", "tel 12-345 x")
+println(m)
+println(m.match, " ", m.offset, " ", m[1], " ", m[2], " ", m.offsets)
+a, b = m
+println(a, " ", b, " ", length(m))
+println(match(r"z", "abc") === nothing, " ", match(r"b", "abcb", 3).offset)
+
+n = match(r"(?<year>\d{4})-(?<month>\d\d)", "on 2024-05-17")
+println(n, " ", n[:year], " ", n["month"], " ", haskey(n, :year), " ", haskey(n, :day))
+println(match(r"(a)|(b)", "b"))
+
+println(findfirst(r"l+", "hello"), " ", findfirst(r"z", "hello") === nothing, " ", findfirst(r"", "abc"))
+println(join(findall(r"o", "foo boo"), " "), "; ", join(findall(r"aa", "aaaa"), " "), "; ", join(findall(r"aa", "aaaa"; overlap = true), " "))
+println(count(r"o", "foo boo"), " ", count(r"\w+", "one two  three"))
+println(join([x.match for x in eachmatch(r"\d+", "a1b22c333")], "|"))
+println(join([x.match for x in eachmatch(r"x*", "axb")], "|"))
+println(length(collect(eachmatch(r"aa", "aaaa"; overlap = true))))
+
+println(replace("a1b22c333", r"\d+" => "#"))
+println(replace("abc", r"x*" => "-"))
+println(replace("John Smith", r"(\w+) (\w+)" => s"\2, \1"))
+println(replace("2024-05-17", r"(?<y>\d+)-(?<m>\d+)-(?<d>\d+)" => s"\g<d>/\g<m>/\g<y>"))
+println(replace("hello world", r"o" => uppercase), " ", replace("aaa", r"a" => "b"; count = 2))
+
+println(join(split("a1b22c333d", r"\d+"), "|"))
+println(join(split("a, b,c ,d", r"\s*,\s*"), "|"))
+println(join(split("abc", r""), "|"), " ", length(split("", r",")))
+println(join(split(",a,,b,", r","), "|"), " ", join(split(",a,,b,", r","; keepempty = false), "|"), " ", join(split("a1b2c3", r"\d"; limit = 2), "|"))
+
+# lookaround and backreferences (PCRE features)
+println(occursin(r"(\w)\1", "hello"), " ", occursin(r"(\w)\1", "helo"), " ", match(r"\d+(?=px)", "w 12px").match)
+println(match(r"(?<=\$)\d+", "cost \$45").match)
+println(replace("snake_case_name", r"_(\w)" => s -> uppercase(s[2:end])))
+println(occursin(r"""a"b""", "xa\"b"))
+println(r"^\s*#" isa Regex, " ", match(r"a", "a") isa RegexMatch)

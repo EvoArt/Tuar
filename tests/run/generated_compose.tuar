@@ -1,0 +1,74 @@
+# `∘` as Julia's ComposedFunction, and @generated functions.
+c = sin ∘ cos
+println(c(1.0) == sin(cos(1.0)), " ", c isa ComposedFunction, " ", c isa Function)
+println(c.outer === sin, " ", c.inner === cos)
+println(c)
+println(exp ∘ log ∘ sqrt, " | ", (exp ∘ log) ∘ sqrt, " | ", exp ∘ (log ∘ sqrt))
+println((exp ∘ log ∘ sqrt)(16.0), " ", ∘(sqrt)(9.0))
+println(map(uppercase ∘ string, [:a, :b]))
+println(Base.ComposedFunction(sqrt, abs)(-4.0))
+kind(f::ComposedFunction) = "composed $(f.outer)"
+kind(f) = "other"
+println(kind(sin ∘ cos), " ", kind(sin))
+addy(x; y = 1) = x + y
+println((string ∘ addy)(1; y = 2))
+invert(f::ComposedFunction) = invert(f.inner) ∘ invert(f.outer)
+invert(::typeof(exp)) = log
+invert(::typeof(log)) = exp
+invert(::typeof(sqrt)) = abs2
+println(invert(exp ∘ sqrt), " ", invert(exp ∘ sqrt)(exp(3.0)))
+
+@generated function gkind(x)
+    x <: Integer ? :(x + 1) : :(string(x, "!"))
+end
+println(gkind(1), " ", gkind("a"), " ", gkind(2))
+
+@generated function fieldsum(s)
+    ex = :(0)
+    for f in fieldnames(s)
+        ex = :($ex + getfield(s, $(QuoteNode(f))))
+    end
+    ex
+end
+struct P3; a::Int; b::Int; c::Int; end
+struct P1; z::Float64; end
+println(fieldsum(P3(1, 2, 3)), " ", fieldsum(P1(0.5)))
+
+@generated function nargs_gen(args...)
+    n = length(args)
+    :($n)
+end
+println(nargs_gen(), " ", nargs_gen(1, "a", 3.0))
+
+@generated function eltname(v::Vector{T}) where {T}
+    :(string($T, " ", length(v), " ", T === Float64))
+end
+println(eltname([1, 2]), "; ", eltname([1.0]))
+
+@generated function addpair(k, (a, b))
+    k <: Integer ? :(k + a + b) : :(0)
+end
+println(addpair(1, (2, 3)), " ", addpair(1.0, (2, 3)))
+
+struct Mul; k::Int; end
+@generated function (m::Mul)(x)
+    :(m.k * x)
+end
+println(Mul(3)(5))
+
+@generated function withmeta(x)
+    quote
+        $(Expr(:meta, :inline))
+        x + 1
+    end
+end
+println(withmeta(1))
+
+function og(x)
+    if @generated
+        :(x * 2)
+    else
+        x * 2
+    end
+end
+println(og(4))
