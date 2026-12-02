@@ -547,7 +547,7 @@ impl Parser {
         if !t.ws {
             return false;
         }
-        let is_unaryish = matches!(&t.tok, Tok::Op(o) if matches!(o.as_str(), "+" | "-" | "~" | "&" | "!" | ".+" | ".-" | "√"));
+        let is_unaryish = matches!(&t.tok, Tok::Op(o) if matches!(o.as_str(), "+" | "-" | "~" | "&" | "!" | ".+" | ".-" | "√" | "$"));
         is_unaryish && !self.peek2().ws
     }
 
@@ -790,7 +790,8 @@ impl Parser {
         if self.is_op("$") {
             self.next();
             let a = self.parse_atom()?;
-            return Ok(Expr::node("$", vec![a]));
+            // `d::$D{K, V}`
+            return self.parse_postfix(Expr::node("$", vec![a]));
         }
         self.parse_call()
     }
@@ -808,7 +809,12 @@ impl Parser {
     // ---------------------------------------------------------------- postfix
 
     fn parse_call(&mut self) -> PResult<Expr> {
-        let mut e = self.parse_atom()?;
+        let e = self.parse_atom()?;
+        self.parse_postfix(e)
+    }
+
+    /// Calls, indexing, `{...}`, field access and string macros after `e`.
+    fn parse_postfix(&mut self, mut e: Expr) -> PResult<Expr> {
         loop {
             let t = self.toks[self.pos].clone();
             match &t.tok {
@@ -1541,6 +1547,22 @@ impl Parser {
                 let name = name?;
                 self.expect_end("`abstract type`")?;
                 Ok(Expr::node("abstract", vec![name]))
+            }
+            // `primitive type T <: S 8 end`
+            "primitive" if matches!(&self.peek2().tok, Tok::Ident(n) if n == "type") => {
+                self.next();
+                self.next();
+                // (space-sensitive: `primitive type $(T) <: S $(n) end`)
+                self.push_ctx(|c| {
+                    c.nl = true;
+                    c.space = true
+                });
+                let name = self.parse_comparison();
+                let bits = if name.is_ok() { self.parse_comparison() } else { Ok(Expr::Nothing) };
+                self.pop_ctx();
+                let (name, bits) = (name?, bits?);
+                self.expect_end("`primitive type`")?;
+                Ok(Expr::node("primitive", vec![name, bits]))
             }
             "const" | "local" | "global" => {
                 self.next();

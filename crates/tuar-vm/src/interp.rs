@@ -513,6 +513,19 @@ impl Interp {
                 self.run_stmt(&e, line)
             }
             Expr::Node(h, a) if h == "macrocall" && macro_is(&a[0], "@enum") => self.define_enum(&a[1..], line),
+            // `@deprecate old new`: `old` calls `new` (Julia's warning is off by default)
+            Expr::Node(h, a) if h == "macrocall" && macro_is(&a[0], "@deprecate") => {
+                let xs: Vec<&Expr> = a[1..].iter().filter(|x| !matches!(x, Expr::Line(_))).collect();
+                let (Some(old), Some(new)) = (xs.first(), xs.get(1)) else { return Err(TuarError::new("@deprecate needs an old and a new name", line)) };
+                let (sig, body) = if old.is_head("call") || old.is_head("where") {
+                    ((*old).clone(), (*new).clone())
+                } else {
+                    let splat = |n: &str| Expr::node("...", vec![Expr::sym(n)]);
+                    let params = Expr::node("parameters", vec![splat("kwargs")]);
+                    (Expr::node("call", vec![(*old).clone(), params.clone(), splat("args")]), Expr::node("call", vec![(*new).clone(), params, splat("args")]))
+                };
+                self.define_method(&sig, &body, line)
+            }
             // `@static if cond ... end`: only the branch taken exists
             Expr::Node(h, a) if h == "macrocall" && macro_is(&a[0], "@static") => match a[1..].iter().find(|x| !matches!(x, Expr::Line(_))) {
                 Some(s) => self.run_stmt(s, line),
@@ -654,6 +667,15 @@ impl Interp {
             Some(Value::Func(f)) => Ok(f),
             Some(Value::Type(t)) => match *t {
                 Type::Struct(id) => Ok(self.types.structs[id as usize].ctor),
+                Type::Abstract(id) => Ok(match self.types.abstracts[id as usize].ctor {
+                    Some(f) => f,
+                    None => {
+                        let fid = self.fns.len() as u32;
+                        self.fns.push(Function::new(Rc::from(name), self.base_mode));
+                        self.types.abstracts[id as usize].ctor = Some(fid);
+                        fid
+                    }
+                }),
                 _ => Err(TuarError::new(format!("cannot add methods to type `{name}`"), line)),
             },
             Some(_) => Err(TuarError::new(format!("cannot define function `{name}`: it is already a variable"), line)),
@@ -792,7 +814,7 @@ impl Interp {
         for k in nreq..=total {
             let (params, body_e): (Vec<crate::lower::ParamSpec>, Expr) = if k == total {
                 let mut params = clone_params(&sig.params);
-                let prelude = crate::lower::static_params(&mut params, &sig.where_vars, body);
+                let prelude = crate::lower::static_params(&mut params, &sig.where_vars, &sig.kwtypes, body);
                 (params, crate::lower::with_prelude(prelude, body))
             } else {
                 // f(a, b=2) with 1 arg → f(a, 2)
@@ -848,6 +870,7 @@ impl Interp {
         let mutable = matches!(a[0], Expr::Bool(true));
         let mut name_e = &a[1];
         let mut supertype = None;
+        let mut builtin_super = None;
         if name_e.is_head("<:") {
             // (the parameters may appear in the supertype)
             let mut vars: Vec<(String, Option<Type>)> = Vec::new();
@@ -861,6 +884,7 @@ impl Interp {
             match sup {
                 Type::Abstract(id) => supertype = Some(id),
                 Type::Any => {}
+                t if is_builtin_abstract(&t) => builtin_super = Some(t),
                 _ => return Err(TuarError::new("a struct's supertype must be an abstract type", line)),
             }
             name_e = &name_e.args()[0];
@@ -922,6 +946,9 @@ impl Interp {
         }
         let sid = self.types.structs.len() as u32;
         set_supertype(true, sid, supertype);
+        if let Some(t) = builtin_super {
+            self.types.builtin_super.insert((true, sid), t);
+        }
         let ctor = self.fns.len() as u32;
         self.fns.push(Function::new(Rc::from(name.as_str()), self.base_mode));
         // where each type parameter shows in the fields
@@ -1007,9 +1034,22 @@ impl Interp {
         let name_e = if name_e.is_head("curly") { &name_e.args()[0] } else { name_e };
         let name = name_e.as_sym().ok_or_else(|| TuarError::new("invalid abstract type name", line))?.to_string();
         let key = self.def_var_key(&name);
+        // (the parameters may appear in the supertype: `abstract type A{T} <: AbstractVector{T}`)
+        let mut vars: Vec<(String, Option<Type>)> = Vec::new();
+        if e.is_head("<:") && e.args()[0].is_head("curly") {
+            for p in &e.args()[0].args()[1..] {
+                let p = if p.is_head("<:") { &p.args()[0] } else { p };
+                vars.extend(p.as_sym().map(|s| (s.to_string(), None)));
+            }
+        }
+        let mut builtin_super = None;
         let supertype = match sup {
-            Some(s) => match self.resolve_type(s, &[], line)? {
+            Some(s) => match self.resolve_type(s, &vars, line)? {
                 Type::Abstract(id) => Some(id),
+                t if is_builtin_abstract(&t) => {
+                    builtin_super = Some(t);
+                    None
+                }
                 _ => None,
             },
             None => None,
@@ -1019,7 +1059,10 @@ impl Interp {
         }
         let id = self.types.abstracts.len() as u32;
         set_supertype(false, id, supertype);
-        self.types.abstracts.push(AbstractDef { name: Rc::from(name.as_str()), supertype });
+        if let Some(t) = builtin_super {
+            self.types.builtin_super.insert((false, id), t);
+        }
+        self.types.abstracts.push(AbstractDef { name: Rc::from(name.as_str()), supertype, ctor: None });
         self.set_global(&key, Value::Type(Rc::new(Type::Abstract(id))));
         Ok(Value::Nothing)
     }
@@ -1089,7 +1132,7 @@ impl Interp {
                     "Array" => Type::Array(None, None),
                     "Tuple" => Type::Tuple(None),
                     "NamedTuple" => Type::NamedTuple,
-                    "NTuple" => Type::Tuple(None),
+                    "NTuple" | "Dims" => Type::Tuple(None),
                     "Module" => Type::Symbol,
                     "BitInteger" => Type::Integer,
                     "Function" => Type::Function,
@@ -1128,6 +1171,19 @@ impl Interp {
                         };
                         return Ok(Some(Type::SArr(Some(nd as u8), dims, elt)));
                     }
+                }
+                // `Tuple{Int, Vararg{Int}}`: Tuar's tuple types have a fixed length (taking it as any
+                // tuple would make `f(::Tuple{Int, Vararg{Int}})` replace `f(::Tuple)`)
+                let is_vararg = |p: &Expr| p.as_sym() == Some("Vararg") || (p.is_head("curly") && p.args()[0].as_sym() == Some("Vararg"));
+                if base == "Tuple" && a[1..].iter().any(is_vararg) {
+                    return Err(TuarError::new("`Vararg` in tuple types is not supported yet", line));
+                }
+                // `Dims{N}` = `NTuple{N, Int}`
+                if base == "Dims" && a.len() == 2 {
+                    return Ok(Some(Type::Tuple(match a[1] {
+                        Expr::Int(n) => Some(vec![Type::Int64; n.max(0) as usize]),
+                        _ => None,
+                    })));
                 }
                 let ps: Vec<Option<Type>> = a[1..]
                     .iter()
@@ -1307,6 +1363,11 @@ impl Interp {
                     let ctor = self.types.structs[id as usize].ctor;
                     return self.call_fid(ctor, args, kw, cache);
                 }
+                if let Type::Abstract(id) = **t {
+                    if let Some(ctor) = self.types.abstracts[id as usize].ctor {
+                        return self.call_fid(ctor, args, kw, cache);
+                    }
+                }
                 let t = t.clone();
                 crate::builtins::construct(self, &t, args, kw)
             }
@@ -1315,6 +1376,14 @@ impl Interp {
                 None => Err(self.err("cannot call a foreign object: no interop runtime is loaded")),
             },
             other => {
+                // `(f::T)(x) = ...`: methods of the hidden `#functor` function, the object first
+                if let Some(Value::Func(fid)) = self.global_value("#functor").cloned() {
+                    args.insert(0, other.clone());
+                    if self.dispatch(fid, args) != NO_METHOD {
+                        return self.call_fid(fid, args, kw, None);
+                    }
+                    args.remove(0);
+                }
                 let t = self.type_name_of(other);
                 Err(self.err(format!("MethodError: objects of type {t} are not callable")))
             }
@@ -3339,7 +3408,8 @@ fn has_definition(e: &Expr) -> bool {
 
 /// `@ccallable` or `Base.@ccallable` (parsed as `(. Base (inert @ccallable))`).
 fn is_ccallable(m: &Expr) -> bool {
-    macro_is(m, "@ccallable")
+    // (and annotations that change nothing in Tuar: `@inline f(x) = ...` is a definition)
+    ["@ccallable", "@inline", "@noinline", "@propagate_inbounds", "@pure", "@inbounds"].iter().any(|n| macro_is(m, n))
 }
 
 /// Is `m` the macro `name`, plain or qualified (`Base.@kwdef`)?
@@ -3392,6 +3462,11 @@ fn kwdef(def: &Expr) -> Option<(Expr, (Expr, Expr))> {
     let sig = Expr::node("call", vec![name.clone(), Expr::node("parameters", params)]);
     let s = Expr::node("struct", vec![a[0].clone(), a[1].clone(), Expr::node("block", fields)]);
     Some((s, (sig, Expr::node("call", names))))
+}
+
+/// A built-in type that user types may declare as their supertype.
+fn is_builtin_abstract(t: &Type) -> bool {
+    matches!(t, Type::Number | Type::Real | Type::Integer | Type::AbstractFloat | Type::AbstractString | Type::Array(..) | Type::Param(..) | Type::Function)
 }
 
 fn is_method_def(lhs: &Expr) -> bool {

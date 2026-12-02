@@ -630,6 +630,9 @@ pub struct TypeRegistry {
     /// What to show for particular objects (by address), instead of the default form: structs with
     /// a `show` method, functions. Set by `builtins::show_string` while it shows a value.
     pub custom: RefCell<std::collections::HashMap<usize, String>>,
+    /// Built-in abstract supertypes of user types (`struct S <: AbstractString`,
+    /// `abstract type A <: Real`), by (is a struct, id).
+    pub builtin_super: std::collections::HashMap<(bool, u32), Type>,
 }
 
 /// The identity of an object in `TypeRegistry::custom`.
@@ -658,6 +661,8 @@ pub struct StructDef {
 pub struct AbstractDef {
     pub name: Sym,
     pub supertype: Option<u32>,
+    /// methods for calling the type (`IteratorSize(x) = ...`), created by the first one
+    pub ctor: Option<u32>,
 }
 
 impl TypeRegistry {
@@ -850,8 +855,26 @@ impl TypeRegistry {
                 }
                 false
             }
+            // a user type under a built-in abstract type
+            (Type::Struct(i) | Type::StructP(i, _), _) if !self.builtin_super.is_empty() => self.builtin_super_of(true, *i).is_some_and(|t| self.subtype(&t, b)),
+            (Type::Abstract(i), _) if !self.builtin_super.is_empty() => self.builtin_super_of(false, *i).is_some_and(|t| self.subtype(&t, b)),
             _ => false,
         }
+    }
+
+    /// The first built-in supertype above a user struct or abstract type.
+    pub fn builtin_super_of(&self, is_struct: bool, id: u32) -> Option<Type> {
+        if let Some(t) = self.builtin_super.get(&(is_struct, id)) {
+            return Some(t.clone());
+        }
+        let mut s = if is_struct { self.structs[id as usize].supertype } else { self.abstracts[id as usize].supertype };
+        while let Some(a) = s {
+            if let Some(t) = self.builtin_super.get(&(false, a)) {
+                return Some(t.clone());
+            }
+            s = self.abstracts[a as usize].supertype;
+        }
+        None
     }
 
     pub fn isa(&self, v: &Value, t: &Type) -> bool {
@@ -950,6 +973,7 @@ impl TypeRegistry {
                 }
                 out.push(')');
             }
+            Value::NamedTuple(nt) if nt.0.is_empty() => out.push_str("NamedTuple()"),
             Value::NamedTuple(nt) => {
                 out.push('(');
                 for (i, (k, x)) in nt.0.iter().zip(nt.1.iter()).enumerate() {

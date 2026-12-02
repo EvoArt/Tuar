@@ -235,3 +235,26 @@ eachline(f) = readlines(f)
 countlines(f) = length(readlines(f))
 cmp(a, b) = isless(a, b) ? -1 : isless(b, a) ? 1 : 0
 getkey(d::Dict, k, default) = haskey(d, k) ? k : default
+
+# iterator traits (packages extend them; Tuar's own iteration does not consult them yet)
+abstract type IteratorSize end
+struct SizeUnknown <: IteratorSize end
+struct HasLength <: IteratorSize end
+struct IsInfinite <: IteratorSize end
+struct HasShape{N} <: IteratorSize end
+IteratorSize(x) = IteratorSize(typeof(x))
+IteratorSize(::Type) = HasLength()
+abstract type IteratorEltype end
+struct EltypeUnknown <: IteratorEltype end
+struct HasEltype <: IteratorEltype end
+IteratorEltype(x) = IteratorEltype(typeof(x))
+IteratorEltype(::Type) = HasEltype()
+
+# `π`-like constants defined by packages (IrrationalConstants)
+abstract type AbstractIrrational <: Real end
+
+# package loading: Tuar does not precompile packages, so there is nothing to track
+include_dependency(path; track_content = true) = nothing
+
+# Julia's method objects (`methods(f)`): Tuar has none, so methods for them never apply
+abstract type Method end

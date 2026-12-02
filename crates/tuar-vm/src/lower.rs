@@ -286,7 +286,7 @@ fn known_module(e: &Expr) -> Option<&str> {
 
 /// `T = typeof(x)` for the type variables of a signature that its body uses (`f(x::T) where T`):
 /// where their values come from at run time. Names unnamed `::Type{T}` parameters.
-pub fn static_params(params: &mut [ParamSpec], where_vars: &[(String, Option<Expr>)], body: &Expr) -> Vec<Expr> {
+pub fn static_params(params: &mut [ParamSpec], where_vars: &[(String, Option<Expr>)], kwtypes: &[(String, Expr)], body: &Expr) -> Vec<Expr> {
     fn mentions(e: &Expr, v: &str) -> bool {
         match e {
             Expr::Sym(s) => s == v,
@@ -327,6 +327,18 @@ pub fn static_params(params: &mut [ParamSpec], where_vars: &[(String, Option<Exp
                 let name = p.name.get_or_insert_with(|| format!("#type{k}")).clone();
                 let x = Expr::Sym(name);
                 let rhs = if f == "identity" { x } else { Expr::call(f, vec![x]) };
+                out.push(Expr::node("=", vec![Expr::Sym(v.clone()), rhs]));
+                break;
+            }
+        }
+        // `f(; mode::M = nothing) where M`, `f(; T::Type{A} = Int) where A`
+        if !out.iter().any(|s| s.args().first().and_then(|x| x.as_sym()) == Some(v.as_str())) {
+            for (name, t) in kwtypes {
+                let rhs = match t {
+                    Expr::Sym(s) if s == v => Expr::call("typeof", vec![Expr::sym(name)]),
+                    Expr::Node(h, a) if h == "curly" && a.len() == 2 && a[0].as_sym() == Some("Type") && a[1].as_sym() == Some(v) => Expr::sym(name),
+                    _ => continue,
+                };
                 out.push(Expr::node("=", vec![Expr::Sym(v.clone()), rhs]));
                 break;
             }
@@ -1055,6 +1067,12 @@ impl<'a> Lowerer<'a> {
             "continue" => Ok(Node::Continue),
             "tuple" => {
                 if let Some(Expr::Node(ph, p)) = a.first() {
+                    // `(; kw...)`, `(; a = 1, nt...)`: built from keyword arguments at run time
+                    if ph == "parameters" && p.iter().any(|k| k.is_head("...")) {
+                        let (_, kw) = self.lower_args(&a[..1])?;
+                        let fid = self.it.builtin_fid("#kwtuple");
+                        return Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args: vec![], kw, cache: CallCache::default() });
+                    }
                     if ph == "parameters" {
                         let mut names = Vec::new();
                         let mut vals = Vec::new();
@@ -1143,8 +1161,10 @@ impl<'a> Lowerer<'a> {
                     let t = self.lower(&a[1])?;
                     return Ok(self.call_builtin("#typeassert", vec![v, t]));
                 }
-                let t = self.it.resolve_type(&a[1], &[], line)?;
-                Ok(Node::TypeAssert(Box::new(v), t, false))
+                match self.type_node(&a[1], line)? {
+                    Node::TypeVal(t) => Ok(Node::TypeAssert(Box::new(v), t, false)),
+                    t => Ok(self.call_builtin("#typeassert", vec![v, t])),
+                }
             }
             "<:" | ">:" if a.len() == 2 => {
                 let (mut x, mut y) = (self.lower(&a[0])?, self.lower(&a[1])?);
@@ -1202,10 +1222,10 @@ impl<'a> Lowerer<'a> {
                     }
                     return Ok(self.call_builtin("#apply_type", args));
                 }
-                let t = self.it.resolve_type(whole, &[], line)?;
-                Ok(Node::TypeVal(t))
+                self.type_node(whole, line)
             }
-            "using" | "import" => Ok(Node::Const(Value::Nothing)),
+            // (`public` names are only documentation in Tuar)
+            "using" | "import" | "public" => Ok(Node::Const(Value::Nothing)),
             "struct" | "abstract" | "module" => err(line, format!("`{h}` definitions are only allowed at top level")),
             "macro" => err(line, "`macro` definitions are only allowed at top level"),
             "..." => err(line, "splatting `...` is only allowed in calls and tuples"),
@@ -1265,7 +1285,23 @@ impl<'a> Lowerer<'a> {
         match e {
             Expr::Sym(s) => self.is_local(s),
             Expr::Node(h, a) if h == "curly" => a.iter().any(|x| self.mentions_local(x)),
+            // `Tuple{typeof(x)}`
+            Expr::Node(h, a) if h == "call" && a.len() == 2 && a[0].as_sym() == Some("typeof") => self.mentions_local(&a[1]),
             _ => false,
+        }
+    }
+
+    /// A type expression in a function body: resolved now if it can be, otherwise when it runs
+    /// (`Vector{Method}` in a function that is never called, a type defined later).
+    fn type_node(&mut self, e: &Expr, line: u32) -> LResult<Node> {
+        match self.it.resolve_type(e, &[], line) {
+            Ok(t) => Ok(Node::TypeVal(t)),
+            Err(_) if self.fns.iter().any(|f| !f.toplevel) => {
+                let k = self.it.quotes.len();
+                self.it.quotes.push(Rc::new(e.clone()));
+                Ok(self.call_builtin("#type_expr", vec![Node::Const(Value::Int(k as i64))]))
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -1616,7 +1652,7 @@ impl<'a> Lowerer<'a> {
                 // local function definition (closure) inside a function body
                 let mut sig = parse_signature(lhs, line)?;
                 let name = sig.name.clone();
-                let prelude = static_params(&mut sig.params, &sig.where_vars, rhs);
+                let prelude = static_params(&mut sig.params, &sig.where_vars, &sig.kwtypes, rhs);
                 let body = with_prelude(prelude, rhs);
                 let (lam, caps) = self.lower_lambda_ret(&name, &sig.params, &sig.kwparams, &body, sig.ret.as_ref(), line)?;
                 let lv = self.lvalue(&name)?;
@@ -1653,6 +1689,12 @@ impl<'a> Lowerer<'a> {
             }
             let elts = a[1..].iter().map(|x| self.lower(x)).collect::<LResult<Vec<_>>>()?;
             return Ok(Node::TypedVect(Box::new(t), elts));
+        }
+        // `x[I...]`
+        if a[1..].iter().any(|x| x.is_head("...")) && !a[1..].iter().any(contains_end) {
+            let (args, _) = self.lower_args(a)?;
+            let fid = self.it.builtin_fid("#getindex");
+            return Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args, kw: vec![], cache: CallCache::default() });
         }
         let uses_end = a[1..].iter().any(contains_end);
         if uses_end && !matches!(a[0], Expr::Sym(_)) {
@@ -1991,6 +2033,11 @@ impl<'a> Lowerer<'a> {
                 Some(Expr::Node(h, r)) if h == "ref" => self.lower_ref(r),
                 _ => err(line, "@view needs an indexing expression `x[...]`"),
             },
+            // `GC.@preserve x y expr`: Tuar's objects do not move
+            "@preserve" => match args.iter().rfind(|e| !matches!(e, Expr::Line(_))) {
+                Some(e) => self.lower(e),
+                None => err(line, "@preserve needs an expression"),
+            },
             "@pure" | "@boundscheck" | "@inbounds" | "@simd" | "@inline" | "@noinline" | "@fastmath" | "@interpret" | "@propagate_inbounds" | "@nospecialize" | "@static" => {
                 // performance annotations are not needed in Tuar (the compiler decides)
                 self.lower_block(args)
@@ -2050,7 +2097,7 @@ impl<'a> Lowerer<'a> {
                 let fid = self.it.builtin_fid("@sprintf");
                 Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args: fargs, kw: vec![], cache: CallCache::default() })
             }
-            _ => err(line, format!("unknown macro `{name}` (Tuar has no user macros yet)")),
+            _ => err(line, format!("unknown macro `{name}`: not defined, and not one Tuar provides")),
         }
     }
 }
@@ -2081,6 +2128,8 @@ pub struct Signature {
     pub qual: Option<Expr>,
     pub params: Vec<ParamSpec>,
     pub kwparams: Vec<(Sym, Option<Expr>)>,
+    /// declared types of keyword parameters (`mode::M = nothing`): where `M` comes from
+    pub kwtypes: Vec<(String, Expr)>,
     pub where_vars: Vec<(String, Option<Expr>)>,
     /// declared return type
     pub ret: Option<Expr>,
@@ -2155,6 +2204,8 @@ pub fn parse_signature(sig: &Expr, line: u32) -> LResult<Signature> {
                     match v {
                         Expr::Sym(n) => where_vars.push((n.clone(), None)),
                         Expr::Node(h2, b) if h2 == "<:" => where_vars.push((b[0].as_sym().unwrap_or("?").to_string(), Some(b[1].clone()))),
+                        // `T >: Missing`: a lower bound (not checked)
+                        Expr::Node(h2, b) if h2 == ">:" => where_vars.push((b[0].as_sym().unwrap_or("?").to_string(), None)),
                         _ => {}
                     }
                 }
@@ -2182,14 +2233,29 @@ pub fn parse_signature(sig: &Expr, line: u32) -> LResult<Signature> {
             _ => return err(line, "invalid qualified function name"),
         },
         Expr::Node(h, x) if h == "curly" => x[0].as_sym().unwrap_or("?").to_string(),
+        // `(f::T)(x) = ...`, a method for calling objects of type T
+        Expr::Node(h, _) if h == "::" => "#functor".to_string(),
         _ => return err(line, "invalid function name"),
     };
+    let qual = if name == "#functor" { Some(Expr::sym("Base")) } else { qual };
     let mut params = Vec::new();
+    if name == "#functor" {
+        params.push(parse_param(&a[0], line)?);
+    }
     let mut kwparams = Vec::new();
+    let mut kwtypes = Vec::new();
     for p in &a[1..] {
         if p.is_head("parameters") {
             for k in p.args() {
                 kwparams.push(parse_kwparam(k, line)?);
+                let typed = if k.is_head("kw") || k.is_head("=") { &k.args()[0] } else { k };
+                if let Expr::Node(h, b) = typed {
+                    if h == "::" && b.len() == 2 {
+                        if let Some(n) = b[0].as_sym() {
+                            kwtypes.push((n.to_string(), b[1].clone()));
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -2199,7 +2265,7 @@ pub fn parse_signature(sig: &Expr, line: u32) -> LResult<Signature> {
         Expr::Node(h, x) if h == "curly" => x[1..].to_vec(),
         _ => Vec::new(),
     };
-    Ok(Signature { name, qual, params, kwparams, where_vars, ret, curly })
+    Ok(Signature { name, qual, params, kwparams, kwtypes, where_vars, ret, curly })
 }
 
 // ------------------------------------------------------------------------------------- helpers

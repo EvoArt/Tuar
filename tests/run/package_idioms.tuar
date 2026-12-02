@@ -1,0 +1,82 @@
+# Idioms from real packages: deferred type expressions, keyword type parameters, callable
+# objects, var"" names, built-in abstract supertypes, methods on abstract types, @deprecate.
+struct Lazy; x; end
+ftype(x) = Tuple{typeof(x)}
+fmeth() = Vector{NotYetDefined}
+struct NotYetDefined; v::Int; end
+println(ftype(1), " ", ftype("a"), " ", fmeth())
+
+struct Wrap{M}; m::M; end
+mk(; mode::M = nothing) where {M} = Wrap{M}(mode)
+mkt(; T::Type{A} = Int) where {A} = Wrap{Type{A}}(T)
+println(mk(mode = 1), " ", mk(), " ", typeof(mk(mode = 2.0)))
+
+struct Adder; n::Int; end
+(a::Adder)(x) = x + a.n
+(a::Adder)(x, y) = x + y + a.n
+struct Scale{T}; s::T; end
+(s::Scale)(x) = s.s * x
+add2 = Adder(2)
+println(add2(1), " ", add2(1, 2), " ", Scale(3.0)(2), " ", map(Adder(10), [1, 2]))
+try
+    Lazy(1)(2)
+catch e
+    println(typeof(e))
+end
+
+var"my var" = 3
+println(var"my var" + 1, " ", :var"#self#", " ", Symbol("@x") == :var"@x")
+
+struct MyStr <: AbstractString; s::String; end
+abstract type MyIrr <: Real end
+struct Two <: MyIrr end
+struct Idx{T<:Tuple} <: AbstractVector{Int}; data::T; end
+kind(x::AbstractString) = "string"
+kind(x::Real) = "real"
+kind(x::AbstractVector) = "vector"
+kind(x) = "other"
+println(kind(MyStr("a")), " ", kind(Two()), " ", kind(Idx((1, 2))), " ", kind(:a))
+println(MyStr("a") isa AbstractString, " ", Two() isa Number, " ", Two() isa Integer, " ", MyIrr <: Real, " ", Two <: Number)
+
+abstract type Shape end
+struct Circle <: Shape; r::Float64; end
+Shape(r::Float64) = Circle(r)
+println(Shape(2.0))
+
+old_add(x, y) = x + y
+@deprecate older_add old_add
+@deprecate oldest_add(x) old_add(x, 1)
+println(older_add(1, 2), " ", oldest_add(5))
+
+@inline inl(x) = 1
+inl(x::Int) = 2
+@noinline noinl(x) = x
+println(inl(1.0), inl(1), noinl(3))
+
+tv(t::Tuple{Int, Int}) = "ints"
+tv(t::Tuple) = "tuple"
+nd(d::Dims) = prod(d)
+println(tv((1, 2)), " ", tv((1, 2.0)), " ", nd((2, 3)))
+
+kwnt(; kw...) = (; kw...)
+kwnt2(; kw...) = (; first = 0, kw...)
+println(kwnt(a = 1, b = 2.0), " ", kwnt2(z = 1), " ", kwnt())
+
+lowb(::Type{T}, n) where {T >: Missing} = fill!(Vector{T}(undef, n), missing)
+println(lowb(Union{Missing, Int}, 2))
+
+module Pub
+public helper
+helper() = 41
+end
+println(Pub.helper() + 1)
+
+getall(x, I...) = x[I...]
+println(getall([10, 20, 30], 2), " ", getall([1 2; 3 4], 2, 1))
+
+pres(x) = GC.@preserve x x[1]
+println(pres([7, 8]))
+
+struct Countdown; n::Int; end
+Base.IteratorSize(::Type{Countdown}) = Base.SizeUnknown()
+println(Base.IteratorSize(Countdown(1)) isa Base.SizeUnknown, " ", Base.IteratorSize((1, 2)) isa Base.HasLength)

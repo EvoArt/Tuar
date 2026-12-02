@@ -1,0 +1,17 @@
+Tuple{Int64} Tuple{String} Vector{NotYetDefined}
+Wrap{Int64}(1) Wrap{Nothing}(nothing) Wrap{Float64}
+3 5 6.0 [11, 12]
+MethodError
+4 #self# true
+string real vector other
+true true false true true
+Circle(2.0)
+3 6
+123
+ints tuple 6
+(a = 1, b = 2.0) (first = 0, z = 1) NamedTuple()
+Union{Missing, Int64}[missing, missing]
+42
+20 3
+7
+true true

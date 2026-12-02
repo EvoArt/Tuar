@@ -190,6 +190,22 @@ impl<'a> Lexer<'a> {
                 '"' => {
                     // `name"..."` is a string macro: raw contents, no escapes or interpolation
                     let raw = !ws && matches!(self.toks.last().map(|t| &t.tok), Some(Tok::Ident(_)));
+                    // `var"#self#"`: an identifier with any characters
+                    if raw && matches!(self.toks.last().map(|t| &t.tok), Some(Tok::Ident(s)) if s == "var") {
+                        let prev = self.toks.pop().unwrap();
+                        let name = match self.raw_string()? {
+                            Tok::Str(parts) => parts
+                                .iter()
+                                .map(|p| match p {
+                                    StrPart::Lit(s) => s.as_str(),
+                                    _ => "",
+                                })
+                                .collect::<String>(),
+                            _ => String::new(),
+                        };
+                        self.toks.push(Token { tok: Tok::Ident(name), end: self.i, ..prev });
+                        continue;
+                    }
                     if raw { self.raw_string()? } else { self.string()? }
                 }
                 '`' => {

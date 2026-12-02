@@ -756,7 +756,7 @@ fn b_randexp_inplace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 fn register_rng_types(it: &mut Interp) {
     let aid = it.types.abstracts.len() as u32;
-    it.types.abstracts.push(AbstractDef { name: Rc::from("AbstractRNG"), supertype: None });
+    it.types.abstracts.push(AbstractDef { name: Rc::from("AbstractRNG"), supertype: None, ctor: None });
     it.set_global("AbstractRNG", Value::Type(Rc::new(Type::Abstract(aid))));
     let sid = it.types.structs.len() as u32;
     let ctor = it.def_builtin("Xoshiro", b_xoshiro);

@@ -3476,6 +3476,30 @@ fn b_apply_type(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::Type(Rc::new(t)))
 }
 
+/// `x[I...]`: indexing with splatted indices.
+fn b_getindex_splat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.is_empty() {
+        return Err(no_method(it, "getindex", a));
+    }
+    let idx = a.split_off(1);
+    let x = a.pop().unwrap();
+    it.getindex_value(&x, idx)
+}
+
+/// `(; kw...)`: a named tuple of the keyword arguments.
+fn b_kwtuple(_: &mut Interp, _: &mut Vec<Value>, kw: Kw) -> R {
+    let (names, vals) = kw.iter().cloned().unzip();
+    Ok(Value::NamedTuple(Rc::new((names, vals))))
+}
+
+/// A type expression in a function body that could not be resolved when the function was defined.
+fn b_type_expr(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let k = to_i64(it, &a[0])? as usize;
+    let e = it.quotes[k].clone();
+    let line = it.line;
+    Ok(Value::Type(Rc::new(it.resolve_type(&e, &[], line)?)))
+}
+
 /// `x::T` where `T` is a variable.
 fn b_typeassert(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "typeassert", a, 2, 2)?;
@@ -4670,6 +4694,9 @@ pub fn register(it: &mut Interp) {
         ("broadcast", b_broadcast),
         ("#apply_type", b_apply_type),
         ("#typeassert", b_typeassert),
+        ("#type_expr", b_type_expr),
+        ("#kwtuple", b_kwtuple),
+        ("#getindex", b_getindex_splat),
         ("#namedtuple", b_namedtuple),
         ("isdefined", b_isdefined),
         ("_env", b_env),

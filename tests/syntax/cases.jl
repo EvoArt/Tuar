@@ -564,3 +564,27 @@ quote $f(x) end
 @eval $op(a) = 1
 #---
 :($(esc(x)) = $a.b + $c[1])
+#---
+var"#self#"
+#---
+x = :var"#self#"
+#---
+:(Distributed.var"@distributed")
+#---
+var"x y" + 1
+#---
+primitive type P8 8 end
+#---
+primitive type P16 <: Integer 16 end
+#---
+quote
+    primitive type $(T) <: Enum{$(baseT)} $(sizeof(baseT) * 8) end
+end
+#---
+quote
+    Base.empty(d::$D{K,V}) where {K,V} = $D{K,V}(d.d.default)
+end
+#---
+(f::NoInverse)(x) = 1
+#---
+GC.@preserve t unsafe_load(p, i)
