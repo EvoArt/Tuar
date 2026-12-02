@@ -79,6 +79,13 @@ function lines(p::Plot, x, y; color = "#D55E00", label = "")
     Plot(s, p.title, p.xlabel, p.ylabel, p.width, p.height)
 end
 
+function bar(x, y; color = "#0072B2", label = "", title = "", xlabel = "", ylabel = "", width = 640, height = 400)
+    xx, yy = _plot_xy(x, y)
+    Plot(Any[PlotSeries(xx, yy, :bar, _plot_color(color), string(label))], string(title), string(xlabel), string(ylabel), Int(width), Int(height))
+end
+
+bar(y; kwargs...) = bar(1:length(y), y; kwargs...)
+
 # plot draws lines, as Plots.jl does; scatter is explicit.
 plot(x, y; kwargs...) = lines(x, y; kwargs...)
 

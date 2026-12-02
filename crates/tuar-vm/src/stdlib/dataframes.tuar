@@ -97,6 +97,11 @@ function _df_index(df::DataFrame, s)
     i
 end
 
+function _df_index(df::DataFrame, i::Integer)
+    1 <= i <= ncol(df) || throw(BoundsError(df._names, i))
+    i
+end
+
 # Column `i` as a vector (`missing` where masked).
 function _df_col(df::DataFrame, i)
     m = df._miss[i]
@@ -134,7 +139,7 @@ function setproperty!(df::DataFrame, s::Symbol, v)
 end
 
 _df_allrows(r) = r isa Function || r === Symbol(":")
-_df_onecol(c) = (c isa Symbol && c !== Symbol(":")) || c isa AbstractString
+_df_onecol(c) = (c isa Symbol && c !== Symbol(":")) || c isa AbstractString || c isa Integer
 
 # Rows `r` of every column `idx` as a new table.
 function _df_take(df::DataFrame, r, idx)
@@ -168,7 +173,8 @@ end
 function setindex!(df::DataFrame, v, r, c)
     _df_onecol(c) || throw(ArgumentError("only one column can be assigned at a time"))
     if _df_allrows(r)
-        df = _df_setcol(df, Symbol(c), v)
+        name = c isa Integer ? df._names[_df_index(df, c)] : Symbol(c)
+        df = _df_setcol(df, name, v)
     else
         i = _df_index(df, c)
         cs = df._cols

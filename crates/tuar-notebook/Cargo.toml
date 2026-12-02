@@ -1,0 +1,9 @@
+[package]
+name = "tuar-notebook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tuar-syntax = { path = "../tuar-syntax" }
+tuar-vm = { path = "../tuar-vm" }

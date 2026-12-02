@@ -1,0 +1,22 @@
+# %% [markdown]
+# Weekly visits
+Explore how a change in traffic affects the weekly total, daily profile, and source data. The slider sets the percentage of baseline traffic.
+
+# %%
+@bind traffic_percent Slider(50:150)
+
+# %%
+days = collect(1:7)
+baseline = [118, 136, 151, 143, 170, 209, 188]
+visits = round.(Int, baseline .* (traffic_percent / 100));
+# %%
+weekly_visits = sum(visits)
+
+# %%
+peak_day = argmax(visits)
+
+# %%
+bar(days, visits; title = "Visits by day", xlabel = "Day", ylabel = "Visits", color = "#235747")
+
+# %%
+DataFrame(day = days, baseline = baseline, visits = visits)

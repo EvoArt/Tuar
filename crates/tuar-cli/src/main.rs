@@ -13,6 +13,7 @@ use std::io::{BufRead, Write};
 
 mod banner;
 mod install;
+mod notebook;
 mod sigint;
 mod term;
 
@@ -49,6 +50,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
         }
         Some("-h") | Some("--help") => {
             println!("usage: tuar [--profile] [file.tuar | -e code] | tuar build ... (compile to C; tuar build --help) | tuar parse file | tuar parse-check cases expected [--summary]");
+            println!("       tuar notebook|dashboard file.tuar [--wasm tuar_wasm.wasm]");
             println!("environment: TUAR_JIT=off|auto|always, TUAR_JIT_LOG=1|ir, TUAR_COLOR=1|0 (NO_COLOR is honoured)");
             0
         }
@@ -84,6 +86,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
         }
         Some("parse-check") => parse_check(&args[1..]),
         Some("build") => build(&args[1..]),
+        Some("notebook" | "dashboard") => notebook::serve(&args),
         Some(path) => {
             let src = match std::fs::read_to_string(path) {
                 Ok(s) => s,

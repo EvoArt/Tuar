@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tuar Notebook</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/notebook.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="wordmark">Tuar</span><span id="filename">Notebook</span></div>
+    <nav aria-label="Document view">
+      <button type="button" id="notebook-view" aria-pressed="true">Notebook</button>
+      <button type="button" id="dashboard-view" aria-pressed="false">Dashboard</button>
+    </nav>
+  </header>
+  <main class="workspace">
+    <div class="toolbar">
+      <div class="run-tools">
+        <button type="button" class="primary" id="run-all">Run all</button>
+        <label class="toggle editable"><input type="checkbox" id="reactive" checked> Reactive</label>
+        <button type="button" id="stop" hidden>Stop</button>
+        <span id="runtime" class="runtime"></span>
+      </div>
+      <div class="edit-tools editable">
+        <button type="button" id="add-code">Add code</button>
+        <button type="button" id="add-markdown">Add Markdown</button>
+        <button type="button" id="download">Download .tuar</button>
+      </div>
+    </div>
+    <p id="status" class="status" role="status"></p>
+    <div class="document">
+      <aside id="controls" aria-label="Dashboard controls" hidden></aside>
+      <section id="cells" aria-label="Notebook cells" aria-busy="true"></section>
+    </div>
+  </main>
+</body>
+</html>

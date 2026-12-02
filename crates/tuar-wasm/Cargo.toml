@@ -10,3 +10,4 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 tuar-vm = { path = "../tuar-vm" }
+tuar-notebook = { path = "../tuar-notebook" }

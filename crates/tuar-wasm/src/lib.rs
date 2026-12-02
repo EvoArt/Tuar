@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 thread_local! {
+    static NOTEBOOK: RefCell<Option<tuar_notebook::Document>> = const { RefCell::new(None) };
     static STATE: RefCell<Option<Interp>> = const { RefCell::new(None) };
     static OUT: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
 }
@@ -97,4 +98,27 @@ mod tests {
         assert_eq!(super::eval("error(\"boom\")"), 1);
         assert!(String::from_utf8_lossy(&super::out().borrow()).contains("boom"));
     }
+}
+
+/// Run a notebook command and write its JSON snapshot to the output buffer.
+///
+/// # Safety
+/// `p` must point to `len` readable bytes (UTF-8 command).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tuar_notebook(p: *const u8, len: usize) -> i32 {
+    let bytes = unsafe { std::slice::from_raw_parts(p, len) };
+    let result = std::str::from_utf8(bytes).map_err(|_| "Command is not valid UTF-8.").and_then(|command| {
+        NOTEBOOK.with(|state| {
+            let mut state = state.borrow_mut();
+            let notebook = state.get_or_insert_with(|| tuar_notebook::Document::new("", "notebook.tuar", Interp::new));
+            notebook.command(command)?;
+            Ok(notebook.snapshot())
+        })
+    });
+    let (status, response) = match result {
+        Ok(snapshot) => (0, snapshot),
+        Err(error) => (1, error.to_string()),
+    };
+    *out().borrow_mut() = response.into_bytes();
+    status
 }

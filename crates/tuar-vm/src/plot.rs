@@ -9,6 +9,7 @@ struct Series {
     x: Vec<f64>,
     y: Vec<f64>,
     kind: String,
+    bar_half_width: f64,
     color: String,
     label: String,
 }
@@ -77,7 +78,7 @@ fn parse_plot(it: &Interp, v: &Value) -> Result<Panel, crate::interp::Ctrl> {
             Value::Sym(s) => s.to_string(),
             _ => return Err(it.err("ArgumentError: plot kind must be a symbol")),
         };
-        if kind != "scatter" && kind != "lines" {
+        if !matches!(kind.as_str(), "scatter" | "lines" | "bar") {
             return Err(it.err("ArgumentError: unsupported plot kind"));
         }
         let color = string(it, &s[3])?.to_string();
@@ -85,7 +86,19 @@ fn parse_plot(it: &Interp, v: &Value) -> Result<Panel, crate::interp::Ctrl> {
             return Err(it.err("ArgumentError: color must be a name or #RRGGBB"));
         }
         let label = string(it, &s[4])?.to_string();
+        let bar_half_width = if kind == "bar" {
+            let mut sorted: Vec<_> = x.iter().copied().filter(|x| x.is_finite()).collect();
+            sorted.sort_unstable_by(f64::total_cmp);
+            sorted.windows(2)
+                .map(|pair| pair[1] - pair[0])
+                .filter(|&gap| gap > 0.0 && gap.is_finite())
+                .reduce(f64::min)
+                .unwrap_or(1.0) * 0.4
+        } else {
+            0.0
+        };
         series.push(Series {
+            bar_half_width,
             x,
             y,
             kind,
@@ -130,10 +143,14 @@ fn limits(p: &Panel) -> Option<(f64, f64, f64, f64)> {
     for s in &p.series {
         for (&x, &y) in s.x.iter().zip(&s.y) {
             if x.is_finite() && y.is_finite() {
-                x0 = x0.min(x);
-                x1 = x1.max(x);
+                x0 = x0.min(x - s.bar_half_width);
+                x1 = x1.max(x + s.bar_half_width);
                 y0 = y0.min(y);
                 y1 = y1.max(y);
+                if s.kind == "bar" {
+                    y0 = y0.min(0.0);
+                    y1 = y1.max(0.0);
+                }
             }
         }
     }
@@ -649,6 +666,23 @@ fn render_panel(
                         "<circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"2.8\" fill=\"{}\" fill-opacity=\"0.70\"/>",
                         sx(x),
                         sy(y),
+                        s.color
+                    );
+                }
+            }
+        } else if s.kind == "bar" {
+            let base = sy(0.0);
+            for (&x, &y) in s.x.iter().zip(&s.y) {
+                if x.is_finite() && y.is_finite() {
+                    let left = sx(x - s.bar_half_width);
+                    let right = sx(x + s.bar_half_width);
+                    let height = sy(y);
+                    let _ = write!(
+                        out,
+                        "<rect x=\"{left:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{}\"/>",
+                        height.min(base),
+                        right - left,
+                        (height - base).abs(),
                         s.color
                     );
                 }
