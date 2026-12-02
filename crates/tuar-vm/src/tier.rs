@@ -44,6 +44,36 @@ pub enum Kind {
     /// A tuple of values of these kinds ([`tuple_elts`], interned by [`tuple_kind`]): its
     /// elements' words, in order. Arrays inside are held by reference like any array.
     Tuple(u32),
+    /// A fixed-size array of `Int`, `Float` or `Bool` ([`sarr_parts`], interned by [`sarr_kind`]):
+    /// its elements' words, column-major, as a tuple's.
+    SArr(u32),
+}
+
+/// Largest fixed-size array compiled code holds unboxed.
+pub const SARR_MAX: usize = 64;
+
+thread_local! {
+    static SARRS: std::cell::RefCell<(Vec<(Rc<[usize]>, Rc<[Kind]>)>, std::collections::HashMap<(Vec<usize>, Kind), u32>)> = std::cell::RefCell::new((Vec::new(), std::collections::HashMap::new()));
+}
+
+/// The kind of a fixed-size array with these dimensions and elements of kind `elt`.
+pub fn sarr_kind(dims: &[usize], elt: Kind) -> Kind {
+    SARRS.with(|t| {
+        let mut t = t.borrow_mut();
+        if let Some(id) = t.1.get(&(dims.to_vec(), elt)) {
+            return Kind::SArr(*id);
+        }
+        let id = t.0.len() as u32;
+        let n: usize = dims.iter().product();
+        t.0.push((Rc::from(dims), Rc::from(vec![elt; n])));
+        t.1.insert((dims.to_vec(), elt), id);
+        Kind::SArr(id)
+    })
+}
+
+/// Dimensions and element kinds (one per element) of fixed-size array kind `id`.
+pub fn sarr_parts(id: u32) -> (Rc<[usize]>, Rc<[Kind]>) {
+    SARRS.with(|t| t.borrow().0[id as usize].clone())
 }
 
 thread_local! {
@@ -275,6 +305,12 @@ impl Kind {
             },
             Value::Struct(st) if struct_layout(st.def).is_some() => Kind::Struct(st.def),
             Value::Tuple(t) => tuple_kind(&t.iter().map(Kind::of).collect::<Option<Vec<_>>>()?),
+            Value::SArr(a) if a.len() <= SARR_MAX => match &a.data {
+                ArrData::F64(_) => sarr_kind(&a.dims, Kind::Float),
+                ArrData::I64(_) => sarr_kind(&a.dims, Kind::Int),
+                ArrData::Bool(_) => sarr_kind(&a.dims, Kind::Bool),
+                ArrData::Any(_) => return None,
+            },
             Value::Func(f) => Kind::Func(*f),
             Value::Type(_) | Value::Val(_) => Kind::Const(const_id(v)),
             Value::Closure(c) => c.kind()?,
@@ -286,6 +322,7 @@ impl Kind {
         match self {
             Kind::Tuple(id) => Some(tuple_elts(id)),
             Kind::Closure(id) => Some(closure_parts(id).1),
+            Kind::SArr(id) => Some(sarr_parts(id).1),
             _ => None,
         }
     }
@@ -310,7 +347,7 @@ impl Kind {
             Kind::VecF | Kind::VecI | Kind::VecB => 3,
             Kind::MatF => 4,
             Kind::Struct(def) => struct_layout(def).map_or(0, |l| l.len()),
-            Kind::Tuple(_) | Kind::Closure(_) => self.elts().unwrap().iter().map(|k| k.words()).sum(),
+            Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) => self.elts().unwrap().iter().map(|k| k.words()).sum(),
         }
     }
     pub fn is_array(self) -> bool {
@@ -360,6 +397,11 @@ impl Kind {
             },
             Kind::Struct(def) => Type::Struct(def),
             Kind::Tuple(id) => Type::Tuple(Some(tuple_elts(id).iter().map(|k| k.jtype()).collect())),
+            Kind::SArr(id) => {
+                let (dims, elts) = sarr_parts(id);
+                let e = elts.first().map_or(Type::Float64, |k| k.jtype());
+                Type::SArr(Some(dims.len() as u8), Some(dims.to_vec()), Some(Box::new(e)))
+            }
         }
     }
     pub fn name(self) -> &'static str {
@@ -377,6 +419,7 @@ impl Kind {
             Kind::Closure(_) => "closure",
             Kind::Struct(_) => "struct",
             Kind::Tuple(_) => "Tuple",
+            Kind::SArr(_) => "fixed-size array",
         }
     }
 
@@ -399,6 +442,12 @@ impl Kind {
                     k.push_words(x, words);
                 }
             }
+            (Kind::SArr(_), Value::SArr(a)) => match &a.data {
+                ArrData::F64(d) => words.extend(d.iter().map(|x| x.to_bits())),
+                ArrData::I64(d) => words.extend(d.iter().map(|x| *x as u64)),
+                ArrData::Bool(d) => words.extend(d.iter().map(|x| *x as u64)),
+                ArrData::Any(_) => unreachable!("fixed-size array kind of an untyped array"),
+            },
             (k, Value::Arr(rc)) if k.is_array() => {
                 words.push(Rc::as_ptr(rc) as u64);
                 words.push(arr_data_ptr(rc));
@@ -430,6 +479,16 @@ impl Kind {
                 }
             }
             Kind::Struct(def) => struct_from_words(def, &w[..self.words()]),
+            Kind::SArr(id) => {
+                let (dims, elts) = sarr_parts(id);
+                let n = elts.len();
+                let data = match elts.first() {
+                    Some(Kind::Int) => ArrData::I64(w[..n].iter().map(|x| *x as i64).collect()),
+                    Some(Kind::Bool) => ArrData::Bool(w[..n].iter().map(|x| *x & 0xff != 0).collect()),
+                    _ => ArrData::F64(w[..n].iter().map(|x| f64::from_bits(*x)).collect()),
+                };
+                Value::SArr(Rc::new(Array { dims: dims.to_vec(), data }))
+            }
             Kind::Tuple(_) | Kind::Closure(_) => {
                 let mut off = 0;
                 let mut out = Vec::new();

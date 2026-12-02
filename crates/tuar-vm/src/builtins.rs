@@ -273,6 +273,8 @@ pub fn egal(a: &Value, b: &Value) -> bool {
         (Value::Func(x), Value::Func(y)) => x == y,
         (Value::Type(x), Value::Type(y)) => x == y,
         (Value::Val(x), Value::Val(y)) => x == y,
+        // (immutable, compared by contents as Julia's bits types are)
+        (Value::SArr(x), Value::SArr(y)) => x.dims == y.dims && (0..x.len()).all(|i| egal(&x.get(i), &y.get(i))),
         (Value::Range(x), Value::Range(y)) => x == y,
         (Value::Foreign(x), Value::Foreign(y)) => Rc::ptr_eq(x, y) || (x.rt == y.rt && x.id == y.id),
         _ => false,
@@ -285,7 +287,7 @@ fn values_equal(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
             (Value::Int(x), Value::Int(y)) => x == y,
             _ => a.as_f64() == b.as_f64(),
         },
-        (Value::Arr(_) | Value::Range(_), Value::Arr(_) | Value::Range(_)) => {
+        (Value::Arr(_) | Value::SArr(_) | Value::Range(_), Value::Arr(_) | Value::SArr(_) | Value::Range(_)) => {
             let (da, db) = (dims_of(a), dims_of(b));
             if da != db {
                 return Ok(false);
@@ -395,7 +397,7 @@ fn equal_missing(it: &mut Interp, a: &Value, b: &Value) -> R {
 
 fn dims_of(v: &Value) -> Vec<usize> {
     match v {
-        Value::Arr(a) => a.dims.clone(),
+        Value::Arr(a) | Value::SArr(a) => a.dims.clone(),
         Value::Range(r) => vec![r.len()],
         _ => vec![],
     }
@@ -514,6 +516,10 @@ fn typed_array(it: &mut Interp, e: &Type, vals: Vec<Value>, dims: Vec<usize>) ->
 }
 
 pub fn typed_vector(it: &mut Interp, t: &Type, vals: Vec<Value>) -> R {
+    // `SA[1, 2.0]`
+    if let Type::SArr(..) = t {
+        return Ok(Value::SArr(Rc::new(Array::from_values(vals.clone(), vec![vals.len()]))));
+    }
     let n = vals.len();
     let mut out = Vec::with_capacity(n);
     for v in vals {
@@ -537,7 +543,67 @@ fn filled(t: &Type, dims: Vec<usize>, v: f64) -> Array {
 }
 
 /// Calling a type: conversion (`Float64(3)`), struct construction, `Vector{T}(undef, n)`.
+/// An array as a fixed-size one (`@SVector [1, 2]`, `SA[1 2; 3 4]`).
+fn static_of(it: &mut Interp, v: Value) -> R {
+    match v {
+        Value::Arr(a) | Value::SArr(a) => Ok(Value::SArr(a)),
+        Value::Tuple(t) => Ok(Value::SArr(Rc::new(Array::from_values(t.to_vec(), vec![t.len()])))),
+        v => {
+            let t = it.type_name_of(&v);
+            Err(it.err(format!("MethodError: no fixed-size array from a {t}")))
+        }
+    }
+}
+
+fn b_static(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "#static", a, 1, 1)?;
+    let v = a.pop().unwrap();
+    static_of(it, v)
+}
+
+/// `SVector(1, 2, 3)`, `SVector{2, Int}(1.0, 2.0)`, `SVector((1, 2))`, `SVector{2}([1.0, 2.0])`,
+/// `SMatrix{2, 2}(1, 2, 3, 4)` (column-major).
+fn construct_static(it: &mut Interp, t: &Type, args: &mut Vec<Value>) -> R {
+    let Type::SArr(nd, dims, elt) = t else { unreachable!() };
+    let (vals, from_dims) = match args.as_slice() {
+        [Value::Tuple(x)] => (x.to_vec(), None),
+        [Value::Arr(a) | Value::SArr(a)] => (a.to_values(), Some(a.dims.clone())),
+        _ => (std::mem::take(args), None),
+    };
+    let shape = match (dims, nd) {
+        (Some(d), _) => d.clone(),
+        (None, Some(1) | None) => vec![vals.len()],
+        (None, _) => match from_dims {
+            Some(d) => d,
+            None => return Err(it.err(format!("DimensionMismatch: No precise constructor for {} found. Length of input was {}.", it.types.type_name(t), vals.len()))),
+        },
+    };
+    if shape.iter().product::<usize>() != vals.len() {
+        return Err(it.err(format!("DimensionMismatch: No precise constructor for {} found. Length of input was {}.", it.types.type_name(t), vals.len())));
+    }
+    let a = match elt {
+        Some(e) => {
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                out.push(convert_to(it, e, v)?);
+            }
+            typed_array(it, e, out, shape)?
+        }
+        None => Array::from_values(vals, shape),
+    };
+    Ok(Value::SArr(Rc::new(a)))
+}
+
 pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R {
+    if let Type::SArr(..) = t {
+        return construct_static(it, t, args);
+    }
+    // `Vector(v)`, `Tuple(v)` of a fixed-size array: an ordinary one
+    for a in args.iter_mut() {
+        if let Value::SArr(x) = a {
+            *a = Value::Arr(x.clone());
+        }
+    }
     match t {
         Type::Struct(id) => {
             let ctor = it.types.structs[*id as usize].ctor;
@@ -1450,6 +1516,18 @@ fn b_zero(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     zero_like(it, "zero", a, false)
 }
 fn b_one(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    // `one(A)` of a square matrix: the identity (with A's element type)
+    if let [Value::Arr(m)] = a.as_slice() {
+        if m.dims.len() == 2 && m.dims[0] == m.dims[1] {
+            let n = m.dims[0];
+            let one = |i: usize| (i % (n + 1) == 0) as i64;
+            return Ok(Value::arr(match &m.data {
+                ArrData::I64(_) => Array { dims: m.dims.clone(), data: ArrData::I64((0..n * n).map(one).collect()) },
+                ArrData::Bool(_) => Array { dims: m.dims.clone(), data: ArrData::Bool((0..n * n).map(|i| one(i) == 1).collect()) },
+                _ => Array { dims: m.dims.clone(), data: ArrData::F64((0..n * n).map(|i| one(i) as f64).collect()) },
+            }));
+        }
+    }
     zero_like(it, "one", a, true)
 }
 
@@ -2268,6 +2346,10 @@ fn b_typed_array(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let Value::Type(t) = &a[0] else { return Err(it.err("typed array literal needs a type")) };
     let t = (**t).clone();
     let v = a.pop().unwrap();
+    // `SA[1 2; 3 4]`
+    if let Type::SArr(..) = t {
+        return static_of(it, v);
+    }
     convert_to(it, &Type::Array(Some(Box::new(t)), None), v)
 }
 
@@ -3237,6 +3319,15 @@ fn b_typeparam(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if let Value::Val(p) = &a[0] {
         return Ok(p.value());
     }
+    // `f(x::SVector{N, T}) where {N, T}`, `SMatrix{M, N, T, L}`
+    if let Value::SArr(x) = &a[0] {
+        let nd = x.dims.len();
+        return Ok(match i {
+            i if i < nd => Value::Int(x.dims[i] as i64),
+            i if i == nd => Value::Type(Rc::new(x.eltype())),
+            _ => Value::Int(x.len() as i64),
+        });
+    }
     Ok(Value::Type(Rc::new(match type_of_simple(&a[0]) {
         Type::StructP(_, ps) => ps.get(i).cloned().flatten().unwrap_or(Type::Any),
         _ => Type::Any,
@@ -3855,6 +3946,118 @@ fn b_norm(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 }
 
 
+#[derive(Clone, Copy)]
+enum Num {
+    I(i64),
+    F(f64),
+}
+
+impl Num {
+    fn op(self, o: Num, mul: bool) -> Num {
+        match (self, o) {
+            (Num::I(x), Num::I(y)) => Num::I(if mul { x.wrapping_mul(y) } else { x.wrapping_add(y) }),
+            _ => {
+                let (x, y) = (self.f(), o.f());
+                Num::F(if mul { x * y } else { x + y })
+            }
+        }
+    }
+    fn f(self) -> f64 {
+        match self {
+            Num::I(x) => x as f64,
+            Num::F(x) => x,
+        }
+    }
+    fn value(self) -> Value {
+        match self {
+            Num::I(x) => Value::Int(x),
+            Num::F(x) => Value::Float(x),
+        }
+    }
+}
+
+fn static_nums(v: &Value) -> Option<(&[usize], Vec<Num>)> {
+    let Value::SArr(x) = v else { return None };
+    let ns: Vec<Num> = match &x.data {
+        ArrData::F64(d) => d.iter().map(|v| Num::F(*v)).collect(),
+        ArrData::I64(d) => d.iter().map(|v| Num::I(*v)).collect(),
+        _ => return None,
+    };
+    (!ns.is_empty()).then_some((&x.dims[..], ns))
+}
+
+/// `sum`, `prod`, `dot` and matrix products of (non-empty, numeric) fixed-size arrays, added up
+/// in order from the first term, as StaticArrays does (and compiled code: `tuar-jit`'s
+/// `comptime::Spec::fixed_op`). `None`: not one of these.
+pub fn static_fast(name: &str, a: &[Value]) -> Option<Value> {
+    let fold = |ns: &[Num], mul: bool| ns[1..].iter().fold(ns[0], |s, x| s.op(*x, mul));
+    match (name, a) {
+        ("sum" | "prod", [x]) => Some(fold(&static_nums(x)?.1, name == "prod").value()),
+        ("dot", [x, y]) => {
+            let (p, q) = (static_nums(x)?.1, static_nums(y)?.1);
+            if p.len() != q.len() {
+                return None;
+            }
+            Some(p[1..].iter().zip(&q[1..]).fold(p[0].op(q[0], true), |s, (u, v)| s.op(u.op(*v, true), false)).value())
+        }
+        ("*", [x, y]) => {
+            let ((da, p), (db, q)) = (static_nums(x)?, static_nums(y)?);
+            if da.len() != 2 || db.len() > 2 || da[1] != db[0] {
+                return None;
+            }
+            let (m, k, n) = (da[0], da[1], if db.len() == 1 { 1 } else { db[1] });
+            let mut c = Vec::with_capacity(m * n);
+            for j in 0..n {
+                for i in 0..m {
+                    let mut s = p[i].op(q[j * k], true);
+                    for l in 1..k {
+                        s = s.op(p[i + l * m].op(q[l + j * k], true), false);
+                    }
+                    c.push(s);
+                }
+            }
+            let dims = if db.len() == 1 { vec![m] } else { vec![m, n] };
+            let data = if c.iter().all(|v| matches!(v, Num::I(_))) {
+                ArrData::I64(c.iter().map(|v| if let Num::I(x) = v { *x } else { 0 }).collect())
+            } else {
+                ArrData::F64(c.iter().map(|v| v.f()).collect())
+            };
+            Some(Value::SArr(Rc::new(Array { dims, data })))
+        }
+        _ => None,
+    }
+}
+
+/// `#getindex(x, i...)`: `x[i...]` (compiled code's bounds-checked indexing of fixed-size arrays).
+fn b_getindex_rt(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "#getindex", a, 1, usize::MAX)?;
+    let idx = a.split_off(1);
+    let x = a.pop().unwrap();
+    it.getindex_value(&x, idx)
+}
+
+/// `setindex(v, x, i)`: a copy of `v` with element `i` set (StaticArrays; fixed-size results).
+fn b_setindex_copy(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "setindex", a, 3, 3)?;
+    let (Value::Arr(x), Value::Int(i)) = (&a[0], &a[2]) else { return Err(no_method(it, "setindex", a)) };
+    let mut vals = x.to_values();
+    match usize::try_from(*i - 1).ok().filter(|k| *k < vals.len()) {
+        Some(k) => vals[k] = a[1].clone(),
+        None => return Err(it.err(crate::index::bounds_err(x, &a[2..]))),
+    }
+    Ok(Value::arr(Array::from_values(vals, x.dims.clone())))
+}
+
+/// `push(v, x)`: `v` with `x` appended, as a new vector.
+fn b_push_copy(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "push", a, 2, 2)?;
+    let Value::Arr(x) = &a[0] else { return Err(no_method(it, "push", a)) };
+    let mut vals = x.to_values();
+    vals.push(a[1].clone());
+    let n = vals.len();
+    Ok(Value::arr(Array::from_values(vals, vec![n])))
+}
+
 fn b_ntuple(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "ntuple", a, 2, 2)?;
     let f = a[0].clone();
@@ -4188,6 +4391,14 @@ pub fn register(it: &mut Interp) {
         ("UnitRange", Type::Range),
         ("DataType", Type::DataType),
         ("Val", Type::Val(None)),
+        // fixed-size arrays (StaticArrays' names); `SA[...]` builds one
+        ("SVector", Type::SArr(Some(1), None, None)),
+        ("SMatrix", Type::SArr(Some(2), None, None)),
+        ("StaticVector", Type::SArr(Some(1), None, None)),
+        ("StaticMatrix", Type::SArr(Some(2), None, None)),
+        ("StaticArray", Type::SArr(None, None, None)),
+        ("SArray", Type::SArr(None, None, None)),
+        ("SA", Type::SArr(None, None, None)),
     ] {
         it.set_global(name, Value::Type(Rc::new(t)));
     }
@@ -4464,6 +4675,10 @@ pub fn register(it: &mut Interp) {
         ("_env", b_env),
         ("_os_name", b_os_name),
         ("ntuple", b_ntuple),
+        ("#static", b_static),
+        ("#getindex", b_getindex_rt),
+        ("setindex", b_setindex_copy),
+        ("push", b_push_copy),
         ("uppercase", b_uppercase),
         ("lowercase", b_lowercase),
         ("split", b_split),

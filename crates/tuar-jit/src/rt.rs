@@ -248,6 +248,13 @@ fn unbox(v: Value, k: Kind, out: *mut u64) -> Result<(), Value> {
                 off += k.words();
             }
         }
+        (Kind::SArr(_), Value::SArr(a)) if Kind::of(&Value::SArr(a.clone())) == Some(k) => {
+            let mut ws = Vec::with_capacity(k.words());
+            k.push_words(&Value::SArr(a), &mut ws);
+            for (i, w) in ws.into_iter().enumerate() {
+                put(i, w);
+            }
+        }
         (Kind::Bool, Value::Bool(b)) => put(0, b as u64),
         (Kind::Int, Value::Int(i)) => put(0, i as u64),
         (Kind::Float, Value::Float(x)) => put(0, x.to_bits()),
@@ -284,6 +291,7 @@ fn fits(k: Kind, v: &Value) -> bool {
         }
         (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF, Value::Arr(a)) => (a.len() == 0 && matches!(a.data, ArrData::Any(_))) || Kind::of(v) == Some(k),
         (Kind::Struct(def), Value::Struct(st)) => st.def == def,
+        (Kind::SArr(_), Value::SArr(_)) => Kind::of(v) == Some(k),
         (Kind::Nothing, Value::Nothing) | (Kind::Bool, Value::Bool(_)) | (Kind::Int, Value::Int(_)) | (Kind::Float, Value::Float(_)) => true,
         _ => false,
     }

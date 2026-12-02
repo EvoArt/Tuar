@@ -128,6 +128,9 @@ pub enum Op {
     GetField(V, Sym),
     /// A tuple of the operands (`(a, b)`); takes a reference to arrays among them.
     MkTuple(Vec<V>),
+    /// A fixed-size array of kind `SArr(id)` with these elements (column-major), each converted
+    /// to the element kind.
+    MkFixed(u32, Vec<V>),
     /// Element `i` (0-based) of a tuple (`t[i + 1]`, destructuring); an array element comes with
     /// a reference of its own.
     Part(V, u32),
@@ -173,7 +176,7 @@ impl Op {
             | Op::Part(a, _) => vec![*a],
             Op::NewVec { len, .. } => vec![*len],
             Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) => vec![*a, *b],
-            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) | Op::MkTuple(args) | Op::MkClosure(_, args) => args.clone(),
+            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) | Op::MkTuple(args) | Op::MkFixed(_, args) | Op::MkClosure(_, args) => args.clone(),
             Op::CallVal { f, args, .. } | Op::BcastVal { f, args, .. } => std::iter::once(*f).chain(args.iter().copied()).collect(),
             Op::Index(a, idx) | Op::Elt(a, idx) | Op::Fill(a, idx) => std::iter::once(*a).chain(idx.iter().copied()).collect(),
             Op::SetIndex(a, idx, v) | Op::SetElt(a, idx, v) => std::iter::once(*a).chain(idx.iter().copied()).chain(std::iter::once(*v)).collect(),
@@ -202,7 +205,7 @@ impl Op {
                 *a = f(*a);
                 *b = f(*b);
             }
-            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) | Op::MkTuple(args) | Op::MkClosure(_, args) => {
+            Op::Call { args, .. } | Op::VecLit(args) | Op::Bcast { args, .. } | Op::NewStruct(_, args) | Op::MkTuple(args) | Op::MkFixed(_, args) | Op::MkClosure(_, args) => {
                 args.iter_mut().for_each(|a| *a = f(*a))
             }
             Op::CallVal { f: g, args, .. } | Op::BcastVal { f: g, args, .. } => {
@@ -474,6 +477,7 @@ impl Func {
                     Op::NewStruct(def, xs) => format!("new struct#{def}({})", list(xs)),
                     Op::GetField(a, fld) => format!("{}.{fld}", name(*a)),
                     Op::MkTuple(xs) => format!("({}{})", list(xs), if xs.len() == 1 { "," } else { "" }),
+                    Op::MkFixed(_, xs) => format!("fixed[{}]", list(xs)),
                     Op::Part(a, i) => format!("part {}[{}]", name(*a), i + 1),
                     Op::Bcast { op: Some(op), args, .. } => format!("broadcast {}({})", op.name(), list(args)),
                     Op::Bcast { args, .. } => format!("broadcast f.({})", list(args)),

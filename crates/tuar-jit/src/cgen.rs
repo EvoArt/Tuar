@@ -499,6 +499,7 @@ pub struct Types {
     pub defs: String,
     pub structs: BTreeMap<u32, ()>,
     tuples: HashSet<u32>,
+    fixed: HashSet<u32>,
     closures: HashSet<u32>,
     /// Constant arrays used (`Lit::Arr`), by pool number.
     pub arrays: BTreeMap<u32, ()>,
@@ -534,6 +535,14 @@ impl Types {
                     let _ = writeln!(self.defs, "typedef struct {{ {} }} jt{id};", if fields.is_empty() { "uint8_t e_;".to_string() } else { fields.join(" ") });
                 }
                 format!("jt{id}")
+            }
+            Kind::SArr(id) => {
+                if self.fixed.insert(id) {
+                    let elts = tuar_vm::tier::sarr_parts(id).1;
+                    let fields: Vec<String> = elts.iter().enumerate().map(|(i, e)| format!("{} e{i};", self.ctype(*e))).collect();
+                    let _ = writeln!(self.defs, "typedef struct {{ {} }} jf{id};", fields.join(" "));
+                }
+                format!("jf{id}")
             }
         }
     }
@@ -953,6 +962,12 @@ impl<'a> Em<'a> {
                 self.set(dst, &format!("({t}){{{}}}", if vals.is_empty() { "0".into() } else { vals.join(", ") }));
             }
             Op::CallVal { .. } | Op::BcastVal { .. } | Op::Bail(_) => self.unsupported("internal: code that was not specialised"),
+            Op::MkFixed(id, xs) => {
+                let t = self.cty(dst);
+                let float = tuar_vm::tier::sarr_parts(*id).1.first() == Some(&Kind::Float);
+                let vals: Vec<String> = xs.iter().map(|x| if float { self.fv(*x) } else { self.v(*x) }).collect();
+                self.set(dst, &format!("({t}){{{}}}", if vals.is_empty() { "0".into() } else { vals.join(", ") }));
+            }
             Op::MkTuple(xs) | Op::MkClosure(_, xs) => {
                 let t = self.cty(dst);
                 let vals: Vec<String> = xs.iter().map(|x| self.v(*x)).collect();

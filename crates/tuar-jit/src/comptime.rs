@@ -198,7 +198,8 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
             })
         }
         ("<:", [a, b]) => Lit::Bool(it.types.subtype(&ty_of(*a)?, &ty_of(*b)?)),
-        ("eltype", [k]) if k.is_array() => match k.jtype() {
+        ("eltype", [k]) if k.is_array() || matches!(k, Kind::SArr(_)) => match k.jtype() {
+            Type::SArr(_, _, Some(e)) => type_lit(*e),
             Type::Array(Some(e), _) => type_lit(*e),
             _ => return None,
         },
@@ -209,6 +210,12 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
         ("ndims", [Kind::VecF | Kind::VecI | Kind::VecB]) => Lit::Int(1),
         ("ndims", [Kind::MatF]) => Lit::Int(2),
         ("length" | "lastindex", [Kind::Tuple(id)]) => Lit::Int(tier::tuple_elts(*id).len() as i64),
+        ("length" | "lastindex", [Kind::SArr(id)]) => Lit::Int(tier::sarr_parts(*id).1.len() as i64),
+        ("ndims", [Kind::SArr(id)]) => Lit::Int(tier::sarr_parts(*id).0.len() as i64),
+        ("size", [Kind::SArr(id), Kind::Int]) => match lits.get(1).copied().flatten() {
+            Some(Lit::Int(d)) if d >= 1 => Lit::Int(tier::sarr_parts(*id).0.get(d as usize - 1).copied().unwrap_or(1) as i64),
+            _ => return None,
+        },
         ("zero", [Kind::Float]) => Lit::Float(0.0),
         ("one", [Kind::Float]) => Lit::Float(1.0),
         ("zero", [Kind::Int]) => Lit::Int(0),
@@ -226,6 +233,16 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
                 "typemin" if int(&t) => Lit::Int(i64::MIN),
                 "eps" if float(&t) => Lit::Float(f64::EPSILON),
                 _ => return None,
+            }
+        }
+        // `f(x::SVector{N, T}) where {N, T}`, `SMatrix{M, N, T, L}` (as `builtins::b_typeparam`)
+        ("#typeparam", [Kind::SArr(id), Kind::Int]) => {
+            let (dims, elts) = tier::sarr_parts(*id);
+            let Some(Lit::Int(i)) = lits.get(1).copied().flatten() else { return None };
+            match usize::try_from(i).ok()? {
+                i if i < dims.len() => Lit::Int(dims[i] as i64),
+                i if i == dims.len() => type_lit(elts.first()?.jtype()),
+                _ => Lit::Int(elts.len() as i64),
             }
         }
         // `f(::Val{N}) where N`
@@ -548,9 +565,11 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
         Op::Call { f: g, site, inout: false, .. } => unrolled_name(it, g).is_some() && t.targets.get(*site as usize).copied().flatten().is_none() && tuple(i.dst),
         _ => false,
     };
+    let fixed = |v: V| matches!(t.tys.get(v as usize), Some(Ty::K(Kind::SArr(_))));
+    let on_fixed = |i: &Inst| fixed(i.dst) || i.op.operands().into_iter().any(fixed);
     let work = f.rpo.iter().any(|&b| {
         f.blocks[b as usize].insts.iter().any(|i| {
-            matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some() || unrolled(i) || matches!(i.op, Op::Len(a) | Op::Elt(a, _) if tuple(a))
+            matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some() || unrolled(i) || matches!(i.op, Op::Len(a) | Op::Elt(a, _) if tuple(a)) || on_fixed(i)
         })
             || matches!(f.term(b), Term::Br(c, ..) if cond(c).is_some())
     });
@@ -702,6 +721,15 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
                     }
                     out.push(i);
                 }
+                // operations on fixed-size arrays: operations on their elements
+                _ if on_fixed(&inst) && fold => match s.fixed_op(&mut out, &inst, &cst)? {
+                    Some(op) => {
+                        let mut i = inst.clone();
+                        i.op = op;
+                        out.push(i);
+                    }
+                    None => out.push(inst),
+                },
                 _ => out.push(inst),
             }
         }
@@ -793,6 +821,236 @@ impl Spec<'_> {
         i.x0 = at.x0;
         out.push(i);
         d
+    }
+
+    /// The elements of fixed-size array (or tuple) `a`.
+    fn elements(&mut self, out: &mut Vec<Inst>, at: &Inst, a: V) -> Vec<V> {
+        let elts = self.kind(a).and_then(Kind::elts).expect("fixed-size array");
+        (0..elts.len()).map(|j| self.emit(out, at, Op::Part(a, j as u32), elts[j])).collect()
+    }
+
+    fn int(&mut self, out: &mut Vec<Inst>, at: &Inst, i: i64) -> V {
+        self.emit(out, at, Op::Const(Lit::Int(i)), Kind::Int)
+    }
+
+    /// `a op b` on scalars.
+    fn bin(&mut self, out: &mut Vec<Inst>, at: &Inst, op: BinOp, a: V, b: V) -> IResult<V> {
+        let (x, y) = (self.kind(a).expect("inferred"), self.kind(b).expect("inferred"));
+        let Some(k) = infer::bin_kind(op, x, y) else { return bail(format!("operator {} on {} and {}", op.name(), x.name(), y.name())) };
+        Ok(self.emit(out, at, Op::Bin(op, a, b), k))
+    }
+
+    /// A call of `fv` resolved from the argument kinds (a new call site).
+    fn call(&mut self, fv: &Value, args: Vec<V>) -> IResult<Op> {
+        let ks: Vec<Kind> = args.iter().map(|a| self.kind(*a).expect("inferred")).collect();
+        let target = infer::resolve(self.it, fv, &ks)?;
+        let site = self.f.ncalls;
+        self.f.ncalls += 1;
+        self.targets.push(Some(target));
+        Ok(Op::Call { f: fv.clone(), name: self.name(fv), args, site, inout: false })
+    }
+
+    /// An operation on fixed-size arrays (inferred: `infer::fixed_bin_kind` and others) as
+    /// operations on their elements: the operation that replaces `at`'s, the others emitted
+    /// before it. `None`: `at` stays (a call of a user function, the runtime's `norm` of integers).
+    fn fixed_op(&mut self, out: &mut Vec<Inst>, at: &Inst, cst: &dyn Fn(V) -> Cst) -> IResult<Option<Op>> {
+        let fx = |s: &Self, v: V| s.kind(v).and_then(infer::fixed);
+        let id = match self.kind(at.dst) {
+            Some(Kind::SArr(id)) => Some(id),
+            _ => None,
+        };
+        // a scalar result `v` (the type assertion is the identity)
+        let scalar = |s: &Self, v: V| Op::TypeAssert(v, s.kind(v).expect("inferred").jtype());
+        Ok(Some(match &at.op {
+            Op::Call { f, args, site, inout: false, .. } if self.targets.get(*site as usize).copied().flatten().is_none() => {
+                if id.is_none() || !matches!(f, Value::Type(t) if matches!(**t, Type::SArr(..))) {
+                    return Ok(None);
+                }
+                let xs = match &args[..] {
+                    [t] if matches!(self.kind(*t), Some(Kind::Tuple(_))) => self.elements(out, at, *t),
+                    _ => args.clone(),
+                };
+                Op::MkFixed(id.unwrap(), xs)
+            }
+            Op::Call { f: Value::Func(fid), args, site, inout: false, .. } if matches!(self.targets.get(*site as usize).copied().flatten(), Some(Target::Rt(_))) => {
+                let name = self.it.fns[*fid as usize].name.clone();
+                match (&*name, &args[..]) {
+                    ("sum" | "prod", [a]) if fx(self, *a).is_some() => {
+                        let op = if &*name == "sum" { BinOp::Add } else { BinOp::Mul };
+                        let ps = self.elements(out, at, *a);
+                        let mut acc = ps[0];
+                        for p in &ps[1..] {
+                            acc = self.bin(out, at, op, acc, *p)?;
+                        }
+                        scalar(self, acc)
+                    }
+                    ("dot", [a, b]) if fx(self, *a).is_some() && fx(self, *b).is_some() => {
+                        let (ps, qs) = (self.elements(out, at, *a), self.elements(out, at, *b));
+                        let mut acc = self.bin(out, at, BinOp::Mul, ps[0], qs[0])?;
+                        for (p, q) in ps[1..].iter().zip(&qs[1..]) {
+                            let m = self.bin(out, at, BinOp::Mul, *p, *q)?;
+                            acc = self.bin(out, at, BinOp::Add, acc, m)?;
+                        }
+                        scalar(self, acc)
+                    }
+                    ("norm", [a]) if fx(self, *a).is_some_and(|(_, e)| e == Kind::Float) => {
+                        let ps = self.elements(out, at, *a);
+                        let mut acc = self.bin(out, at, BinOp::Mul, ps[0], ps[0])?;
+                        for p in &ps[1..] {
+                            let m = self.bin(out, at, BinOp::Mul, *p, *p)?;
+                            acc = self.bin(out, at, BinOp::Add, acc, m)?;
+                        }
+                        let Some(sqrt) = self.it.builtin_id("sqrt") else { return Ok(None) };
+                        self.call(&Value::Func(sqrt), vec![acc])?
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Op::Bin(op, a, b) if id.is_some() => {
+                let (fa, fb) = (fx(self, *a), fx(self, *b));
+                let xs = match (fa, fb) {
+                    (Some((d, _)), Some((d2, _))) if *op == BinOp::Mul => {
+                        // (m, k) * (k) or (k, n), each element a sum in order
+                        let (m, k) = (d[0], d[1]);
+                        let n = if d2.len() == 1 { 1 } else { d2[1] };
+                        let (ps, qs) = (self.elements(out, at, *a), self.elements(out, at, *b));
+                        let mut xs = Vec::with_capacity(m * n);
+                        for j in 0..n {
+                            for i in 0..m {
+                                let mut acc = self.bin(out, at, BinOp::Mul, ps[i], qs[j * k])?;
+                                for l in 1..k {
+                                    let p = self.bin(out, at, BinOp::Mul, ps[i + l * m], qs[l + j * k])?;
+                                    acc = self.bin(out, at, BinOp::Add, acc, p)?;
+                                }
+                                xs.push(acc);
+                            }
+                        }
+                        xs
+                    }
+                    (Some(_), Some(_)) => {
+                        let (ps, qs) = (self.elements(out, at, *a), self.elements(out, at, *b));
+                        ps.iter().zip(&qs).map(|(p, q)| self.bin(out, at, *op, *p, *q)).collect::<IResult<_>>()?
+                    }
+                    (None, Some(_)) => {
+                        let qs = self.elements(out, at, *b);
+                        qs.iter().map(|q| self.bin(out, at, *op, *a, *q)).collect::<IResult<_>>()?
+                    }
+                    (Some(_), None) => {
+                        let ps = self.elements(out, at, *a);
+                        ps.iter().map(|p| self.bin(out, at, *op, *p, *b)).collect::<IResult<_>>()?
+                    }
+                    (None, None) => return Ok(None),
+                };
+                Op::MkFixed(id.unwrap(), xs)
+            }
+            Op::Bin(op @ (BinOp::Eq | BinOp::Ne), a, b) if fx(self, *a).is_some() && fx(self, *b).is_some() => {
+                let (ps, qs) = (self.elements(out, at, *a), self.elements(out, at, *b));
+                let mut acc = self.bin(out, at, BinOp::Eq, ps[0], qs[0])?;
+                for (p, q) in ps[1..].iter().zip(&qs[1..]) {
+                    let e = self.bin(out, at, BinOp::Eq, *p, *q)?;
+                    acc = self.emit(out, at, Op::And(acc, e), Kind::Bool);
+                }
+                if *op == BinOp::Ne { Op::Not(acc) } else { scalar(self, acc) }
+            }
+            Op::Neg(a) if id.is_some() => {
+                let ps = self.elements(out, at, *a);
+                let k = infer::fixed(self.kind(*a).unwrap()).unwrap().1;
+                let xs = ps.iter().map(|p| self.emit(out, at, Op::Neg(*p), k)).collect();
+                Op::MkFixed(id.unwrap(), xs)
+            }
+            Op::Bcast { f, op, args } if id.is_some() => {
+                let n = self.kind(at.dst).and_then(Kind::elts).unwrap().len();
+                let ek = infer::fixed(self.kind(at.dst).unwrap()).unwrap().1;
+                let parts: Vec<Option<Vec<V>>> = args.iter().map(|a| fx(self, *a).is_some().then(|| self.elements(out, at, *a))).collect();
+                let mut xs = Vec::with_capacity(n);
+                for j in 0..n {
+                    let ys: Vec<V> = args.iter().zip(&parts).map(|(a, p)| p.as_ref().map_or(*a, |p| p[j])).collect();
+                    xs.push(match (op, &ys[..]) {
+                        (Some(o), [x, y]) => self.bin(out, at, *o, *x, *y)?,
+                        (Some(o), _) => return bail(format!("broadcast {} of {} arguments", o.name(), ys.len())),
+                        (None, _) => {
+                            let call = self.call(f, ys)?;
+                            self.emit(out, at, call, ek)
+                        }
+                    });
+                }
+                Op::MkFixed(id.unwrap(), xs)
+            }
+            Op::Len(a) if fx(self, *a).is_some() => Op::Const(Lit::Int(self.kind(*a).and_then(Kind::elts).unwrap().len() as i64)),
+            Op::Elt(a, idx) | Op::Index(a, idx) if fx(self, *a).is_some() => {
+                let (d, e) = fx(self, *a).unwrap();
+                let n = d.iter().product::<usize>() as i64;
+                let lit = |v: V| match cst(v) {
+                    Cst::Lit(Lit::Int(i)) => Some(i),
+                    _ => None,
+                };
+                let j = match &idx[..] {
+                    [i] => lit(*i),
+                    [i, j] if d.len() == 2 => lit(*i).zip(lit(*j)).filter(|(i, _)| (1..=d[0] as i64).contains(i)).map(|(i, j)| i + (j - 1) * d[0] as i64),
+                    _ => None,
+                };
+                match j {
+                    Some(j) if (1..=n).contains(&j) => Op::Part(*a, (j - 1) as u32),
+                    _ if matches!(at.op, Op::Elt(..)) => {
+                        // in bounds: compare the linear index with 1, ..., n - 1
+                        let lin = match &idx[..] {
+                            [i] => *i,
+                            [i, j] => {
+                                let one = self.int(out, at, 1);
+                                let m = self.int(out, at, d[0] as i64);
+                                let j1 = self.bin(out, at, BinOp::Sub, *j, one)?;
+                                let jm = self.bin(out, at, BinOp::Mul, j1, m)?;
+                                self.bin(out, at, BinOp::Add, *i, jm)?
+                            }
+                            _ => return bail("indexing a fixed-size array"),
+                        };
+                        let mut op = Op::Part(*a, n as u32 - 1);
+                        for j in (0..n as u32 - 1).rev() {
+                            let acc = self.emit(out, at, op, e);
+                            let p = self.emit(out, at, Op::Part(*a, j), e);
+                            let c = self.int(out, at, j as i64 + 1);
+                            let eq = self.emit(out, at, Op::Bin(BinOp::Eq, lin, c), Kind::Bool);
+                            op = Op::Select(eq, p, acc);
+                        }
+                        op
+                    }
+                    // the runtime checks the bounds
+                    _ => {
+                        let Some(g) = self.it.builtin_id("#getindex") else { return bail("#getindex") };
+                        let mut args = vec![*a];
+                        args.extend(idx.iter().copied());
+                        self.call(&Value::Func(g), args)?
+                    }
+                }
+            }
+            Op::InBounds(a, rs) if fx(self, *a).is_some() => {
+                let (d, _) = fx(self, *a).unwrap();
+                let bounds: Vec<usize> = if rs.len() == 1 { vec![d.iter().product()] } else { d.to_vec() };
+                if bounds.len() != rs.len() {
+                    return bail("indexing a fixed-size array");
+                }
+                let one = self.int(out, at, 1);
+                let mut ok: Option<V> = None;
+                let mut last = None;
+                for ((l, h), b) in rs.iter().zip(&bounds) {
+                    let bv = self.int(out, at, *b as i64);
+                    let c1 = self.bin(out, at, BinOp::Ge, *l, one)?;
+                    let c2 = self.bin(out, at, BinOp::Le, *h, bv)?;
+                    let c = self.emit(out, at, Op::And(c1, c2), Kind::Bool);
+                    if let Some(p) = last.replace(c) {
+                        ok = Some(match ok {
+                            Some(o) => self.emit(out, at, Op::And(o, p), Kind::Bool),
+                            None => p,
+                        });
+                    }
+                }
+                match ok {
+                    Some(o) => Op::And(o, last.unwrap()),
+                    None => scalar(self, last.unwrap()),
+                }
+            }
+            _ => return Ok(None),
+        }))
     }
 
     /// The values closure `g` captured (none if it is no closure).

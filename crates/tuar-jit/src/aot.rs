@@ -102,7 +102,7 @@ pub fn kind_ser(it: &Interp, k: Kind) -> Option<String> {
         // `t[k;k;...]`: no `,` or `|`, which separate kinds and fields of the manifest
         Kind::Tuple(id) => format!("t[{}]", tuar_vm::tier::tuple_elts(id).iter().map(|k| kind_ser(it, *k)).collect::<Option<Vec<_>>>()?.join(";")),
         Kind::Func(fid) => format!("fn:{}", fid_name(it, fid)?),
-        Kind::Closure(_) => return None,
+        Kind::Closure(_) | Kind::SArr(_) => return None,
         Kind::Const(id) => match tuar_vm::tier::const_value(id) {
             Value::Str(s) => format!("cs:{}", hex(&s)),
             Value::Char(c) => format!("cc:{}", hex(&c.to_string())),

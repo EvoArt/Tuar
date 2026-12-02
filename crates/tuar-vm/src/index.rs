@@ -48,7 +48,7 @@ fn spec(v: &Value, n: usize) -> Result<Spec, String> {
             }
             Ok(Spec::List(out))
         }
-        Value::Arr(a) => match &a.data {
+        Value::Arr(a) | Value::SArr(a) => match &a.data {
             ArrData::I64(v) => {
                 let mut out = Vec::with_capacity(v.len());
                 for &i in v {
@@ -174,6 +174,22 @@ fn resolve(a: &Array, idx: &[Value]) -> Result<(Vec<usize>, Option<Vec<usize>>),
 
 pub fn getindex(b: &Value, idx: &[Value]) -> Result<Value, String> {
     match b {
+        // a fixed-size array: an element, or an ordinary array of several (`v[1:2]`); out of
+        // bounds, StaticArrays reports its storage, a tuple
+        Value::SArr(a) => {
+            if let [Value::Int(i)] = idx {
+                if *i < 1 || *i as usize > a.len() {
+                    let reg = TypeRegistry::default();
+                    let t = reg.type_name(&a.eltype());
+                    return Err(format!("BoundsError: attempt to access Tuple{{{}}} at index [{i}]", vec![t; a.len()].join(", ")));
+                }
+            }
+            // `v[SVector(1, 2)]` is fixed-size too
+            Ok(match getindex(&Value::Arr(a.clone()), idx)? {
+                Value::Arr(x) if idx.iter().all(|i| matches!(i, Value::SArr(_) | Value::Int(_))) => Value::SArr(x),
+                r => r,
+            })
+        }
         Value::Arr(a) => {
             // fast path: a[i]
             if let [Value::Int(i)] = idx {
@@ -308,6 +324,11 @@ pub fn setindex(slot: &mut Value, idx: &[Value], v: Value, broadcast: bool) -> R
     let Value::Arr(rc) = slot else {
         return match slot {
             Value::Undef => Err("UndefVarError: indexed assignment into an undefined variable".into()),
+            Value::SArr(a) => {
+                let t = TypeRegistry::default().type_name(&sarr_type(a));
+                let ix = if idx.iter().all(|i| matches!(i, Value::Int(_))) { vec!["::Int"; idx.len()].join(", ") } else { "...".into() };
+                Err(format!("setindex!(::{t}, value, {ix}) is not defined.\n Hint: Use `MArray` or `SizedArray` to create a mutable static array"))
+            }
             other => Err(format!("MethodError: no method matching setindex!(::{}, ...) (only arrays support indexed assignment)", TypeRegistry::default().value_type_name(other))),
         };
     };

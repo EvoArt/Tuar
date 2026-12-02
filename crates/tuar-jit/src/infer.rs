@@ -10,6 +10,7 @@ use tuar_vm::lower::{BinOp, Node};
 use tuar_vm::tier::Kind;
 use tuar_vm::value::{Type, Value};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// Lattice: `Bottom` (no value yet / never returns) below the concrete kinds. Conflicts bail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +141,7 @@ pub enum Target {
 
 /// Builtins compiled code may call through the runtime (see `rt_kind` for their signatures).
 const RT_NAMES: &[&str] = &[
+    "#getindex",
     "sum",
     "prod",
     "maximum",
@@ -353,6 +355,69 @@ pub fn arr_bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
     })
 }
 
+/// Dimensions and element kind of a (non-empty) fixed-size array kind.
+pub fn fixed(k: Kind) -> Option<(Rc<[usize]>, Kind)> {
+    match k {
+        Kind::SArr(id) => {
+            let (dims, elts) = tuar_vm::tier::sarr_parts(id);
+            Some((dims, *elts.first()?))
+        }
+        _ => None,
+    }
+}
+
+/// Result kind of an operator on fixed-size arrays (`comptime::specialise` expands it into
+/// operations on the elements): `+`/`-` of equal shapes, scaling, matrix products.
+pub fn fixed_bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
+    use BinOp::*;
+    let num = |k: Kind| matches!(k, Kind::Int | Kind::Float);
+    let arr = |k: Kind| fixed(k).filter(|(_, e)| num(*e));
+    let k = match (op, arr(a), arr(b)) {
+        (Add | Sub, Some((d, x)), Some((d2, y))) if d == d2 => tuar_vm::tier::sarr_kind(&d, bin_kind(op, x, y)?),
+        (Eq | Ne, Some((d, _)), Some((d2, _))) if d == d2 => Kind::Bool,
+        (Mul, None, Some((d, y))) if num(a) => tuar_vm::tier::sarr_kind(&d, bin_kind(op, a, y)?),
+        (Mul | Div, Some((d, x)), None) if num(b) => tuar_vm::tier::sarr_kind(&d, bin_kind(op, x, b)?),
+        (Mul, Some((d, x)), Some((d2, y))) if d.len() == 2 && d[1] == d2[0] && d2.len() <= 2 => {
+            let dims: Vec<usize> = if d2.len() == 1 { vec![d[0]] } else { vec![d[0], d2[1]] };
+            tuar_vm::tier::sarr_kind(&dims, bin_kind(op, x, y)?)
+        }
+        _ => return None,
+    };
+    Some(k)
+}
+
+/// A fixed-size array built by calling type `f` (`SVector(1.0, 2.0)`, `SA[...]`) on scalars or
+/// on one tuple of scalars: its kind.
+pub fn fixed_ctor(f: &Value, ks: &[Kind]) -> Option<Kind> {
+    let Value::Type(t) = f else { return None };
+    let Type::SArr(nd, dims, elt) = &**t else { return None };
+    let elts: Vec<Kind> = match ks {
+        [k @ Kind::Tuple(_)] => k.elts()?.to_vec(),
+        _ => ks.to_vec(),
+    };
+    let n = elts.len();
+    if n == 0 || n > tuar_vm::tier::SARR_MAX {
+        return None;
+    }
+    let dims = match (nd, dims) {
+        (_, Some(d)) if d.iter().product::<usize>() == n => d.clone(),
+        (None | Some(1), None) => vec![n],
+        _ => return None,
+    };
+    let all = |k: Kind| elts.iter().all(|e| *e == k);
+    let e = match elt.as_deref() {
+        Some(Type::Float64) if elts.iter().all(|e| matches!(e, Kind::Int | Kind::Float)) => Kind::Float,
+        Some(Type::Int64) if all(Kind::Int) => Kind::Int,
+        Some(Type::Bool) if all(Kind::Bool) => Kind::Bool,
+        Some(_) => return None,
+        None if all(Kind::Int) => Kind::Int,
+        None if all(Kind::Bool) => Kind::Bool,
+        None if elts.iter().all(|e| matches!(e, Kind::Int | Kind::Float)) => Kind::Float,
+        None => return None,
+    };
+    Some(tuar_vm::tier::sarr_kind(&dims, e))
+}
+
 /// Element kind of an array kind.
 pub fn elt_kind(k: Kind) -> Option<Kind> {
     match k {
@@ -419,6 +484,13 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         // Julia sums Bools with `+`, which gives an Int
         ("sum", [VecB]) => Int,
         ("sum" | "prod" | "maximum" | "minimum", [a]) if arr(*a) => elt_kind(*a).unwrap(),
+        // fixed-size arrays (`comptime::specialise` expands these into operations on the elements)
+        ("sum" | "prod", [a]) if fixed(*a).is_some_and(|(_, e)| num(e)) => fixed(*a).unwrap().1,
+        ("norm", [a]) if fixed(*a).is_some_and(|(_, e)| num(e)) => Float,
+        ("dot", [a, b]) if a.elts().map(|e| e.len()) == b.elts().map(|e| e.len()) && fixed(*a).is_some_and(|(_, e)| num(e)) && fixed(*b).is_some_and(|(_, e)| num(e)) => {
+            bin_kind(BinOp::Mul, fixed(*a).unwrap().1, fixed(*b).unwrap().1).unwrap()
+        }
+        ("#getindex", [a, idx @ ..]) if fixed(*a).is_some() && idx.iter().all(|k| *k == Int) => fixed(*a).unwrap().1,
         ("mean" | "var" | "std" | "median" | "norm", [a]) if arr(*a) => Float,
         ("dot", [a, b]) if arr(*a) && arr(*b) && *a != VecB && *b != VecB => {
             if elt_kind(*a) == Some(Int) && elt_kind(*b) == Some(Int) {
@@ -517,7 +589,17 @@ fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Ki
     use Kind::*;
     let mut nd = 0;
     let mut elts = Vec::with_capacity(ks.len());
+    let mut shape: Option<Rc<[usize]>> = None;
     for k in ks {
+        if let Some((d, e)) = fixed(*k) {
+            // over fixed-size arrays of one shape (and scalars): a fixed-size array
+            if shape.as_ref().is_some_and(|s| *s != d) || nd > 0 {
+                return bail("broadcast over fixed-size arrays of different shapes, or with arrays");
+            }
+            shape = Some(d);
+            elts.push(e);
+            continue;
+        }
         let (d, e) = match k {
             Int | Float | Bool => (0, *k),
             VecF => (1, Float),
@@ -527,6 +609,9 @@ fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Ki
             _ => return bail(format!("broadcast over {}", k.name())),
         };
         nd = nd.max(d);
+        if nd > 0 && shape.is_some() {
+            return bail("broadcast over fixed-size arrays and arrays");
+        }
         elts.push(e);
     }
     // arithmetic and comparisons promote Bool to Int (Julia: `true + true == 2`), except `^`
@@ -542,6 +627,12 @@ fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Ki
             Ty::K(k) => k,
         },
     };
+    if let Some(d) = shape {
+        return match y {
+            Int | Float | Bool => Ok(Ty::K(tuar_vm::tier::sarr_kind(&d, y))),
+            k => bail(format!("broadcast giving a fixed-size array of {}", k.name())),
+        };
+    }
     Ok(Ty::K(match (nd, y) {
         (0, k) => k,
         (1, Float) => VecF,
@@ -787,6 +878,11 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
         Op::Call { f, args, site, inout, .. } => {
             let Some(ks) = kinds(t, args) else { return Ok((Ty::Bottom, Cst::Unk)) };
             let ls = lits(t, args);
+            if let (false, Some(k)) = (*inout, fixed_ctor(f, &ks)) {
+                // (`comptime::specialise` makes it an `Op::MkFixed`)
+                t.targets[*site as usize] = None;
+                return Ok((Ty::K(k), Cst::Var));
+            }
             if !*inout {
                 if let Some(per) = comptime::unroll_args(it, f, &ks, &ls) {
                     let ty = unrolled_ty(it, jit, ks[0], per)?;
@@ -863,10 +959,11 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
         Op::InBounds(a, rs) => match (t.tys[*a as usize], rs.len()) {
             (Ty::Bottom, _) => Cst::Unk,
             (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF), 1 | 2) => Cst::Var,
+            (Ty::K(Kind::SArr(_)), _) => Cst::Var,
             _ => Cst::Lit(Lit::Bool(true)),
         },
         Op::Len(a) => match c(a) {
-            _ if matches!(t.tys[*a as usize], Ty::K(Kind::Tuple(_))) => match t.tys[*a as usize] {
+            _ if matches!(t.tys[*a as usize], Ty::K(Kind::Tuple(_) | Kind::SArr(_))) => match t.tys[*a as usize] {
                 Ty::K(k) => Cst::Lit(Lit::Int(k.elts().unwrap().len() as i64)),
                 _ => unreachable!(),
             },
@@ -957,7 +1054,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
         }
         Op::Bin(op, a, b) => match (ty(a), ty(b)) {
             (Ty::K(x), Ty::K(y)) if comptime::kinds_eq(*op, x, y).is_some() => Ty::K(Kind::Bool),
-            (Ty::K(x), Ty::K(y)) => match bin_kind(*op, x, y).or_else(|| arr_bin_kind(*op, x, y)) {
+            (Ty::K(x), Ty::K(y)) => match bin_kind(*op, x, y).or_else(|| arr_bin_kind(*op, x, y)).or_else(|| fixed_bin_kind(*op, x, y)) {
                 Some(k) => Ty::K(k),
                 None => {
                     return bail(format!("operator {} on {} and {}", op.name(), x.name(), y.name()));
@@ -967,6 +1064,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
         },
         Op::Neg(a) => match ty(a) {
             Ty::K(k @ (Kind::Int | Kind::Float)) => Ty::K(k),
+            Ty::K(k) if fixed(k).is_some_and(|(_, e)| matches!(e, Kind::Int | Kind::Float)) => Ty::K(k),
             Ty::Bottom => Ty::Bottom,
             Ty::K(k) => return bail(format!("negation of {}", k.name())),
         },
@@ -1085,6 +1183,10 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             }
             Ty::K(tuar_vm::tier::tuple_kind(&ks))
         }
+        Op::MkFixed(id, xs) => match kinds(t, xs) {
+            Some(_) => Ty::K(Kind::SArr(*id)),
+            None => Ty::Bottom,
+        },
         Op::Part(a, i) => match ty(a) {
             Ty::Bottom => Ty::Bottom,
             Ty::K(k) => Ty::K(tuple_elt(k, *i as i64)?),
@@ -1099,7 +1201,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
         Op::Len(a) => match ty(a) {
             Ty::K(k) if k.is_array() => Ty::K(Kind::Int),
             // (a loop over a tuple: `comptime::specialise` puts in the length)
-            Ty::K(Kind::Tuple(_)) => Ty::K(Kind::Int),
+            Ty::K(Kind::Tuple(_) | Kind::SArr(_)) => Ty::K(Kind::Int),
             Ty::Bottom => Ty::Bottom,
             Ty::K(k) => return bail(format!("loop over {}", k.name())),
         },
@@ -1113,6 +1215,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                     _ if matches!(op, Op::Elt(..)) && uniform_scalar(k).is_some() => Ty::K(uniform_scalar(k).unwrap()),
                     _ => return bail("tuple index that is not a constant"),
                 },
+                // (`comptime::specialise`: a part, a chain of selects, or the runtime's `getindex`)
+                (Ty::K(k @ Kind::SArr(_)), n) if fixed(k).is_some_and(|(d, _)| n == 1 || n == d.len()) => Ty::K(fixed(k).unwrap().1),
                 (Ty::K(Kind::VecF), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Float),
                 (Ty::K(Kind::VecI), 1) => Ty::K(Kind::Int),
                 (Ty::K(Kind::VecB), 1) => Ty::K(Kind::Bool),

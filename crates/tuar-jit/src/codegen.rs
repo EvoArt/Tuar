@@ -47,7 +47,7 @@ fn kind_types(k: Kind) -> Vec<Type> {
         Kind::VecF | Kind::VecI | Kind::VecB => vec![types::I64; 3],
         Kind::MatF => vec![types::I64; 4],
         Kind::Struct(def) => tuar_vm::tier::struct_layout(def).expect("struct layout").iter().flat_map(|f| kind_types(*f)).collect(),
-        Kind::Tuple(_) | Kind::Closure(_) => k.elts().unwrap().iter().flat_map(|e| kind_types(*e)).collect(),
+        Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) => k.elts().unwrap().iter().flat_map(|e| kind_types(*e)).collect(),
     }
 }
 
@@ -684,6 +684,16 @@ impl<'a, 'b> Gen<'a, 'b> {
                 out
             }
             Op::MkTuple(xs) | Op::MkClosure(_, xs) => xs.iter().flat_map(|x| self.vals[*x as usize].clone()).collect(),
+            Op::MkFixed(id, xs) => {
+                let float = tuar_vm::tier::sarr_parts(*id).1.first() == Some(&Kind::Float);
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    let v = self.val(*x);
+                    let k = self.kind(*x);
+                    out.push(if float { self.to_f64(k, v) } else { v });
+                }
+                out
+            }
             Op::Part(t, i) => self.part(*t, *i as usize)?,
             Op::GetField(o, field) => {
                 let Kind::Struct(def) = self.kind(*o) else { return Err(Bail("field access".into())) };

@@ -456,6 +456,13 @@ impl<'a> Builder<'a> {
                     self.ncalls += 1;
                     return Ok(Some(self.push(Op::CallVal { f: g, args: xs, site })));
                 };
+                // `@SVector [x, y, ...]`
+                if let (Value::Func(fid), [Arg { node: Vect(xs), splat: false }]) = (&fv, &args[..]) {
+                    if &*self.it.fns[*fid as usize].name == "#static" && !xs.is_empty() && xs.iter().all(|x| !x.splat) {
+                        let Some(vs) = self.emit_args(xs)? else { return Ok(None) };
+                        return Ok(Some(self.call(Value::Type(Rc::new(Type::SArr(Some(1), None, None))), vs, false)?));
+                    }
+                }
                 if let Some(r) = self.emit_constructor(&fv, args)? {
                     return Ok(r);
                 }
@@ -570,6 +577,12 @@ impl<'a> Builder<'a> {
                         t
                     }
                 }
+            }
+            // `SA[x, y, ...]`: a fixed-size array (`infer::fixed_ctor`)
+            TypedVect(t, elts) if !elts.is_empty() && matches!(const_type(self.it, t), Some(Type::SArr(..))) => {
+                let ty = const_type(self.it, t).unwrap();
+                let Some(xs) = self.emit_all(&elts.iter().collect::<Vec<_>>())? else { return Ok(None) };
+                self.call(Value::Type(Rc::new(ty)), xs, false)?
             }
             TypedVect(t, elts) if elts.is_empty() => {
                 // `Float64[]` / `Int[]`: an empty vector

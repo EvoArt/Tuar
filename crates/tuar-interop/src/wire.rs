@@ -193,7 +193,7 @@ pub fn encode(it: &Interp, w: &mut Writer, v: &Value, dest: u8) {
             w.u8(tag::SYMBOL);
             w.str(s);
         }
-        Value::Arr(a) => encode_array(it, w, a, dest),
+        Value::Arr(a) | Value::SArr(a) => encode_array(it, w, a, dest),
         Value::Tuple(t) => {
             w.u8(tag::TUPLE);
             w.u64(t.len() as u64);

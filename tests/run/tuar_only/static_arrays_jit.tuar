@@ -1,0 +1,104 @@
+# Fixed-size arrays (StaticArrays names) in compiled code: built, combined and reduced element by
+# element (tuar-jit comptime.rs). Tuar-only: the output is Julia 1.11.1's with StaticArrays 1.9.25
+# (recorded on the cluster); T0 and compiled code agree.
+using StaticArrays
+using LinearAlgebra
+
+function step(x, v, dt)
+    a = SVector(-x[1], -x[2], 0.0)
+    v2 = v + dt * a
+    return x + dt * v2, v2
+end
+
+function orbit(n)
+    x = SVector(1.0, 0.0, 0.0)
+    v = SVector(0.0, 1.0, 0.5)
+    for i in 1:n
+        x, v = step(x, v, 0.001)
+    end
+    return x, v
+end
+
+x, v = orbit(1000)
+println(x)
+println(v)
+println(typeof(x))
+
+function rot(t)
+    c, s = cos(t), sin(t)
+    return SMatrix{2, 2}(c, s, -s, c)
+end
+
+function spin(n)
+    p = SVector(1.0, 2.0)
+    for i in 1:n
+        p = rot(0.01) * p
+    end
+    return p
+end
+println(spin(100))
+
+function energy(xs)
+    e = 0.0
+    for x in xs
+        e += dot(x, x) / 2
+    end
+    return e
+end
+pts = [SVector(Float64(i), 1.0, -2.0) for i in 1:5]
+println(energy(pts))
+
+function stats(v)
+    return sum(v), prod(v), norm(v), length(v), v[end], -v
+end
+println(stats(SVector(1.5, 2.0, -3.25)))
+println(stats(SA[1, 2, 3, 4]))
+
+function loopsum(v)
+    s = 0.0
+    for i in 1:length(v)
+        s += i * v[i]
+    end
+    return s
+end
+println(loopsum(SA[1.0, 2.0, 3.0]))
+
+function each(v)
+    s = 0
+    for e in v
+        s += e
+    end
+    return s
+end
+println(each(SVector(4, 5, 6)))
+
+function bc(v, w)
+    return v .* w .+ 1.0, sqrt.(v), v ./ 2
+end
+println(bc(SVector(1.0, 4.0, 9.0), SVector(2.0, 3.0, 4.0)))
+
+function mats(a, b)
+    return a * b, a + b, 2a, a[2, 1], a * SVector(1.0, -1.0)
+end
+println(mats(SMatrix{2, 2}(1.0, 2.0, 3.0, 4.0), SMatrix{2, 2}(0.5, 0.0, 0.0, 2.0)))
+
+function idx(v, i)
+    return v[i]
+end
+println(idx(SVector(10, 20, 30), 2))
+try
+    idx(SVector(10, 20, 30), 4)
+catch e
+    println(e isa BoundsError)
+end
+
+function mk(a, b)
+    return @SVector [a, b, a + b]
+end
+println(mk(1, 2.5))
+println(mk(1, 2))
+
+function mixed(v)
+    return v * 2, v / 2, 3 * v, v - v
+end
+println(mixed(SVector(1, 2)))

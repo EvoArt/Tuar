@@ -41,3 +41,12 @@ fn unrolled_tuples() {
         &[],
     );
 }
+
+/// Fixed-size arrays (StaticArrays names): built, combined, compared and reduced element by element.
+#[test]
+fn fixed_size_arrays() {
+    check(
+        "using StaticArrays, LinearAlgebra\nstep(x, v) = (x + 0.1 * v, v - 0.1 * x)\nfunction orbit(n)\n x = SVector(1.0, 0.0)\n v = SVector(0.0, 1.0)\n for i in 1:n\n x, v = step(x, v)\n end\n x, v\nend\nrot(m, p) = m * p + SA[1.0, 2.0]\nlen(x::SVector{N, T}) where {N, T} = N\nfunction red(v)\n s = 0.0\n for i in 1:length(v)\n s += v[i]\n end\n s + dot(v, v) + norm(v) + sum(v)\nend\nsame(a, b) = a == b\nprintln(orbit(10), rot(SMatrix{2, 2}(1.0, 2.0, 3.0, 4.0), SVector(1.0, 1.0)), len(SVector(1, 2, 3)), red(SVector(1.0, 2.0)), same(SVector(1, 2), SVector(1, 2)), sqrt.(SVector(4.0, 9.0)))",
+        &[],
+    );
+}

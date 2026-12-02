@@ -1116,6 +1116,19 @@ impl Interp {
                 if base == "Val" && a.len() == 2 && self.global_value_in("Val").is_some_and(|v| matches!(v, Value::Type(t) if **t == Type::Val(None))) {
                     return Ok(Some(Type::Val(self.val_param(&a[1], vars, line)?)));
                 }
+                // `SVector{3}`, `SVector{N, T}`, `SMatrix{2, 2, Float64, 4}`
+                if let Some(Value::Type(t)) = self.global_value_in(base) {
+                    if let Type::SArr(Some(nd), None, None) = **t {
+                        let nd = nd as usize;
+                        let ints: Option<Vec<usize>> = a[1..].iter().take(nd).map(|p| if let Expr::Int(n) = p { usize::try_from(*n).ok() } else { None }).collect();
+                        let dims = ints.filter(|d| d.len() == nd);
+                        let elt = match a.get(nd + 1) {
+                            Some(p) => self.resolve_type_inner(p, vars, line, true)?.map(Box::new),
+                            None => None,
+                        };
+                        return Ok(Some(Type::SArr(Some(nd as u8), dims, elt)));
+                    }
+                }
                 let ps: Vec<Option<Type>> = a[1..]
                     .iter()
                     .map(|p| match p {
@@ -1318,6 +1331,9 @@ impl Interp {
                 if has_foreign(args, kw) {
                     return self.call_builtin_foreign(fid, b, args, kw);
                 }
+                if has_static(args) {
+                    return self.call_builtin_static(fid, b, args, kw);
+                }
                 if self.prof.is_some() {
                     return self.call_builtin_profiled(fid, b, args, kw);
                 }
@@ -1355,6 +1371,9 @@ impl Interp {
                 }
                 if has_foreign(args, kw) {
                     return self.call_builtin_foreign(fid, b, args, kw);
+                }
+                if has_static(args) {
+                    return self.call_builtin_static(fid, b, args, kw);
                 }
                 if self.prof.is_some() {
                     return self.call_builtin_profiled(fid, b, args, kw);
@@ -1399,6 +1418,51 @@ impl Interp {
             }
             r => r,
         }
+    }
+
+    /// A builtin called with fixed-size arrays: they are passed as ordinary arrays, and an array
+    /// result is fixed-size again when the first array argument was and the builtin keeps the
+    /// kind (`v + w`, `2v`, `m * v`, `inv(m)`, `map(f, v)`; not `collect(v)` or `[1 2; 3 4] * v`).
+    /// `zeros(SVector{2, Float64})` and the like are `zeros(Float64, 2)` made fixed-size.
+    #[inline(never)]
+    fn call_builtin_static(&mut self, fid: u32, b: Builtin, args: &mut Vec<Value>, kw: &[(Sym, Value)]) -> R {
+        let name = self.fns[fid as usize].name.clone();
+        if STATIC_AS_IS.contains(&&*name) {
+            return b(self, args, kw);
+        }
+        if let Some(Value::Type(t)) = args.first() {
+            if let Type::SArr(_, Some(dims), elt) = &**t {
+                if args.len() == 1 && matches!(&*name, "zeros" | "ones" | "rand" | "randn") {
+                    let (dims, elt) = (dims.clone(), elt.clone());
+                    args.clear();
+                    args.push(Value::Type(Rc::new(elt.map_or(Type::Float64, |e| *e))));
+                    args.extend(dims.iter().map(|d| Value::Int(*d as i64)));
+                    return Ok(match b(self, args, kw)? {
+                        Value::Arr(a) => Value::SArr(a),
+                        v => v,
+                    });
+                }
+            }
+        }
+        if !args.iter().any(|a| matches!(a, Value::SArr(_))) {
+            return b(self, args, kw);
+        }
+        if kw.is_empty() {
+            if let Some(v) = crate::builtins::static_fast(&name, args) {
+                return Ok(v);
+            }
+        }
+        let first_static = matches!(args.iter().find(|a| matches!(a, Value::Arr(_) | Value::SArr(_) | Value::Range(_))), Some(Value::SArr(_)));
+        for a in args.iter_mut() {
+            if let Value::SArr(x) = a {
+                *a = Value::Arr(x.clone());
+            }
+        }
+        let r = b(self, args, kw)?;
+        Ok(match r {
+            Value::Arr(a) if first_static && STATIC_KEEPS.contains(&&*name) => Value::SArr(a),
+            r => r,
+        })
     }
 
     #[inline(never)]
@@ -1598,7 +1662,7 @@ impl Interp {
     fn splat_into(&mut self, v: Value, out: &mut Vec<Value>) -> Result<(), Ctrl> {
         match v {
             Value::Tuple(t) => out.extend(t.iter().cloned()),
-            Value::Arr(a) => out.extend(a.to_values()),
+            Value::Arr(a) | Value::SArr(a) => out.extend(a.to_values()),
             Value::Range(r) => out.extend((0..r.len()).map(|i| r.get(i))),
             Value::NamedTuple(nt) => out.extend(nt.1.iter().cloned()),
             v @ (Value::Dict(_) | Value::Pair(_) | Value::Struct(_) | Value::MStruct(_) | Value::Str(_)) => {
@@ -2854,7 +2918,7 @@ impl Interp {
                 }
                 IterSource::Vals(Rc::new(out))
             }
-            Value::Arr(a) => IterSource::Arr(a),
+            Value::Arr(a) | Value::SArr(a) => IterSource::Arr(a),
             Value::Range(r) => IterSource::Range(r),
             Value::Tuple(t) => IterSource::Vals(t),
             Value::NamedTuple(nt) => IterSource::Vals(Rc::new(nt.1.clone())),
@@ -3429,13 +3493,18 @@ fn arg_key_packed(args: &[Value]) -> u64 {
             Value::MStruct(s) => 100 + s.borrow().def as u64,
             // tuples by their interned kind (one id per element-kind list)
             Value::Tuple(_) => match crate::tier::Kind::of(a) {
-                Some(crate::tier::Kind::Tuple(id)) if id < 0x3000 => 0xc000 | id as u64,
+                Some(crate::tier::Kind::Tuple(id)) if id < 0x2000 => 0xc000 | id as u64,
+                _ => return 0,
+            },
+            // fixed-size arrays by their interned kind (dimensions and element kind)
+            Value::SArr(_) => match crate::tier::Kind::of(a) {
+                Some(crate::tier::Kind::SArr(id)) if id < 0x1000 => 0xe000 | id as u64,
                 _ => return 0,
             },
             _ => return 0,
         };
         // (the fourth code shares its top bits with the count, 0x4: the ranges 0.., 0x6000..
-        // and 0xc000.. stay apart)
+        // and 0xc000.. stay apart; tuples are 0xc000.., fixed-size arrays 0xe000..)
         if t > 0xffff || (0x2000..0x6000).contains(&t) {
             return 0;
         }
@@ -3489,6 +3558,25 @@ fn is_missing_call(k: u8, args: &[Value]) -> bool {
         return args.iter().any(missing);
     }
     args.iter().any(|v| matches!(v, Value::Arr(a) if matches!(&a.data, ArrData::Any(d) if d.iter().any(missing))))
+}
+
+/// Builtins whose array result is fixed-size when their first array argument is.
+const STATIC_KEEPS: &[&str] = &[
+    "+", "-", "*", "/", "\\", "map", "inv", "transpose", "adjoint", "reverse", "sort", "cumsum", "cumprod", "abs", "zero", "one", "vcat", "hcat", "copy", "normalize", "cross",
+    "setindex", "push", "#static", "round", "floor", "ceil", "kron", "diag",
+];
+
+/// Builtins that take any value as it is (printing, types, identity, containers): they get
+/// fixed-size arrays unchanged.
+const STATIC_AS_IS: &[&str] = &[
+    "typeof", "isa", "show", "print", "println", "display", "repr", "string", "sprint", "summary", "===", "!==", "≡", "hash", "objectid", "isbits", "isimmutable",
+    "push!", "pushfirst!", "insert!", "setindex!", "fill", "fill!", "Pair", "=>", "Ref", "tuple", "identity", "typeassert", "convert", "#typeparam", "#static", "#getindex", "get", "get!",
+    "haskey", "in", "∈", "∉", "error", "throw", "@assert", "printstyled", "write", "nameof", "fieldnames", "propertynames", "Some", "something", "ifelse", "#typed_array",
+];
+
+/// Is an argument a fixed-size array, or a fixed-size array type (`zeros(SVector{2, Float64})`)?
+fn has_static(args: &[Value]) -> bool {
+    args.iter().any(|v| matches!(v, Value::SArr(_))) || matches!(args.first(), Some(Value::Type(t)) if matches!(**t, Type::SArr(..)))
 }
 
 /// Does any argument refer to another runtime's object?

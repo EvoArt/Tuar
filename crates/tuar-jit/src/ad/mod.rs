@@ -613,7 +613,7 @@ pub fn diff_kind(k: Kind) -> bool {
     match k {
         Kind::Float | Kind::VecF | Kind::MatF => true,
         Kind::Struct(def) => tuar_vm::tier::struct_layout(def).is_some_and(|l| l.contains(&Kind::Float)),
-        Kind::Tuple(_) | Kind::Closure(_) => k.elts().unwrap().iter().any(|k| diff_kind(*k)),
+        Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) => k.elts().unwrap().iter().any(|k| diff_kind(*k)),
         _ => false,
     }
 }

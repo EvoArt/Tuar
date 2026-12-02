@@ -37,6 +37,14 @@ pub enum Value {
     Foreign(Rc<crate::foreign::Foreign>),
     /// `Val(x)`: a value carried in its type (`Val{3}()`), for dispatch and compile-time constants.
     Val(Rc<ValP>),
+    /// A fixed-size array (`SVector`, `SMatrix`, StaticArrays' names): its size is part of its
+    /// type and it cannot be written into. Builtins see it as an `Arr` (`Interp::call_builtin_static`).
+    SArr(Rc<Array>),
+}
+
+/// The type of fixed-size array `a`.
+pub fn sarr_type(a: &Array) -> Type {
+    Type::SArr(Some(a.dims.len() as u8), Some(a.dims.clone()), Some(Box::new(a.eltype())))
 }
 
 /// A value that can be a type parameter (`Val{3}`, `Val{:a}`, `Val{Int64}`, `Val{(1, 2)}`).
@@ -387,6 +395,11 @@ pub enum Type {
     Union(Vec<Type>),
     /// `Val{x}` (`None`: `Val`, any parameter)
     Val(Option<ValP>),
+    /// A fixed-size array type: dimensions (`None`: `StaticArray`), size, element type; `None`:
+    /// unconstrained (`SVector`, `SVector{3}`, `SVector{3, Float64}`, `SMatrix{2, 2, Float64, 4}`).
+    /// A subtype of `AbstractArray{T, N}` only without its element type: Tuar's `Vector{T}` is
+    /// also Julia's `AbstractVector{T}`, which an `SVector` is not a `Vector`.
+    SArr(Option<u8>, Option<Vec<usize>>, Option<Box<Type>>),
 }
 
 /// The built-in generic types of `dict.rs`.
@@ -605,6 +618,7 @@ pub fn type_of_simple(v: &Value) -> Type {
         Value::Type(_) => Type::DataType,
         Value::Foreign(_) => Type::Foreign,
         Value::Val(p) => Type::Val(Some((**p).clone())),
+        Value::SArr(a) => sarr_type(a),
     }
 }
 
@@ -703,6 +717,23 @@ impl TypeRegistry {
             Type::Union(ts) => format!("Union{{{}}}", ts.iter().map(|t| self.type_name(t)).collect::<Vec<_>>().join(", ")),
             Type::Val(None) => "Val".into(),
             Type::Val(Some(p)) => format!("Val{{{}}}", self.show(&p.value())),
+            Type::SArr(nd, dims, elt) => {
+                let e = elt.as_ref().map(|t| self.type_name(t));
+                match (nd, dims, e) {
+                    (Some(1), Some(d), Some(e)) => format!("SVector{{{}, {e}}}", d[0]),
+                    (Some(1), Some(d), None) => format!("SVector{{{}}}", d[0]),
+                    (Some(1), None, Some(e)) => format!("SVector{{N, {e}}} where N"),
+                    (Some(1), None, None) => "SVector".into(),
+                    (Some(2), Some(d), Some(e)) => format!("SMatrix{{{}, {}, {e}, {}}}", d[0], d[1], d[0] * d[1]),
+                    (Some(2), Some(d), None) => format!("SMatrix{{{}, {}}}", d[0], d[1]),
+                    (Some(2), None, _) => "SMatrix".into(),
+                    (Some(n), Some(d), e) => {
+                        let s: Vec<String> = d.iter().map(|x| x.to_string()).collect();
+                        format!("SArray{{Tuple{{{}}}, {}, {n}, {}}}", s.join(", "), e.unwrap_or_else(|| "T".into()), d.iter().product::<usize>())
+                    }
+                    _ => "StaticArray".into(),
+                }
+            }
         }
     }
 
@@ -793,6 +824,10 @@ impl TypeRegistry {
                 xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.subtype(x, y))
             }
             (Type::Val(Some(_)), Type::Val(None)) => true,
+            (Type::SArr(na, da, ea), Type::SArr(nb, db, eb)) => {
+                nb.is_none_or(|n| Some(n) == *na) && db.as_ref().is_none_or(|d| da.as_ref() == Some(d)) && eb.as_ref().is_none_or(|e| ea.as_ref() == Some(e))
+            }
+            (Type::SArr(na, ..), Type::Array(None, nb)) => nb.is_none_or(|n| Some(n) == *na),
             (Type::StructP(i, _), Type::Struct(j)) => i == j,
             (Type::StructP(i, xs), Type::StructP(j, ys)) => i == j && ys.iter().zip(xs).all(|(y, x)| y.is_none() || x == y),
             (Type::Struct(i) | Type::StructP(i, _), Type::Abstract(_)) => {
@@ -954,6 +989,7 @@ impl TypeRegistry {
                 out.push_str(&self.type_name(&Type::Val(Some((**p).clone()))));
                 out.push_str("()");
             }
+            Value::SArr(a) => self.show_array_inline(a, out),
         }
         let _ = in_container;
     }
@@ -1126,6 +1162,11 @@ impl TypeRegistry {
     pub fn display(&self, v: &Value) -> String {
         match v {
             Value::Arr(a) => self.display_array(a),
+            Value::SArr(a) => {
+                let axes: Vec<String> = a.dims.iter().map(|d| format!("SOneTo({d})")).collect();
+                let t = format!("{} with indices {}", self.type_name(&sarr_type(a)), axes.join("×"));
+                self.display_matrix(a, None, Some(&t))
+            }
             Value::Dict(d) => self.display_dict(d),
             Value::Range(_) => self.show(v),
             Value::Func(_) | Value::Closure(_) => self.show(v),

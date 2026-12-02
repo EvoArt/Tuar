@@ -240,7 +240,7 @@ pub struct Lambda {
 
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
-    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys",
+    "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys", "StaticArrays",
 ];
 
 /// Module-qualified names that are not the plain name in Tuar's flat namespace (`CSV.read` is not
@@ -1978,6 +1978,15 @@ impl<'a> Lowerer<'a> {
                 self.views = saved;
                 r
             }
+            // fixed-size arrays from an array expression: `@SVector [1, 2]`, `@SMatrix [1 2; 3 4]`,
+            // `@SVector zeros(3)`, `@SVector [i^2 for i in 1:3]`
+            "@SVector" | "@SMatrix" | "@SArray" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
+                Some(x) => {
+                    let x = self.lower(x)?;
+                    Ok(self.call_builtin("#static", vec![x]))
+                }
+                None => err(line, format!("{name} needs an array expression")),
+            },
             "@view" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
                 Some(Expr::Node(h, r)) if h == "ref" => self.lower_ref(r),
                 _ => err(line, "@view needs an indexing expression `x[...]`"),

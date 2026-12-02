@@ -1,0 +1,26 @@
+# An orbit with fixed-size 3-vectors and a 3x3 matrix (StaticArrays) in the hot loop.
+using StaticArrays, LinearAlgebra
+function accel(x)
+    r = norm(x)
+    return -x / (r * r * r)
+end
+function orbit(n, dt)
+    x = SVector(1.0, 0.0, 0.0)
+    v = SVector(0.0, 1.0, 0.1)
+    c, s = cos(0.5), sin(0.5)
+    R = SMatrix{3, 3}(c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0)
+    e = 0.0
+    for i in 1:n
+        v = v + dt * accel(x)
+        x = x + dt * v
+        e += dot(R * x, v)
+    end
+    return e + sum(x)
+end
+tf0 = time_ns()
+orbit(10, 0.001)
+tf = (time_ns() - tf0) / 1e9
+t0 = time_ns()
+r = orbit(5_000_000, 0.001)
+t1 = time_ns()
+println("RESULT static_orbit ", (t1 - t0) / 1e9, " ", r, " ", tf)

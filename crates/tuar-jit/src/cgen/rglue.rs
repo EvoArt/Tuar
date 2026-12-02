@@ -262,7 +262,8 @@ fn input(lib: &Lib, types: &mut Types, k: Kind, x: &str, name: &str) -> String {
             let vals: Vec<String> = elts.iter().enumerate().map(|(i, ek)| input(lib, types, *ek, &format!("jr_elt(&h, {x}, {i}, {}, {n})", elts.len()), &format!("{name}[[{}]]", i + 1))).collect();
             format!("({t}){{{}}}", vals.join(", "))
         }
-        Kind::Func(_) | Kind::Const(_) | Kind::Closure(_) => "0".into(),
+        // (not exported: `aot::kind_ser`)
+        Kind::Func(_) | Kind::Const(_) | Kind::Closure(_) | Kind::SArr(_) => "0".into(),
     }
 }
 

@@ -122,6 +122,8 @@ pub fn hash(v: &Value, h: u64) -> u64 {
             (0..a.len()).fold(h, |h, i| hash(&a.get(i), h))
         }
         Value::Range(r) => hash(&Value::arr(Array::from_values((0..r.len()).map(|i| r.get(i)).collect(), vec![r.len()])), h),
+        // (as Julia: equal arrays hash alike)
+        Value::SArr(a) => hash(&Value::Arr(a.clone()), h),
         Value::NamedTuple(nt) => {
             let names = Value::tuple(nt.0.iter().map(|s| Value::Sym(s.clone())).collect());
             hash(&names, hash(&Value::tuple(nt.1.clone()), h))

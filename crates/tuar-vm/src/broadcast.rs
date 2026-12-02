@@ -26,7 +26,21 @@ pub fn broadcast(it: &mut Interp, f: &Value, op: Option<BinOp>, args: Vec<Value>
     broadcast_kw(it, f, op, args, &[])
 }
 
-pub fn broadcast_kw(it: &mut Interp, f: &Value, op: Option<BinOp>, args: Vec<Value>, kw: &[(Sym, Value)]) -> R {
+pub fn broadcast_kw(it: &mut Interp, f: &Value, op: Option<BinOp>, mut args: Vec<Value>, kw: &[(Sym, Value)]) -> R {
+    // fixed-size arrays: the result is one when every array argument is (Julia gives a
+    // `SizedVector` for `SVector .+ Vector`; Tuar an ordinary vector)
+    if args.iter().any(|a| matches!(a, Value::SArr(_))) {
+        let all = args.iter().all(|a| !matches!(a, Value::Arr(_) | Value::Range(_)));
+        for a in args.iter_mut() {
+            if let Value::SArr(x) = a {
+                *a = Value::Arr(x.clone());
+            }
+        }
+        return Ok(match broadcast_kw(it, f, op, args, kw)? {
+            Value::Arr(a) if all => Value::SArr(a),
+            r => r,
+        });
+    }
     let op = if kw.is_empty() { op } else { None };
     // fast paths for Float64 arithmetic
     if let (Some(op), [a, b]) = (op, args.as_slice()) {
