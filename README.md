@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.svg" width="140" alt="Tuar logo: two dice"></p>
+<p align="center"><img src="assets/logo.svg" width="252" alt="Tuar logo with a double-crest blue wave"></p>
 
 # Tuar
 

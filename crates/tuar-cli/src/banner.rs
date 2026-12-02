@@ -3,16 +3,20 @@
 //! On a terminal: a logo beside the version, how long ago this binary was built (so an installed
 //! copy can be seen to be current) and a hint or two, in the xterm-256 palette of the rich
 //! statistical display (`stdlib/display.tuar`). Redirected output gets one plain line.
-use tuar_vm::value::{DISPLAY_COLOR, DISPLAY_WIDTH};
+use std::fmt::Write;
 use std::io::IsTerminal;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
+use tuar_vm::value::{DISPLAY_COLOR, DISPLAY_WIDTH};
 
-const LOGO: [&str; 4] = ["╭─────╮", "│ ●   │", "│   ● │", "╰─────╯"];
-const LOGO_COLORS: [u8; 4] = [117, 75, 69, 63];
-const LOGO_WIDTH: usize = 10; // the logo and the gap after it
+// The top edge of the ribbon, measured in half-rows from the top of the banner.
+const WAVE_TOP: [usize; 19] = [5, 4, 3, 3, 3, 4, 4, 5, 5, 5, 4, 3, 2, 1, 0, 0, 0, 1, 2];
+const WAVE_BANDS: [u8; 3] = [75, 231, 27]; // light blue, white, saturated blue
+const INDENT: &str = "  ";
+const LOGO_GAP: &str = "   ";
 const ACCENT: u8 = 75;
 const MUTED: u8 = 245;
+const TAGLINE: &str = "Generalised statistical programming";
 
 #[cfg(windows)]
 const QUIT: &str = "exit() to quit";
@@ -22,36 +26,76 @@ const QUIT: &str = "exit() or Ctrl-D to quit";
 pub fn print() {
     let version = env!("CARGO_PKG_VERSION");
     if !std::io::stdout().is_terminal() {
-        println!("Tuar {version} (Julia syntax, statistics built in). {QUIT}.");
+        println!("Tuar {version} ({TAGLINE}). {QUIT}.");
         return;
     }
     let color = DISPLAY_COLOR.load(Ordering::Relaxed);
     let sty = |s: &str, c: u8, bold: bool| {
-        if color {
+        if color && !s.is_empty() {
             format!("{}\x1b[38;5;{c}m{s}\x1b[0m", if bold { "\x1b[1m" } else { "" })
         } else {
             s.to_string()
         }
     };
-    let built = built_ago().map(|a| sty(&format!("  built {a}"), MUTED, false)).unwrap_or_default();
+    let title = format!("Tuar {version}");
+    let built = built_ago()
+        .map(|ago| format!("  built {ago}"))
+        .unwrap_or_default();
+    let hint = format!("{QUIT} · a trailing ; hides the result");
     let text = [
-        format!("{}{built}", sty(&format!("Tuar {version}"), ACCENT, true)),
-        sty("Julia syntax, statistics built in", MUTED, false),
+        format!("{}{}", sty(&title, ACCENT, true), sty(&built, MUTED, false)),
+        sty(TAGLINE, MUTED, false),
         String::new(),
-        sty(&format!("{QUIT} · a trailing ; hides the result"), MUTED, false),
+        sty(&hint, MUTED, false),
     ];
-    println!();
+    let text_width = (title.chars().count() + built.chars().count())
+        .max(TAGLINE.chars().count())
+        .max(hint.chars().count());
     let width = DISPLAY_WIDTH.load(Ordering::Relaxed);
-    let with_logo = width == 0 || width >= 64;
-    for (k, t) in text.iter().enumerate() {
+    let with_logo = width == 0
+        || width >= INDENT.len() + WAVE_TOP.len() + LOGO_GAP.len() + text_width;
+
+    println!();
+    for (row, line) in text.iter().enumerate() {
         if with_logo {
-            let pad = " ".repeat(LOGO_WIDTH - LOGO[k].chars().count());
-            println!("  {}{pad}{t}", sty(LOGO[k], LOGO_COLORS[k], false));
-        } else if !t.is_empty() {
-            println!("  {t}");
+            println!("{INDENT}{}{LOGO_GAP}{line}", wave_row(row, color));
+        } else if !line.is_empty() {
+            println!("{INDENT}{line}");
         }
     }
     println!();
+}
+
+fn wave_row(row: usize, color: bool) -> String {
+    let mut line = String::new();
+    for top in WAVE_TOP {
+        let band = |half_row: usize| {
+            half_row
+                .checked_sub(top)
+                .and_then(|offset| WAVE_BANDS.get(offset))
+                .copied()
+        };
+        // A top half-block uses the foreground for its upper pixel and the
+        // background for its lower pixel. With colour off, draw both as a full block.
+        let upper = band(2 * row);
+        let lower = band(2 * row + 1);
+        match (upper, lower) {
+            (Some(upper), Some(lower)) if color => {
+                write!(line, "\x1b[38;5;{upper};48;5;{lower}m▀\x1b[0m").unwrap();
+            }
+            (Some(_), Some(_)) => line.push('█'),
+            (Some(shade), None) | (None, Some(shade)) => {
+                let glyph = if upper.is_some() { '▀' } else { '▄' };
+                if color {
+                    write!(line, "\x1b[38;5;{shade}m{glyph}\x1b[0m").unwrap();
+                } else {
+                    line.push(glyph);
+                }
+            }
+            (None, None) => line.push(' '),
+        }
+    }
+    line
 }
 
 pub fn prompt() -> String {
