@@ -1,29 +1,47 @@
-# Deterministic plotting examples. Run: tuar examples/plotting.tuar
-# The files are written to the working directory.
+# Plotting examples. Run: tuar examples/plotting.tuar
+# The SVG files are written to the working directory (docs/assets/plotting holds a copy).
+using Random
+Random.seed!(1)
 
-p = scatter([1.0, 2, 3, 4, 5], [1.3, 2.1, 1.7, 3.5, 4.2];
-            title = "A small dataset", xlabel = "Time", ylabel = "Response")
-p = lines(p, [1.0, 5.0], [1.0, 4.0]; color = "#D55E00")
-savefig("scatter.svg", p)
+# Data, and a function drawn over its range
+x = randn(200)
+y = 1 .+ 2 .* x .+ 0.8 .* randn(200)
+p = scatter(x, y; label = "data", title = "A small dataset", xlabel = "x", ylabel = "y")
+savefig("scatter.svg", plot(p, v -> 1 + 2v; label = "y = 1 + 2x"))
 
-X = [1.0 1; 1 2; 1 3; 1 4; 1 5; 1 6; 1 7; 1 8]
-y = [1.1, 1.9, 3.4, 3.8, 5.5, 5.7, 7.1, 8.2]
-m = lm(X, y)
-savefig("model.svg", plot(m))
+# Distributions: a density, a cdf, several overlaid, draws against the density, a pmf
+savefig("beta.svg", plot(Beta(2, 5)))
+savefig("cdf.svg", plot(Gamma(3, 1), cdf))
+savefig("overlay.svg", plot(Normal(), TDist(3), Cauchy()))
+savefig("draws.svg", hist(Normal(1, 2)))
+savefig("poisson.svg", plot(Poisson(4)))
 
-df = DataFrame(x = [1.0, 2, 3, 4, 5, 6], y = [1, 1, 2, 3, 5, 8])
-g = glm(@formula(y ~ x), df, Poisson())
-savefig("glm.svg", plot(g))
+# Functions of one variable
+savefig("functions.svg", plot([sin, cos, t -> exp(-t / 3) * sin(3t)], 0, 2π))
 
-# Synthetic chains keep this example quick and reproducible.
-draws = [0.1 1.2; 0.3 1.1; 0.2 1.3; 0.4 1.2; 0.25 1.25; 0.35 1.15;
-         0.2 1.1; 0.15 1.25; 0.3 1.2; 0.25 1.15; 0.4 1.3; 0.35 1.2]
-c = NutsChains(["slope", "scale"], draws, zeros(12, 7), 2, zeros(2, 2))
-savefig("trace.svg", traceplot(c; parameter = "slope"))
+# R's diagnostic plots for a linear model and a GLM
+df = DataFrame(x = randn(80), z = rand(80))
+df.y = 2 .+ 1.5 .* df.x .+ 0.6 .* randn(80)
+savefig("model.svg", plot(lm(@formula(y ~ x + z), df)))
+dc = DataFrame(x = randn(120))
+dc.y = [rand(Poisson(exp(0.3 + 0.7 * v))) for v in dc.x]
+savefig("glm.svg", plot(glm(@formula(y ~ x), dc, Poisson())))
 
-yrep = [1.0 2.0 3.0 4.0; 1.2 2.1 2.8 4.1; 0.9 1.8 3.1 3.9;
-        1.1 2.2 3.2 4.2; 0.8 2.0 3.0 4.0]
-savefig("ppcheck.svg", ppcheck([1.0, 2.0, 3.0, 4.0], yrep))
+# The Bayesian workflow: draws, traces, posteriors, intervals, pairs, ranks, predictive checks
+fit = brm(@formula(y ~ x + z), df; chains = 4, iter = 1000, seed = 1)
+savefig("brm.svg", plot(fit))
+savefig("trace.svg", traceplot(fit))
+savefig("posterior.svg", posteriorplot(fit))
+savefig("intervals.svg", intervalplot(fit))
+savefig("corner.svg", cornerplot(fit))
+savefig("rank.svg", rankplot(fit))
+savefig("ppcheck.svg", ppcheck(fit))
+savefig("ppcheck_stat.svg", ppcheck(fit; type = :stat, stat = maximum))
+fp = brm(@formula(y ~ x), dc, Poisson(); chains = 4, iter = 1000, seed = 2)
+savefig("ppcheck_bars.svg", ppcheck(fp))
+
+# Several plots side by side
+savefig("layout.svg", plot(plot(Gamma(2, 1)), hist(randn(500)), plot(sin, -π, π), density(randn(500))))
 
 # 3D: a surface coloured by height, a wireframe, and a point cloud seen from two angles.
 xs = range(-2, 2; length = 25)

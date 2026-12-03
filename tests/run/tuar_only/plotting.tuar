@@ -1,0 +1,72 @@
+# Plot values, and the model statistics the diagnostic plots use. Leverage, Cook's distance and
+# lowess are checked against R 4.5.1 (hatvalues, cooks.distance, lowess) to 8 significant digits.
+r8(v) = [round(x; sigdigits = 8) for x in v]
+
+x = collect(1.0:8)
+y = [1.1, 1.9, 3.4, 3.8, 5.5, 5.7, 7.1, 9.0]
+m = lm(hcat(ones(8), x), y)
+println(r8(leverage(m)))
+println(r8(cooksdistance(m)))
+# R: 0.4166666667 0.2738095238 0.1785714286 0.1309523810 ...
+# R: 0.08514820348 0.01803516817 0.07416720679 0.05972095035 0.03700455024 0.25801686030 0.09968941247 1.09065178080
+
+df = DataFrame(x = x, c = [0, 1, 1, 3, 2, 5, 6, 9])
+g = glm(@formula(c ~ x), df, Poisson())
+println(r8(leverage(g)))
+println(r8(cooksdistance(g)))
+# R with glm.control(epsilon = 1e-15); at R's default tolerance its hat values differ in the 5th
+# digit, because R takes them from the working weights before its last IRLS update:
+# R: 0.1937281768 0.2025672288 0.1987490756 0.1811928979 0.1579560468 0.1592518283 0.2630469062 0.6435078397
+# R: 0.080555643548 0.006847573873 0.006279653623 0.099081019045 0.023597340006 0.019163658812 0.002507334143 0.044374665085
+
+println(r8(_lowess(x, y)[2]))
+# R: 1.046216254 2.082126936 3.083853525 4.171206245 5.062290724 6.042065237 7.361017869 8.791122467
+
+# R's four default panels, or the ones asked for
+println(plot(m))
+println(plot(g; which = (1, 4)))
+println(plot(m; which = 2))
+
+# distributions: one gets its name as the title; several a legend each
+p = plot(Beta(2, 2))
+println(p.title, " | ", p.ylabel, " | ", [s.kind for s in p.series])
+p = plot(Normal(), TDist(3), cdf)
+println([s.label for s in p.series], " ", p.ylabel)
+p = plot(Poisson(3))
+println([s.kind for s in p.series], " ", p.series[1].x[1], ":", p.series[1].x[end])
+p = plot(Binomial(10, 0.5), cdf)
+println(p.series[1].kind, " ", length(p.series[1].x))
+
+# functions, alone and over data
+p = plot([sin, cos, x -> x / 2], 0, 1; n = 5)
+println([s.label for s in p.series], " ", p.series[3].y)
+p = plot(scatter([1, 2, 3], [2.0, 4, 6]), v -> 2v; n = 3)
+println(p.series[2].x, " ", p.series[2].y, " ", [s.color for s in p.series])
+
+# histograms: nice edges, counts and densities
+p = hist([0.1, 0.4, 0.45, 0.8, 1.3, 1.35, 1.9])
+s = p.series[1]
+println(s.x, " ", s.x2[end], " ", s.y2, " ", p.ylabel)
+println(hist([1.0, 2, 2, 3]; bins = [0.5, 1.5, 2.5, 3.5], normalize = :pdf).series[1].y2)
+
+# draws from a matrix: parameter choice by name, prefix and index
+D = hcat(collect(1.0:8), collect(8.0:-1:1), [1.0, 3, 2, 4, 3, 5, 4, 6])
+println(_pick(["b_a", "b_b", "sigma"], nothing), " ", _pick(["b_a", "b_b", "sigma"], "b_"), " ", _pick(["b_a", "b_b", "sigma"], [3, "b_a"]))
+c = NutsChains(["b_a", "b_b", "sigma"], D, zeros(8, 7), 2, zeros(2, 2))
+println(plot(c))
+println(traceplot(c; pars = "sigma"))
+println(cornerplot(c))
+println(rankplot(c; bins = 2))
+println(intervalplot(c).yticks)
+
+# posterior predictive checks: bars by default for counts
+yrep = [1.0 2 2; 1 1 3; 2 2 2; 0 1 2]
+p = ppcheck([1, 2, 2], yrep)
+println(p.series[1].kind, " ", p.series[1].y2, " ", p.series[2].y, " ", p.series[2].y2)
+p = ppcheck([1, 2, 2], yrep; type = :stat, stat = maximum)
+println(p.xlabel)
+
+# a layout of plots, and the SVG it renders to
+f = plot(scatter([1, 2], [1, 2]), plot(Normal()), plot(sin, 0, 1))
+println(f, " ", f.cols)
+println(startswith(svg(f), "<svg"), " ", occursin("Normal(μ=0, σ=1)", svg(f)))

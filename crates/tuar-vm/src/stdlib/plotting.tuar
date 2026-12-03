@@ -1,14 +1,31 @@
-# Small immutable plot descriptions. The SVG backend is _plot_svg in Rust.
-# API and statistical plot shapes are adapted from PracticalBayesPlot.jl (MIT).
+# Plot descriptions are plain Tuar structs; _plot_svg (Rust, plot.rs) renders them as SVG.
+# The default look (palette, mark widths, layout) is set here and in plot.rs. Statistical plots
+# follow R's plot.lm and bayesplot; their shapes, the nice-tick choice and the chain colours are
+# adapted from PracticalBayesPlot.jl (MIT).
 
+# One layer of a 2D plot. kind:
+#   :lines, :scatter   points (x, y); width is the line width or the marker radius
+#   :band              the area between y and y2 over x
+#   :rect              rectangles x..x2 × y..y2; width > 0 draws a white gap of that width
+#   :segments          one line from (x, y) to (x2, y2) per element
+#   :hline, :vline     reference lines at y (or x) across the panel
+#   :text              text[i] next to (x[i], y[i]); width is the font size
 struct PlotSeries
+    kind::Symbol
     x::Vector{Float64}
     y::Vector{Float64}
-    kind::Symbol
+    x2::Vector{Float64}
+    y2::Vector{Float64}
+    text::Vector{String}
     color::String
+    alpha::Float64
+    width::Float64
+    dash::Bool
     label::String
 end
 
+# xlims, ylims: [lo, hi], NaN for automatic. yticks: category names at y = 1, 2, ... (empty for
+# numeric). xaxis, yaxis: draw tick labels. margins: [left, right, top, bottom] pixels, or empty.
 struct Plot
     series
     title::String
@@ -16,14 +33,25 @@ struct Plot
     ylabel::String
     width::Int
     height::Int
+    xlims::Vector{Float64}
+    ylims::Vector{Float64}
+    yticks::Vector{String}
+    xaxis::Bool
+    yaxis::Bool
+    legend::Bool
+    margins::Vector{Float64}
 end
 
+# panels: Plot, Plot3 or nothing (an empty cell), row by row. colwidths, rowheights: relative
+# sizes (empty: equal).
 struct PlotFigure
     panels
     cols::Int
     width::Int
     height::Int
     title::String
+    colwidths::Vector{Float64}
+    rowheights::Vector{Float64}
 end
 
 # 3D: x, y, z are coordinates; a surface stores z column-major over length(x) × length(y)
@@ -50,57 +78,475 @@ struct Plot3
     height::Int
 end
 
-_plot_color(c) = string(c)
-_plot_xy(x, y) = (xx = Float64.(x); yy = Float64.(y); length(xx) == length(yy) || throw(DimensionMismatch("plot x and y must have the same length")); (xx, yy))
+# ------------------------------------------------------------------------------------ theme
 
-function scatter(x, y; color = "#0072B2", label = "", title = "", xlabel = "", ylabel = "", width = 640, height = 400)
-    xx, yy = _plot_xy(x, y)
-    Plot(Any[PlotSeries(xx, yy, :scatter, _plot_color(color), string(label))], string(title), string(xlabel), string(ylabel), Int(width), Int(height))
+# Okabe-Ito hues, ordered so that every adjacent pair stays distinct under colour-vision
+# deficiency (checked with a CVD ΔE validator). Series take them in this fixed order.
+const _PLOT_PALETTE = ["#0072B2", "#D55E00", "#009E73", "#E69F00", "#CC79A7", "#56B4E9"]
+const _PLOT_INK = "#1d2b34"      # observed data in checks
+const _PLOT_MUTED = "#8494a0"    # reference lines
+const _PLOT_TEXT = "#4a5c68"     # point labels
+
+_plot_palette(k) = _PLOT_PALETTE[(Int(k) - 1) % length(_PLOT_PALETTE) + 1]
+_plot_color(c) = c === nothing ? "" : c isa Integer ? _plot_palette(c) : string(c)
+_pf64(x) = Float64[Float64(v) for v in x]
+_plot_lims(l) = l === nothing ? [NaN, NaN] :
+                [l[1] === nothing ? NaN : Float64(l[1]), l[2] === nothing ? NaN : Float64(l[2])]
+
+_series(kind::Symbol, x, y; x2 = Float64[], y2 = Float64[], text = String[], color = nothing, alpha = 1.0,
+        width = 2.0, dash = false, label = "") =
+    PlotSeries(kind, _pf64(x), _pf64(y), _pf64(x2), _pf64(y2), String[string(t) for t in text], _plot_color(color),
+               Float64(alpha), Float64(width), Bool(dash), string(label))
+
+_recolor(s::PlotSeries, c::String) = PlotSeries(s.kind, s.x, s.y, s.x2, s.y2, s.text, c, s.alpha, s.width, s.dash, s.label)
+
+# the next palette colour: one per data layer already in the plot
+_nextcolor(v) = _plot_palette(count(s -> s.kind in (:lines, :scatter, :rect), v) + 1)
+
+function _xy(x, y)
+    xx = _pf64(x)
+    yy = _pf64(y)
+    length(xx) == length(yy) || throw(DimensionMismatch("plot x and y must have the same length"))
+    (xx, yy)
 end
 
-function lines(x, y; color = "#0072B2", label = "", title = "", xlabel = "", ylabel = "", width = 640, height = 400)
-    xx, yy = _plot_xy(x, y)
-    Plot(Any[PlotSeries(xx, yy, :lines, _plot_color(color), string(label))], string(title), string(xlabel), string(ylabel), Int(width), Int(height))
+const _EMPTY_PLOT = Plot(Any[], "", "", "", 640, 400, [NaN, NaN], [NaN, NaN], String[], true, true, true, Float64[])
+
+# Add layers to a plot, and set any plot-level keyword given. Every plotting function ends here,
+# so they all take the same keywords: title, xlabel, ylabel, xlims, ylims, legend, width, height.
+function _layer(p::Plot, ss; title = p.title, xlabel = p.xlabel, ylabel = p.ylabel, xlims = nothing, ylims = nothing,
+                legend = p.legend, width = p.width, height = p.height, yticks = p.yticks, xaxis = p.xaxis,
+                yaxis = p.yaxis, margins = p.margins)
+    v = copy(p.series)
+    for s in ss
+        push!(v, s.color == "" ? _recolor(s, _nextcolor(v)) : s)
+    end
+    Plot(v, string(title), string(xlabel), string(ylabel), Int(width), Int(height),
+         xlims === nothing ? p.xlims : _plot_lims(xlims), ylims === nothing ? p.ylims : _plot_lims(ylims),
+         String[string(t) for t in yticks], Bool(xaxis), Bool(yaxis), Bool(legend), _pf64(margins))
 end
 
-lines(y; kwargs...) = lines(1:length(y), y; kwargs...)
+# ------------------------------------------------------------------------------- primitives
 
-function scatter(p::Plot, x, y; color = "#D55E00", label = "")
-    xx, yy = _plot_xy(x, y)
-    s = copy(p.series)
-    push!(s, PlotSeries(xx, yy, :scatter, _plot_color(color), string(label)))
-    Plot(s, p.title, p.xlabel, p.ylabel, p.width, p.height)
+"""
+    scatter(x, y; color, label, alpha = 0.8, markersize = 3.5, title, xlabel, ylabel, xlims, ylims, legend, width, height)
+    scatter(p, x, y; ...)
+
+Points. With a plot `p` first, returns a new plot with the points added (`p` is unchanged).
+"""
+scatter(x, y; kw...) = _scatter(_EMPTY_PLOT, x, y; kw...)
+scatter(p::Plot, x, y; kw...) = _scatter(p, x, y; kw...)
+_scatter(x, y; kw...) = _scatter(_EMPTY_PLOT, x, y; kw...)
+function _scatter(p::Plot, x, y; color = nothing, label = "", alpha = 0.8, markersize = 3.5, kw...)
+    xx, yy = _xy(x, y)
+    _layer(p, [_series(:scatter, xx, yy; color = color, alpha = alpha, width = markersize, label = label)]; kw...)
 end
 
-function lines(p::Plot, x, y; color = "#D55E00", label = "")
-    xx, yy = _plot_xy(x, y)
-    s = copy(p.series)
-    push!(s, PlotSeries(xx, yy, :lines, _plot_color(color), string(label)))
-    Plot(s, p.title, p.xlabel, p.ylabel, p.width, p.height)
+"""
+    lines(x, y; color, label, linewidth = 2, linestyle = :solid, alpha = 1, ...)
+    lines(y; ...), lines(p, x, y; ...)
+
+A connected line; a non-finite value breaks it. `linestyle = :dash` dashes it.
+"""
+lines(x, y; kw...) = _lines(_EMPTY_PLOT, x, y; kw...)
+lines(y; kw...) = _lines(_EMPTY_PLOT, 1:length(y), y; kw...)
+lines(p::Plot, x, y; kw...) = _lines(p, x, y; kw...)
+_lines(x, y; kw...) = _lines(_EMPTY_PLOT, x, y; kw...)
+function _lines(p::Plot, x, y; color = nothing, label = "", linewidth = 2, linestyle = :solid, alpha = 1.0, kw...)
+    xx, yy = _xy(x, y)
+    _layer(p, [_series(:lines, xx, yy; color = color, alpha = alpha, width = linewidth, dash = linestyle === :dash,
+                       label = label)]; kw...)
 end
 
-function bar(x, y; color = "#0072B2", label = "", title = "", xlabel = "", ylabel = "", width = 640, height = 400)
-    xx, yy = _plot_xy(x, y)
-    Plot(Any[PlotSeries(xx, yy, :bar, _plot_color(color), string(label))], string(title), string(xlabel), string(ylabel), Int(width), Int(height))
+"""
+    bar(x, y; color, label, ...), bar(y; ...), bar(p, x, y; ...)
+
+Bars of height `y` centred on `x`, 0.8 of the smallest gap between x values wide.
+"""
+bar(x, y; kw...) = _bar(_EMPTY_PLOT, x, y; kw...)
+bar(y; kw...) = _bar(_EMPTY_PLOT, 1:length(y), y; kw...)
+bar(p::Plot, x, y; kw...) = _bar(p, x, y; kw...)
+function _bar(p::Plot, x, y; color = nothing, label = "", alpha = 1.0, kw...)
+    xx, yy = _xy(x, y)
+    s = sort(unique(filter(isfinite, xx)))
+    gap = length(s) < 2 ? 1.0 : minimum(s[i + 1] - s[i] for i in 1:(length(s) - 1))
+    _layer(p, [_series(:rect, xx .- 0.4gap, zeros(length(xx)); x2 = xx .+ 0.4gap, y2 = yy, color = color, alpha = alpha,
+                       width = 1, label = label)]; kw...)
 end
 
-bar(y; kwargs...) = bar(1:length(y), y; kwargs...)
+"""
+    band(x, lo, hi; color, label, alpha = 0.25, ...), band(p, x, lo, hi; ...)
+
+The area between `lo` and `hi` over `x`, such as a credible or confidence band.
+"""
+band(x, lo, hi; kw...) = band(_EMPTY_PLOT, x, lo, hi; kw...)
+function band(p::Plot, x, lo, hi; color = nothing, label = "", alpha = 0.25, kw...)
+    xx, l = _xy(x, lo)
+    _, h = _xy(x, hi)
+    _layer(p, [_series(:band, xx, l; y2 = h, color = color, alpha = alpha, label = label)]; kw...)
+end
+
+"""
+    hline(p, y; color, linestyle = :dash, linewidth = 1.2, label), vline(p, x; ...)
+
+Reference lines across the panel at each value of `y` (or `x`).
+"""
+hline(p::Plot, y; kw...) = _hline(p, y; kw...)
+vline(p::Plot, x; kw...) = _vline(p, x; kw...)
+_hline(p::Plot, y; color = _PLOT_MUTED, linestyle = :dash, linewidth = 1.2, label = "", kw...) =
+    _layer(p, [_series(:hline, Float64[], y isa Real ? [y] : y; color = color, width = linewidth,
+                       dash = linestyle === :dash, label = label)]; kw...)
+_vline(p::Plot, x; color = _PLOT_MUTED, linestyle = :dash, linewidth = 1.2, label = "", kw...) =
+    _layer(p, [_series(:vline, x isa Real ? [x] : x, Float64[]; color = color, width = linewidth,
+                       dash = linestyle === :dash, label = label)]; kw...)
+
+"""
+    text(p, x, y, labels; fontsize = 10, color)
+
+Text labels placed just above and to the right of each point.
+"""
+text(p::Plot, x, y, labels; kw...) = _text(p, x, y, labels; kw...)
+_text(p::Plot, x, y, labels; fontsize = 10, color = _PLOT_TEXT, kw...) =
+    _layer(p, [_series(:text, x isa Real ? [x] : x, y isa Real ? [y] : y;
+                       text = labels isa AbstractString ? [labels] : labels, color = color, width = fontsize)]; kw...)
 
 # plot draws lines, as Plots.jl does; scatter is explicit.
-plot(x, y; kwargs...) = lines(x, y; kwargs...)
+plot(x, y; kwargs...) = _lines(_EMPTY_PLOT, x, y; kwargs...)
+plot(y; kwargs...) = _lines(_EMPTY_PLOT, 1:length(y), y; kwargs...)
+plot(p::Plot, x, y; kwargs...) = _lines(p, x, y; kwargs...)
 
-plot(y; kwargs...) = lines(y; kwargs...)
+# ---------------------------------------------------------------------------- histograms
+
+_nicestep(raw) = (m = 10.0^floor(log10(raw)); r = raw / m; (r <= 1 ? 1.0 : r <= 2 ? 2.0 : r <= 2.5 ? 2.5 : r <= 5 ? 5.0 : 10.0) * m)
+
+# bin edges on nice values: Sturges' number of bins, or Freedman-Diaconis' if that is more
+function _hist_edges(xs::Vector{Float64}, bins)
+    bins isa AbstractVector && return _pf64(bins)
+    lo, hi = extrema(xs)
+    lo == hi && return [lo - 0.5, hi + 0.5]
+    n = length(xs)
+    k = if bins === nothing
+        st = ceil(Int, log2(n)) + 1
+        iq = quantile(xs, 0.75) - quantile(xs, 0.25)
+        fd = iq > 0 ? ceil(Int, (hi - lo) / (2 * iq * n^(-1 / 3))) : st
+        clamp(max(st, fd), 5, 50)
+    else
+        Int(bins)
+    end
+    step = _nicestep((hi - lo) / k)
+    a = floor(lo / step) * step
+    nb = max(1, ceil(Int, (hi - a) / step - 1e-9))
+    [a + i * step for i in 0:nb]
+end
+
+function _hist_counts(xs::Vector{Float64}, edges::Vector{Float64})
+    nb = length(edges) - 1
+    c = zeros(nb)
+    for v in xs
+        if edges[1] <= v <= edges[end]
+            i = searchsortedlast(edges, v)
+            c[min(i, nb)] += 1
+        end
+    end
+    c
+end
+
+function _hist_heights(xs, edges, normalize)
+    c = _hist_counts(xs, edges)
+    (normalize === false || normalize === :none) && return c
+    n = length(xs)
+    (normalize === true || normalize === :pdf) && return [c[i] / (n * (edges[i + 1] - edges[i])) for i in eachindex(c)]
+    normalize === :probability && return c ./ n
+    throw(ArgumentError("normalize must be false, :pdf or :probability"))
+end
+
+_finite(x) = Float64[Float64(v) for v in x if isfinite(v)]
+
+"""
+    hist(x; bins, normalize = false, color, label, alpha = 0.85, ...)
+    hist(p, x; ...)
+
+A histogram. `bins` is a number of bins or a vector of edges; by default the edges are nice
+values and the number of bins is Sturges' or Freedman-Diaconis', whichever is more.
+`normalize = :pdf` scales to a density, `:probability` to proportions.
+"""
+hist(x; kw...) = _hist(_EMPTY_PLOT, x; kw...)
+hist(p::Plot, x; kw...) = _hist(p, x; kw...)
+_hist(x; kw...) = _hist(_EMPTY_PLOT, x; kw...)
+function _hist(p::Plot, x; bins = nothing, normalize = false, color = nothing, label = "", alpha = 0.85, kw...)
+    xs = _finite(x)
+    isempty(xs) && throw(ArgumentError("hist: no finite values"))
+    e = _hist_edges(xs, bins)
+    h = _hist_heights(xs, e, normalize)
+    yl = normalize === false ? "count" : normalize === :probability ? "proportion" : "density"
+    _layer(p, [_series(:rect, e[1:(end - 1)], zeros(length(h)); x2 = e[2:end], y2 = h, color = color, alpha = alpha,
+                       width = 1, label = label)]; ylabel = isempty(p.series) ? yl : p.ylabel, kw...)
+end
+histogram(args...; kw...) = hist(args...; kw...)
+
+# ------------------------------------------------------------------------- kernel density
+
+# R's bw.nrd0
+function _bw_nrd0(xs)
+    n = length(xs)
+    n < 2 && return 1.0
+    m = sum(xs) / n
+    s = sqrt(sum(abs2, xs .- m) / (n - 1))
+    lo = min(s, (quantile(xs, 0.75) - quantile(xs, 0.25)) / 1.34)
+    lo = lo > 0 ? lo : (s > 0 ? s : (xs[1] != 0 ? abs(xs[1]) : 1.0))
+    0.9 * lo * n^(-0.2)
+end
+
+# Gaussian kernel density on a grid of npoints from min - 3h to max + 3h (R's cut = 3), from
+# the data binned linearly onto a finer grid
+function _kde(x; bandwidth = nothing, npoints = 256)
+    xs = _finite(x)
+    n = length(xs)
+    n == 0 && throw(ArgumentError("density: no finite values"))
+    h = bandwidth === nothing ? _bw_nrd0(xs) : Float64(bandwidth)
+    lo, hi = extrema(xs)
+    lo -= 3h
+    hi += 3h
+    m = 512
+    d = (hi - lo) / (m - 1)
+    w = zeros(m)
+    for v in xs
+        t = (v - lo) / d
+        i = min(floor(Int, t), m - 2)
+        f = t - i
+        w[i + 1] += 1 - f
+        w[i + 2] += f
+    end
+    g = [lo + (hi - lo) * (k - 1) / (npoints - 1) for k in 1:npoints]
+    c = 1 / (n * h * sqrt(2π))
+    reach = 5h
+    dens = zeros(npoints)
+    for k in 1:npoints
+        a = max(1, floor(Int, (g[k] - reach - lo) / d) + 1)
+        b = min(m, ceil(Int, (g[k] + reach - lo) / d) + 1)
+        s = 0.0
+        for j in a:b
+            if w[j] > 0
+                z = (g[k] - (lo + (j - 1) * d)) / h
+                s += w[j] * exp(-0.5 * z * z)
+            end
+        end
+        dens[k] = c * s
+    end
+    (g, dens)
+end
+
+"""
+    density(x; bandwidth, color, label, linewidth = 2, fill = true, ...)
+    density(p, x; ...)
+
+A Gaussian kernel density estimate (bandwidth by R's `bw.nrd0` rule unless given), drawn as a
+line over a light fill.
+"""
+density(x; kw...) = density(_EMPTY_PLOT, x; kw...)
+function density(p::Plot, x; bandwidth = nothing, color = nothing, label = "", linewidth = 2, fill = true, kw...)
+    g, d = _kde(x; bandwidth = bandwidth)
+    c = color === nothing ? _nextcolor(p.series) : _plot_color(color)
+    ss = fill ? [_series(:band, g, zeros(length(g)); y2 = d, color = c, alpha = 0.15),
+                 _series(:lines, g, d; color = c, width = linewidth, label = label)] :
+         [_series(:lines, g, d; color = c, width = linewidth, label = label)]
+    _layer(p, ss; ylabel = isempty(p.series) ? "density" : p.ylabel, kw...)
+end
+
+# -------------------------------------------------------------------------- distributions
+
+# "Beta(α=2, β=2)" from Beta{Float64}(α=2.0, β=2.0)
+_dist_label(d) = replace(replace(replace(string(d), "{Float64}" => ""), ".0," => ","), ".0)" => ")")
+
+_fname(f) = (s = string(f); startswith(s, "#") ? "f" : s)
+
+function _dist_range(d, xlims)
+    l = _plot_lims(xlims)
+    disc = d isa DiscreteUnivariateDistribution
+    lo = isfinite(l[1]) ? l[1] : disc ? max(Float64(minimum(d)), quantile(d, 0.001) - 1) : !isfinite(minimum(d)) ? quantile(d, 0.001) : Float64(minimum(d))
+    hi = isfinite(l[2]) ? l[2] : (disc || !isfinite(maximum(d))) ? min(Float64(maximum(d)), quantile(d, 0.999)) : Float64(maximum(d))
+    (lo, hi)
+end
+
+function _dist_series(d, f, lo, hi, color, label, fill::Bool)
+    if d isa DiscreteUnivariateDistribution
+        ks = collect(ceil(lo):floor(hi))
+        if f === cdf
+            xs = Float64[]
+            ys = Float64[]
+            for k in ks
+                F = Float64(cdf(d, k))
+                push!(xs, k, k + 1)
+                push!(ys, F, F)
+            end
+            return [_series(:lines, xs, ys; color = color, label = label)]
+        end
+        ys = [Float64(f(d, k)) for k in ks]
+        f === pdf || return [_series(:scatter, ks, ys; color = color, alpha = 1, label = label)]
+        return [_series(:segments, ks, zeros(length(ks)); x2 = ks, y2 = ys, color = color, width = 2, alpha = 0.6),
+                _series(:scatter, ks, ys; color = color, alpha = 1, width = 4, label = label)]
+    end
+    xs = f === quantile ? collect(range(0, 1; length = 401)) : collect(range(lo, hi; length = 401))
+    ys = [Float64(f(d, x)) for x in xs]
+    line = _series(:lines, xs, ys; color = color, label = label)
+    (fill && f === pdf) ? [_series(:band, xs, zeros(length(xs)); y2 = [isfinite(y) ? y : NaN for y in ys], color = color, alpha = 0.15), line] : [line]
+end
+
+# One range for several distributions: at each end, the value that covers a majority of them,
+# widened to hold every distribution's central 80% (for two, the union of their ranges). A
+# heavy-tailed distribution among light-tailed ones then does not squash the rest.
+function _overlay_range(ds)
+    rs = [_dist_range(d, nothing) for d in ds]
+    k = cld(length(ds), 2)
+    lo = min(sort([r[1] for r in rs])[k], minimum(Float64(quantile(d, 0.1)) for d in ds))
+    hi = max(sort([r[2] for r in rs]; rev = true)[k], maximum(Float64(quantile(d, 0.9)) for d in ds))
+    (lo, hi)
+end
+
+_dist_ylabel(d, f) = f === pdf ? (d isa DiscreteUnivariateDistribution ? "probability" : "density") :
+                     f === cdf ? "cumulative probability" : f === quantile ? "x" : _fname(f)
+
+"""
+    plot(d::UnivariateDistribution[, f = pdf]; xlims, color, ...)
+    plot(d1, d2, ...[, f]; ...)
+    plot(p, d[, f]; ...)
+
+The density (or probability mass) of a distribution over the range holding 99.8% of it, or its
+whole support when that is finite. `f` is any function of `(d, x)`: `cdf`, `logpdf`, `ccdf`, or
+`quantile` (drawn over p in [0, 1]). Several distributions are overlaid with a legend.
+`xlims = (lo, hi)` sets the range.
+"""
+plot(d::UnivariateDistribution, rest...; kw...) = plot(_EMPTY_PLOT, d, rest...; kw...)
+
+function plot(p::Plot, d::UnivariateDistribution, rest...; xlims = nothing, color = nothing, label = nothing,
+              fill = true, kw...)
+    ds = Any[d]
+    f = pdf
+    for r in rest
+        if r isa UnivariateDistribution
+            push!(ds, r)
+        elseif r isa Function
+            f = r
+        else
+            throw(ArgumentError("plot: expected distributions and an optional function, got $(typeof(r))"))
+        end
+    end
+    one = length(ds) == 1 && isempty(p.series)
+    ss = Any[]
+    k = count(s -> s.kind in (:lines, :scatter, :rect), p.series)
+    common = length(ds) > 1 && xlims === nothing ? _overlay_range(ds) : nothing
+    for (i, di) in enumerate(ds)
+        lo, hi = common === nothing ? _dist_range(di, xlims) :
+                 (max(common[1], Float64(minimum(di))), min(common[2], Float64(maximum(di))))
+        c = color === nothing ? _plot_palette(k + i) : _plot_color(color)
+        lab = label === nothing ? (one ? "" : _dist_label(di)) : string(label)
+        append!(ss, _dist_series(di, f, lo, hi, c, lab, fill))
+    end
+    _layer(p, ss; title = one ? _dist_label(d) : p.title, xlabel = isempty(p.series) ? (f === quantile ? "p" : "x") : p.xlabel,
+           ylabel = isempty(p.series) ? _dist_ylabel(d, f) : p.ylabel, xlims = xlims, kw...)
+end
+
+"""
+    hist(d::UnivariateDistribution; n = 10_000, ...)
+
+A histogram of `n` random draws from `d`, with its density (or mass) drawn over it.
+"""
+function hist(d::UnivariateDistribution; n::Int = 10_000, bins = nothing, kw...)
+    x = Float64[Float64(v) for v in rand(d, n)]
+    disc = d isa DiscreteUnivariateDistribution
+    if disc
+        lo, hi = extrema(x)
+        bins = bins === nothing ? collect((lo - 0.5):1.0:(hi + 0.5)) : bins
+    end
+    p = _hist(x; bins = bins, normalize = disc ? :probability : :pdf, color = _plot_palette(1), alpha = 0.45, label = "$n draws")
+    lo, hi = extrema(x)
+    ss = disc ? [_series(:scatter, collect(lo:hi), [Float64(pdf(d, k)) for k in lo:hi]; color = _PLOT_INK, alpha = 1, width = 3.5, label = "pmf")] :
+         [_series(:lines, collect(range(lo, hi; length = 401)), [Float64(pdf(d, v)) for v in range(lo, hi; length = 401)];
+                  color = _PLOT_INK, label = "pdf")]
+    _layer(p, ss; title = _dist_label(d), xlabel = "x", ylabel = disc ? "probability" : "density", kw...)
+end
+
+# ------------------------------------------------------------------------------- functions
+
+"""
+    plot(f, a, b; n = 401, color, label, linewidth, linestyle, ...)
+    plot([f, g, ...], a, b; ...)
+    plot(p, f[, a, b]; ...)
+
+Functions of one variable over `a ≤ x ≤ b`, evaluated at `n` points; a non-finite value breaks
+the line. With a plot `p` first, the range defaults to the x range of its data.
+"""
+plot(f::Function, a::Real, b::Real; kw...) = plot(_EMPTY_PLOT, Any[f], a, b; kw...)
+plot(fs::AbstractVector, a::Real, b::Real; kw...) = plot(_EMPTY_PLOT, fs, a, b; kw...)
+plot(p::Plot, f::Function, a::Real, b::Real; kw...) = plot(p, Any[f], a, b; kw...)
+plot(p::Plot, f::Function; kw...) = (r = _xrange(p); plot(p, Any[f], r[1], r[2]; kw...))
+
+function plot(p::Plot, fs::AbstractVector, a::Real, b::Real; n::Int = 401, color = nothing, label = nothing, linewidth = 2,
+              linestyle = :solid, kw...)
+    a < b || throw(ArgumentError("plot: need a < b"))
+    xs = collect(range(Float64(a), Float64(b); length = n))
+    ss = Any[]
+    for (i, f) in enumerate(fs)
+        ys = Float64[]
+        for x in xs
+            y = f(x)
+            push!(ys, y isa Real ? Float64(y) : NaN)
+        end
+        lab = label === nothing ? (length(fs) > 1 ? (_fname(f) == "f" ? "f$i" : _fname(f)) : "") : string(label)
+        push!(ss, _series(:lines, xs, ys; color = color, width = linewidth, dash = linestyle === :dash, label = lab))
+    end
+    nm = length(fs) == 1 ? _fname(fs[1]) : ""
+    _layer(p, ss; xlabel = isempty(p.series) ? "x" : p.xlabel,
+           ylabel = isempty(p.series) && nm != "" && nm != "f" ? "$nm(x)" : p.ylabel, kw...)
+end
+
+function _xrange(p::Plot)
+    isfinite(p.xlims[1]) && isfinite(p.xlims[2]) && return (p.xlims[1], p.xlims[2])
+    lo, hi = Inf, -Inf
+    for s in p.series
+        for v in vcat(s.x, s.x2)
+            if isfinite(v)
+                lo = min(lo, v)
+                hi = max(hi, v)
+            end
+        end
+    end
+    lo < hi || throw(ArgumentError("plot: the plot has no x range; give one: plot(p, f, a, b)"))
+    (lo, hi)
+end
+
+# ----------------------------------------------------------------------------- figures
+
+function _figure(panels, cols; title = "", width = nothing, height = nothing, colwidths = Float64[], rowheights = Float64[],
+                 cell = (420, 320))
+    rows = cld(length(panels), cols)
+    head = isempty(title) ? 0 : 36
+    PlotFigure(panels, cols, width === nothing ? cols * cell[1] : Int(width), height === nothing ? rows * cell[2] + head : Int(height),
+               string(title), _pf64(colwidths), _pf64(rowheights))
+end
+
+"""
+    plot(p1, p2, ...; cols, title, width, height)
+
+Several plots side by side, filled row by row into `cols` columns (by default up to 3).
+"""
+plot(p1::Union{Plot, Plot3}, p2::Union{Plot, Plot3}, ps::Union{Plot, Plot3}...; cols = nothing, title = "", width = nothing,
+     height = nothing) =
+    (v = Any[p1, p2, ps...]; c = cols === nothing ? (length(v) <= 3 ? length(v) : ceil(Int, sqrt(length(v)))) : Int(cols);
+     _figure(v, c; title = title, width = width, height = height))
+
+# ----------------------------------------------------------------------------- 3D plots
 
 function _plot3_points(x, y, z)
-    xx, yy = _plot_xy(x, y)
-    zz = Float64.(z)
+    xx, yy = _xy(x, y)
+    zz = _pf64(z)
     length(zz) == length(xx) || throw(DimensionMismatch("plot x, y and z must have the same length"))
     (xx, yy, zz)
 end
 
 function _plot3_grid(x, y, z)
-    xx = Float64.(x)
-    yy = Float64.(y)
+    xx = _pf64(x)
+    yy = _pf64(y)
     zz = z isa Function ? [Float64(z(a, b)) for a in xx, b in yy] : Float64.(z)
     size(zz) == (length(xx), length(yy)) || throw(DimensionMismatch("surface z must be length(x) × length(y)"))
     length(xx) >= 2 && length(yy) >= 2 || throw(ArgumentError("surface needs at least a 2 × 2 grid"))
@@ -112,14 +558,16 @@ _plot3(s, title, xlabel, ylabel, zlabel, azimuth, elevation, width, height) =
 
 _plot3_add(p::Plot3, s) = (v = copy(p.series); push!(v, s); Plot3(v, p.title, p.xlabel, p.ylabel, p.zlabel, p.azimuth, p.elevation, p.width, p.height))
 
-function scatter3(x, y, z; color = "#0072B2", label = "", title = "", xlabel = "x", ylabel = "y", zlabel = "z", azimuth = -37.5, elevation = 30, width = 640, height = 520)
+_c3(c, k) = c === nothing ? _plot_palette(k) : _plot_color(c)
+
+function scatter3(x, y, z; color = nothing, label = "", title = "", xlabel = "x", ylabel = "y", zlabel = "z", azimuth = -37.5, elevation = 30, width = 640, height = 520)
     xx, yy, zz = _plot3_points(x, y, z)
-    _plot3(PlotSeries3(xx, yy, zz, 0, :scatter, _plot_color(color), string(label)), title, xlabel, ylabel, zlabel, azimuth, elevation, width, height)
+    _plot3(PlotSeries3(xx, yy, zz, 0, :scatter, _c3(color, 1), string(label)), title, xlabel, ylabel, zlabel, azimuth, elevation, width, height)
 end
 
-function lines3(x, y, z; color = "#0072B2", label = "", title = "", xlabel = "x", ylabel = "y", zlabel = "z", azimuth = -37.5, elevation = 30, width = 640, height = 520)
+function lines3(x, y, z; color = nothing, label = "", title = "", xlabel = "x", ylabel = "y", zlabel = "z", azimuth = -37.5, elevation = 30, width = 640, height = 520)
     xx, yy, zz = _plot3_points(x, y, z)
-    _plot3(PlotSeries3(xx, yy, zz, 0, :lines, _plot_color(color), string(label)), title, xlabel, ylabel, zlabel, azimuth, elevation, width, height)
+    _plot3(PlotSeries3(xx, yy, zz, 0, :lines, _c3(color, 1), string(label)), title, xlabel, ylabel, zlabel, azimuth, elevation, width, height)
 end
 
 # color = "viridis" colours each face by height; a #RRGGBB or name gives one fill colour.
@@ -128,19 +576,21 @@ function surface(x, y, z; color = "viridis", label = "", title = "", xlabel = "x
     _plot3(PlotSeries3(xx, yy, zz, length(xx), :surface, _plot_color(color), string(label)), title, xlabel, ylabel, zlabel, azimuth, elevation, width, height)
 end
 
-function wireframe(x, y, z; color = "#0072B2", label = "", title = "", xlabel = "x", ylabel = "y", zlabel = "z", azimuth = -37.5, elevation = 30, width = 640, height = 520)
+function wireframe(x, y, z; color = nothing, label = "", title = "", xlabel = "x", ylabel = "y", zlabel = "z", azimuth = -37.5, elevation = 30, width = 640, height = 520)
     xx, yy, zz = _plot3_grid(x, y, z)
-    _plot3(PlotSeries3(xx, yy, zz, length(xx), :wireframe, _plot_color(color), string(label)), title, xlabel, ylabel, zlabel, azimuth, elevation, width, height)
+    _plot3(PlotSeries3(xx, yy, zz, length(xx), :wireframe, _c3(color, 1), string(label)), title, xlabel, ylabel, zlabel, azimuth, elevation, width, height)
 end
 
-scatter3(p::Plot3, x, y, z; color = "#D55E00", label = "") = (c = _plot3_points(x, y, z); _plot3_add(p, PlotSeries3(c[1], c[2], c[3], 0, :scatter, _plot_color(color), string(label))))
-lines3(p::Plot3, x, y, z; color = "#D55E00", label = "") = (c = _plot3_points(x, y, z); _plot3_add(p, PlotSeries3(c[1], c[2], c[3], 0, :lines, _plot_color(color), string(label))))
+scatter3(p::Plot3, x, y, z; color = nothing, label = "") = (c = _plot3_points(x, y, z); _plot3_add(p, PlotSeries3(c[1], c[2], c[3], 0, :scatter, _c3(color, length(p.series) + 1), string(label))))
+lines3(p::Plot3, x, y, z; color = nothing, label = "") = (c = _plot3_points(x, y, z); _plot3_add(p, PlotSeries3(c[1], c[2], c[3], 0, :lines, _c3(color, length(p.series) + 1), string(label))))
 surface(p::Plot3, x, y, z; color = "viridis", label = "") = (c = _plot3_grid(x, y, z); _plot3_add(p, PlotSeries3(c[1], c[2], c[3], length(c[1]), :surface, _plot_color(color), string(label))))
-wireframe(p::Plot3, x, y, z; color = "#D55E00", label = "") = (c = _plot3_grid(x, y, z); _plot3_add(p, PlotSeries3(c[1], c[2], c[3], length(c[1]), :wireframe, _plot_color(color), string(label))))
+wireframe(p::Plot3, x, y, z; color = nothing, label = "") = (c = _plot3_grid(x, y, z); _plot3_add(p, PlotSeries3(c[1], c[2], c[3], length(c[1]), :wireframe, _c3(color, length(p.series) + 1), string(label))))
 
 # The same plot seen from another angle (degrees; azimuth turns about z, elevation tilts up).
 camera(p::Plot3; azimuth = p.azimuth, elevation = p.elevation) =
     Plot3(p.series, p.title, p.xlabel, p.ylabel, p.zlabel, Float64(azimuth), Float64(elevation), p.width, p.height)
+
+# --------------------------------------------------------------------------- output
 
 svg(p::Union{Plot, Plot3, PlotFigure}) = _plot_svg(p)
 savefig(path::String, p::Union{Plot, Plot3, PlotFigure}) = (write(path, svg(p)); path)
@@ -150,52 +600,612 @@ Base.show(io::IO, p::Plot) = print(io, "Plot(", length(p.series), " series, ", p
 Base.show(io::IO, p::Plot3) = print(io, "Plot3(", length(p.series), " series, ", p.width, "×", p.height, ")")
 Base.show(io::IO, p::PlotFigure) = print(io, "PlotFigure(", length(p.panels), " panels, ", p.width, "×", p.height, ")")
 
-function plot(m::LinearModel; width = 960, height = 420)
-    f = Float64.(fitted(m))
-    r = Float64.(residuals(m))
-    p1 = scatter(f, r; title = "Residuals vs fitted", xlabel = "Fitted", ylabel = "Residual")
-    n = length(r)
-    q = [quantile(Normal(), (i - 0.5) / n) for i in 1:n]
-    p2 = scatter(q, sort(r); title = "Normal Q-Q", xlabel = "Normal quantile", ylabel = "Residual quantile")
-    slope = (quantile(r, 0.75) - quantile(r, 0.25)) / (quantile(Normal(), 0.75) - quantile(Normal(), 0.25))
-    center = quantile(r, 0.5)
-    p2 = lines(p2, [minimum(q), maximum(q)], [center + slope * minimum(q), center + slope * maximum(q)]; color = "#7A8790")
-    PlotFigure(Any[p1, p2], 2, Int(width), Int(height), "Linear model diagnostics")
-end
+# ------------------------------------------------------------- model diagnostics (R's plot.lm)
 
-function plot(m::GeneralizedLinearModel; width = 960, height = 420)
-    f = Float64.(fitted(m))
-    r = Float64.(residuals(m))
-    p1 = scatter(f, r; title = "Deviance residuals vs fitted", xlabel = "Fitted", ylabel = "Deviance residual")
-    p2 = scatter(1:length(r), r; title = "Deviance residuals by observation", xlabel = "Observation", ylabel = "Deviance residual")
-    PlotFigure(Any[p1, p2], 2, Int(width), Int(height), "GLM diagnostics")
-end
-
-_plot_palette(c) = ["#0072B2", "#D55E00", "#009E73", "#CC79A7"][(c - 1) % 4 + 1]
-
-function traceplot(fit::Union{BrmsFit, NutsChains}; parameter = 1, width = 800, height = 420)
-    j = parameter isa String ? findfirst(x -> x == parameter, fit.names) : Int(parameter)
-    j === nothing && throw(ArgumentError("unknown parameter: $parameter"))
-    1 <= j <= length(fit.names) || throw(ArgumentError("parameter index out of range"))
-    size(fit.draws, 1) % fit.chains == 0 || throw(ArgumentError("traceplot: draws are not divisible by chains"))
-    n = size(fit.draws, 1) ÷ fit.chains
-    p = lines(1:n, fit.draws[1:n, j]; color = _plot_palette(1), label = "Chain 1", title = "Trace: " * fit.names[j], xlabel = "Post-warm-up iteration", ylabel = fit.names[j], width = width, height = height)
-    for c in 2:fit.chains
-        p = lines(p, 1:n, fit.draws[((c - 1) * n + 1):(c * n), j]; color = _plot_palette(c), label = "Chain $c")
+# Cleveland's LOWESS, as R's lowess(x, y, f, iter) (clowess with delta = 1% of the x range)
+function _lowess(x::Vector{Float64}, y::Vector{Float64}; f = 2 / 3, iter::Int = 3)
+    o = sortperm(x)
+    x = x[o]
+    y = y[o]
+    n = length(x)
+    n < 2 && return (x, copy(y))
+    delta = 0.01 * (x[n] - x[1])
+    ns = max(min(floor(Int, f * n + 1e-7), n), 2)
+    ys = zeros(n)
+    rw = ones(n)
+    res = zeros(n)
+    w = zeros(n)
+    for it in 1:(iter + 1)
+        nleft = 1
+        nright = ns
+        last = 0
+        i = 1
+        while true
+            if nright < n
+                if x[i] - x[nleft] > x[nright + 1] - x[i]
+                    nleft += 1
+                    nright += 1
+                    continue
+                end
+            end
+            # local weighted linear fit at x[i]
+            xs = x[i]
+            rng = x[n] - x[1]
+            h = max(xs - x[nleft], x[nright] - xs)
+            h9 = 0.999h
+            h1 = 0.001h
+            a = 0.0
+            j = nleft
+            while j <= n
+                w[j] = 0.0
+                r = abs(x[j] - xs)
+                if r <= h9
+                    w[j] = r <= h1 ? 1.0 : (1 - (r / h)^3)^3
+                    it > 1 && (w[j] *= rw[j])
+                    a += w[j]
+                elseif x[j] > xs
+                    break
+                end
+                j += 1
+            end
+            nrt = j - 1
+            if a <= 0
+                ys[i] = y[i]
+            else
+                for k in nleft:nrt
+                    w[k] /= a
+                end
+                if h > 0
+                    a = 0.0
+                    for k in nleft:nrt
+                        a += w[k] * x[k]
+                    end
+                    b = xs - a
+                    c = 0.0
+                    for k in nleft:nrt
+                        c += w[k] * (x[k] - a)^2
+                    end
+                    if sqrt(c) > 0.001 * rng
+                        b /= c
+                        for k in nleft:nrt
+                            w[k] *= b * (x[k] - a) + 1
+                        end
+                    end
+                end
+                s = 0.0
+                for k in nleft:nrt
+                    s += w[k] * y[k]
+                end
+                ys[i] = s
+            end
+            if last < i - 1 && last > 0
+                denom = x[i] - x[last]
+                for k in (last + 1):(i - 1)
+                    al = (x[k] - x[last]) / denom
+                    ys[k] = al * ys[i] + (1 - al) * ys[last]
+                end
+            end
+            last = i
+            cut = x[last] + delta
+            i = last + 1
+            while i <= n
+                x[i] > cut && break
+                if x[i] == x[last]
+                    ys[i] = ys[last]
+                    last = i
+                end
+                i += 1
+            end
+            i = max(last + 1, i - 1)
+            last >= n && break
+        end
+        for k in 1:n
+            res[k] = y[k] - ys[k]
+        end
+        it > iter && break
+        sc = sum(abs, res) / n
+        ar = sort(abs.(res))
+        m1 = n ÷ 2 + 1
+        cmad = n % 2 == 0 ? 3 * (ar[m1] + ar[m1 - 1]) : 6 * ar[m1]
+        cmad < 1e-7 * sc && break
+        c9 = 0.999cmad
+        c1 = 0.001cmad
+        for k in 1:n
+            r = abs(res[k])
+            rw[k] = r <= c1 ? 1.0 : r <= c9 ? (1 - (r / cmad)^2)^2 : 0.0
+        end
     end
-    p
+    (x, ys)
 end
 
-# A first posterior predictive check: the observed mean against the distribution
-# of replicated means. A density overlay and discrete-count check follow later.
-function ppcheck(y::AbstractVector, yrep::AbstractMatrix; width = 720, height = 400)
-    size(yrep, 2) == length(y) || throw(DimensionMismatch("yrep needs one column per observation"))
-    nr = size(yrep, 1)
-    nr > 0 || throw(ArgumentError("yrep has no draws"))
-    means = [sum(yrep[i, :]) / length(y) for i in 1:nr]
-    obs = sum(y) / length(y)
-    p = scatter(1:nr, means; title = "Posterior predictive check: mean", xlabel = "Draw", ylabel = "Mean response", color = "#0072B2", label = "Replicated", width = width, height = height)
-    lines(p, [1, nr], [obs, obs]; color = "#D55E00", label = "Observed")
+# indices of the k largest values of v (ignoring non-finite ones)
+_topk(v, k) = (o = [i for i in sortperm(v; rev = true) if isfinite(v[i])]; o[1:min(k, length(o))])
+
+_diag_points(x, y; kw...) = _scatter(x, y; color = _plot_palette(1), alpha = 0.65, markersize = 3, width = 420, height = 320, kw...)
+_diag_smooth(p, x, y, iter) = (ok = [i for i in eachindex(x) if isfinite(x[i]) && isfinite(y[i])];
+                               s = _lowess(x[ok], y[ok]; iter = iter); _lines(p, s[1], s[2]; color = _plot_palette(2), linewidth = 1.8))
+_diag_ids(p, x, y, ids) = isempty(ids) ? p : _text(p, x[ids], y[ids], string.(ids))
+
+# R's ppoints
+_ppoints(n) = (a = n <= 10 ? 3 / 8 : 1 / 2; [(i - a) / (n + 1 - 2a) for i in 1:n])
+
+"""
+    plot(m::LinearModel; which = (1, 2, 3, 5), id_n = 3)
+    plot(m::GeneralizedLinearModel; ...)
+
+R's diagnostic plots (`plot.lm`): 1 residuals against fitted values, 2 a normal Q-Q plot of the
+standardized residuals, 3 scale-location, 4 Cook's distance by observation, 5 standardized
+residuals against leverage with Cook's distance contours at 0.5 and 1. The red line is a lowess
+smooth; the `id_n` most extreme points are labelled with their observation number. A GLM uses
+deviance residuals against the linear predictor, as R does. One panel gives a `Plot`, several a
+`PlotFigure`.
+"""
+function plot(m::Union{LinearModel, GeneralizedLinearModel}; which = (1, 2, 3, 5), id_n::Int = 3, width = nothing, height = nothing)
+    isglm = m isa GeneralizedLinearModel
+    n = length(m.y)
+    h = leverage(m)
+    p = m.rank
+    if isglm
+        r = residuals(m)
+        yh = linpred(m)
+        s = sqrt(dispersion(m, true))
+        rp = residuals(m; type = :pearson)
+    else
+        w = isempty(m.wts) ? ones(n) : m.wts
+        r = residuals(m) .* sqrt.(w)
+        yh = fitted(m)
+        s = dispersion(m)
+        rp = r
+    end
+    drop(v) = [h[i] >= 1 - 1e-10 ? NaN : v[i] for i in eachindex(v)]
+    rs = drop(r ./ (s .* sqrt.(1 .- h)))
+    rsp = drop(rp ./ (s .* sqrt.(1 .- h)))
+    cook = drop((rp ./ (1 .- h)) .^ 2 .* h ./ (s^2 * p))
+    iter = isglm ? 0 : 3
+    xl = isglm ? "Predicted values" : "Fitted values"
+    stdl = isglm ? "Std. deviance resid." : "Standardized residuals"
+    panels = Any[]
+    for k in which
+        if k == 1
+            q = _diag_points(yh, r; title = "Residuals vs Fitted", xlabel = xl, ylabel = "Residuals")
+            q = _diag_smooth(_hline(q, 0), yh, r, iter)
+            push!(panels, _diag_ids(q, yh, r, _topk(abs.(r), id_n)))
+        elseif k == 2
+            ok = [i for i in 1:n if isfinite(rs[i])]
+            o = ok[sortperm(rs[ok])]
+            tq = [quantile(Normal(), v) for v in _ppoints(length(o))]
+            q = _diag_points(tq, rs[o]; title = "Q-Q Residuals", xlabel = "Theoretical quantiles", ylabel = stdl)
+            y1, y2 = quantile(rs[ok], 0.25), quantile(rs[ok], 0.75)
+            x1, x2 = quantile(Normal(), 0.25), quantile(Normal(), 0.75)
+            sl = (y2 - y1) / (x2 - x1)
+            q = _lines(q, [tq[1], tq[end]], [y1 + sl * (tq[1] - x1), y1 + sl * (tq[end] - x1)]; color = _PLOT_MUTED, linewidth = 1.2,
+                      linestyle = :dash)
+            top = _topk(abs.(rs[o]), id_n)
+            push!(panels, isempty(top) ? q : _text(q, tq[top], rs[o][top], string.(o[top])))
+        elseif k == 3
+            sq = sqrt.(abs.(rs))
+            q = _diag_points(yh, sq; title = "Scale-Location", xlabel = xl, ylabel = "√|" * stdl * "|", ylims = (0, nothing))
+            q = _diag_smooth(q, yh, sq, iter)
+            push!(panels, _diag_ids(q, yh, sq, _topk(abs.(rs), id_n)))
+        elseif k == 4
+            c = [isfinite(v) ? v : 0.0 for v in cook]
+            q = _layer(_EMPTY_PLOT, [_series(:segments, 1:n, zeros(n); x2 = 1:n, y2 = c, color = _plot_palette(1), width = 1.5)];
+                       title = "Cook's distance", xlabel = "Obs. number", ylabel = "Cook's distance", width = 420, height = 320,
+                       ylims = (0, nothing))
+            push!(panels, _diag_ids(q, collect(1.0:n), c, _topk(c, id_n)))
+        elseif k == 5
+            ok = [i for i in 1:n if isfinite(rsp[i])]
+            lo, hi = extrema(rsp[ok])
+            ext = 0.08 * (hi - lo)
+            hmax = maximum(h[ok])
+            q = _diag_points(h, rsp; title = "Residuals vs Leverage", xlabel = "Leverage",
+                             ylabel = isglm ? "Std. Pearson resid." : "Standardized residuals",
+                             xlims = (0, hmax * 1.08), ylims = (lo - ext, hi + ext))
+            q = _vline(_hline(q, 0), 0)
+            hs = sort(h[ok])
+            hh = collect(range(min(hs[1], (length(hs) > 1 ? hs[2] : hs[1]) / 100), hmax * 1.08; length = 101))
+            for (j, crit) in enumerate((0.5, 1.0))
+                cl = sqrt.(crit * p .* (1 .- hh) ./ hh)
+                q = _lines(q, hh, cl; color = _plot_palette(2), linewidth = 1.2, linestyle = :dash, alpha = 0.8,
+                          label = j == 1 ? "Cook's distance (0.5, 1)" : "")
+                q = _lines(q, hh, -cl; color = _plot_palette(2), linewidth = 1.2, linestyle = :dash, alpha = 0.8)
+            end
+            q = _diag_smooth(q, h, rsp, iter)
+            push!(panels, _diag_ids(q, h, rsp, _topk([isfinite(v) ? v : -Inf for v in cook], id_n)))
+        else
+            throw(ArgumentError("plot: which must be 1 to 5 (see ?plot for LinearModel)"))
+        end
+    end
+    length(panels) == 1 && return panels[1]
+    ttl = (isglm ? "glm" : "lm") * (m.schema === nothing ? " diagnostics" : ": " * string(formula(m)))
+    _figure(panels, length(panels) == 4 ? 2 : length(panels); title = ttl, width = width, height = height)
 end
 
-ppcheck(fit::BrmsFit; width = 720, height = 400) = ppcheck(fit.model.y, posterior_predict(fit); width = width, height = height)
+# ------------------------------------------------------------------ Bayesian workflow plots
+
+# (names, draws × parameters with chain 1's draws first, chains, divergent per draw)
+_draws(fit::Union{BrmsFit, NutsChains}) = (fit.names, fit.draws, fit.chains, Bool[v > 0 for v in fit.stats[:, 6]])
+_draws(D::AbstractMatrix) = (["θ[$j]" for j in 1:size(D, 2)], Float64.(D), 1, falses(size(D, 1)))
+_draws(v::AbstractVector) = (["θ"], reshape(_pf64(v), length(v), 1), 1, falses(length(v)))
+function _draws(df::DataFrame)
+    nm = names(df)
+    keep = [n for n in nm if !(n in (".chain", ".iteration", ".draw", "lp__", "chain", "iteration", "draw"))]
+    D = hcat([_pf64(df[!, n]) for n in keep]...)
+    ch = ".chain" in nm ? ".chain" : "chain" in nm ? "chain" : nothing
+    if ch === nothing
+        return (keep, D, 1, falses(size(D, 1)))
+    end
+    c = df[!, ch]
+    o = sortperm(c)
+    nc = length(unique(c))
+    size(D, 1) % nc == 0 || throw(ArgumentError("every chain must have the same number of draws"))
+    (keep, D[o, :], nc, falses(size(D, 1)))
+end
+
+_default_par(n) = !(startswith(n, "r_") || startswith(n, "z_") || n == "lp__" || n == "lprior")
+
+# indices of the parameters `pars` names: a name, a prefix ("b_" selects every b_ parameter),
+# a Regex, an index, or a vector of these. By default all but group-level ones, at most `cap`.
+function _pick(names, pars; cap::Int = 8)
+    if pars === nothing
+        idx = [j for j in eachindex(names) if _default_par(names[j])]
+        isempty(idx) && (idx = collect(eachindex(names)))
+        return (idx[1:min(cap, length(idx))], length(idx))
+    end
+    sel = pars isa AbstractVector ? pars : [pars]
+    idx = Int[]
+    for q in sel
+        if q isa Integer
+            1 <= q <= length(names) || throw(ArgumentError("parameter index $q out of range"))
+            push!(idx, q)
+        elseif q isa Regex
+            append!(idx, [j for j in eachindex(names) if occursin(q, names[j])])
+        else
+            k = findfirst(==(string(q)), names)
+            if k !== nothing
+                push!(idx, k)
+            else
+                m = [j for j in eachindex(names) if startswith(names[j], string(q))]
+                isempty(m) && throw(ArgumentError("no parameter $(q); the parameters are " * join(names[1:min(12, length(names))], ", ") *
+                                                  (length(names) > 12 ? ", ..." : "")))
+                append!(idx, m)
+            end
+        end
+    end
+    idx = unique(idx)
+    (idx, length(idx))
+end
+
+_shown(k, total) = k < total ? " (first $k of $total parameters; choose others with pars = ...)" : ""
+_sig(x) = string(round(x; sigdigits = 3))
+
+# Panels in a trace figure get fixed margins, so the plot areas line up across rows and columns.
+function _trace_panel(D, j, nc; title = "", legend = true, xlabel = "", bottom = 26.0)
+    nk = size(D, 1) ÷ nc
+    p = _EMPTY_PLOT
+    for c in 1:nc
+        p = _lines(p, 1:nk, D[((c - 1) * nk + 1):(c * nk), j]; color = _plot_palette(c), linewidth = 1, alpha = 0.75,
+                   label = (legend && nc > 1) ? "Chain $c" : "")
+    end
+    _layer(p, Any[]; title = title, xlabel = xlabel, margins = [60.0, 14.0, 36.0, bottom])
+end
+
+function _dens_panel(D, j, nc; title = "", xlabel = "", bottom = 26.0)
+    nk = size(D, 1) ÷ nc
+    p = _EMPTY_PLOT
+    for c in 1:nc
+        g, d = _kde(D[((c - 1) * nk + 1):(c * nk), j])
+        p = _lines(p, g, d; color = _plot_palette(c), linewidth = 1.5)
+    end
+    _layer(p, Any[]; title = title, xlabel = xlabel, yaxis = false, ylims = (0, nothing), margins = [14.0, 12.0, 36.0, bottom])
+end
+
+"""
+    traceplot(fit; pars)
+
+Trace plots, one row per parameter, chains overlaid. `fit` is a `BrmsFit`, `NutsChains`, a
+draws × parameters matrix, or a DataFrame of draws (with a `.chain` column for several chains).
+`pars` is a name, a prefix (`"b_"`), a Regex, an index, or a vector of these; by default the
+first 8 parameters that are not group-level effects.
+"""
+function traceplot(fit; pars = nothing, width = 760, height = nothing)
+    names, D, nc, _ = _draws(fit)
+    size(D, 1) % nc == 0 || throw(ArgumentError("traceplot: draws are not divisible by chains"))
+    idx, total = _pick(names, pars)
+    k = length(idx)
+    if k == 1
+        p = _trace_panel(D, idx[1], nc; title = "Trace: " * names[idx[1]], xlabel = "iteration", bottom = 46.0)
+        return _layer(p, Any[]; width = width, height = height === nothing ? 320 : height)
+    end
+    panels = Any[_trace_panel(D, j, nc; title = names[j], legend = i == 1, xlabel = i == k ? "iteration" : "",
+                              bottom = i == k ? 46.0 : 26.0) for (i, j) in enumerate(idx)]
+    _figure(panels, 1; title = "Trace" * _shown(k, total), width = width, height = height, cell = (width, 170),
+            rowheights = [i == k ? 190.0 : 170.0 for i in 1:k])
+end
+
+"""
+    plot(fit::BrmsFit; pars), plot(chains::NutsChains; pars)
+
+As brms's `plot(fit)`: for each parameter, the posterior density of each chain (left) and the
+trace of each chain (right). See `traceplot` for `pars`.
+"""
+plot(fit::Union{BrmsFit, NutsChains}; pars = nothing, width = 900, height = nothing) = _trace_density(fit, pars, width, height)
+
+function _trace_density(fit, pars, width, height)
+    names, D, nc, _ = _draws(fit)
+    idx, total = _pick(names, pars)
+    k = length(idx)
+    panels = Any[]
+    for (i, j) in enumerate(idx)
+        b = i == k ? 46.0 : 26.0
+        push!(panels, _dens_panel(D, j, nc; title = names[j], xlabel = i == k ? "value" : "", bottom = b))
+        push!(panels, _trace_panel(D, j, nc; legend = i == 1, xlabel = i == k ? "iteration" : "", bottom = b))
+    end
+    _figure(panels, 2; title = "Posterior draws" * _shown(k, total), width = width, height = height, cell = (width ÷ 2, 170),
+            colwidths = [0.34, 0.66], rowheights = [i == k ? 190.0 : 170.0 for i in 1:k])
+end
+
+"""
+    posteriorplot(fit; pars, prob = 0.5, prob_outer = 0.95, cols)
+
+The posterior density of each parameter, chains pooled, with the central `prob` interval shaded
+darker than the central `prob_outer` interval and the median marked (bayesplot's
+`mcmc_areas`). The x label states the median and the outer interval.
+"""
+function posteriorplot(fit; pars = nothing, prob = 0.5, prob_outer = 0.95, cols = nothing, width = nothing, height = nothing)
+    names, D, _, _ = _draws(fit)
+    idx, total = _pick(names, pars)
+    panels = Any[]
+    for j in idx
+        x = D[:, j]
+        g, d = _kde(x)
+        a, b = quantile(x, (1 - prob_outer) / 2), quantile(x, (1 + prob_outer) / 2)
+        a2, b2 = quantile(x, (1 - prob) / 2), quantile(x, (1 + prob) / 2)
+        med = quantile(x, 0.5)
+        c = _plot_palette(1)
+        inner(lo, hi) = [lo <= g[i] <= hi ? d[i] : NaN for i in eachindex(g)]
+        z = zeros(length(g))
+        p = _layer(_EMPTY_PLOT, [_series(:band, g, z; y2 = inner(a, b), color = c, alpha = 0.18),
+                                 _series(:band, g, z; y2 = inner(a2, b2), color = c, alpha = 0.38),
+                                 _series(:lines, g, d; color = c, width = 1.8),
+                                 _series(:segments, [med], [0.0]; x2 = [med], y2 = [_interp(g, d, med)], color = c, width = 1.8)];
+                   title = names[j], xlabel = "median $(_sig(med)) · $(round(Int, 100prob_outer))% [$(_sig(a)), $(_sig(b))]",
+                   yaxis = false, ylims = (0, nothing))
+        push!(panels, p)
+    end
+    length(panels) == 1 && return _layer(panels[1], Any[]; width = width === nothing ? 520 : width, height = height === nothing ? 340 : height)
+    nc = cols === nothing ? min(3, length(panels)) : Int(cols)
+    _figure(panels, nc; title = "Posterior" * _shown(length(idx), total), width = width, height = height, cell = (300, 230))
+end
+
+function _interp(g, d, x)
+    i = searchsortedlast(g, x)
+    i < 1 && return d[1]
+    i >= length(g) && return d[end]
+    t = (x - g[i]) / (g[i + 1] - g[i])
+    d[i] + t * (d[i + 1] - d[i])
+end
+
+"""
+    intervalplot(fit; pars, prob = 0.5, prob_outer = 0.95)
+
+Posterior intervals, one row per parameter from the top down (bayesplot's `mcmc_intervals`):
+a thick line over the central `prob` interval, a thin one over `prob_outer`, and a point at the
+median. A dashed line marks zero when the intervals span it.
+"""
+function intervalplot(fit; pars = nothing, prob = 0.5, prob_outer = 0.95, width = 620, height = nothing)
+    names, D, _, _ = _draws(fit)
+    idx, total = _pick(names, pars; cap = 30)
+    k = length(idx)
+    q(j, pr) = quantile(D[:, j], pr)
+    ys = Float64[k - i + 1 for i in 1:k]
+    lo = [q(j, (1 - prob_outer) / 2) for j in idx]
+    hi = [q(j, (1 + prob_outer) / 2) for j in idx]
+    lo2 = [q(j, (1 - prob) / 2) for j in idx]
+    hi2 = [q(j, (1 + prob) / 2) for j in idx]
+    med = [q(j, 0.5) for j in idx]
+    c = _plot_palette(1)
+    ss = Any[]
+    minimum(lo) < 0 < maximum(hi) && push!(ss, _series(:vline, [0.0], Float64[]; color = _PLOT_MUTED, width = 1.2, dash = true))
+    append!(ss, [_series(:segments, lo, ys; x2 = hi, y2 = ys, color = c, width = 1.6, label = "$(round(Int, 100prob_outer))%"),
+                 _series(:segments, lo2, ys; x2 = hi2, y2 = ys, color = c, width = 5.5, label = "$(round(Int, 100prob))%"),
+                 _series(:scatter, med, ys; color = _PLOT_INK, alpha = 1, width = 3.5, label = "median")])
+    _layer(_EMPTY_PLOT, ss; yticks = reverse([names[j] for j in idx]), title = "Posterior intervals" * _shown(k, total),
+           width = width, height = height === nothing ? 110 + 30k : height)
+end
+
+"""
+    cornerplot(fit; pars, maxpoints = 1000)
+
+A corner (pairs) plot: each parameter's posterior histogram on the diagonal and the draws of
+each pair below it. Divergent transitions, when there are any, are drawn in red on top. At most
+`maxpoints` evenly spaced draws are drawn per panel.
+"""
+function cornerplot(fit; pars = nothing, maxpoints::Int = 1000, cell::Int = 170)
+    names, D, _, div = _draws(fit)
+    idx, total = _pick(names, pars; cap = 6)
+    k = length(idx)
+    S = size(D, 1)
+    th = S <= maxpoints ? collect(1:S) : unique([round(Int, v) for v in range(1, S; length = maxpoints)])
+    dv = [i for i in 1:S if div[i]]
+    lims = Any[]
+    for j in idx
+        lo, hi = extrema(D[:, j])
+        e = lo == hi ? 0.5 : 0.04 * (hi - lo)
+        push!(lims, (lo - e, hi + e))
+    end
+    L, B = 64.0, 46.0
+    panels = Any[]
+    for r in 1:k, c in 1:k
+        mg = [c == 1 ? L : 8.0, 8.0, 8.0, r == k ? B : 8.0]
+        xl = r == k ? names[idx[c]] : ""
+        if c > r
+            push!(panels, nothing)
+        elseif c == r
+            p = _hist(D[:, idx[c]]; normalize = :pdf, color = _plot_palette(1), alpha = 0.7)
+            push!(panels, _layer(p, Any[]; xlims = lims[c], ylims = (0, nothing), xlabel = xl, ylabel = "", xaxis = r == k,
+                                 yaxis = false, margins = mg))
+        else
+            x = D[:, idx[c]]
+            y = D[:, idx[r]]
+            p = _scatter(x[th], y[th]; color = _plot_palette(1), alpha = 0.3, markersize = 1.6)
+            isempty(dv) || (p = _scatter(p, x[dv], y[dv]; color = _plot_palette(2), alpha = 0.9, markersize = 2.4))
+            push!(panels, _layer(p, Any[]; xlims = lims[c], ylims = lims[r], xlabel = xl, ylabel = c == 1 ? names[idx[r]] : "",
+                                 xaxis = r == k, yaxis = c == 1, margins = mg))
+        end
+    end
+    ttl = (isempty(dv) ? "Pairs" : "Pairs ($(length(dv)) divergent transitions in red)") * _shown(k, total)
+    _figure(panels, k; title = ttl, width = k * cell + L, height = k * cell + B + 36,
+            colwidths = [c == 1 ? cell + L : cell for c in 1:k], rowheights = [r == k ? cell + B : cell for r in 1:k])
+end
+
+"""
+    rankplot(fit; pars, bins = 20)
+
+Rank plots (Vehtari et al. 2021): the draws of all chains are ranked together and each chain's
+ranks are drawn as a histogram outline. Well-mixed chains give flat, overlapping lines near the
+dashed expected count.
+"""
+function rankplot(fit; pars = nothing, bins::Int = 20, cols = nothing, width = nothing, height = nothing)
+    names, D, nc, _ = _draws(fit)
+    nc > 1 || throw(ArgumentError("rankplot needs more than one chain"))
+    idx, total = _pick(names, pars)
+    S = size(D, 1)
+    nk = S ÷ nc
+    edges = [S * b / bins for b in 0:bins]
+    panels = Any[]
+    for (i, j) in enumerate(idx)
+        rk = zeros(S)
+        o = sortperm(D[:, j])
+        for r in 1:S
+            rk[o[r]] = r
+        end
+        p = _EMPTY_PLOT
+        for c in 1:nc
+            cnt = _hist_counts(rk[((c - 1) * nk + 1):(c * nk)] .- 0.5, edges)
+            xs = Float64[]
+            ys = Float64[]
+            for b in 1:bins
+                push!(xs, edges[b], edges[b + 1])
+                push!(ys, cnt[b], cnt[b])
+            end
+            p = _lines(p, xs, ys; color = _plot_palette(c), linewidth = 1.6, label = i == 1 ? "Chain $c" : "")
+        end
+        p = _hline(p, nk / bins)
+        push!(panels, _layer(p, Any[]; title = names[j], xlabel = "rank", ylims = (0, nothing)))
+    end
+    length(panels) == 1 && return _layer(panels[1], Any[]; width = width === nothing ? 560 : width, height = height === nothing ? 360 : height)
+    ncol = cols === nothing ? min(3, length(panels)) : Int(cols)
+    _figure(panels, ncol; title = "Rank plots" * _shown(length(idx), total), width = width, height = height, cell = (320, 240))
+end
+
+# ----------------------------------------------------------------- posterior predictive checks
+
+# the empirical CDF as a step line
+function _ecdf_xy(v)
+    o = sort(_finite(v))
+    n = length(o)
+    xs = Float64[o[1]]
+    ys = Float64[0.0]
+    for i in 1:n
+        push!(xs, o[i], i < n ? o[i + 1] : o[i])
+        push!(ys, i / n, i / n)
+    end
+    (xs, ys)
+end
+
+_isdiscrete(y) = all(isinteger, y) && length(unique(y)) <= 30
+
+"""
+    ppcheck(fit::BrmsFit; type, ndraws, stat = mean)
+    ppcheck(y, yrep; type, ndraws, stat = mean)
+
+Posterior predictive check of the observed `y` against replicated data sets `yrep` (draws ×
+observations), as brms's `pp_check`. `type`:
+
+- `:dens_overlay`: the density of `y` over that of each replicate (default for continuous `y`);
+- `:bars`: counts of each value of `y` as bars, with the median and 90% interval of the
+  replicated counts (default when `y` is integer with at most 30 distinct values);
+- `:ecdf_overlay`: empirical CDFs of `y` and of each replicate;
+- `:hist`: the histogram of all replicates pooled, with that of `y` as an outline;
+- `:stat`: the histogram of `stat` (a function such as `mean`, `sd` or `maximum`) over the
+  replicates, with `stat(y)` marked and the posterior predictive p-value P(T(yrep) ≥ T(y)).
+
+The overlays use `ndraws` evenly spaced draws (default 50); `:stat` and `:bars` use all of them.
+"""
+function ppcheck(y::AbstractVector, yrep::AbstractMatrix; type = nothing, ndraws = nothing, stat = mean, width = 640, height = 400)
+    yv = _pf64(y)
+    size(yrep, 2) == length(yv) || throw(DimensionMismatch("yrep needs one column per observation ($(length(yv))); got $(size(yrep, 2))"))
+    t = type === nothing ? (_isdiscrete(yv) ? :bars : :dens_overlay) : Symbol(type)
+    S = size(yrep, 1)
+    S > 0 || throw(ArgumentError("yrep has no draws"))
+    nd = ndraws === nothing ? (t in (:stat, :bars) ? S : 50) : Int(ndraws)
+    rows = S <= nd ? collect(1:S) : unique([round(Int, v) for v in range(1, S; length = nd)])
+    R = Float64.(yrep[rows, :])
+    rep = _plot_palette(1)
+    p = _layer(_EMPTY_PLOT, Any[]; width = width, height = height)
+    if t === :dens_overlay
+        for s in 1:size(R, 1)
+            g, d = _kde(R[s, :])
+            p = _lines(p, g, d; color = rep, alpha = 0.3, linewidth = 1, label = s == 1 ? "y_rep" : "")
+        end
+        g, d = _kde(yv)
+        p = _lines(p, g, d; color = _PLOT_INK, linewidth = 2.4, label = "y")
+        return _layer(p, Any[]; title = "Posterior predictive check", xlabel = "y", ylabel = "density", ylims = (0, nothing))
+    elseif t === :ecdf_overlay
+        for s in 1:size(R, 1)
+            e = _ecdf_xy(R[s, :])
+            p = _lines(p, e[1], e[2]; color = rep, alpha = 0.3, linewidth = 1, label = s == 1 ? "y_rep" : "")
+        end
+        e = _ecdf_xy(yv)
+        p = _lines(p, e[1], e[2]; color = _PLOT_INK, linewidth = 2.2, label = "y")
+        return _layer(p, Any[]; title = "Posterior predictive check", xlabel = "y", ylabel = "ECDF", ylims = (0, 1))
+    elseif t === :hist
+        e = _hist_edges(_finite(vcat(vec(R), yv)), nothing)
+        p = _hist(p, vec(R); bins = e, normalize = :pdf, color = rep, alpha = 0.45, label = "y_rep")
+        h = _hist_heights(_finite(yv), e, :pdf)
+        xs = Float64[e[1]]
+        ys = Float64[0.0]
+        for b in eachindex(h)
+            push!(xs, e[b], e[b + 1])
+            push!(ys, h[b], h[b])
+        end
+        push!(xs, e[end])
+        push!(ys, 0.0)
+        p = _lines(p, xs, ys; color = _PLOT_INK, linewidth = 2, label = "y")
+        return _layer(p, Any[]; title = "Posterior predictive check", xlabel = "y", ylabel = "density")
+    elseif t === :stat
+        T = [Float64(stat(R[s, :])) for s in 1:size(R, 1)]
+        ty = Float64(stat(yv))
+        pv = count(>=(ty), T) / length(T)
+        p = _hist(p, T; color = rep, alpha = 0.6, label = "T(y_rep)")
+        p = _layer(p, [_series(:vline, [ty], Float64[]; color = _PLOT_INK, width = 2.5, label = "T(y)")])
+        return _layer(p, Any[]; title = "Posterior predictive check: T = $(_fname(stat))",
+                      xlabel = "T = $(_fname(stat)) · P(T(y_rep) ≥ T(y)) = $(_sig(pv))", ylabel = "draws")
+    elseif t === :bars
+        ks = sort(unique(vcat(_finite(yv), _finite(vec(R)))))
+        length(ks) <= 200 || throw(ArgumentError("ppcheck: type = :bars is for discrete data with few distinct values"))
+        obs = [Float64(count(==(k), yv)) for k in ks]
+        reps = [[Float64(count(==(k), R[s, :])) for s in 1:size(R, 1)] for k in ks]
+        lo = [quantile(r, 0.05) for r in reps]
+        hi = [quantile(r, 0.95) for r in reps]
+        md = [quantile(r, 0.5) for r in reps]
+        p = _bar(p, ks, obs; color = rep, alpha = 0.45, label = "y")
+        p = _layer(p, [_series(:segments, ks, lo; x2 = ks, y2 = hi, color = _PLOT_INK, width = 2),
+                       _series(:scatter, ks, md; color = _PLOT_INK, alpha = 1, width = 3.5, label = "y_rep median, 90%")])
+        return _layer(p, Any[]; title = "Posterior predictive check", xlabel = "y", ylabel = "count")
+    end
+    throw(ArgumentError("ppcheck: type must be :dens_overlay, :bars, :ecdf_overlay, :hist or :stat; got $(repr(t))"))
+end
+
+function ppcheck(fit::BrmsFit; type = nothing, ndraws = nothing, stat = mean, width = 640, height = 400)
+    y = _pf64(fit.model.y)
+    t = type === nothing ? (_isdiscrete(y) ? :bars : :dens_overlay) : Symbol(type)
+    S = size(fit.draws, 1)
+    nd = ndraws === nothing ? (t in (:stat, :bars) ? S : 50) : Int(ndraws)
+    idx = S <= nd ? collect(1:S) : unique([round(Int, v) for v in range(1, S; length = nd)])
+    spec = _brm_evalspec(fit, nothing)
+    U = fit.udraws[:, idx]
+    yrep = _brm_rng(fit.model.family.name, fit.model.family.link, _brm_eval(spec, U, :eta), _brm_eval(spec, U, :aux), spec.trials)
+    ppcheck(y, yrep; type = t, ndraws = length(idx), stat = stat, width = width, height = height)
+end

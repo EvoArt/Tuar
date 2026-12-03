@@ -1133,6 +1133,52 @@ function residuals(m::GeneralizedLinearModel; type::Symbol = :deviance)
     throw(ArgumentError("residuals: type must be :deviance, :pearson, :response or :working"))
 end
 
+# hat values: the diagonal of W½X(X'WX)⁻¹X'W½, W the prior weights (lm) or the working weights at
+# the estimate (glm); dropped (collinear) columns are left out
+function _leverage(X, w::Vector{Float64})
+    X = Float64.(X)
+    n = size(X, 1)
+    A, _ = _xtwx(X, w, zeros(n))
+    U, piv, rank = _pchol(A, -1.0)
+    V = _pred_inv(U, piv, rank)
+    keep = [j for j in 1:size(X, 2) if isfinite(V[j, j])]
+    h = zeros(n)
+    for i in 1:n
+        s = 0.0
+        for a in keep
+            for b in keep
+                s += X[i, a] * V[a, b] * X[i, b]
+            end
+        end
+        h[i] = w[i] * s
+    end
+    h
+end
+
+"""
+    leverage(m)
+
+The leverage (hat value) of each observation of a linear model or GLM, as R's `hatvalues`.
+"""
+leverage(m::LinearModel) = _leverage(m.X, isempty(m.wts) ? ones(length(m.y)) : Float64.(m.wts))
+leverage(m::GeneralizedLinearModel) = _leverage(m.X, m.st.wrkwt)
+
+"""
+    cooksdistance(m)
+
+Cook's distance of each observation: (rᵢ / (1 - hᵢ))² hᵢ / (φ p) with Pearson residuals r,
+leverages h, dispersion φ and rank p, as R's `cooks.distance` (and GLM.jl's for linear models).
+"""
+function cooksdistance(m::LinearModel)
+    h = leverage(m)
+    r = residuals(m) .* sqrt.(isempty(m.wts) ? ones(length(m.y)) : Float64.(m.wts))
+    (r ./ (1 .- h)) .^ 2 .* h ./ (dispersion(m, true) * m.rank)
+end
+function cooksdistance(m::GeneralizedLinearModel)
+    h = leverage(m)
+    (residuals(m; type = :pearson) ./ (1 .- h)) .^ 2 .* h ./ (dispersion(m, true) * m.rank)
+end
+
 function confint(m::GeneralizedLinearModel; level = 0.95)
     se = stderror(m)
     q = quantile(Normal(), (1 - level) / 2)

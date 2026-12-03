@@ -146,7 +146,9 @@ fn dashboard_can_render_bars_and_index_table_columns() {
     let first = notebook.cells().next().unwrap().2;
     assert!(
         matches!(first.display, Some(Display::Svg(ref svg))
-        if svg.matches("fill=\"#235747\"").count() == 3),
+        // one group in the bar colour; the bar of height 0 draws nothing
+        if svg.matches("<g fill=\"#235747\"").count() == 1
+            && svg.split("<g fill=\"#235747\"").nth(1).unwrap().split("</g>").next().unwrap().matches("<rect ").count() == 2),
         "{first:?}"
     );
     assert_eq!(scalar(&notebook, 2), Some("11"));
