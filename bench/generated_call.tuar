@@ -1,0 +1,19 @@
+# A loop calling a @generated function. Julia runs the generator once per argument type; the
+# cost measured here is the per-call overhead of the generated method.
+@generated function addone(x)
+    x <: Integer ? :(x + 1) : :(x + 1.0)
+end
+function run(n)
+    s = 0
+    for i in 1:n
+        s += addone(i)
+    end
+    s
+end
+tf0 = time_ns()
+run(10)
+tf = (time_ns() - tf0) / 1e9
+t0 = time_ns()
+r = run(200_000)
+t1 = time_ns()
+println("RESULT generated_call ", (t1 - t0) / 1e9, " ", r, " ", tf)

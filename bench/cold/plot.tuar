@@ -1,0 +1,5 @@
+# Cold start of the first plot: a scatter with a fitted line, written as SVG by a fresh process
+# (tools/cluster/run_cold.sh times whole runs; PLAN.md's target is < 50 ms). Tuar only.
+x = collect(1.0:50.0)
+y = 2.0 .+ 0.5 .* x .+ sin.(x)
+savefig("cold_plot.svg", plot(scatter(x, y; label = "data"), v -> 2 + 0.5v; label = "fit"))
