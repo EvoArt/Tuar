@@ -281,6 +281,7 @@ struct _BrmModel
     b_priors::Matrix{Float64}
     aux_priors::Matrix{Float64}
     prior_rows             # (class, coef, group, prior text, source) per parameter
+    data::DataFrame        # the columns the model reads, on the rows it used (for conditional_effects)
 end
 
 # brms's names for design columns: StatsModels' "group: b" is R's "groupb", "x & z" is "x:z";
@@ -458,8 +459,10 @@ function _brm_model(f::FormulaTerm, df::DataFrame, fam::BrmsFamily, prior)
         known = p.class in ("Intercept", "b", "sd", "cor") || p.class in an
         known || throw(ArgumentError("brm: no parameters of class :$(p.class) in this model (classes: $(join(vcat(["Intercept", "b", "sd", "cor"], an), ", ")))"))
     end
+    used = unique(syms)
+    data = DataFrame(Any[_mf_col(df, s)[1][rows] for s in used], used)
     return _BrmModel(f, fam, yterm, adds, sch, icpt, bnames, X, means, y, trials, weights, groups, int_prior, b_priors,
-                     aux_priors, rowsP)
+                     aux_priors, rowsP, data)
 end
 
 # The model as the compiled sampler takes it (crates/tuar-vm/src/bayes/mod.rs `model_from`).
@@ -680,7 +683,8 @@ end
 
 # the spec for new data (population design centred by the training means, group levels coded by
 # the training levels)
-function _brm_newspec(fit::BrmsFit, newdata)
+# `re = false` leaves out the group-level effects (brms's re_formula = NA)
+function _brm_newspec(fit::BrmsFit, newdata; re::Bool = true)
     m = fit.model
     df = newdata isa DataFrame ? newdata : DataFrame(; newdata...)
     syms = Symbol[]
@@ -708,6 +712,7 @@ function _brm_newspec(fit::BrmsFit, newdata)
     gs = []
     for g in m.groups
         Z = _modelmatrix(g.sch, df, rows)
+        re || (Z = zeros(size(Z, 1), size(Z, 2)))
         _, vals = _levels_of(df, collect(g.term.group), rows)
         idx = _levelcodes(vals, g.levels)
         k = findfirst(==(0), idx)

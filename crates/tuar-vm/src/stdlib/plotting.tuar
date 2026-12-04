@@ -24,8 +24,8 @@ struct PlotSeries
     label::String
 end
 
-# xlims, ylims: [lo, hi], NaN for automatic. yticks: category names at y = 1, 2, ... (empty for
-# numeric). xaxis, yaxis: draw tick labels. margins: [left, right, top, bottom] pixels, or empty.
+# xlims, ylims: [lo, hi], NaN for automatic. yticks, xticks: category names at 1, 2, ... (empty
+# for numeric). xaxis, yaxis: draw tick labels. margins: [left, right, top, bottom] pixels, or empty.
 struct Plot
     series
     title::String
@@ -40,6 +40,7 @@ struct Plot
     yaxis::Bool
     legend::Bool
     margins::Vector{Float64}
+    xticks::Vector{String}
 end
 
 # panels: Plot, Plot3 or nothing (an empty cell), row by row. colwidths, rowheights: relative
@@ -110,20 +111,21 @@ function _xy(x, y)
     (xx, yy)
 end
 
-const _EMPTY_PLOT = Plot(Any[], "", "", "", 640, 400, [NaN, NaN], [NaN, NaN], String[], true, true, true, Float64[])
+const _EMPTY_PLOT = Plot(Any[], "", "", "", 640, 400, [NaN, NaN], [NaN, NaN], String[], true, true, true, Float64[], String[])
 
 # Add layers to a plot, and set any plot-level keyword given. Every plotting function ends here,
 # so they all take the same keywords: title, xlabel, ylabel, xlims, ylims, legend, width, height.
 function _layer(p::Plot, ss; title = p.title, xlabel = p.xlabel, ylabel = p.ylabel, xlims = nothing, ylims = nothing,
                 legend = p.legend, width = p.width, height = p.height, yticks = p.yticks, xaxis = p.xaxis,
-                yaxis = p.yaxis, margins = p.margins)
+                yaxis = p.yaxis, margins = p.margins, xticks = p.xticks)
     v = copy(p.series)
     for s in ss
         push!(v, s.color == "" ? _recolor(s, _nextcolor(v)) : s)
     end
     Plot(v, string(title), string(xlabel), string(ylabel), Int(width), Int(height),
          xlims === nothing ? p.xlims : _plot_lims(xlims), ylims === nothing ? p.ylims : _plot_lims(ylims),
-         String[string(t) for t in yticks], Bool(xaxis), Bool(yaxis), Bool(legend), _pf64(margins))
+         String[string(t) for t in yticks], Bool(xaxis), Bool(yaxis), Bool(legend), _pf64(margins),
+         String[string(t) for t in xticks])
 end
 
 # ------------------------------------------------------------------------------- primitives
@@ -1208,4 +1210,159 @@ function ppcheck(fit::BrmsFit; type = nothing, ndraws = nothing, stat = mean, wi
     U = fit.udraws[:, idx]
     yrep = _brm_rng(fit.model.family.name, fit.model.family.link, _brm_eval(spec, U, :eta), _brm_eval(spec, U, :aux), spec.trials)
     ppcheck(y, yrep; type = t, ndraws = length(idx), stat = stat, width = width, height = height)
+end
+
+# ------------------------------------------------------------------------ conditional effects
+
+# The effects to show: each population-level variable, then each pair of variables that
+# interact in one term (as brms's default). `effects`: a Symbol, "x", "x:z", or a vector of them.
+function _ce_effects(m, effects)
+    terms = [t for t in m.formula.rhs if !(t isa GroupTerm)]
+    vars = Symbol[]
+    for t in terms
+        for s in _syms_of(t)
+            s in vars || push!(vars, s)
+        end
+    end
+    if effects === nothing
+        out = Any[[s] for s in vars]
+        for t in terms
+            v = _syms_of(t)
+            length(v) == 2 && !(v in out) && push!(out, v)
+        end
+        return out
+    end
+    list = effects isa Union{Symbol, AbstractString} ? Any[effects] : collect(effects)
+    out = Any[]
+    for e in list
+        v = e isa Symbol ? [e] : Symbol[Symbol(strip(x)) for x in split(string(e), ':')]
+        1 <= length(v) <= 2 && (length(v) == 1 || v[1] != v[2]) ||
+            throw(ArgumentError("conditional_effects: an effect is one variable, :x, or two, \"x:z\"; got $(repr(e))"))
+        for s in v
+            s in vars || throw(ArgumentError("conditional_effects: $s is not a population-level variable of the model (variables: $(join([string(x) for x in vars], ", ")))"))
+        end
+        push!(out, v)
+    end
+    return out
+end
+
+_ce_mean(v) = sum(v) / length(v)
+_ce_sd(v) = (mu = _ce_mean(v); length(v) > 1 ? sqrt(sum(abs2, v .- mu) / (length(v) - 1)) : 0.0)
+# where a variable is held when it is not the one shown: the mean, or the first (reference) level
+_ce_ref(col) = _isnumeric(col) ? _ce_mean(Float64.(col)) : sort(unique(col))[1]
+# deterministic jitter in [-a, a] for the i-th point
+_ce_jitter(i, a) = ((i * 0.6180339887) % 1 - 0.5) * 2a
+
+"""
+    conditional_effects(fit; effects, conditions, method = :epred, prob = 0.95, points = false, n = 100)
+
+The fitted response against each predictor, with the other predictors held at their means
+(numeric) or reference levels (factors), as brms's `conditional_effects`. A numeric predictor
+gets a line (the posterior median) and a band (the central `prob` interval); a factor gets a
+point and an interval per level. Group-level effects are left out (brms's `re_formula = NA`), and
+a binomial model shows the probability of success (trials = 1).
+
+- `effects`: what to show. By default every population-level variable, and every pair that
+  interacts in the formula. `:x`, `"x:z"` (x along the axis, one line per level of z; a numeric
+  z at its mean and mean ± sd), or a vector of these.
+- `conditions`: values to hold other variables at, as a NamedTuple: `(z = 1, g = "b")`.
+- `method`: `:epred` (expected response), `:linpred` (linear predictor) or `:predict`
+  (posterior predictive draws, so the band covers new observations).
+- `points = true`: the data behind each effect.
+
+One effect gives a plot; several give a figure (`cols` columns).
+"""
+function conditional_effects(fit::BrmsFit; effects = nothing, conditions = nothing, method = :epred, prob = 0.95,
+                             points::Bool = false, n::Int = 100, cols = nothing, width = nothing, height = nothing)
+    m = fit.model
+    method = Symbol(method)
+    method in (:epred, :linpred, :predict) ||
+        throw(ArgumentError("conditional_effects: method must be :epred, :linpred or :predict; got $(repr(method))"))
+    0 < prob < 1 || throw(ArgumentError("conditional_effects: prob must be between 0 and 1"))
+    list = _ce_effects(m, effects)
+    d = m.data
+    cn = [Symbol(s) for s in names(d)]
+    col(s) = _mf_col(d, s)[1]
+    refs = Dict{Symbol, Any}()
+    for s in cn
+        refs[s] = _ce_ref(col(s))
+    end
+    for a in m.adds
+        a.name == "trials" && a.args[1] isa Symbol && (refs[a.args[1]] = 1)
+    end
+    if conditions !== nothing
+        for k in keys(conditions)
+            Symbol(k) in cn || throw(ArgumentError("conditional_effects: conditions: the model has no variable $k (variables: $(join(names(d), ", ")))"))
+            refs[Symbol(k)] = conditions[k]
+        end
+    end
+    fam = m.family
+    yname = _fkey(m.yterm)
+    ylabel = method === :linpred ? (fam.link == "identity" ? yname : "$(fam.link)(E[$yname])") :
+             fam.name == "bernoulli" ? "P($yname = 1)" : fam.name == "binomial" ? "$yname / trials" : yname
+    yobs = fam.name == "binomial" && !isempty(m.trials) ? m.y ./ m.trials : m.y
+    pct = round(Int, 100prob) == 100prob ? string(round(Int, 100prob)) : string(100prob)
+    head = (method === :predict ? "Posterior predictions" : "Conditional effects") * " · median and $pct% interval"
+    panels = Any[]
+    for v in list
+        x = v[1]
+        z = length(v) == 2 ? v[2] : nothing
+        cx = col(x)
+        xnum = _isnumeric(cx)
+        xs = xnum ? collect(range(minimum(Float64.(cx)), maximum(Float64.(cx)); length = n)) : sort(unique(cx))
+        if z === nothing
+            zs = Any[nothing]
+            zl = [""]
+        elseif _isnumeric(col(z))
+            cz = Float64.(col(z))
+            mu = _ce_mean(cz)
+            sd = _ce_sd(cz)
+            zs = Any[mu - sd, mu, mu + sd]
+            zl = ["$z = " * replace(_sig(t), "-" => "−") for t in zs]
+        else
+            zs = Any[l for l in sort(unique(col(z)))]
+            zl = ["$z = $l" for l in zs]
+        end
+        nx = length(xs)
+        N = nx * length(zs)
+        nd = DataFrame(Any[s == x ? repeat(xs, length(zs)) : s == z ? vcat([fill(t, nx) for t in zs]...) : fill(refs[s], N)
+                           for s in cn], cn)
+        spec = _brm_newspec(fit, nd; re = false)
+        M = method === :predict ?
+            _brm_rng(fam.name, fam.link, _brm_eval(spec, fit.udraws, :eta), _brm_eval(spec, fit.udraws, :aux), spec.trials) :
+            _brm_eval(spec, fit.udraws, method === :epred ? :epred : :eta)
+        med = [quantile(M[:, i], 0.5) for i in 1:N]
+        lo = [quantile(M[:, i], (1 - prob) / 2) for i in 1:N]
+        hi = [quantile(M[:, i], (1 + prob) / 2) for i in 1:N]
+        pos = xnum ? Float64.(xs) : collect(1.0:nx)
+        L = length(zs)
+        ss = Any[]
+        if xnum
+            for k in 1:L
+                r = ((k - 1) * nx + 1):(k * nx)
+                push!(ss, _series(:band, pos, lo[r]; y2 = hi[r], color = k, alpha = L == 1 ? 0.25 : 0.16))
+            end
+        end
+        if points && method !== :linpred
+            px = xnum ? Float64.(cx) : [Float64(findfirst(==(t), xs)) + _ce_jitter(i, 0.12) for (i, t) in enumerate(cx)]
+            push!(ss, _series(:scatter, px, yobs; color = _PLOT_INK, alpha = 0.35, width = 2.2))
+        end
+        for k in 1:L
+            r = ((k - 1) * nx + 1):(k * nx)
+            if xnum
+                push!(ss, _series(:lines, pos, med[r]; color = k, width = 2.2, label = zl[k]))
+            else
+                off = L == 1 ? 0.0 : ((k - 1) / (L - 1) - 0.5) * 0.4
+                push!(ss, _series(:segments, pos .+ off, lo[r]; x2 = pos .+ off, y2 = hi[r], color = k, width = 2))
+                push!(ss, _series(:scatter, pos .+ off, med[r]; color = k, alpha = 1, width = 4, label = zl[k]))
+            end
+        end
+        push!(panels, _layer(_EMPTY_PLOT, ss; xlabel = string(x), ylabel = ylabel,
+                             xticks = xnum ? String[] : [string(t) for t in xs]))
+    end
+    k = length(panels)
+    k == 1 && return _layer(panels[1], Any[]; title = head, width = width === nothing ? 640 : width,
+                            height = height === nothing ? 420 : height)
+    c = cols === nothing ? (k <= 3 ? k : ceil(Int, sqrt(k))) : Int(cols)
+    _figure(panels, c; title = head, width = width, height = height)
 end

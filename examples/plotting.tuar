@@ -27,7 +27,8 @@ dc = DataFrame(x = randn(120))
 dc.y = [rand(Poisson(exp(0.3 + 0.7 * v))) for v in dc.x]
 savefig("glm.svg", plot(glm(@formula(y ~ x), dc, Poisson())))
 
-# The Bayesian workflow: draws, traces, posteriors, intervals, pairs, ranks, predictive checks
+# The Bayesian workflow: draws, traces, posteriors, intervals, pairs, ranks, predictive checks,
+# conditional effects
 fit = brm(@formula(y ~ x + z), df; chains = 4, iter = 1000, seed = 1)
 savefig("brm.svg", plot(fit))
 savefig("trace.svg", traceplot(fit))
@@ -39,6 +40,13 @@ savefig("ppcheck.svg", ppcheck(fit))
 savefig("ppcheck_stat.svg", ppcheck(fit; type = :stat, stat = maximum))
 fp = brm(@formula(y ~ x), dc, Poisson(); chains = 4, iter = 1000, seed = 2)
 savefig("ppcheck_bars.svg", ppcheck(fp))
+
+# Conditional effects: the fitted response against each predictor, others held fixed
+de = DataFrame(x = randn(150), dose = rand(["low", "mid", "high"], 150))
+de.y = [Int(rand() < 1 / (1 + exp(-(-0.4 + 1.2 * de.x[i] + (de.dose[i] == "high" ? 1.0 : 0.0))))) for i in 1:150]
+fb = brm(@formula(y ~ x * dose), de, Bernoulli(); chains = 4, iter = 1000, seed = 3)
+savefig("effects.svg", conditional_effects(fit))
+savefig("effects_bern.svg", conditional_effects(fb; effects = ["x", "x:dose"], points = true))
 
 # Several plots side by side
 savefig("layout.svg", plot(plot(Gamma(2, 1)), hist(randn(500)), plot(sin, -π, π), density(randn(500))))

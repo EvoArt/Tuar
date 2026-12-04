@@ -70,3 +70,22 @@ println(p.xlabel)
 f = plot(scatter([1, 2], [1, 2]), plot(Normal()), plot(sin, 0, 1))
 println(f, " ", f.cols)
 println(startswith(svg(f), "<svg"), " ", occursin("Normal(μ=0, σ=1)", svg(f)))
+
+# conditional effects of a brm fit: every variable by default, factors on a category axis
+dg = DataFrame(x = [0.1, 0.5, 0.9, 1.3, 1.7, 2.1, 2.5, 2.9, 0.3, 1.1, 1.9, 2.7],
+               g = ["a", "b", "c", "a", "b", "c", "a", "b", "c", "a", "b", "c"],
+               y = [1.2, 2.1, 2.9, 2.0, 3.1, 3.4, 2.9, 4.0, 2.1, 1.8, 3.3, 4.2])
+fit = brm(@formula(y ~ x * g), dg; chains = 1, iter = 300, seed = 1)
+ce = conditional_effects(fit)
+println(ce, " ", [p.xlabel for p in ce.panels], " ", ce.panels[2].xticks, " ", [s.label for s in ce.panels[3].series if s.label != ""])
+# the line is the posterior median of the expected response, g held at its reference level
+p = conditional_effects(fit; effects = :x, n = 3)
+E = posterior_epred(fit; newdata = DataFrame(x = p.series[2].x, g = fill("a", 3)))
+println(p.series[2].y == [quantile(E[:, i], 0.5) for i in 1:3], " ", p.title)
+p = conditional_effects(fit; effects = "g", conditions = (x = 2.0,), points = true)
+println([s.kind for s in p.series], " ", p.xticks, " ", occursin(">b</text>", svg(p)))
+try
+    conditional_effects(fit; effects = :w)
+catch e
+    println(sprint(showerror, e))
+end

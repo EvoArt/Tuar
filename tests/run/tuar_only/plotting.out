@@ -24,3 +24,7 @@ rect [0.0, 1.0, 2.0, 0.0] [0.0, 0.1499999999999999, 0.1499999999999999, 0.0] [0.
 T = maximum · P(T(y_rep) ≥ T(y)) = 1.0
 PlotFigure(3 panels, 1260×320) 3
 true true
+PlotFigure(3 panels, 1260×356) ["x", "g", "x"] ["a", "b", "c"] ["g = a", "g = b", "g = c"]
+true Conditional effects · median and 95% interval
+[:scatter, :segments, :scatter] ["a", "b", "c"] true
+ArgumentError: conditional_effects: w is not a population-level variable of the model (variables: x, g)

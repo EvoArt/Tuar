@@ -49,6 +49,7 @@ struct Panel {
     xlims: [f64; 2],
     ylims: [f64; 2],
     yticks: Vec<String>,
+    xticks: Vec<String>,
     xaxis: bool,
     yaxis: bool,
     legend: bool,
@@ -176,7 +177,7 @@ fn parse_series(it: &Interp, item: &Value) -> Result<Series, Ctrl> {
     })
 }
 fn parse_plot(it: &Interp, v: &Value) -> Result<Panel, Ctrl> {
-    let f = fields(it, v, "Plot", 13)?;
+    let f = fields(it, v, "Plot", 14)?;
     let series = items(it, &f[0], "plot series")?
         .iter()
         .map(|s| parse_series(it, s))
@@ -195,6 +196,7 @@ fn parse_plot(it: &Interp, v: &Value) -> Result<Panel, Ctrl> {
         xlims: pair(it, &f[6])?,
         ylims: pair(it, &f[7])?,
         yticks: strings(it, &f[8])?,
+        xticks: strings(it, &f[13])?,
         xaxis: boolean(it, &f[9])?,
         yaxis: boolean(it, &f[10])?,
         legend: boolean(it, &f[11])?,
@@ -839,10 +841,16 @@ fn layout<'a>(p: &'a Panel, left: f64, top: f64, width: f64, height: f64, fixed:
     let (xr, yr, floor0) = extent(p);
     let cat = p.yticks.len();
     let has_data = xr.0 <= xr.1 || yr.0 <= yr.1;
-    if !has_data && !(p.xlims.iter().all(|v| v.is_finite()) && (cat > 0 || p.ylims.iter().all(|v| v.is_finite()))) {
+    if !has_data && !((!p.xticks.is_empty() || p.xlims.iter().all(|v| v.is_finite())) && (cat > 0 || p.ylims.iter().all(|v| v.is_finite()))) {
         return None;
     }
-    let x = resolve(xr, p.xlims, false);
+    let x = if !p.xticks.is_empty() {
+        let lo = if p.xlims[0].is_finite() { p.xlims[0] } else { 0.4 };
+        let hi = if p.xlims[1].is_finite() { p.xlims[1] } else { p.xticks.len() as f64 + 0.6 };
+        (lo, hi)
+    } else {
+        resolve(xr, p.xlims, false)
+    };
     let y = if cat > 0 {
         let lo = if p.ylims[0].is_finite() { p.ylims[0] } else { 0.4 };
         let hi = if p.ylims[1].is_finite() { p.ylims[1] } else { cat as f64 + 0.6 };
@@ -919,6 +927,17 @@ fn y_ticks(p: &Panel, y: (f64, f64), h: f64) -> (Vec<f64>, Vec<String>) {
     (t, l)
 }
 
+/// Tick positions and labels on the x axis: the categories, or nice numbers for a plot area
+/// `w` pixels wide.
+fn x_ticks(p: &Panel, x: (f64, f64), w: f64) -> (Vec<f64>, Vec<String>) {
+    if !p.xticks.is_empty() {
+        return ((1..=p.xticks.len()).map(|k| k as f64).collect(), p.xticks.clone());
+    }
+    let (t, step) = nice_ticks(x.0, x.1, (w / 78.0).clamp(2.0, 10.0));
+    let l = tick_labels(&t, step);
+    (t, l)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_panel(out: &mut String, p: &Panel, id: &str, left: f64, top: f64, width: f64, height: f64, fixed: Option<[f64; 4]>) {
     let Some(Layout { x: (x0, x1), y: (y0, y1), m: [ml, mr, mt, mb], legend, place }) = layout(p, left, top, width, height, fixed) else {
@@ -978,17 +997,21 @@ fn render_panel(out: &mut String, p: &Panel, id: &str, left: f64, top: f64, widt
             );
         }
     }
-    let (xt, step) = nice_ticks(x0, x1, ((pr - pl) / 78.0).clamp(2.0, 10.0));
-    for (t, l) in xt.iter().zip(tick_labels(&xt, step)) {
+    let (xt, xl) = x_ticks(p, (x0, x1), pr - pl);
+    for (t, l) in xt.iter().zip(xl) {
+        if *t < x0.min(x1) || *t > x0.max(x1) {
+            continue;
+        }
         let x = sx(*t);
-        if cat == 0 {
+        if cat == 0 && p.xticks.is_empty() {
             let _ = write!(out, "<path d=\"M{x:.1} {pt:.1}V{pb:.1}\" stroke=\"{GRID_X}\"/>");
         }
         if p.xaxis {
             let _ = write!(
                 out,
-                "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11\" fill=\"{INK_TICK}\">{}</text>",
+                "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11\" fill=\"{}\">{}</text>",
                 pb + 16.0,
+                if p.xticks.is_empty() { INK_TICK } else { INK_LABEL },
                 escape(&l)
             );
         }
@@ -1170,7 +1193,7 @@ pub fn b_svg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     };
     let (panels, cols, w, h, title, colw, rowh) = match name.as_str() {
         "Plot" | "Plot3" => {
-            let (n, wi) = if name == "Plot" { (13, 4) } else { (9, 7) };
+            let (n, wi) = if name == "Plot" { (14, 4) } else { (9, 7) };
             let f = fields(it, &a[0], &name, n)?;
             let (w, h) = (number(it, &f[wi])?, number(it, &f[wi + 1])?);
             (vec![parse_pane(it, &a[0])?], 1, w, h, String::new(), vec![], vec![])
