@@ -12,8 +12,9 @@
 // set in the document's font; printed output and other values come back as raw text. A trailing
 // semicolon hides a chunk's value. `echo: true` shows the code too.
 //
-// Typst calls plugins as pure functions, so each chunk runs the chunks before it again: a
-// document's cost grows with the square of its number of chunks.
+// Each call passes the code of every chunk before it. The plugin keeps its session between calls
+// and, when that code is what it has already run, runs only the new chunk; otherwise (after an
+// edit, say) it runs the earlier chunks again first.
 
 #let _tuar = plugin("tuar.wasm")
 #let _chunks = state("tuar-chunks", ())
@@ -39,8 +40,12 @@
   _chunks.update(c => c + (code,))
 }
 
-// The value of an expression, as text. It runs after the chunks before it, and is not rerun.
-#let tuar-inline(code) = context {
-  let r = _run(_source(code), "inline")
-  if r.error != none { text(fill: red.darken(30%), "??") } else { r.value }
+// The value of an expression, as text. Like a chunk, it runs after the chunks before it.
+#let tuar-inline(code) = {
+  let code = _source(code)
+  context {
+    let r = _run(code, "inline")
+    if r.error != none { text(fill: red.darken(30%), "??") } else { r.value }
+  }
+  _chunks.update(c => c + (code,))
 }

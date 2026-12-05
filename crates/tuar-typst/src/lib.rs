@@ -1,10 +1,16 @@
 //! Tuar as a Typst plugin, built for wasm32-unknown-unknown (no WASI: Typst provides none) and
 //! packaged by `tools/typst/build.sh`; `tools/typst/tuar.typ` is its Typst side.
 //!
-//! Typst calls plugin functions as pure functions, so there is no session between calls:
-//! `run(earlier, code, kind)` runs the earlier chunks of the document again (their output
-//! discarded), then `code`, and returns what it gave as JSON (`docshow::Outcome`). Plots come
-//! back as CeTZ code. `kind` is `block` or `inline`; earlier chunks are separated by NUL bytes.
+//! `run(earlier, code, kind)` runs `code` after the earlier chunks of the document and returns
+//! what it gave as JSON (`docshow::Outcome`); plots come back as CeTZ code. `kind` is `block` or
+//! `inline`; earlier chunks are separated by NUL bytes.
+//!
+//! Typst treats plugin calls as pure, but keeps the instance's memory between them. So the plugin
+//! keeps one session, tagged with the code it has run (in the same NUL-joined form). When a call's
+//! `earlier` equals the tag, as it does when Typst works through a document in order, only `code`
+//! runs; otherwise (an edit, a call Typst answered from its cache, another order) a fresh session
+//! replays `earlier` first. Results are the same either way.
+use std::cell::RefCell;
 use tuar_vm::Interp;
 use tuar_vm::docshow::{Chunk, DisplayMode, Outcome, run_chunks};
 
@@ -35,17 +41,41 @@ fn reply(bytes: &[u8], status: i32) -> i32 {
     status
 }
 
-/// Runs `earlier` (NUL-separated chunks) then `code`; the outcome of `code` as JSON. An error in
+thread_local! {
+    /// The session, and the code it has run.
+    static SESSION: RefCell<Option<(String, Interp)>> = const { RefCell::new(None) };
+}
+
+fn chunk(code: &str, inline: bool) -> Chunk {
+    Chunk { id: String::new(), inline, code: code.to_string() }
+}
+
+/// Runs `code` after `earlier` (NUL-separated chunks); the outcome of `code` as JSON. An error in
 /// an earlier chunk is reported as this chunk's error.
 pub fn run(earlier: &str, code: &str, inline: bool) -> String {
-    let mut it = Interp::new();
-    let chunk = |code: &str, inline| Chunk { id: String::new(), inline, code: code.to_string() };
-    let before: Vec<Chunk> = earlier.split('\0').filter(|c| !c.trim().is_empty()).map(|c| chunk(c, false)).collect();
-    if let Some(e) = run_chunks(&mut it, &before, DisplayMode::Cetz).into_iter().find_map(|o| o.error) {
-        let o = Outcome { error: Some(format!("an earlier chunk failed:\n{e}")), ..Outcome::default() };
-        return o.json();
-    }
-    run_chunks(&mut it, &[chunk(code, inline)], DisplayMode::Cetz).remove(0).json()
+    SESSION.with(|cell| {
+        let mut session = cell.borrow_mut();
+        if !matches!(&*session, Some((ran, _)) if ran == earlier) {
+            *session = None;
+            let mut it = Interp::new();
+            let before: Vec<Chunk> = earlier.split('\0').filter(|c| !c.trim().is_empty()).map(|c| chunk(c, false)).collect();
+            if let Some(e) = run_chunks(&mut it, &before, DisplayMode::Cetz).into_iter().find_map(|o| o.error) {
+                return Outcome { error: Some(format!("an earlier chunk failed:\n{e}")), ..Outcome::default() }.json();
+            }
+            *session = Some((earlier.to_string(), it));
+        }
+        let (ran, it) = session.as_mut().unwrap();
+        let o = run_chunks(it, &[chunk(code, inline)], DisplayMode::Cetz).remove(0);
+        if o.error.is_some() {
+            *session = None;
+        } else {
+            if !ran.is_empty() {
+                ran.push('\0');
+            }
+            ran.push_str(code);
+        }
+        o.json()
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -59,11 +89,33 @@ pub extern "C" fn run_chunk(earlier: usize, code: usize, kind: usize) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use super::run;
+
     #[test]
     fn earlier_chunks_set_up_the_session() {
-        let o = super::run("x = 2\0y = x + 1;", "println(y); y * 10", false);
+        let o = run("x = 2\0y = x + 1;", "println(y); y * 10", false);
         assert_eq!(o, r#"{"printed":"3\n","error":null,"graphic":null,"value":"30"}"#);
-        assert!(super::run("nope()", "1", true).contains("an earlier chunk failed"));
-        assert!(super::run("", "scatter([1.0], [2.0])", false).contains("cetz.canvas"));
+        assert!(run("nope()", "1", true).contains("an earlier chunk failed"));
+        assert!(run("", "scatter([1.0], [2.0])", false).contains("cetz.canvas"));
+    }
+
+    #[test]
+    fn the_session_is_reused_only_when_the_earlier_code_matches() {
+        let value = |o: String| o.split("\"value\":").nth(1).unwrap().trim_end_matches('}').to_string();
+        // in order, the session carries on: a reading of the clock is not taken again
+        let t = value(run("", "t = time()", false));
+        assert_eq!(value(run("t = time()", "t", false)), t);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_ne!(value(run("t = time() ", "t", false)), t);
+        assert_eq!(value(run("", "n = 0; k = 1;", false)), "null");
+        assert_eq!(value(run("n = 0; k = 1;", "n += 1", false)), "\"1\"");
+        assert_eq!(value(run("n = 0; k = 1;\0n += 1", "n += 10", false)), "\"11\"");
+        // out of order, or after an edit: replayed from the start, with the same answers
+        assert_eq!(value(run("n = 0; k = 1;", "n += 1", false)), "\"1\"");
+        assert_eq!(value(run("n = 0; k = 2;\0n += 1", "n + k", false)), "\"3\"");
+        // an error drops the session, and the next call replays
+        assert_eq!(value(run("", "x = 5;", false)), "null");
+        assert!(run("x = 5;", "error(\"boom\")", false).contains("boom"));
+        assert_eq!(value(run("x = 5;", "x", false)), "\"5\"");
     }
 }
