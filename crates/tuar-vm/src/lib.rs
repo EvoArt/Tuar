@@ -11,6 +11,8 @@ pub mod clock;
 pub(crate) mod host;
 pub mod index;
 pub mod interp;
+pub mod ints;
+pub mod bigfloat;
 pub mod jmath;
 pub mod linalg;
 mod measure;

@@ -1,0 +1,15 @@
+cleanup
+caught boom
+cleanup2
+caught boom2
+cleanup2
+5
+finally runs
+caught second after first
+finally before return
+1
+i = 1
+done 1
+done 2
+i = 3
+done 3

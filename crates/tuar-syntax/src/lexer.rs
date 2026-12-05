@@ -13,6 +13,11 @@ pub enum StrPart {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
     Int(i64),
+    /// `0x..`, `0b..`, `0o..`: the value and its width in bits (8, 16, 32, 64), as Julia types them
+    UInt(u64, u8),
+    /// An integer literal too large for `Int64` / `UInt64`: Julia's macro for it
+    /// (`Core.@int128_str`, `Core.@uint128_str`, `Core.@big_str`) and the literal's text.
+    BigLit(&'static str, String),
     Float(f64),
     Str(Vec<StrPart>),
     Char(char),
@@ -271,7 +276,7 @@ impl<'a> Lexer<'a> {
     fn prev_is_value(&self) -> bool {
         matches!(
             self.toks.last().map(|t| &t.tok),
-            Some(Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Prime | Tok::Str(_))
+            Some(Tok::Ident(_) | Tok::Int(_) | Tok::UInt(..) | Tok::BigLit(..) | Tok::Float(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Prime | Tok::Str(_))
         )
     }
 
@@ -281,7 +286,7 @@ impl<'a> Lexer<'a> {
         }
         match self.toks.last().map(|t| &t.tok) {
             Some(Tok::Ident(s)) => !crate::parser::is_reserved(s) || s == "end",
-            Some(Tok::Int(_) | Tok::Float(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Prime) => true,
+            Some(Tok::Int(_) | Tok::UInt(..) | Tok::BigLit(..) | Tok::Float(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Prime) => true,
             _ => false,
         }
     }
@@ -349,8 +354,29 @@ impl<'a> Lexer<'a> {
                 }
                 self.i += 1;
             }
-            return match u64::from_str_radix(&digits, radix) {
-                Ok(v) => Ok(Tok::Int(v as i64)),
+            // Julia's type: the fewest bits that hold the value and the same number of digits with
+            // a leading 1 (`0x01` is a `UInt8`, `0x001` a `UInt16`)
+            let per = match radix {
+                16 => 4,
+                8 => 3,
+                _ => 1,
+            };
+            let need = (digits.len().max(1) as u32 - 1) * per + 1;
+            let text = format!("0{}{digits}", match radix {
+                16 => 'x',
+                8 => 'o',
+                _ => 'b',
+            });
+            return match u128::from_str_radix(&digits, radix) {
+                Ok(v) => {
+                    let need = need.max(128 - v.leading_zeros());
+                    Ok(match need {
+                        0..=64 => Tok::UInt(v as u64, [8u8, 16, 32, 64].into_iter().find(|b| *b as u32 >= need).unwrap()),
+                        65..=128 => Tok::BigLit("Core.@uint128_str", text),
+                        _ => Tok::BigLit("Core.@big_str", text),
+                    })
+                }
+                Err(_) if !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix)) => Ok(Tok::BigLit("Core.@big_str", text)),
                 Err(_) => self.err("invalid integer literal", false),
             };
         }
@@ -407,7 +433,9 @@ impl<'a> Lexer<'a> {
         } else {
             match text.parse::<i64>() {
                 Ok(v) => Ok(Tok::Int(v)),
-                Err(_) => self.err(format!("integer literal {text} does not fit in Int64"), false),
+                // Julia's `Int128`, then `BigInt`
+                Err(_) if text.parse::<i128>().is_ok() => Ok(Tok::BigLit("Core.@int128_str", text)),
+                Err(_) => Ok(Tok::BigLit("Core.@big_str", text)),
             }
         }
     }

@@ -153,7 +153,8 @@ pub enum Node {
     Destructure { targets: Vec<LValue>, val: Box<Node> },
     /// `x::T`; convert instead of raising (`x::T = v`, a function's return type)?
     TypeAssert(Box<Node>, Type, bool),
-    Try { body: Box<Node>, var: Option<LValue>, catch: Box<Node>, finally: Option<Box<Node>> },
+    /// `catch: None`: `try ... finally ... end`, which rethrows after the `finally` block
+    Try { body: Box<Node>, var: Option<LValue>, catch: Option<Box<Node>>, finally: Option<Box<Node>> },
     /// `@time`, `@elapsed`, `@allocated`, `@allocations`
     Measure(Measure, Box<Node>),
     /// `@btime` / `@belapsed` (BenchmarkTools): evaluate `body` repeatedly, `setup` before each
@@ -909,6 +910,7 @@ impl<'a> Lowerer<'a> {
         }
         match e {
             Expr::Int(i) => Ok(Node::Const(Value::Int(*i))),
+            Expr::UInt(u, bits) => Ok(Node::Const(crate::ints::fix(*u as u128, crate::ints::uw_of_bits(*bits)))),
             Expr::Float(x) => Ok(Node::Const(Value::Float(*x))),
             Expr::Bool(b) => Ok(Node::Const(Value::Bool(*b))),
             Expr::Str(s) => Ok(Node::Const(Value::str(s))),
@@ -1214,15 +1216,17 @@ impl<'a> Lowerer<'a> {
                     Expr::Sym(s) => Some(self.lvalue(s)?),
                     _ => None,
                 };
+                // `false`: no `catch` clause (only with `finally`, so the error propagates after it)
                 let catch = match &a[2] {
-                    Expr::Bool(false) => Node::Const(Value::Nothing),
-                    c => self.lower(c)?,
+                    Expr::Bool(false) if a.len() > 3 => None,
+                    Expr::Bool(false) => Some(Box::new(Node::Const(Value::Nothing))),
+                    c => Some(Box::new(self.lower(c)?)),
                 };
                 let finally = match a.get(3) {
                     Some(f) => Some(Box::new(self.lower(f)?)),
                     None => None,
                 };
-                Ok(Node::Try { body: Box::new(body), var, catch: Box::new(catch), finally })
+                Ok(Node::Try { body: Box::new(body), var, catch, finally })
             }
             "inert" => match &a[0] {
                 Expr::Sym(s) => Ok(Node::Const(Value::Sym(Rc::from(s.as_str())))),
@@ -1284,7 +1288,7 @@ impl<'a> Lowerer<'a> {
     fn lower_quote(&mut self, e: &Expr) -> LResult<Node> {
         match e {
             Expr::Sym(s) => return Ok(Node::Const(Value::Sym(Rc::from(s.as_str())))),
-            Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Nothing => return self.lower(e),
+            Expr::Int(_) | Expr::UInt(..) | Expr::Float(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Nothing => return self.lower(e),
             _ => {}
         }
         let mut xs = Vec::new();
@@ -1364,6 +1368,14 @@ impl<'a> Lowerer<'a> {
         let plain_args = !args.iter().any(|x| x.is_head("parameters") || x.is_head("kw") || x.is_head("..."));
         if let Expr::Sym(name) = f {
             let is_local = self.fns.last().is_some_and(|sc| sc.lookup(name).is_some());
+            // `big(π)`, `BigFloat(ℯ)`: the constant to full precision (Tuar's `π` is a `Float64`)
+            if !is_local && plain_args && (name == "big" || name == "BigFloat") && args.len() == 1 {
+                if let Some(c @ ("π" | "pi" | "ℯ")) = args[0].as_sym() {
+                    if !self.is_local(c) {
+                        return self.lower_call(&[Expr::sym("_bigconst"), Expr::node("quote", vec![Expr::sym(c)])]);
+                    }
+                }
+            }
             if !is_local && plain_args {
                 // `A' * B * ...`: `_tmul(A, B, ...)` multiplies by A' without forming it, and
                 // treats a vector's adjoint as a row vector (`x'y` and `x'A*x` are scalars)
@@ -2192,6 +2204,15 @@ impl<'a> Lowerer<'a> {
                 // performance annotations are not needed in Tuar (the compiler decides)
                 self.lower_block(args)
             }
+            // `big"123..."` (a `BigInt`; with a point or an exponent, a `BigFloat`), and the
+            // integer literals too large for `Int64`/`UInt64` (`Core.@int128_str` ...)
+            "@big_str" | "Core.@big_str" | "Core.@int128_str" | "Core.@uint128_str" => match args.iter().find(|e| !matches!(e, Expr::Line(_) | Expr::Nothing)) {
+                Some(Expr::Str(s)) => match crate::ints::literal(name.trim_start_matches("Core."), &s.replace('_', "")) {
+                    Some(v) => Ok(Node::Const(v)),
+                    None => err(line, format!("invalid {} literal \"{s}\"", if name.contains("128") { "128-bit integer" } else { "BigInt or BigFloat" })),
+                },
+                _ => err(line, "invalid big literal"),
+            },
             "@v_str" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
                 Some(Expr::Str(s)) => {
                     let f = self.it.global_id("VersionNumber");
@@ -2242,7 +2263,7 @@ impl<'a> Lowerer<'a> {
                 Some(Expr::Sym(s)) => {
                     let read = self.read_var(s)?;
                     let body = Node::Block(vec![read, Node::Const(Value::Bool(true))]);
-                    Ok(Node::Try { body: Box::new(body), var: None, catch: Box::new(Node::Const(Value::Bool(false))), finally: None })
+                    Ok(Node::Try { body: Box::new(body), var: None, catch: Some(Box::new(Node::Const(Value::Bool(false)))), finally: None })
                 }
                 _ => err(line, "@isdefined needs a variable name"),
             },
@@ -2609,6 +2630,7 @@ fn julia_text(e: &Expr) -> String {
         Expr::Sym(s) => s.clone(),
         Expr::Int(i) => i.to_string(),
         Expr::Float(x) => tuar_syntax::fmt::fmt_float(*x),
+        Expr::UInt(u, bits) => format!("0x{u:0w$x}", w = (*bits / 4) as usize),
         Expr::Bool(b) => b.to_string(),
         Expr::Str(s) => format!("{s:?}"),
         Expr::Node(h, a) if h == "call" && a.len() == 3 && prec(e).is_some() => {

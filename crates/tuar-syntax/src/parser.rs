@@ -695,7 +695,7 @@ impl Parser {
             return Ok(Expr::Sym(op.clone()));
         }
         // negative numeric literal: `-2`, `-2x`, but `-2^2` is `-(2^2)`
-        if (op == "-" || op == "+") && !n.ws && matches!(n.tok, Tok::Int(_) | Tok::Float(_)) {
+        if (op == "-" || op == "+") && !n.ws && (matches!(n.tok, Tok::Int(_) | Tok::Float(_)) || is_dec_big(&n.tok)) {
             let after = self.toks.get(self.pos + 2).map(|t| t.tok.clone());
             let power_follows = matches!(&after, Some(Tok::Op(o)) if op_prec(o) == Some(Prec::Power));
             let call_follows = matches!(&after, Some(Tok::LBracket | Tok::Prime)) && !self.toks[self.pos + 2].ws;
@@ -706,6 +706,7 @@ impl Parser {
                 return Ok(match num.tok {
                     Tok::Int(i) => Expr::Int(if neg { i.wrapping_neg() } else { i }),
                     Tok::Float(x) => Expr::Float(if neg { -x } else { x }),
+                    Tok::BigLit(m, s) => big_lit(m, &s, neg),
                     _ => unreachable!(),
                 });
             }
@@ -769,12 +770,13 @@ impl Parser {
         if let Tok::Op(o) = &t.tok {
             if o == "-" || o == "+" {
                 let n = self.peek2().clone();
-                if matches!(n.tok, Tok::Int(_) | Tok::Float(_)) && !n.ws {
+                if (matches!(n.tok, Tok::Int(_) | Tok::Float(_)) || is_dec_big(&n.tok)) && !n.ws {
                     self.next();
                     let num = self.next();
                     let lit = match num.tok {
                         Tok::Int(i) => Expr::Int(if o == "-" { -i } else { i }),
                         Tok::Float(x) => Expr::Float(if o == "-" { -x } else { x }),
+                        Tok::BigLit(m, s) => big_lit(m, &s, o == "-"),
                         _ => unreachable!(),
                     };
                     return Ok(lit);
@@ -1087,6 +1089,15 @@ impl Parser {
             Tok::Int(i) => {
                 self.next();
                 Ok(Expr::Int(*i))
+            }
+            Tok::UInt(u, bits) => {
+                self.next();
+                Ok(Expr::UInt(*u, *bits))
+            }
+            Tok::BigLit(m, s) => {
+                let e = big_lit(m, s, false);
+                self.next();
+                Ok(e)
             }
             Tok::Float(x) => {
                 self.next();
@@ -1866,6 +1877,8 @@ fn raw_concat(parts: &[StrPart]) -> String {
 fn describe(t: &Tok) -> String {
     match t {
         Tok::Int(i) => format!("`{i}`"),
+        Tok::UInt(u, _) => format!("`0x{u:x}`"),
+        Tok::BigLit(_, s) => format!("`{s}`"),
         Tok::Float(x) => format!("`{x}`"),
         Tok::Str(_) => "string".into(),
         Tok::Char(c) => format!("`'{c}'`"),
@@ -1897,4 +1910,23 @@ pub fn parse_toplevel_at(src: &str, first_line: u32) -> Result<Expr, ParseError>
     let toks = tokenize(src, first_line).map_err(|e| ParseError { msg: e.msg, line: e.line, incomplete: e.incomplete })?;
     let mut p = Parser::new(toks);
     p.parse_toplevel()
+}
+
+/// A decimal integer literal too large for `Int64` (which a `-` before it folds into).
+fn is_dec_big(t: &Tok) -> bool {
+    matches!(t, Tok::BigLit(_, s) if s.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// Julia's form of an integer literal too large for `Int64` / `UInt64`:
+/// `(macrocall Core.@int128_str nothing "...")`. A negated decimal literal is folded in, and may
+/// then fit a smaller type (`-9223372036854775808` is an `Int64`).
+fn big_lit(m: &str, s: &str, neg: bool) -> Expr {
+    let text = if neg { format!("-{s}") } else { s.to_string() };
+    if neg {
+        if let Ok(i) = text.parse::<i64>() {
+            return Expr::Int(i);
+        }
+    }
+    let m = if neg && text.parse::<i128>().is_ok() { "Core.@int128_str" } else { m };
+    Expr::node("macrocall", vec![Expr::sym(m), Expr::Nothing, Expr::Str(text)])
 }

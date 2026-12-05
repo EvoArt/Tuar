@@ -1,0 +1,106 @@
+0x01 UInt8
+0x01 UInt8
+0x0001 UInt16
+0x1234 UInt16
+0x00012345 UInt32
+0x0000000123456789 UInt64
+0x0000000000000001 UInt64
+0x01 UInt8
+0x0001 UInt16
+0x07 UInt8
+0x01ff UInt16
+0x00000001 UInt32
+255 10 10 0x0a
+(0x01, 2)
+255 255 0 0 64
+0xff
+2 Int64 UInt64 18446744073709551615
+UInt16 Int64 BigInt 2.5
+UInt8 0 8 Int64
+2.5 2 1 18446744073709551611
+(UInt64, UInt64, Int64, UInt64, UInt64, Int64)
+(UInt64, UInt64, Int64, UInt64, UInt64, Int64)
+(Int64, Int64, UInt64, Int64, Int64, Int64)
+(BigInt, BigInt, BigInt, BigInt, BigInt, BigInt)
+3 Int64 2 BigInt
+true true false true true
+true true true true true
+true false true true
+one two true
+255
+InexactError: trunc(UInt8, 256)
+InexactError: convert(UInt64, -1)
+InexactError: UInt8(2.5)
+InexactError: UInt8(-1.0)
+InexactError: trunc(UInt8, 0x0100)
+InexactError: convert(Int64, 0xffffffffffffffff)
+InexactError: trunc(UInt8, 0x000000000000012c)
+InexactError: UInt64(-1)
+InexactError: Int64(1180591620717411303424)
+InexactError: BigInt(2.5)
+5
+1
+255
+Int64
+255.0
+1.1805916207174113e21
+97
+a
+3
+3
+44
+255
+255
+0
+255
+18446744073709551615
+-1
+2
+3
+2
+5
+BigInt
+InexactError true
+DivideError: integer division error
+DivideError: integer division error
+OverflowError: overflow parsing "256"
+OverflowError: 30 is too large to look up in the table; consider using `factorial(big(30))` instead
+48 204 255 4 UInt8 4
+8 7 3 00000101
+4 4 3 0000000000000000000000000000000000000000000000000000000000000101
+-4 255 BigInt -6 1267650600228229401496703205376
+3 3
+255 0 18446744073709551615 2 1
+true true true true false
+true UInt8 1 true 0 1
+UInt64
+UInt8
+UInt64 BigInt
+1 UInt16 0 1 true
+unsigned signed signed integer
+byte 5 other
+UInt8[0x01, 0x02, 0x03] [1, 2] UInt16[0x0001, 0x0002] BigInt[1, 2] [1.0, 2.0]
+UInt8[0x01, 0x02]
+UInt8[0x01 0x02; 0x03 0x04]
+2-element Vector{UInt8}:
+ 0x01
+ 0x02
+UInt8[0x05, 0x02, 0x07] UInt8
+InexactError: trunc(UInt8, 300)
+UInt8[0x00, 0x00] BigInt[1, 1] UInt8[0x00, 0x00] UInt8[]
+300 UInt64 256 UInt64
+3 5 UInt8[0x01, 0x02, 0x03] [1, 2] UInt8[0x01]
+5 55 UInt8[0x01, 0x02, 0x03]
+1267650600228229401496703205376 BigInt 265252859812191058636308480000000 15511210043330985984000000
+3
+BigInt[1, 2]
+BigInt[1]
+14285714285714285714 -3 -1 1 6
+-4 4 12 1 65536
+123456789012345678901234567890 true -12
+123456789012345678901234567891 12 BigInt
+-3 3 -1 3 true true
+100891344545564193334812497256 118264581564861424 1000000000000000 4
+4 5 3 51 [3, 2, 1] [5, 1]
+18446744073709551616 x2 ff 11111111 000a
+815915283247897734345611269596115894272000000000 true

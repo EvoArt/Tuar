@@ -4,7 +4,7 @@
 #   Expr(head, args...)  -> (head arg ...)        LineNumberNodes dropped
 #   Symbol               -> name
 #   QuoteNode(x)         -> (inert x)
-#   Integer              -> decimal Int64 (Tuar's numeric tower has no unsigned types)
+#   Integer              -> decimal Int64; UInt8 ... UInt64 as Julia shows them (0x1f)
 #   AbstractFloat        -> Julia repr of the Float64 value
 #   String / Char        -> Julia repr
 #   Bool / nothing       -> true / false / nothing
@@ -14,6 +14,7 @@ sx(x::Symbol) = string(x)
 sx(x::QuoteNode) = "(inert " * sx(x.value) * ")"
 sx(x::Bool) = string(x)
 sx(x::Integer) = typemin(Int64) <= x <= typemax(UInt64) ? string(x % Int64) : "(bigint)"
+sx(x::Union{UInt8, UInt16, UInt32, UInt64}) = repr(x)
 sx(x::AbstractFloat) = repr(Float64(x))
 sx(x::AbstractString) = repr(String(x))
 sx(x::Char) = repr(x)

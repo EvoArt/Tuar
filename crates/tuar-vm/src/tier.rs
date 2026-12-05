@@ -1032,7 +1032,9 @@ impl Node {
             }
             Try { body, catch, finally, .. } => {
                 f(body);
-                f(catch);
+                if let Some(c) = catch {
+                    f(c);
+                }
                 if let Some(x) = finally {
                     f(x);
                 }

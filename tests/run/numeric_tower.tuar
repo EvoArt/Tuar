@@ -1,0 +1,104 @@
+# UInt8 ... UInt64 and BigInt (PLAN.md decision 3, extended 2026-12-04)
+t(f) = try
+    println(f())
+catch e
+    showerror(stdout, e)
+    println()
+end
+
+# literals: the type follows the number of digits, as in Julia
+for x in (0x1, 0x01, 0x001, 0x1234, 0x12345, 0x123456789, 0x0000000001, 0b1, 0b000000001, 0o7, 0o777, 0o0000001)
+    println(repr(x), " ", typeof(x))
+end
+println(0xff, " ", string(0x0a), " ", "$(0x0a)", " ", repr(0x0a))
+show((0x01, big(2))); println()
+println(-0x01, " ", ~0x00, " ", 0xff + 0x01, " ", 0x80 << 1, " ", 0x80 >> 1)
+show(0x01 - 0x02); println()
+
+# promotion
+println(0x01 + 1, " ", typeof(0x01 + 1), " ", typeof(UInt(1) + 1), " ", UInt(1) - 2)
+println(typeof(0x01 + 0x0001), " ", typeof(0xf0 & 1), " ", typeof(big(5) + 0x01), " ", 0x01 * 2.5)
+println(typeof(0x02 ^ 3), " ", 0x02^9, " ", 2^0x03, " ", typeof(2^0x03))
+println(0x05 / 0x02, " ", 0x05 ÷ 0x02, " ", 0x05 % 0x02, " ", UInt(5) * -1)
+for (x, y) in ((0x07, 2), (0x07, -2), (7, 0x02), (big(7), 0x02))
+    println(typeof.((div(x, y), rem(x, y), mod(x, y), fld(x, y), cld(x, y), gcd(x, y))))
+end
+println(max(0x01, 0x03), " ", typeof(max(0x01, 2)), " ", min(big(3), 2), " ", typeof(min(big(3), 2)))
+
+# comparisons, equality, hashing
+println(-1 < 0x01, " ", 0x01 == 1, " ", 0x01 === 1, " ", isequal(0x01, 1), " ", hash(0x01) == hash(1))
+println(UInt8(3) == 3.0, " ", 0x01 < 2.5, " ", big(5) == 5, " ", big(5) < 6.5, " ", hash(big(3)) == hash(3))
+println(isequal(big(3), 3), " ", big(3) === big(3), " ", 0x05 in [1, 5], " ", typemax(UInt64) > typemax(Int))
+d = Dict(1 => "one", 2 => "two")
+println(d[0x01], " ", d[big(2)], " ", haskey(d, 0x0002))
+
+# conversions
+t(() -> UInt8(255)); t(() -> UInt8(256)); t(() -> UInt(-1)); t(() -> UInt8(2.5)); t(() -> UInt8(-1.0))
+t(() -> UInt8(0x0100)); t(() -> Int(typemax(UInt))); t(() -> UInt8(big(300))); t(() -> UInt(big(-1)))
+t(() -> Int(big(2)^70)); t(() -> BigInt(2.5)); t(() -> UInt32(5.0)); t(() -> UInt16(0x01))
+t(() -> Int64(0xff)); t(() -> typeof(Int(0xff))); t(() -> Float64(0xff)); t(() -> Float64(big(2)^70))
+t(() -> UInt8('a')); t(() -> Char(0x61)); t(() -> convert(UInt8, 3)); t(() -> convert(BigInt, 3))
+t(() -> 300 % UInt8); t(() -> -1 % UInt8); t(() -> 0xffff % UInt8); t(() -> big(2)^70 % UInt64); t(() -> 0xff % Int)
+t(() -> unsigned(-1)); t(() -> signed(typemax(UInt))); t(() -> trunc(UInt8, 2.7)); t(() -> round(UInt8, 2.7))
+t(() -> floor(BigInt, 2.5)); t(() -> big(0x05)); t(() -> typeof(big(0x05)))
+try
+    UInt8(256)
+catch e
+    println(typeof(e), " ", e isa InexactError)
+end
+
+# errors
+t(() -> 0x05 ÷ 0x00); t(() -> big(1) ÷ 0); t(() -> parse(UInt8, "256")); t(() -> factorial(30))
+
+# bits
+println(0xf0 & 0x3c, " ", xor(0xf0, 0x3c), " ", 0x0f | 0xf0, " ", 0x10 >> 2, " ", typeof(0x10 >> 2), " ", 1 << 0x02)
+println(count_ones(0xff), " ", leading_zeros(0x01), " ", trailing_zeros(0x08), " ", bitstring(0x05))
+println(count_zeros(0x0f), " ", leading_ones(0xf0), " ", trailing_ones(0x07), " ", bitstring(5))
+println(-big(8) >> 1, " ", big(-1) & 0xff, " ", typeof(big(-1) & 0xff), " ", ~big(5), " ", big(1) << 100)
+println(trailing_zeros(big(8)), " ", count_ones(big(7)))
+
+# types
+println(typemax(UInt8), " ", typemin(UInt), " ", typemax(UInt64), " ", sizeof(UInt16), " ", sizeof(0x01))
+println(UInt8 <: Unsigned, " ", UInt8 <: Integer, " ", BigInt <: Signed, " ", Int <: Signed, " ", Bool <: Unsigned)
+println(isa(0x01, Unsigned), " ", typeof(abs(0x05)), " ", sign(0x05), " ", iseven(0x04), " ", zero(UInt8), " ", one(BigInt))
+show(UInt); println(); show(UInt8); println(); println(UInt, " ", BigInt)
+println(widen(0x01), " ", typeof(widen(0x01)), " ", zero(0x05), " ", one(big(7)), " ", iszero(0x00))
+kind(x::Unsigned) = "unsigned"
+kind(x::Signed) = "signed"
+kind(x::Integer) = "integer"
+println(kind(0x01), " ", kind(1), " ", kind(big(1)), " ", kind(true))
+byte(x::UInt8) = "byte $x"
+byte(x) = "other"
+println(byte(0x05), " ", byte(5))
+
+# arrays
+println(UInt8[1, 2, 3], " ", [0x01, 2], " ", [0x01, 0x0002], " ", [big(1), 2], " ", [0x01, 2.0])
+show([0x01, 0x02]); println(); show([0x01 0x02; 0x03 0x04]); println()
+display([0x01, 0x02])
+x = UInt8[1, 2]; x[1] = 5; push!(x, 7)
+println(x, " ", eltype(x))
+t(() -> (y = UInt8[1]; y[1] = 300; y))
+println(zeros(UInt8, 2), " ", ones(BigInt, 2), " ", fill(0x00, 2), " ", Vector{UInt8}(undef, 0))
+println(sum(UInt8[200, 100]), " ", typeof(sum(UInt8[1])), " ", prod(UInt8[16, 16]), " ", typeof(prod(UInt8[16, 16])))
+println(sum([big(1), big(2)]), " ", maximum(UInt8[1, 5, 3]), " ", sort(UInt8[3, 1, 2]), " ", Int[0x01, 0x02], " ", UInt8[1.0])
+println(length(0x01:0x05), " ", sum(big(1):big(10)), " ", collect(0x01:0x03))
+
+# BigInt
+println(big(2)^100, " ", typeof(big(2)), " ", factorial(big(30)), " ", factorial(big(25)))
+show(big(3)); println(); println([big(1), big(2)]); show([big(1)]); println()
+println(big(10)^20 ÷ 7, " ", div(big(-7), 2), " ", rem(big(-7), 2), " ", mod(big(-7), 2), " ", gcd(big(12), 18))
+println(fld(big(-7), 2), " ", cld(big(7), 2), " ", lcm(big(4), 6), " ", big(10) % 3, " ", big(2)^0x10)
+println(parse(BigInt, "123456789012345678901234567890"), " ", BigInt(2)^64 - 1 == typemax(UInt64), " ", parse(BigInt, "-12"))
+println(big"123456789012345678901234567890" + 1, " ", big"12", " ", typeof(big"12"))
+println(-big(3), " ", abs(big(-3)), " ", sign(big(-5)), " ", big(7) & big(3), " ", iseven(big(4)), " ", isodd(0x03))
+println(binomial(big(100), 50), " ", binomial(big(60), 30), " ", isqrt(big(10)^30), " ", isqrt(0x10))
+println(powermod(big(3), 100, 7), " ", invmod(3, 7), " ", ndigits(0xff), " ", ndigits(big(10)^50), " ", digits(big(123)), " ", digits(0x0f))
+println(string(big(2)^64), " ", "x$(big(2))", " ", string(big(255), base = 16), " ", string(0xff, base = 2), " ", string(0x0a, base = 16, pad = 4))
+function fact(n)
+    r = big(1)
+    for i in 2:n
+        r *= i
+    end
+    r
+end
+println(fact(40), " ", fact(40) == factorial(big(40)))

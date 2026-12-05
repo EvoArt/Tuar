@@ -34,18 +34,52 @@ _docs_getdoc(x, sig...) = nothing
 # that test `isdefined(Base, :get_extension)` then skip their pre-1.9 `include` of the extension.
 get_extension(m, s::Symbol) = nothing
 
-# `open(f, path, mode)` and `open(path, mode) do io ... end` for writing: `f` gets an IOBuffer
-# collecting what it writes, which goes to the file when `f` returns ("w", "a"). Not supported
-# yet: reading through a stream (Tuar's IOBuffer has no read side) and `open(path)` + `close`.
-function open(f::Function, path::AbstractString, mode::AbstractString = "r")
-    mode == "r" && error("reading a file through `open` is not supported in Tuar yet: use read(path, String) or readlines(path)")
-    mode in ("w", "a") || throw(ArgumentError("open: mode \"$mode\" is not supported in Tuar (use \"r\", \"w\" or \"a\")"))
+# Files: `open(path)` reads the whole file into an IOBuffer (`readline`, `readlines`, `eachline`,
+# `eof`, `read(io, String)` read it); `open(path, "w"/"a")` gives an IOBuffer that `close` writes
+# to the file. `open(f, path, mode)` (and its `do` block) closes the buffer when `f` returns or
+# throws, as Julia does.
+function open(path::AbstractString, mode::AbstractString = "r")
+    mode in ("r", "w", "a") || throw(ArgumentError("open: mode \"$mode\" is not supported in Tuar (use \"r\", \"w\" or \"a\")"))
+    if mode == "r"
+        return IOBuffer(read(path, String))
+    end
+    s = mode == "a" && isfile(path) ? read(path, String) : ""
+    # (the file exists, empty for "w", from here on, as in Julia)
+    write(path, s)
     io = IOBuffer()
-    r = f(io)
-    s = String(take!(io))
-    write(path, mode == "a" && isfile(path) ? read(path, String) * s : s)
-    r
+    print(io, s)
+    io.path = String(path)
+    io
 end
+function open(f::Function, path::AbstractString, mode::AbstractString = "r")
+    io = open(path, mode)
+    try
+        f(io)
+    finally
+        close(io)
+    end
+end
+function close(io::IOBuffer)
+    if io.path !== nothing
+        write(io.path, io.data)
+        io.path = nothing
+    end
+    nothing
+end
+# `setprecision(BigFloat, n) do ... end`: the precision for the block only (`bigfloat.rs`)
+function setprecision(f::Function, T::Type, n::Integer)
+    old = precision(T)
+    setprecision(T, n)
+    try
+        f()
+    finally
+        setprecision(T, old)
+    end
+end
+setprecision(f::Function, n::Integer) = setprecision(f, BigFloat, n)
+seekstart(io::IOBuffer) = (io.ptr = 1; io)
+seekend(io::IOBuffer) = (io.ptr = ncodeunits(io.data) + 1; io)
+position(io::IOBuffer) = io.ptr - 1
 
 const ENV = _env()
 
@@ -219,7 +253,7 @@ function powermod(x::Int, p::Int, m::Int)
     end
     r
 end
-function digits(n::Int; base::Int = 10, pad::Int = 1)
+function digits(n::Integer; base::Int = 10, pad::Int = 1)
     out = Int[]
     while n != 0 || length(out) < pad
         push!(out, rem(n, base))
@@ -229,7 +263,11 @@ function digits(n::Int; base::Int = 10, pad::Int = 1)
 end
 trailing_zeros(x::Int) = x == 0 ? 64 : count_ones((x & -x) - 1)
 leading_zeros(x::Int) = x < 0 ? 0 : 64 - ndigits(x, base = 2) + (x == 0 ? 1 : 0)
-function ndigits(n::Int; base::Int = 10)
+# UInt8 ... UInt64 and BigInt (ints.rs)
+trailing_zeros(x::Union{Unsigned, BigInt}) = _intop(:trailing_zeros, x)
+leading_zeros(x::Unsigned) = _intop(:leading_zeros, x)
+powermod(x::Integer, p::Integer, m::Integer) = _intop(:powermod, x, p, m)
+function ndigits(n::Integer; base::Int = 10)
     k = 1
     n = abs(n)
     while n >= base

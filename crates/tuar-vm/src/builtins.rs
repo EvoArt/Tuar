@@ -39,6 +39,7 @@ pub fn to_i64(it: &Interp, v: &Value) -> Result<i64, Ctrl> {
         Value::Bool(b) => Ok(*b as i64),
         Value::Float(x) if x.fract() == 0.0 => Ok(*x as i64),
         Value::Float(x) => Err(it.err(format!("InexactError: Int64({})", fmt_float(*x)))),
+        Value::Fix(..) | Value::BigInt(_) | Value::BigFloat(_) => crate::ints::to_int_s(v).unwrap().map_err(|m| it.err(m)),
         other => {
             let t = it.type_name_of(other);
             Err(it.err(format!("MethodError: expected an integer, got a value of type {t}")))
@@ -86,7 +87,7 @@ pub fn print_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
         return Ok(s);
     }
     match v {
-        Value::Str(_) | Value::Char(_) | Value::Sym(_) => Ok(it.types.print_str(v)),
+        Value::Str(_) | Value::Char(_) | Value::Sym(_) | Value::Fix(..) => Ok(it.types.print_str(v)),
         Value::Func(fid) => Ok(it.fns[*fid as usize].name.to_string()),
         // a `print` method of its own
         Value::Struct(_) | Value::MStruct(_) if it.has_method("print", &[Type::Any, type_of_simple(v)]) => {
@@ -205,10 +206,12 @@ fn user_show(it: &mut Interp, v: &Value) -> Result<Option<String>, Ctrl> {
     Ok(Some(take_iobuffer(&io)))
 }
 
-// IO buffers are mutable structs with one String field, registered at startup.
+// IO buffers are mutable structs registered at startup: `data` (the contents), `ptr` (the byte
+// index of the next read; writes append and move it to the end, as Julia's position) and `path`
+// (`nothing`, or the file `close` writes `data` to: `open(path, "w")`).
 fn new_iobuffer(it: &mut Interp) -> Value {
     let def = iobuffer_def(it);
-    Value::MStruct(Rc::new(std::cell::RefCell::new(StructVal { def, fields: vec![Value::str("")] })))
+    Value::MStruct(Rc::new(std::cell::RefCell::new(StructVal { def, fields: vec![Value::str(""), Value::Int(1), Value::Nothing] })))
 }
 
 fn iobuffer_def(it: &Interp) -> u32 {
@@ -248,6 +251,10 @@ fn io_write(it: &mut Interp, io: &Value, s: &str) {
                 _ => String::new(),
             };
             b.fields[0] = Value::str(&(cur + s));
+            let n = b.fields[0].clone();
+            if let Value::Str(x) = n {
+                b.fields[1] = Value::Int(x.len() as i64 + 1);
+            }
         }
         _ => it.write_out(s),
     }
@@ -263,6 +270,10 @@ pub fn egal(a: &Value, b: &Value) -> bool {
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Int(x), Value::Int(y)) => x == y,
         (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+        (Value::Fix(x, v), Value::Fix(y, w)) => x == y && v == w,
+        // (Julia's BigInts and BigFloats are compared by identity)
+        (Value::BigInt(x), Value::BigInt(y)) => Rc::ptr_eq(x, y),
+        (Value::BigFloat(x), Value::BigFloat(y)) => Rc::ptr_eq(x, y),
         (Value::Char(x), Value::Char(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Sym(x), Value::Sym(y)) => x == y,
@@ -282,6 +293,9 @@ pub fn egal(a: &Value, b: &Value) -> bool {
 }
 
 fn values_equal(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
+    if let Some(r) = crate::ints::num_eq(a, b) {
+        return Ok(r);
+    }
     Ok(match (a, b) {
         (Value::Int(_) | Value::Float(_) | Value::Bool(_), Value::Int(_) | Value::Float(_) | Value::Bool(_)) => match (a, b) {
             (Value::Int(x), Value::Int(y)) => x == y,
@@ -405,6 +419,9 @@ fn dims_of(v: &Value) -> Vec<usize> {
 
 /// Julia `isless` ordering (NaN last, strings lexicographic, tuples lexicographic).
 pub fn isless(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
+    if let Some(r) = crate::ints::isless(a, b) {
+        return Ok(r);
+    }
     Ok(match (a, b) {
         (Value::Int(x), Value::Int(y)) => x < y,
         (Value::Missing, _) => false,
@@ -464,6 +481,20 @@ pub fn convert_to(it: &mut Interp, t: &Type, v: Value) -> R {
             }
         }
         (Type::Int64 | Type::Integer, Value::Bool(b)) => Ok(Value::Int(*b as i64)),
+        (Type::Fix(w), _) => crate::ints::to_fix(it, *w, &v),
+        (Type::BigInt, _) => crate::ints::to_bigint(it, &v),
+        (Type::BigFloat, _) => match crate::ints::convert_s(t, &v) {
+            Ok(Some(x)) => Ok(x),
+            Ok(None) => Err(no_method(it, "BigFloat", &[v.clone()])),
+            Err(m) => Err(it.err(m)),
+        },
+        (Type::Unsigned, Value::Int(_) | Value::Bool(_)) => crate::ints::to_fix(it, IW::U64, &v),
+        (Type::Integer | Type::Signed, Value::Fix(..) | Value::BigInt(_)) => Ok(v),
+        (Type::Unsigned, Value::Fix(_, w)) if !w.signed() => Ok(v),
+        (Type::Int64 | Type::Integer | Type::Signed, Value::Fix(..) | Value::BigInt(_) | Value::BigFloat(_)) => crate::ints::to_int(it, &v).unwrap(),
+        (Type::AbstractFloat | Type::Real | Type::Number, Value::BigFloat(_)) => Ok(v),
+        (Type::Float64 | Type::AbstractFloat, Value::Fix(..) | Value::BigInt(_) | Value::BigFloat(_)) => Ok(Value::Float(crate::ints::to_f64(&v).unwrap())),
+        (Type::Bool, Value::Fix(b, _)) if b.get() <= 1 => Ok(Value::Bool(b.get() == 1)),
         (Type::Bool, Value::Int(0)) => Ok(Value::Bool(false)),
         (Type::Bool, Value::Int(1)) => Ok(Value::Bool(true)),
         // `convert(Union{Missing, Float64}, 1)`
@@ -532,6 +563,9 @@ fn filled(t: &Type, dims: Vec<usize>, v: f64) -> Array {
     let n: usize = dims.iter().product();
     let data = match t {
         Type::Int64 => ArrData::I64(vec![v as i64; n]),
+        Type::Fix(w) => ArrData::Any(AnyVec::typed(vec![crate::ints::fix(v as i64 as u128, *w); n], t)),
+        Type::BigInt => ArrData::Any(AnyVec::typed(vec![crate::ints::big((v as i64).into()); n], t)),
+        Type::BigFloat => ArrData::Any(AnyVec::typed(vec![crate::ints::promote_to(&Value::Float(v), t); n], t)),
         Type::Bool => ArrData::Bool(vec![v != 0.0; n]),
         Type::Float64 | Type::AbstractFloat | Type::Real | Type::Number => ArrData::F64(vec![v; n]),
         Type::Any => ArrData::Any(AnyVec::typed(vec![if v == 0.0 { Value::Nothing } else { Value::Float(v) }; n], t)),
@@ -613,7 +647,7 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
             let ps = ps.clone();
             construct_param(it, *id, &ps, args, kw)
         }
-        Type::Float64 | Type::Int64 | Type::Bool => {
+        Type::Float64 | Type::Int64 | Type::Bool | Type::Fix(_) | Type::BigInt | Type::BigFloat => {
             nargs(it, &it.types.type_name(t), args, 1, 1)?;
             let v = args.pop().unwrap();
             // `Int(red)` of an `@enum`
@@ -646,6 +680,7 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
         },
         Type::Char => match args.as_slice() {
             [Value::Int(i)] => Ok(Value::Char(char::from_u32(*i as u32).unwrap_or('\u{fffd}'))),
+            [x @ Value::Fix(..)] => Ok(Value::Char(char::from_u32(crate::ints::to_i64(x).unwrap_or(-1) as u32).unwrap_or('\u{fffd}'))),
             _ => Err(no_method(it, "Char", args)),
         },
         Type::Symbol => match args.as_slice() {
@@ -898,6 +933,9 @@ fn arith(it: &mut Interp, op: BinOp, a: &mut Vec<Value>) -> R {
     if matches!(x, Value::Int(_) | Value::Float(_)) && matches!(y, Value::Int(_) | Value::Float(_)) {
         return it.binop(op, fid, x, y);
     }
+    if let Some(r) = crate::ints::binop(it, op, &x, &y) {
+        return r;
+    }
     match (&x, &y) {
         (Value::Bool(_), _) | (_, Value::Bool(_)) if x.as_f64().is_some() && y.as_f64().is_some() => {
             let p = if let Value::Bool(b) = x { Value::Int(b as i64) } else { x };
@@ -978,6 +1016,9 @@ fn neg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if a.len() == 2 {
         return arith(it, BinOp::Sub, a);
     }
+    if let Some(r) = crate::ints::unary(it, "-", &a[0]) {
+        return r;
+    }
     match a.pop().unwrap() {
         Value::Int(i) => Ok(Value::Int(-i)),
         Value::Float(x) => Ok(Value::Float(-x)),
@@ -1034,6 +1075,9 @@ fn b_isless(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn b_colon(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, ":", a, 2, 3)?;
     let (start, step, stop) = if a.len() == 2 { (&a[0], None, &a[1]) } else { (&a[0], Some(&a[1]), &a[2]) };
+    if let Some(r) = crate::ints::range(it, start, step, stop) {
+        return r;
+    }
     let all_int = matches!(start, Value::Int(_)) && matches!(stop, Value::Int(_)) && step.is_none_or(|s| matches!(s, Value::Int(_)));
     if all_int {
         let s = step.map(|x| x.as_i64().unwrap()).unwrap_or(1);
@@ -1590,6 +1634,70 @@ fn b_typemin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }
 }
 
+macro_rules! int_misc {
+    ($fname:ident, $name:expr) => {
+        fn $fname(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+            crate::ints::misc(it, $name, a)
+        }
+    };
+}
+int_misc!(b_bitstring, "bitstring");
+int_misc!(b_count_zeros, "count_zeros");
+int_misc!(b_leading_ones, "leading_ones");
+int_misc!(b_trailing_ones, "trailing_ones");
+int_misc!(b_isqrt, "isqrt");
+int_misc!(b_unsigned, "unsigned");
+int_misc!(b_signed, "signed");
+int_misc!(b_widen, "widen");
+int_misc!(b_invmod, "invmod");
+int_misc!(b_precision, "precision");
+int_misc!(b_setprecision, "setprecision");
+int_misc!(b_exponent, "exponent");
+int_misc!(b_signbit, "signbit");
+fn b_bigconst(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    crate::bigfloat::b_bigconst(it, a)
+}
+fn b_intop(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    crate::ints::intop(it, a)
+}
+
+/// `sizeof(T)` of a bits type, `sizeof(x)` of a number, string or array of bits types (bytes).
+fn b_sizeof(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "sizeof", a, 1, 1)?;
+    fn of_type(t: &Type) -> Option<i64> {
+        Some(match t {
+            Type::Int64 | Type::Float64 => 8,
+            Type::Bool => 1,
+            Type::Char => 4,
+            Type::Fix(w) => w.bits() as i64 / 8,
+            Type::Nothing | Type::Missing => 0,
+            _ => return None,
+        })
+    }
+    let n = match &a[0] {
+        Value::Type(t) => of_type(t),
+        Value::Str(s) => Some(s.len() as i64),
+        Value::Arr(x) => of_type(&x.eltype()).map(|e| e * x.len() as i64),
+        v => of_type(&type_of_simple(v)),
+    };
+    match n {
+        Some(n) => Ok(Value::Int(n)),
+        None => Err(no_method(it, "sizeof", a)),
+    }
+}
+
+/// `big(x)`: `x` as a `BigInt` (`big(T)` of an integer type is `BigInt`; floats would be `BigFloat`).
+fn b_big(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "big", a, 1, 1)?;
+    match &a[0] {
+        Value::Type(t) if matches!(**t, Type::Int64 | Type::Bool | Type::Integer | Type::Signed | Type::Unsigned | Type::Fix(_) | Type::BigInt) => Ok(Value::Type(Rc::new(Type::BigInt))),
+        Value::Type(t) if matches!(**t, Type::Float64 | Type::AbstractFloat | Type::BigFloat) => Ok(Value::Type(Rc::new(Type::BigFloat))),
+        Value::Float(x) => Ok(crate::bigfloat::big_float(*x)),
+        Value::BigFloat(_) => Ok(a[0].clone()),
+        v => crate::ints::to_bigint(it, v),
+    }
+}
+
 fn b_factorial(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "factorial", a, 1, 1)?;
     let n = to_i64(it, &a[0])?;
@@ -1745,6 +1853,7 @@ fn b_take(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let s = take_iobuffer(&a[0]);
     if let Value::MStruct(m) = &a[0] {
         m.borrow_mut().fields[0] = Value::str("");
+        m.borrow_mut().fields[1] = Value::Int(1);
     }
     Ok(Value::str(&s))
 }
@@ -2243,13 +2352,87 @@ fn b_rm(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn b_read(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     match a.as_slice() {
         [Value::Str(p), Value::Type(t)] if **t == Type::String => std::fs::read_to_string(&**p).map(|s| Value::str(&s)).map_err(|e| io_err(it, "opening file", p, e)),
+        [io @ Value::MStruct(_), Value::Type(t)] if **t == Type::String && is_io(it, io) => {
+            let (s, i) = io_read_state(io);
+            set_io_ptr(io, s.len() + 1);
+            Ok(Value::str(&s[(i - 1).min(s.len())..]))
+        }
         _ => Err(no_method(it, "read", a)),
     }
+}
+
+/// An IOBuffer's contents and read position.
+fn io_read_state(io: &Value) -> (String, usize) {
+    match io {
+        Value::MStruct(m) => {
+            let b = m.borrow();
+            let s = match &b.fields[0] {
+                Value::Str(s) => s.to_string(),
+                _ => String::new(),
+            };
+            let i = match b.fields.get(1) {
+                Some(Value::Int(i)) => (*i).max(1) as usize,
+                _ => 1,
+            };
+            (s, i)
+        }
+        _ => (String::new(), 1),
+    }
+}
+
+fn set_io_ptr(io: &Value, i: usize) {
+    if let Value::MStruct(m) = io {
+        if let Some(f) = m.borrow_mut().fields.get_mut(1) {
+            *f = Value::Int(i as i64);
+        }
+    }
+}
+
+/// The next line of an IOBuffer (`None` at its end); without its line end unless `keep`.
+fn io_readline(io: &Value, keep: bool) -> Option<String> {
+    let (s, i) = io_read_state(io);
+    if i > s.len() {
+        return None;
+    }
+    let rest = &s[i - 1..];
+    let (line, used) = match rest.find('\n') {
+        Some(j) => (&rest[..=j], j + 1),
+        None => (rest, rest.len()),
+    };
+    set_io_ptr(io, i + used);
+    Some(if keep { line.to_string() } else { line.strip_suffix('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).unwrap_or(line).to_string() })
+}
+
+/// `readline(io; keep = false)`: the next line of an IOBuffer (`""` at its end, as Julia).
+fn b_readline(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    nargs(it, "readline", a, 1, 1)?;
+    if !is_io(it, &a[0]) || !matches!(a[0], Value::MStruct(_)) {
+        return Err(no_method(it, "readline", a));
+    }
+    let keep = matches!(kwarg(kw, "keep"), Some(Value::Bool(true)));
+    Ok(Value::str(&io_readline(&a[0], keep).unwrap_or_default()))
+}
+
+/// `eof(io)`: has an IOBuffer been read to its end?
+fn b_eof(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "eof", a, 1, 1)?;
+    if !is_io(it, &a[0]) || !matches!(a[0], Value::MStruct(_)) {
+        return Err(no_method(it, "eof", a));
+    }
+    let (s, i) = io_read_state(&a[0]);
+    Ok(Value::Bool(i > s.len()))
 }
 
 /// `readlines(path)`: the lines without their line ends.
 fn b_readlines(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "readlines", a, 1, 1)?;
+    if is_io(it, &a[0]) && matches!(a[0], Value::MStruct(_)) {
+        let mut lines = Vec::new();
+        while let Some(l) = io_readline(&a[0], false) {
+            lines.push(Value::str(&l));
+        }
+        return Ok(Value::arr(Array { dims: vec![lines.len()], data: ArrData::Any(AnyVec::typed(lines, &Type::String)) }));
+    }
     let p = path_arg(it, "readlines", a)?;
     let s = std::fs::read_to_string(&*p).map_err(|e| io_err(it, "opening file", &p, e))?;
     let lines: Vec<Value> = s.lines().map(Value::str).collect();
@@ -2259,6 +2442,12 @@ fn b_readlines(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 /// `write(path, s::String)`: the number of bytes written.
 fn b_write(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     match a.as_slice() {
+        // `write(io, s)`: text into an IOBuffer or stdout (the number of bytes)
+        [io, Value::Str(_) | Value::Char(_)] if is_io(it, io) => {
+            let (io, s) = (io.clone(), it.types.print_str(&a[1]));
+            io_write(it, &io, &s);
+            Ok(Value::Int(s.len() as i64))
+        }
         [Value::Str(p), Value::Str(s)] => {
             std::fs::write(&**p, s.as_bytes()).map_err(|e| io_err(it, "opening file", p, e))?;
             Ok(Value::Int(s.len() as i64))
@@ -2530,6 +2719,8 @@ fn push_value(it: &mut Interp, arr: &mut Array, v: Value) -> Result<(), Ctrl> {
         (ArrData::I64(d), Value::Int(x)) => d.push(x),
         (ArrData::I64(d), Value::Float(x)) if x.fract() == 0.0 => d.push(x as i64),
         (ArrData::I64(_), Value::Float(x)) => return Err(it.err(format!("InexactError: Int64({})", fmt_float(x)))),
+        (ArrData::I64(d), ref x @ (Value::Fix(..) | Value::BigInt(_) | Value::BigFloat(_))) => d.push(crate::ints::to_int_s(x).unwrap().map_err(|m| it.err(m))?),
+        (ArrData::F64(d), ref x @ (Value::Fix(..) | Value::BigInt(_) | Value::BigFloat(_))) => d.push(crate::ints::to_f64(x).unwrap()),
         (ArrData::Bool(d), Value::Bool(x)) => d.push(x),
         (ArrData::Any(d), v) => d.push(v),
         (data, v) => {
@@ -2878,11 +3069,11 @@ fn b_sum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     let mut first = kwarg(kw, "init").is_none();
     for v in vals {
         if first {
-            acc = if let Value::Bool(b) = v { Value::Int(b as i64) } else { v };
+            acc = if let Value::Bool(b) = v { Value::Int(b as i64) } else { crate::ints::widen_small(v) };
             first = false;
             continue;
         }
-        acc = it.binop(BinOp::Add, fid, acc, v)?;
+        acc = it.binop(BinOp::Add, fid, acc, crate::ints::widen_small(v))?;
     }
     Ok(acc)
 }
@@ -2914,8 +3105,9 @@ fn b_prod(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let (vals, _) = mapped(it, a, "prod")?;
     let fid = it.builtin_fid("*");
     let mut acc = Value::Int(1);
-    for v in vals {
-        acc = it.binop(BinOp::Mul, fid, acc, v)?;
+    for (i, v) in vals.into_iter().enumerate() {
+        let v = crate::ints::widen_small(v);
+        acc = if i == 0 && crate::ints::is_ext(&v) { v } else { it.binop(BinOp::Mul, fid, acc, v)? };
     }
     Ok(acc)
 }
@@ -4680,6 +4872,9 @@ fn b_islowercase(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 fn bitop(it: &mut Interp, name: &str, a: &[Value], fi: fn(i64, i64) -> i64, fb: Option<fn(bool, bool) -> bool>) -> R {
     nargs(it, name, a, 2, 2)?;
+    if let Some(r) = crate::ints::bitop(it, name, &a[0], &a[1]) {
+        return r;
+    }
     match (&a[0], &a[1]) {
         (Value::Bool(x), Value::Bool(y)) => match fb {
             Some(f) => Ok(Value::Bool(f(*x, *y))),
@@ -4713,6 +4908,9 @@ bit_builtin!(b_ushr, ">>>", |x, y| if (0..64).contains(&y) { ((x as u64) >> y) a
 
 fn b_bnot(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "~", a, 1, 1)?;
+    if let Some(r) = crate::ints::unary(it, "~", &a[0]) {
+        return r;
+    }
     match &a[0] {
         Value::Int(x) => Ok(Value::Int(!x)),
         Value::Bool(b) => Ok(Value::Bool(!b)),
@@ -4735,6 +4933,20 @@ pub fn register(it: &mut Interp) {
         ("Bool", Type::Bool),
         ("Int", Type::Int64),
         ("Int64", Type::Int64),
+        ("UInt", Type::Fix(IW::U64)),
+        ("Int8", Type::Fix(IW::I8)),
+        ("Int16", Type::Fix(IW::I16)),
+        ("Int32", Type::Fix(IW::I32)),
+        ("Int128", Type::Fix(IW::I128)),
+        ("UInt8", Type::Fix(IW::U8)),
+        ("UInt16", Type::Fix(IW::U16)),
+        ("UInt32", Type::Fix(IW::U32)),
+        ("UInt64", Type::Fix(IW::U64)),
+        ("UInt128", Type::Fix(IW::U128)),
+        ("BigInt", Type::BigInt),
+        ("BigFloat", Type::BigFloat),
+        ("Signed", Type::Signed),
+        ("Unsigned", Type::Unsigned),
         ("Float64", Type::Float64),
         ("Char", Type::Char),
         ("String", Type::String),
@@ -4786,11 +4998,11 @@ pub fn register(it: &mut Interp) {
         it.global_const[id as usize] = true;
     }
 
-    // IOBuffer is a built-in mutable struct with one string field
+    // IOBuffer is a built-in mutable struct (see `new_iobuffer`)
     let sid = it.types.structs.len() as u32;
     let ctor = it.builtin_fid("IOBuffer");
     it.def_builtin("IOBuffer", b_iobuffer);
-    it.types.structs.push(StructDef { name: Rc::from("IOBuffer"), fields: vec![Rc::from("data")], types: vec![Type::String], mutable: true, supertype: None, ctor, newf: ctor });
+    it.types.structs.push(StructDef { name: Rc::from("IOBuffer"), fields: vec![Rc::from("data"), Rc::from("ptr"), Rc::from("path")], types: vec![Type::String, Type::Int64, Type::Any], mutable: true, supertype: None, ctor, newf: ctor });
     it.set_global("IOBuffer", Value::Type(Rc::new(Type::Struct(sid))));
     it.set_global("IO", Value::Type(Rc::new(Type::Any)));
 
@@ -4891,6 +5103,23 @@ pub fn register(it: &mut Interp) {
         ("typemax", b_typemax),
         ("typemin", b_typemin),
         ("factorial", b_factorial),
+        ("big", b_big),
+        ("sizeof", b_sizeof),
+        ("bitstring", b_bitstring),
+        ("count_zeros", b_count_zeros),
+        ("leading_ones", b_leading_ones),
+        ("trailing_ones", b_trailing_ones),
+        ("isqrt", b_isqrt),
+        ("unsigned", b_unsigned),
+        ("signed", b_signed),
+        ("widen", b_widen),
+        ("invmod", b_invmod),
+        ("_intop", b_intop),
+        ("precision", b_precision),
+        ("setprecision", b_setprecision),
+        ("exponent", b_exponent),
+        ("signbit", b_signbit),
+        ("_bigconst", b_bigconst),
         ("binomial", b_binomial),
         ("print", b_print),
         ("println", b_println),
@@ -4934,6 +5163,8 @@ pub fn register(it: &mut Interp) {
         ("rm", b_rm),
         ("read", b_read),
         ("readlines", b_readlines),
+        ("readline", b_readline),
+        ("eof", b_eof),
         ("write", b_write),
         ("size", b_size),
         ("ndims", b_ndims),
@@ -5239,14 +5470,23 @@ pub fn error_value(it: &Interp, msg: &str) -> Value {
         }
     }
     if let Some((func, x)) = msg.strip_prefix("InexactError: ").and_then(|r| r.strip_suffix(')')).and_then(|r| r.split_once('(')) {
-        let x = x.strip_prefix("Int64, ").unwrap_or(x);
+        // the target type: the first argument (`trunc(UInt8, 256)`) or the function (`UInt8(2.5)`)
+        let int_type = |s: &str| match s {
+            "Int64" => Some(Type::Int64),
+            "BigInt" => Some(Type::BigInt),
+            _ => IW::of_name(s).map(Type::Fix),
+        };
+        let (ty, x) = match x.split_once(", ") {
+            Some((t, rest)) if int_type(t).is_some() => (int_type(t).unwrap(), rest),
+            _ => (int_type(func).unwrap_or(Type::Int64), x),
+        };
         // `round(Int64, x, RoundingMode{:ToZero}())`: Julia's `trunc(Int, x)`, `floor(Int, x)`, ...
         let (x, mode) = match x.split_once(", RoundingMode{:") {
             Some((x, m)) => (x, m.strip_suffix("}()")),
             None => (x, None),
         };
-        if let (Ok(x), false) = (x.parse::<f64>(), func.contains(' ')) {
-            let mut args = vec![Value::Type(Rc::new(Type::Int64)), Value::Float(x)];
+        if let (Some(x), false) = (crate::ints::parse_shown(x), func.contains(' ')) {
+            let mut args = vec![Value::Type(Rc::new(ty)), x];
             if let (Some(_), Some(m)) = (mode, it.global_value("RoundToZero")) {
                 args.push(m.clone());
             }

@@ -1134,7 +1134,12 @@ impl Interp {
                     "Symbol" => Type::Symbol,
                     "Number" => Type::Number,
                     "Real" => Type::Real,
-                    "Integer" | "Signed" => Type::Integer,
+                    "Integer" => Type::Integer,
+                    "Signed" => Type::Signed,
+                    "Unsigned" => Type::Unsigned,
+                    "BigInt" => Type::BigInt,
+                    "BigFloat" => Type::BigFloat,
+                    "UInt" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "UInt128" | "Int8" | "Int16" | "Int32" | "Int128" => Type::Fix(IW::of_name(s).unwrap()),
                     "AbstractFloat" => Type::AbstractFloat,
                     "AbstractString" => Type::AbstractString,
                     "AbstractArray" => Type::Array(None, None),
@@ -1149,8 +1154,8 @@ impl Interp {
                     "Function" => Type::Function,
                     "AbstractRange" | "UnitRange" | "StepRange" | "StepRangeLen" | "OrdinalRange" => Type::Range,
                     "DataType" | "Type" => Type::DataType,
-                    "Float32" | "Float16" | "Int32" | "Int16" | "Int8" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "UInt" | "Int128" | "BigInt" | "BigFloat" => {
-                        return Err(TuarError::new(format!("`{s}` is not part of Tuar's numeric tower (Bool, Int64, Float64)"), line))
+                    "Float32" | "Float16" => {
+                        return Err(TuarError::new(format!("`{s}` is not part of Tuar's numeric tower (Bool, Int8 ... Int128, UInt8 ... UInt128, BigInt, Float64, BigFloat)"), line))
                     }
                     _ => {
                         let k = self.key_of(s);
@@ -1414,6 +1419,9 @@ impl Interp {
                 if has_static(args) {
                     return self.call_builtin_static(fid, b, args, kw);
                 }
+                if crate::ints::has_ext(args) {
+                    return self.call_builtin_ints(fid, b, args, kw);
+                }
                 if self.prof.is_some() {
                     return self.call_builtin_profiled(fid, b, args, kw);
                 }
@@ -1454,6 +1462,9 @@ impl Interp {
                 }
                 if has_static(args) {
                     return self.call_builtin_static(fid, b, args, kw);
+                }
+                if crate::ints::has_ext(args) {
+                    return self.call_builtin_ints(fid, b, args, kw);
                 }
                 if self.prof.is_some() {
                     return self.call_builtin_profiled(fid, b, args, kw);
@@ -1543,6 +1554,16 @@ impl Interp {
             Value::Arr(a) if first_static && STATIC_KEEPS.contains(&&*name) => Value::SArr(a),
             r => r,
         })
+    }
+
+    /// A builtin called with a fixed-size integer, `BigInt` or `BigFloat` (value or type): `ints::builtin` first.
+    #[inline(never)]
+    fn call_builtin_ints(&mut self, fid: u32, b: Builtin, args: &mut Vec<Value>, kw: &[(Sym, Value)]) -> R {
+        let name = self.fns[fid as usize].name.clone();
+        if let Some(r) = crate::ints::builtin(self, &name, args, kw) {
+            return r;
+        }
+        b(self, args, kw)
     }
 
     #[inline(never)]
@@ -2755,8 +2776,8 @@ impl Interp {
             }
             Node::Try { body, var, catch, finally } => {
                 let r = self.eval(body);
-                let r = match r {
-                    Err(Ctrl::Err(e)) => {
+                let r = match (r, catch) {
+                    (Err(Ctrl::Err(e)), Some(catch)) => {
                         if let Some(v) = var {
                             let ev = match e.value.clone() {
                                 Some(v) => v,
@@ -2766,7 +2787,7 @@ impl Interp {
                         }
                         self.eval(catch)
                     }
-                    other => other,
+                    (other, _) => other,
                 };
                 if let Some(f) = finally {
                     self.eval(f)?;

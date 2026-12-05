@@ -2,6 +2,8 @@
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Int(i64),
+    /// An unsigned literal (`0x1f`): the value and its width in bits (8, 16, 32, 64)
+    UInt(u64, u8),
     Float(f64),
     Str(String),
     Char(char),
