@@ -595,8 +595,21 @@ camera(p::Plot3; azimuth = p.azimuth, elevation = p.elevation) =
 # --------------------------------------------------------------------------- output
 
 svg(p::Union{Plot, Plot3, PlotFigure}) = _plot_svg(p)
-savefig(path::String, p::Union{Plot, Plot3, PlotFigure}) = (write(path, svg(p)); path)
-savefig(p::Union{Plot, Plot3, PlotFigure}, path::String) = savefig(path, p)
+# TikZ (for LaTeX) and CeTZ (for Typst) code drawing the same plot, with its text set by the
+# document. width: points, or a length such as "8cm"; by default the plot's own size, at most 12 cm.
+tikz(p::Union{Plot, Plot3, PlotFigure}; width = nothing) = _plot_svg(p, :tikz, width)
+cetz(p::Union{Plot, Plot3, PlotFigure}; width = nothing) = _plot_svg(p, :cetz, width)
+
+# The format follows the extension: .svg, .tex (TikZ) or .typ (CeTZ).
+function savefig(path::String, p::Union{Plot, Plot3, PlotFigure}; width = nothing)
+    s = endswith(path, ".tex") ? tikz(p; width = width) :
+        endswith(path, ".typ") ? cetz(p; width = width) :
+        endswith(path, ".svg") ? svg(p) :
+        throw(ArgumentError("savefig: the file name must end in .svg, .tex or .typ"))
+    write(path, s)
+    path
+end
+savefig(p::Union{Plot, Plot3, PlotFigure}, path::String; width = nothing) = savefig(path, p; width = width)
 
 Base.show(io::IO, p::Plot) = print(io, "Plot(", length(p.series), " series, ", p.width, "×", p.height, ")")
 Base.show(io::IO, p::Plot3) = print(io, "Plot3(", length(p.series), " series, ", p.width, "×", p.height, ")")

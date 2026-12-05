@@ -859,7 +859,7 @@ mod speed {
         let mut best = f64::INFINITY;
         let mut s = 0.0;
         for _ in 0..20 {
-            let t = std::time::Instant::now();
+            let t = crate::clock::Instant::now();
             for &x in std::hint::black_box(xs) {
                 s += f(x);
             }

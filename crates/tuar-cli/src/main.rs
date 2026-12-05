@@ -12,6 +12,7 @@ use tuar_vm::{Interp, Value};
 use std::io::{BufRead, Write};
 
 mod banner;
+mod docrun;
 mod install;
 mod notebook;
 mod sigint;
@@ -41,7 +42,17 @@ fn real_main(mut args: Vec<String>) -> i32 {
     if profile {
         args.remove(0);
     }
-    let run = |src: &str, file: &str, show_last: bool, rest: &[String]| run(src, file, show_last, profile, rest);
+    // --display=tikz|cetz|svg|text: how `tuar -e` shows a plot (default TUAR_DISPLAY, else text)
+    let mut display = docrun::DisplayMode::from_env();
+    if let Some(mode) = args.first().and_then(|a| a.strip_prefix("--display=")) {
+        let Some(d) = docrun::DisplayMode::parse(mode) else {
+            eprintln!("tuar: --display must be tikz, cetz, svg or text");
+            return 2;
+        };
+        display = d;
+        args.remove(0);
+    }
+    let run = |src: &str, file: &str, show_last: bool, rest: &[String]| run(src, file, show_last, profile, display, rest);
     match args.first().map(|s| s.as_str()) {
         None => repl(),
         Some("-v") | Some("--version") => {
@@ -51,6 +62,8 @@ fn real_main(mut args: Vec<String>) -> i32 {
         Some("-h") | Some("--help") => {
             println!("usage: tuar [--profile] [file.tuar | -e code] | tuar build ... (compile to C; tuar build --help) | tuar parse file | tuar parse-check cases expected [--summary]");
             println!("       tuar notebook|dashboard file.tuar [--wasm tuar_wasm.wasm]");
+            println!("       tuar latex job.tuarcode | tuar latex --sty   (LaTeX documents; see tuar.sty)");
+            println!("       tuar --display=tikz|cetz|svg|text -e code   (how the value of -e is shown; also TUAR_DISPLAY)");
             println!("environment: TUAR_JIT=off|auto|always, TUAR_JIT_LOG=1|ir, TUAR_COLOR=1|0 (NO_COLOR is honoured)");
             0
         }
@@ -87,6 +100,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
         Some("parse-check") => parse_check(&args[1..]),
         Some("build") => build(&args[1..]),
         Some("notebook" | "dashboard") => notebook::serve(&args),
+        Some("latex") => docrun::latex(&args[1..]),
         Some(path) => {
             let src = match std::fs::read_to_string(path) {
                 Ok(s) => s,
@@ -100,7 +114,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
     }
 }
 
-fn run(src: &str, file: &str, show_last: bool, profile: bool, script_args: &[String]) -> i32 {
+fn run(src: &str, file: &str, show_last: bool, profile: bool, display: docrun::DisplayMode, script_args: &[String]) -> i32 {
     let mut it = Interp::new();
     tuar_jit::install(&mut it);
     tuar_interop::install(&mut it);
@@ -115,9 +129,13 @@ fn run(src: &str, file: &str, show_last: bool, profile: bool, script_args: &[Str
     let code = match r {
         Ok(v) => {
             if show_last && !matches!(v, Value::Nothing) && !src.trim_end().ends_with(';') {
-                if let Ok(s) = tuar_vm::builtins::display_string(&mut it, &v) {
+                let s = if display != docrun::DisplayMode::Text && docrun::is_plot(&it, &v) {
+                    docrun::display(&mut it, &v, display).ok()
+                } else {
+                    tuar_vm::builtins::display_string(&mut it, &v).ok().map(|s| s + "\n")
+                };
+                if let Some(s) = s {
                     it.write_out(&s);
-                    it.write_out("\n");
                 }
             }
             0

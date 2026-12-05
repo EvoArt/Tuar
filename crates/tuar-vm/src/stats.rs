@@ -468,7 +468,7 @@ rng_builtin!(b_randperm, randperm_impl);
 rng_builtin!(b_shuffle, shuffle_impl);
 
 fn random_seed(it: &Interp) -> i64 {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let t = crate::clock::since_epoch().map(|d| d.as_nanos() as u64).unwrap_or(0);
     (t ^ (it.start.elapsed().as_nanos() as u64).rotate_left(32)) as i64 & i64::MAX
 }
 

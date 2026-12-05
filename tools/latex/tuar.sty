@@ -1,0 +1,101 @@
+% tuar.sty: run Tuar code in a LaTeX document; plots come out as TikZ.
+%
+%   \begin{tuarcode} ... \end{tuarcode}    run; show printed output and the last value
+%   \begin{tuarblock} ... \end{tuarblock}  the same, with the code shown first
+%   \tuar{expr}                            the value of expr, in running text
+%
+% A trailing semicolon hides a chunk's value, as in the REPL. All chunks run in one Tuar session,
+% in document order. Compile with -shell-escape and the chunks run at the end of each LaTeX run
+% (only when their code has changed); the next run shows the results. latexmk reruns by itself.
+% Without -shell-escape, run `tuar latex <jobname>.tuarcode` between LaTeX runs.
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{tuar}[2026/12/04 v0.1 Tuar code in LaTeX]
+\RequirePackage{verbatim}
+\RequirePackage{tikz}
+\RequirePackage{shellesc}
+\RequirePackage{pdftexcmds}
+\RequirePackage{iftex}
+
+% pdfLaTeX: Greek letters and a few symbols, common in Tuar code and output, set in math unless
+% the document has its own definitions (XeLaTeX and LuaLaTeX need a font with them instead)
+\ifPDFTeX
+  \def\tuar@uc#1#2#3{\@ifundefined{u8:\detokenize{#2}}{\DeclareUnicodeCharacter{#1}{\ensuremath{#3}}}{}}
+  \tuar@uc{03B1}{α}{\alpha}\tuar@uc{03B2}{β}{\beta}\tuar@uc{03B3}{γ}{\gamma}\tuar@uc{03B4}{δ}{\delta}
+  \tuar@uc{03B5}{ε}{\varepsilon}\tuar@uc{03B6}{ζ}{\zeta}\tuar@uc{03B7}{η}{\eta}\tuar@uc{03B8}{θ}{\theta}
+  \tuar@uc{03BA}{κ}{\kappa}\tuar@uc{03BB}{λ}{\lambda}\tuar@uc{03BC}{μ}{\mu}\tuar@uc{03BD}{ν}{\nu}
+  \tuar@uc{03BE}{ξ}{\xi}\tuar@uc{03C0}{π}{\pi}\tuar@uc{03C1}{ρ}{\rho}\tuar@uc{03C3}{σ}{\sigma}
+  \tuar@uc{03C4}{τ}{\tau}\tuar@uc{03C6}{φ}{\phi}\tuar@uc{03C7}{χ}{\chi}\tuar@uc{03C8}{ψ}{\psi}
+  \tuar@uc{03C9}{ω}{\omega}\tuar@uc{0393}{Γ}{\Gamma}\tuar@uc{0394}{Δ}{\Delta}\tuar@uc{0398}{Θ}{\Theta}
+  \tuar@uc{039B}{Λ}{\Lambda}\tuar@uc{03A3}{Σ}{\Sigma}\tuar@uc{03A6}{Φ}{\Phi}\tuar@uc{03A9}{Ω}{\Omega}
+  \tuar@uc{2212}{−}{-}\tuar@uc{2264}{≤}{\leq}\tuar@uc{2265}{≥}{\geq}\tuar@uc{2260}{≠}{\neq}
+  \tuar@uc{2248}{≈}{\approx}\tuar@uc{2208}{∈}{\in}\tuar@uc{221A}{√}{\surd}\tuar@uc{221E}{∞}{\infty}
+  \tuar@uc{2192}{→}{\to}\tuar@uc{22C5}{⋅}{\cdot}\tuar@uc{2032}{′}{\prime}
+\fi
+
+% the command that runs Tuar, e.g. \tuarcommand{C:/tools/tuar.exe}
+\newcommand\tuar@cmd{tuar}
+\newcommand\tuarcommand[1]{\renewcommand\tuar@cmd{#1}}
+% how code and printed output are set
+\newcommand\tuarcodestyle{\small}
+\newcommand\tuaroutputstyle{\small}
+
+\newcounter{tuar@chunk}
+\newif\iftuar@missing
+\newwrite\tuar@out
+\immediate\openout\tuar@out=\jobname.tuarcode
+\edef\tuar@dir{\jobname-tuar/}
+\def\tuar@file#1{\tuar@dir\tuar@id.#1}
+
+\def\tuar@head#1{%
+  \stepcounter{tuar@chunk}%
+  \xdef\tuar@id{\arabic{tuar@chunk}}%
+  \immediate\write\tuar@out{\@percentchar\@percentchar tuar chunk \tuar@id\space #1}}
+
+% the environment's body, line by line and verbatim, to the code file
+\def\tuar@verbwrite{%
+  \let\do\@makeother\dospecials
+  \catcode`\^^M\active \catcode`\^^I=12
+  \count@=128 \loop\catcode\count@=12 \advance\count@\@ne\ifnum\count@<256 \repeat
+  \def\verbatim@processline{\immediate\write\tuar@out{\the\verbatim@line}}%
+  \verbatim@start}
+
+\def\tuar@placeholder{%
+  \global\tuar@missingtrue
+  \par\noindent\fbox{\ttfamily\small Tuar output \tuar@id\ appears after the next run}\par}
+
+\def\tuar@results{%
+  \IfFileExists{\tuar@file{tex}}{%
+    \IfFileExists{\tuar@file{out}}{\begingroup\tuaroutputstyle\verbatiminput{\tuar@file{out}}\endgroup}{}%
+    \par\begingroup\centering\input{\tuar@file{tex}}\par\endgroup}%
+  {\tuar@placeholder}}
+
+% The end code runs with the body's verbatim catcodes and \verbatim@processline (which
+% \verbatiminput uses too), so results are shown after the environment's group ends.
+\def\tuar@showcode{%
+  \IfFileExists{\tuar@file{code}}{\begingroup\tuarcodestyle\verbatiminput{\tuar@file{code}}\endgroup}{}}
+\newenvironment{tuarcode}{\tuar@head{block}\tuar@verbwrite}{\aftergroup\tuar@results}
+\newenvironment{tuarblock}{\tuar@head{block}\tuar@verbwrite}{\aftergroup\tuar@showcode\aftergroup\tuar@results}
+
+\DeclareRobustCommand\tuar[1]{%
+  \tuar@head{inline}%
+  \immediate\write\tuar@out{\detokenize{#1}}%
+  \IfFileExists{\tuar@file{tex}}{\input{\tuar@file{tex}}\unskip}{\global\tuar@missingtrue\textbf{??}}}
+
+\AtEndDocument{%
+  \immediate\closeout\tuar@out
+  % results shown in this run are stale when the code differs from what they were made from
+  \IfFileExists{\tuar@dir code.tuar}{%
+    \edef\tuar@new{\pdf@filemdfivesum{\jobname.tuarcode}}%
+    \edef\tuar@old{\pdf@filemdfivesum{\tuar@dir code.tuar}}%
+    \ifx\tuar@new\tuar@old\else\global\tuar@missingtrue\fi}{\global\tuar@missingtrue}%
+  \ifnum\ShellEscapeStatus=1
+    \iftuar@missing\ShellEscape{\tuar@cmd\space latex \jobname.tuarcode}\fi
+  \else
+    \iftuar@missing
+      \PackageWarningNoLine{tuar}{Shell escape is off: run `\tuar@cmd\space latex \jobname.tuarcode'}%
+    \fi
+  \fi
+  \iftuar@missing
+    \PackageWarningNoLine{tuar}{Tuar output has changed. Rerun to get it right}%
+  \fi}
+\endinput

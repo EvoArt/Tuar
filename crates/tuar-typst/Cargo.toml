@@ -1,0 +1,12 @@
+[package]
+name = "tuar-typst"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tuar as a Typst plugin (wasm32-unknown-unknown): runs document chunks, plots as CeTZ"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tuar-vm = { path = "../tuar-vm" }

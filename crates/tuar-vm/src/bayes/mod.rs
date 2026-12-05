@@ -450,7 +450,7 @@ fn b_brm_grad_ns(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let mut best = f64::INFINITY;
     let mut sink = 0.0;
     for _ in 0..5 {
-        let t = std::time::Instant::now();
+        let t = crate::clock::Instant::now();
         for _ in 0..reps {
             sink += m.logdensity_grad(&mut ws, &th, &mut g);
         }

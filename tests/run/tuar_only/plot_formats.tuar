@@ -1,0 +1,29 @@
+# One plot as SVG, TikZ (LaTeX) and CeTZ (Typst); text is escaped for each target.
+p = scatter([1.0, 2.0, 3.0], [1.0, 4.0, 9.0]; title = "A_b & 50%", label = "μ data")
+t = tikz(p)
+println(startswith(t, "% Tuar plot"), " ", occursin("\\begin{tikzpicture}[x=1pt, y=1pt]", t), " ",
+        occursin("{A\\_b \\& 50\\%}", t), " ", occursin("{\\ensuremath{\\mu} data}", t))
+# 12 cm by default (in TeX points), or the width asked for (8 cm in Typst points)
+println(occursin("\\useasboundingbox (0,0) rectangle (341.43,", t))
+c = cetz(p; width = "8cm")
+println(occursin("#import \"@preview/cetz:", c), " ", occursin("\"A_b & 50%\"", c), " ", occursin("rect((0, 0), (226.77, ", c))
+# three points and a legend marker, in each format
+n(pat, s) = length(split(s, pat)) - 1
+println(n("<circle ", svg(p)), " ", n(" circle[radius=", t), " ", n("  circle(", c))
+for ext in ("svg", "tex", "typ")
+    f = tempname() * "." * ext
+    savefig(f, p)
+    s = read(f, String)
+    println(ext, " ", startswith(s, ext == "svg" ? "<svg" : ext == "tex" ? "% Tuar" : "// Tuar"))
+    rm(f)
+end
+try
+    savefig(tempname() * ".png", p)
+catch e
+    println(sprint(showerror, e))
+end
+try
+    tikz(p; width = "3 parsecs")
+catch e
+    println(sprint(showerror, e))
+end

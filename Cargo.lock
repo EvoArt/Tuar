@@ -1134,6 +1134,13 @@ name = "tuar-syntax"
 version = "0.1.0"
 
 [[package]]
+name = "tuar-typst"
+version = "0.1.0"
+dependencies = [
+ "tuar-vm",
+]
+
+[[package]]
 name = "tuar-vm"
 version = "0.1.0"
 dependencies = [

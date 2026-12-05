@@ -1,0 +1,46 @@
+// Tuar in Typst. Put this file and tuar.wasm (crates/tuar-typst, built for
+// wasm32-unknown-unknown) beside the document, then
+//
+//   #import "tuar.typ": tuar, tuar-inline
+//   #tuar(```julia
+//   x = randn(100)
+//   scatter(x, 2 .* x)
+//   ```)
+//   The mean is #tuar-inline("round(mean(x), digits = 2)").
+//
+// Chunks run in document order and share variables. A plot comes back as CeTZ, so its text is
+// set in the document's font; printed output and other values come back as raw text. A trailing
+// semicolon hides a chunk's value. `echo: true` shows the code too.
+//
+// Typst calls plugins as pure functions, so each chunk runs the chunks before it again: a
+// document's cost grows with the square of its number of chunks.
+
+#let _tuar = plugin("tuar.wasm")
+#let _chunks = state("tuar-chunks", ())
+
+#let _source(code) = if type(code) == str { code } else { code.text }
+
+#let _run(code, kind) = {
+  let earlier = _chunks.get().join("\u{0}", default: "")
+  json(_tuar.run_chunk(bytes(earlier), bytes(code), bytes(kind)))
+}
+
+// The results of a chunk as content.
+#let tuar(code, echo: false) = {
+  let code = _source(code)
+  context {
+    let r = _run(code, "block")
+    if echo { raw(code, lang: "julia", block: true) }
+    if r.printed != "" { raw(r.printed, block: true) }
+    if r.error != none { block(text(fill: red.darken(30%), raw(r.error, block: true))) }
+    if r.value != none { raw(r.value, block: true) }
+    if r.graphic != none { align(center, eval(r.graphic, mode: "markup")) }
+  }
+  _chunks.update(c => c + (code,))
+}
+
+// The value of an expression, as text. It runs after the chunks before it, and is not rerun.
+#let tuar-inline(code) = context {
+  let r = _run(_source(code), "inline")
+  if r.error != none { text(fill: red.darken(30%), "??") } else { r.value }
+}

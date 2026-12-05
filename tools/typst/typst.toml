@@ -1,0 +1,7 @@
+[package]
+name = "tuar"
+version = "0.1.0"
+entrypoint = "tuar.typ"
+authors = ["Tuar contributors"]
+license = "MIT"
+description = "Run Tuar code in a Typst document; plots come out as CeTZ."

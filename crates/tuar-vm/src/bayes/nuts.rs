@@ -504,7 +504,7 @@ pub fn chain<F: FnMut(&[f64], &mut [f64]) -> f64>(f: &mut F, x0: &[f64], rng: &m
     if !st.lp.is_finite() {
         return Err("the log density is not finite at the initial values".into());
     }
-    let t0 = std::time::Instant::now();
+    let t0 = crate::clock::Instant::now();
     st.init_stepsize();
     let mut da = DualAvg::new(st.eps, s.delta);
     // Stan's windows: init_buffer 75, term_buffer 50, base window 25 doubling
@@ -595,7 +595,7 @@ pub fn chain<F: FnMut(&[f64], &mut [f64]) -> f64>(f: &mut F, x0: &[f64], rng: &m
         st.eps = exp(da.lebar);
     }
     let warmup_s = t0.elapsed().as_secs_f64();
-    let t1 = std::time::Instant::now();
+    let t1 = crate::clock::Instant::now();
     let nkeep = s.nkeep;
     let mut draws = vec![0.0; d * nkeep];
     let mut stats = vec![0.0; 7 * nkeep];
@@ -661,7 +661,7 @@ mod overhead {
             };
             let mut rng = Xoshiro::from_seed(1);
             let s = Settings { nwarm: 1000, nkeep: 1000, thin: 1, delta: 0.8, max_depth: 10, dense: false };
-            let t = std::time::Instant::now();
+            let t = crate::clock::Instant::now();
             let out = chain(&mut f, &vec![0.5; d], &mut rng, &s).unwrap();
             let nl: f64 = (0..s.nkeep).map(|k| out.stats[k * 7 + 4]).sum::<f64>() / s.nkeep as f64;
             let el = t.elapsed().as_secs_f64();

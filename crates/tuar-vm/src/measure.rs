@@ -5,7 +5,7 @@ use crate::interp::{Ctrl, Interp, NO_METHOD, R};
 use crate::lower::{Measure, Node};
 use crate::prof;
 use crate::value::{Sym, Value};
-use std::time::Instant;
+use crate::clock::Instant;
 
 /// Default time budget of `@btime` (BenchmarkTools uses 5 s; Tuar prefers a quick answer).
 const BENCH_SECONDS: f64 = 1.0;

@@ -4,8 +4,8 @@
 //! series colour), margins sized to the tick labels, titles and legends present.
 use crate::builtins::{Kw, nargs, no_method};
 use crate::interp::{Ctrl, Interp, R};
+use crate::plotdraw::{self, Anchor, Canvas, Doc, Format, Op, Stroke, paint, stroke};
 use crate::value::{ArrData, Value};
-use std::fmt::Write;
 
 // ink colours
 const INK_TITLE: &str = "#1b2a33";
@@ -208,20 +208,6 @@ fn valid_color(s: &str) -> bool {
         return s[1..].bytes().all(|b| b.is_ascii_hexdigit());
     }
     !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphabetic())
-}
-fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
 }
 fn grow(r: &mut (f64, f64), v: f64) {
     if v.is_finite() {
@@ -523,22 +509,16 @@ fn doc_hash(panels: &[Pane], w: f64, h: f64, title: &str) -> u32 {
 }
 
 /// Labeled series, laid out right to left from `right`; points get a dot, lines a stroke.
-fn legend<'a>(out: &mut String, items: impl DoubleEndedIterator<Item = (&'a str, &'a str, bool)>, right: f64, top: f64) {
+fn legend<'a>(cv: &mut Canvas, items: impl DoubleEndedIterator<Item = (&'a str, &'a str, bool)>, right: f64, top: f64) {
     let mut lx = right;
     for (label, color, point) in items.rev().filter(|s| !s.0.is_empty()) {
         lx -= 27.0 + label.chars().count() as f64 * 7.0;
         if point {
-            let _ = write!(out, "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3\" fill=\"{color}\"/>", lx + 7.0, top + 43.0);
+            cv.ops.push(Op::Circles { pts: vec![(lx + 7.0, top + 43.0)], r: 3.0, fill: paint(color, 1.0) });
         } else {
-            let _ = write!(out, "<path d=\"M{lx:.1} {:.1}h14\" stroke=\"{color}\" stroke-width=\"2.5\"/>", top + 43.0);
+            cv.line(&[(lx, top + 43.0), (lx + 14.0, top + 43.0)], stroke(color, 2.5));
         }
-        let _ = write!(
-            out,
-            "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" fill=\"#445c69\">{}</text>",
-            lx + 18.0,
-            top + 46.5,
-            escape(label)
-        );
+        cv.text(lx + 18.0, top + 46.5, 11.0, "#445c69", label);
         lx -= 9.0;
     }
 }
@@ -569,7 +549,7 @@ enum Prim {
 
 /// An orthographic view of a 3D panel. Data are scaled to the cube [-1, 1]^3, turned by the
 /// azimuth about z and tilted by the elevation, then fitted into the panel.
-fn render_panel3(out: &mut String, p: &Panel3, left: f64, top: f64, width: f64, height: f64) {
+fn render_panel3(cv: &mut Canvas, p: &Panel3, left: f64, top: f64, width: f64, height: f64) {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut see = |q: [f64; 3]| {
@@ -593,20 +573,11 @@ fn render_panel3(out: &mut String, p: &Panel3, left: f64, top: f64, width: f64, 
             }
         }
     }
-    let _ = write!(
-        out,
-        "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"16\" font-weight=\"600\" fill=\"#173244\">{}</text>",
-        left + 18.0,
-        top + 23.0,
-        escape(&p.title)
-    );
+    if !p.title.is_empty() {
+        cv.text(left + 18.0, top + 23.0, 16.0, "#173244", &p.title).bold = true;
+    }
     if !lo[0].is_finite() {
-        let _ = write!(
-            out,
-            "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#64748b\" font-size=\"14\">No finite data</text>",
-            left + 20.0,
-            top + height / 2.0
-        );
+        cv.text(left + 20.0, top + height / 2.0, 14.0, "#64748b", "No finite data");
         return;
     }
     for k in 0..3 {
@@ -652,11 +623,7 @@ fn render_panel3(out: &mut String, p: &Panel3, left: f64, top: f64, width: f64, 
             let b = a | bit;
             if a & bit == 0 && a != near && b != near {
                 let (p0, p1) = (screen(proj[a]), screen(proj[b]));
-                let _ = write!(
-                    out,
-                    "<path d=\"M{:.2} {:.2}L{:.2} {:.2}\" stroke=\"#c5d0d5\" stroke-width=\"1\"/>",
-                    p0.0, p0.1, p1.0, p1.1
-                );
+                cv.line(&[(p0.0, p0.1), (p1.0, p1.1)], stroke("#c5d0d5", 1.0));
             }
         }
     }
@@ -680,7 +647,7 @@ fn render_panel3(out: &mut String, p: &Panel3, left: f64, top: f64, width: f64, 
             let n = (dx * dx + dy * dy).sqrt().max(1e-9);
             (x + gap * dx / n, y + gap * dy / n)
         };
-        let anchor = if k == 2 { "end" } else { "middle" };
+        let anchor = if k == 2 { Anchor::End } else { Anchor::Middle };
         // corners shared with another labeled axis: no tick there, or the labels collide
         let shared = [nc[0], nc[1], -1.0][k];
         for t in ticks(lo[k], hi[k]) {
@@ -690,21 +657,11 @@ fn render_panel3(out: &mut String, p: &Panel3, left: f64, top: f64, width: f64, 
             }
             let q = edge(tt);
             let (x, y) = away(q, 14.0);
-            let _ = write!(
-                out,
-                "<text x=\"{x:.2}\" y=\"{:.2}\" text-anchor=\"{anchor}\" font-size=\"10\" fill=\"#546674\">{}</text>",
-                y + 3.5,
-                escape(&tick_label(t))
-            );
+            cv.text(x, y + 3.5, 10.0, "#546674", &tick_label(t)).anchor = anchor;
         }
         if !p.labels[k].is_empty() {
             let (x, y) = away(edge(0.0), 38.0);
-            let _ = write!(
-                out,
-                "<text x=\"{x:.2}\" y=\"{:.2}\" text-anchor=\"middle\" font-size=\"13\" fill=\"#273e4a\">{}</text>",
-                y + 4.0,
-                escape(&p.labels[k])
-            );
+            cv.text(x, y + 4.0, 13.0, "#273e4a", &p.labels[k]).anchor = Anchor::Middle;
         }
     }
 
@@ -761,23 +718,19 @@ fn render_panel3(out: &mut String, p: &Panel3, left: f64, top: f64, width: f64, 
         }
     }
     prims.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (_, prim) in &prims {
-        let _ = match prim {
-            Prim::Face(q, fill, stroke) => write!(
-                out,
-                "<path d=\"M{:.2} {:.2}L{:.2} {:.2}L{:.2} {:.2}L{:.2} {:.2}Z\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-opacity=\"{}\" stroke-width=\"0.6\"/>",
-                q[0].0, q[0].1, q[1].0, q[1].1, q[2].0, q[2].1, q[3].0, q[3].1,
-                if fill == "white" { "1" } else { "0.25" }
-            ),
-            Prim::Dot(x, y, c) => write!(out, "<circle cx=\"{x:.2}\" cy=\"{y:.2}\" r=\"3\" fill=\"{c}\" fill-opacity=\"0.85\"/>"),
-            Prim::Seg(x0, y0, x1, y1, c) => write!(
-                out,
-                "<path d=\"M{x0:.2} {y0:.2}L{x1:.2} {y1:.2}\" stroke=\"{c}\" stroke-width=\"1.7\" stroke-linecap=\"round\"/>"
-            ),
-        };
+    for (_, prim) in prims {
+        match prim {
+            Prim::Face(q, fill, edge) => {
+                let mut s = stroke(&edge, 0.6);
+                s.paint.alpha = if fill == "white" { 1.0 } else { 0.25 };
+                cv.ops.push(Op::Path { subs: vec![(q.to_vec(), true)], fill: Some(paint(&fill, 1.0)), stroke: Some(s) });
+            }
+            Prim::Dot(x, y, c) => cv.ops.push(Op::Circles { pts: vec![(x, y)], r: 3.0, fill: paint(&c, 0.85) }),
+            Prim::Seg(x0, y0, x1, y1, c) => cv.line(&[(x0, y0), (x1, y1)], Stroke { cap_round: true, ..stroke(&c, 1.7) }),
+        }
     }
     legend(
-        out,
+        cv,
         p.series
             .iter()
             .map(|s| (s.label.as_str(), if s.color == "viridis" { "#2a788e" } else { s.color.as_str() }, s.kind == "scatter")),
@@ -785,41 +738,32 @@ fn render_panel3(out: &mut String, p: &Panel3, left: f64, top: f64, width: f64, 
         top,
     );
 }
-fn opacity(attr: &str, a: f64) -> String {
-    if a < 1.0 { format!(" {attr}=\"{a:.2}\"") } else { String::new() }
-}
-fn dasharray(dash: bool, w: f64) -> String {
-    if dash { format!(" stroke-dasharray=\"{:.1} {:.1}\"", 3.0 * w.max(1.5), 2.2 * w.max(1.5)) } else { String::new() }
+/// A series' line style: its colour, width, opacity and dashes.
+fn series_stroke(c: &str, width: f64, alpha: f64, dash: bool) -> Stroke {
+    let d = width.max(1.5);
+    Stroke { paint: paint(c, alpha), dash: dash.then_some((3.0 * d, 2.2 * d)), ..stroke(c, width) }
 }
 
 /// One legend entry: a marker in the series' colour, then its label in legend ink.
-fn legend_item(out: &mut String, s: &Series, x: f64, y: f64) {
+fn legend_item(cv: &mut Canvas, s: &Series, x: f64, y: f64) {
     let c = &s.color;
-    let _ = match s.kind {
-        Kind::Scatter => write!(out, "<circle cx=\"{:.1}\" cy=\"{y:.1}\" r=\"4\" fill=\"{c}\"/>", x + 8.0),
-        Kind::Band | Kind::Rect => write!(
-            out,
-            "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"16\" height=\"10\" rx=\"2\" fill=\"{c}\"{}/>",
-            y - 5.0,
-            opacity("fill-opacity", s.alpha.max(0.35))
-        ),
+    match s.kind {
+        Kind::Scatter => cv.ops.push(Op::Circles { pts: vec![(x + 8.0, y)], r: 4.0, fill: paint(c, 1.0) }),
+        Kind::Band | Kind::Rect => cv.ops.push(Op::Rects {
+            rects: vec![[x, y - 5.0, 16.0, 10.0]],
+            fill: paint(c, s.alpha.max(0.35)),
+            stroke: None,
+            radius: 2.0,
+        }),
         _ => {
             let w = s.width.clamp(1.5, 6.0);
-            write!(
-                out,
-                "<path d=\"M{x:.1} {y:.1}h16\" stroke=\"{c}\" stroke-width=\"{w:.1}\"{}{}/>",
-                opacity("stroke-opacity", s.alpha.max(0.6)),
-                dasharray(s.dash, w.min(2.0))
-            )
+            let mut st = series_stroke(c, w, s.alpha.max(0.6), s.dash);
+            let d = w.min(2.0).max(1.5);
+            st.dash = s.dash.then_some((3.0 * d, 2.2 * d));
+            cv.line(&[(x, y), (x + 16.0, y)], st);
         }
-    };
-    let _ = write!(
-        out,
-        "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"11\" fill=\"{INK_LEGEND}\">{}</text>",
-        x + 22.0,
-        y + 3.8,
-        escape(&s.label)
-    );
+    }
+    cv.text(x + 22.0, y + 3.8, 11.0, INK_LEGEND, &s.label);
 }
 fn legend_w(s: &Series) -> f64 {
     22.0 + text_w(&s.label, 11.0) + 14.0
@@ -939,14 +883,9 @@ fn x_ticks(p: &Panel, x: (f64, f64), w: f64) -> (Vec<f64>, Vec<String>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_panel(out: &mut String, p: &Panel, id: &str, left: f64, top: f64, width: f64, height: f64, fixed: Option<[f64; 4]>) {
+fn render_panel(cv: &mut Canvas, p: &Panel, left: f64, top: f64, width: f64, height: f64, fixed: Option<[f64; 4]>) {
     let Some(Layout { x: (x0, x1), y: (y0, y1), m: [ml, mr, mt, mb], legend, place }) = layout(p, left, top, width, height, fixed) else {
-        let _ = write!(
-            out,
-            "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{INK_TICK}\" font-size=\"13\">No finite data</text>",
-            left + 20.0,
-            top + height / 2.0
-        );
+        cv.text(left + 20.0, top + height / 2.0, 13.0, INK_TICK, "No finite data");
         return;
     };
     let cat = p.yticks.len();
@@ -957,45 +896,21 @@ fn render_panel(out: &mut String, p: &Panel, id: &str, left: f64, top: f64, widt
     let sx = |x: f64| pl + (x - x0) / (x1 - x0) * (pr - pl);
     let sy = |y: f64| pb - (y - y0) / (y1 - y0) * (pb - pt);
 
-    let _ = write!(
-        out,
-        "<defs><clipPath id=\"clip{id}\"><rect x=\"{pl:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\"/></clipPath></defs>",
-        pt - 2.0,
-        pr - pl,
-        pb - pt + 4.0
-    );
     if !p.title.is_empty() {
-        let _ = write!(
-            out,
-            "<text x=\"{pl:.1}\" y=\"{:.1}\" font-size=\"14\" font-weight=\"600\" fill=\"{INK_TITLE}\">{}</text>",
-            top + 8.0 + 14.0,
-            escape(&p.title)
-        );
+        cv.text(pl, top + 8.0 + 14.0, 14.0, INK_TITLE, &p.title).bold = true;
     }
     for (s, &(x, y)) in legend.iter().zip(&place) {
-        legend_item(out, s, x, y);
+        legend_item(cv, s, x, y);
     }
     // grid and tick labels
     let (yt, yl) = y_ticks(p, (y0, y1), pb - pt);
     for (t, l) in yt.iter().zip(&yl) {
-        if *t < y0.min(y1) || *t > y0.max(y1) {
+        if *t < y0.min(y1) || *t > y0.max(y1) || !p.yaxis {
             continue;
         }
         let y = sy(*t);
-        if !p.yaxis {
-            continue;
-        }
-        let _ = write!(out, "<path d=\"M{pl:.1} {y:.1}H{pr:.1}\" stroke=\"{GRID_Y}\"/>");
-        {
-            let _ = write!(
-                out,
-                "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"11\" fill=\"{}\">{}</text>",
-                pl - 7.0,
-                y + 3.8,
-                if cat > 0 { INK_LABEL } else { INK_TICK },
-                escape(l)
-            );
-        }
+        cv.line(&[(pl, y), (pr, y)], stroke(GRID_Y, 1.0));
+        cv.text(pl - 7.0, y + 3.8, 11.0, if cat > 0 { INK_LABEL } else { INK_TICK }, l).anchor = Anchor::End;
     }
     let (xt, xl) = x_ticks(p, (x0, x1), pr - pl);
     for (t, l) in xt.iter().zip(xl) {
@@ -1004,128 +919,85 @@ fn render_panel(out: &mut String, p: &Panel, id: &str, left: f64, top: f64, widt
         }
         let x = sx(*t);
         if cat == 0 && p.xticks.is_empty() {
-            let _ = write!(out, "<path d=\"M{x:.1} {pt:.1}V{pb:.1}\" stroke=\"{GRID_X}\"/>");
+            cv.line(&[(x, pt), (x, pb)], stroke(GRID_X, 1.0));
         }
         if p.xaxis {
-            let _ = write!(
-                out,
-                "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11\" fill=\"{}\">{}</text>",
-                pb + 16.0,
-                if p.xticks.is_empty() { INK_TICK } else { INK_LABEL },
-                escape(&l)
-            );
+            cv.text(x, pb + 16.0, 11.0, if p.xticks.is_empty() { INK_TICK } else { INK_LABEL }, &l).anchor = Anchor::Middle;
         }
     }
-    let _ = write!(out, "<path d=\"M{pl:.1} {pb:.1}H{pr:.1}\" stroke=\"{AXIS}\"/>");
+    cv.line(&[(pl, pb), (pr, pb)], stroke(AXIS, 1.0));
     if p.yaxis && cat == 0 {
-        let _ = write!(out, "<path d=\"M{pl:.1} {pt:.1}V{pb:.1}\" stroke=\"{AXIS}\"/>");
+        cv.line(&[(pl, pt), (pl, pb)], stroke(AXIS, 1.0));
     }
 
-    let _ = write!(out, "<g clip-path=\"url(#clip{id})\">");
+    cv.ops.push(Op::ClipBegin([pl, pt - 2.0, pr - pl, pb - pt + 4.0]));
     for s in &p.series {
         let c = &s.color;
         let n = s.x.len().max(s.y.len());
+        let fin = |v: &[f64]| v.iter().all(|v| v.is_finite());
         match s.kind {
             Kind::Lines => {
-                let mut d = String::new();
-                let mut open = false;
-                for i in 0..n {
-                    if s.x[i].is_finite() && s.y[i].is_finite() {
-                        let _ = write!(d, "{}{:.1} {:.1}", if open { "L" } else { "M" }, sx(s.x[i]), sy(s.y[i]));
-                        open = true;
-                    } else {
-                        open = false;
+                // a non-finite point breaks the line
+                let mut subs: Vec<plotdraw::Sub> = vec![];
+                let mut run: Vec<(f64, f64)> = vec![];
+                for i in 0..=n {
+                    if i < n && fin(&[s.x[i], s.y[i]]) {
+                        run.push((sx(s.x[i]), sy(s.y[i])));
+                    } else if !run.is_empty() {
+                        subs.push((std::mem::take(&mut run), false));
                     }
                 }
-                if !d.is_empty() {
-                    let _ = write!(
-                        out,
-                        "<path d=\"{d}\" fill=\"none\" stroke=\"{c}\" stroke-width=\"{:.2}\"{}{} stroke-linejoin=\"round\" stroke-linecap=\"round\"/>",
-                        s.width,
-                        opacity("stroke-opacity", s.alpha),
-                        dasharray(s.dash, s.width)
-                    );
-                }
+                let st = Stroke { join_round: true, cap_round: true, ..series_stroke(c, s.width, s.alpha, s.dash) };
+                cv.ops.push(Op::Path { subs, fill: None, stroke: Some(st) });
             }
             Kind::Scatter => {
-                let _ = write!(out, "<g fill=\"{c}\"{}>", opacity("fill-opacity", s.alpha));
-                for i in 0..n {
-                    if s.x[i].is_finite() && s.y[i].is_finite() {
-                        let _ = write!(out, "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{:.1}\"/>", sx(s.x[i]), sy(s.y[i]), s.width);
-                    }
-                }
-                out.push_str("</g>");
+                let pts = (0..n).filter(|&i| fin(&[s.x[i], s.y[i]])).map(|i| (sx(s.x[i]), sy(s.y[i]))).collect();
+                cv.ops.push(Op::Circles { pts, r: s.width, fill: paint(c, s.alpha) });
             }
             Kind::Band => {
+                let mut subs: Vec<plotdraw::Sub> = vec![];
                 let mut run: Vec<usize> = Vec::new();
-                let mut d = String::new();
                 for i in 0..=n {
-                    if i < n && s.x[i].is_finite() && s.y[i].is_finite() && s.y2[i].is_finite() {
+                    if i < n && fin(&[s.x[i], s.y[i], s.y2[i]]) {
                         run.push(i);
                         continue;
                     }
                     if run.len() >= 2 {
-                        for (k, &j) in run.iter().enumerate() {
-                            let _ = write!(d, "{}{:.1} {:.1}", if k == 0 { "M" } else { "L" }, sx(s.x[j]), sy(s.y[j]));
-                        }
-                        for &j in run.iter().rev() {
-                            let _ = write!(d, "L{:.1} {:.1}", sx(s.x[j]), sy(s.y2[j]));
-                        }
-                        d.push('Z');
+                        let lo = run.iter().map(|&j| (sx(s.x[j]), sy(s.y[j])));
+                        let hi = run.iter().rev().map(|&j| (sx(s.x[j]), sy(s.y2[j])));
+                        subs.push((lo.chain(hi).collect(), true));
                     }
                     run.clear();
                 }
-                if !d.is_empty() {
-                    let _ = write!(out, "<path d=\"{d}\" fill=\"{c}\"{}/>", opacity("fill-opacity", s.alpha));
-                }
+                cv.ops.push(Op::Path { subs, fill: Some(paint(c, s.alpha)), stroke: None });
             }
             Kind::Rect => {
-                let stroke = if s.width > 0.0 { format!(" stroke=\"white\" stroke-width=\"{:.1}\"", s.width) } else { String::new() };
-                let _ = write!(out, "<g fill=\"{c}\"{}{stroke}>", opacity("fill-opacity", s.alpha));
-                for i in 0..n {
-                    let v = [s.x[i], s.x2[i], s.y[i], s.y2[i]];
-                    if v.iter().all(|v| v.is_finite()) {
-                        let (a, b, e, f) = (sx(v[0]), sx(v[1]), sy(v[2]), sy(v[3]));
-                        if (f - e).abs() >= 0.05 {
-                            let _ = write!(
-                                out,
-                                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\"/>",
-                                a.min(b),
-                                e.min(f),
-                                (b - a).abs(),
-                                (f - e).abs()
-                            );
-                        }
-                    }
-                }
-                out.push_str("</g>");
+                let rects = (0..n)
+                    .filter(|&i| fin(&[s.x[i], s.x2[i], s.y[i], s.y2[i]]))
+                    .filter_map(|i| {
+                        let (a, b, e, f) = (sx(s.x[i]), sx(s.x2[i]), sy(s.y[i]), sy(s.y2[i]));
+                        ((f - e).abs() >= 0.05).then_some([a.min(b), e.min(f), (b - a).abs(), (f - e).abs()])
+                    })
+                    .collect();
+                let gap = (s.width > 0.0).then(|| stroke("white", s.width));
+                cv.ops.push(Op::Rects { rects, fill: paint(c, s.alpha), stroke: gap, radius: 0.0 });
             }
             Kind::Segments | Kind::HLine | Kind::VLine => {
-                let mut d = String::new();
-                for i in 0..n {
-                    let seg = match s.kind {
+                let subs = (0..n)
+                    .map(|i| match s.kind {
                         Kind::Segments => [s.x[i], s.y[i], s.x2[i], s.y2[i]],
                         Kind::HLine => [x0, s.y[i], x1, s.y[i]],
                         _ => [s.x[i], y0, s.x[i], y1],
-                    };
-                    if seg.iter().all(|v| v.is_finite()) {
-                        let _ = write!(d, "M{:.1} {:.1}L{:.1} {:.1}", sx(seg[0]), sy(seg[1]), sx(seg[2]), sy(seg[3]));
-                    }
-                }
-                if !d.is_empty() {
-                    let _ = write!(
-                        out,
-                        "<path d=\"{d}\" fill=\"none\" stroke=\"{c}\" stroke-width=\"{:.2}\"{}{}/>",
-                        s.width,
-                        opacity("stroke-opacity", s.alpha),
-                        dasharray(s.dash, s.width)
-                    );
-                }
+                    })
+                    .filter(|g| fin(g))
+                    .map(|g| (vec![(sx(g[0]), sy(g[1])), (sx(g[2]), sy(g[3]))], false))
+                    .collect();
+                cv.ops.push(Op::Path { subs, fill: None, stroke: Some(series_stroke(c, s.width, s.alpha, s.dash)) });
             }
             Kind::Text => {}
         }
     }
-    out.push_str("</g>");
+    cv.ops.push(Op::ClipEnd);
     // point labels, unclipped so they can sit beside a point at the edge; flipped below a point
     // near the top and to the left of one near the right
     for s in p.series.iter().filter(|s| s.kind == Kind::Text) {
@@ -1136,34 +1008,25 @@ fn render_panel(out: &mut String, p: &Panel, id: &str, left: f64, top: f64, widt
             }
             let right = x + 6.0 + text_w(&s.text[i], s.width) > pr;
             let below = y - 4.0 - s.width < pt;
-            let _ = write!(
-                out,
-                "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"{:.1}\" fill=\"{}\"{}>{}</text>",
+            let t = cv.text(
                 if right { x - 5.0 } else { x + 5.0 },
                 if below { y + 4.0 + s.width } else { y - 4.0 },
                 s.width,
-                s.color,
-                if right { " text-anchor=\"end\"" } else { "" },
-                escape(&s.text[i])
+                &s.color,
+                &s.text[i],
             );
+            if right {
+                t.anchor = Anchor::End;
+            }
         }
     }
     if !p.xlabel.is_empty() {
-        let _ = write!(
-            out,
-            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"12\" fill=\"{INK_LABEL}\">{}</text>",
-            (pl + pr) / 2.0,
-            pb + if p.xaxis { 36.0 } else { 18.0 },
-            escape(&p.xlabel)
-        );
+        cv.text((pl + pr) / 2.0, pb + if p.xaxis { 36.0 } else { 18.0 }, 12.0, INK_LABEL, &p.xlabel).anchor = Anchor::Middle;
     }
     if !p.ylabel.is_empty() {
-        let (x, y) = (left + 16.0, (pt + pb) / 2.0);
-        let _ = write!(
-            out,
-            "<text x=\"{x:.1}\" y=\"{y:.1}\" text-anchor=\"middle\" transform=\"rotate(-90 {x:.1} {y:.1})\" font-size=\"12\" fill=\"{INK_LABEL}\">{}</text>",
-            escape(&p.ylabel)
-        );
+        let t = cv.text(left + 16.0, (pt + pb) / 2.0, 12.0, INK_LABEL, &p.ylabel);
+        t.anchor = Anchor::Middle;
+        t.vertical = true;
     }
 }
 
@@ -1185,13 +1048,52 @@ fn spans(it: &Interp, rel: &[f64], n: usize, start: f64, total: f64) -> Result<V
         .collect())
 }
 
+/// A document width for TikZ or CeTZ, in the target's points: nothing (automatic), a number of
+/// points, or a string with a unit such as "12cm".
+fn doc_width(it: &Interp, v: &Value, f: Format) -> Result<Option<f64>, Ctrl> {
+    // TeX's pt is 1/72.27 in; Typst's is 1/72 in
+    let inch = if f == Format::Tikz { 72.27 } else { 72.0 };
+    let bad = || it.err("ArgumentError: width must be a number of points or a length such as \"12cm\"");
+    let w = match v {
+        Value::Nothing => return Ok(None),
+        Value::Str(s) => {
+            let s = s.trim();
+            let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+            let n: f64 = s[..split].trim().parse().map_err(|_| bad())?;
+            n * match &s[split..] {
+                "" | "pt" => 1.0,
+                "bp" => inch / 72.0,
+                "in" => inch,
+                "cm" => inch / 2.54,
+                "mm" => inch / 25.4,
+                _ => return Err(bad()),
+            }
+        }
+        v => v.as_f64().ok_or_else(bad)?,
+    };
+    if !(w.is_finite() && w > 0.0) {
+        return Err(bad());
+    }
+    Ok(Some(w))
+}
+
+/// `_plot_svg(p)`: the SVG of a Plot, Plot3 or PlotFigure. `_plot_svg(p, :tikz | :cetz, width)`:
+/// the same drawing as TikZ or CeTZ code `width` wide (nothing: the plot's own size, at most
+/// 12 cm). The layout is redone at that width, keeping the aspect ratio, so text keeps its size.
 pub fn b_svg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    nargs(it, "svg", a, 1, 1)?;
+    nargs(it, "svg", a, 1, 3)?;
+    let format = match a.get(1) {
+        None => Format::Svg,
+        Some(Value::Sym(s)) if &**s == "svg" => Format::Svg,
+        Some(Value::Sym(s)) if &**s == "tikz" => Format::Tikz,
+        Some(Value::Sym(s)) if &**s == "cetz" => Format::Cetz,
+        Some(_) => return Err(it.err("ArgumentError: plot format must be :svg, :tikz or :cetz")),
+    };
     let name = match &a[0] {
         Value::Struct(s) => it.types.structs[s.def as usize].name.to_string(),
         _ => return Err(no_method(it, "svg", a)),
     };
-    let (panels, cols, w, h, title, colw, rowh) = match name.as_str() {
+    let (panels, cols, mut w, mut h, title, colw, rowh) = match name.as_str() {
         "Plot" | "Plot3" => {
             let (n, wi) = if name == "Plot" { (14, 4) } else { (9, 7) };
             let f = fields(it, &a[0], &name, n)?;
@@ -1217,6 +1119,13 @@ pub fn b_svg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         }
         _ => return Err(no_method(it, "svg", a)),
     };
+    if format != Format::Svg && w > 0.0 {
+        // a pixel is 0.75 pt; by default at most 12 cm wide
+        let default = (w * 0.75).min(if format == Format::Tikz { 341.43 } else { 340.16 });
+        let target = doc_width(it, a.get(2).unwrap_or(&Value::Nothing), format)?.unwrap_or(default);
+        let scale = target / 0.75 / w;
+        (w, h) = (w * scale, h * scale);
+    }
     if panels.is_empty()
         || cols == 0
         || cols > panels.len()
@@ -1232,32 +1141,10 @@ pub fn b_svg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if xs.iter().any(|s| s.1 < 60.0) || ys.iter().any(|s| s.1 < 50.0) {
         return Err(it.err("ArgumentError: figure panels are too small"));
     }
-    let mut out = String::with_capacity(
-        4096 + panels
-            .iter()
-            .map(|p| match p {
-                Pane::P2(p) => p.series.iter().map(|s| s.x.len().max(s.y.len()) * 40).sum::<usize>(),
-                Pane::P3(p) => p.series.iter().map(|s| s.z.len() * 110).sum::<usize>(),
-                Pane::Empty => 0,
-            })
-            .sum::<usize>(),
-    );
-    let _ = write!(
-        out,
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.0} {h:.0}\" role=\"img\" font-family=\"Helvetica, Arial, sans-serif\"><rect width=\"100%\" height=\"100%\" fill=\"white\"/>"
-    );
-    let name = if title.is_empty() { panels[0].title() } else { &title };
-    if !name.is_empty() {
-        let _ = write!(out, "<title>{}</title>", escape(name));
-    }
+    let mut cv = Canvas::default();
     if !title.is_empty() {
-        let _ = write!(
-            out,
-            "<text x=\"16\" y=\"25\" font-size=\"16\" font-weight=\"600\" fill=\"{INK_TITLE}\">{}</text>",
-            escape(&title)
-        );
+        cv.text(16.0, 25.0, 16.0, INK_TITLE, &title).bold = true;
     }
-    let hash = doc_hash(&panels, w, h, &title);
     // align the plot areas of a figure: each row takes its panels' largest top and bottom
     // margins, each column its largest left and right ones
     let mut row_m = vec![[0.0f64; 2]; rows];
@@ -1277,13 +1164,19 @@ pub fn b_svg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         let (r, c) = (row_m[i / cols], col_m[i % cols]);
         let fixed = (panels.len() > 1).then_some([c[0], c[1], r[0], r[1]]);
         match p {
-            Pane::P2(p) => render_panel(&mut out, p, &format!("j{hash:08x}-{i}"), left, top, pw, ph, fixed),
-            Pane::P3(p) => render_panel3(&mut out, p, left, top, pw, ph),
+            Pane::P2(p) => render_panel(&mut cv, p, left, top, pw, ph, fixed),
+            Pane::P3(p) => render_panel3(&mut cv, p, left, top, pw, ph),
             Pane::Empty => {}
         }
     }
-    out.push_str("</svg>");
-    Ok(Value::str(&out))
+    let doc = Doc {
+        w,
+        h,
+        title: if title.is_empty() { panels[0].title().to_string() } else { title.clone() },
+        hash: doc_hash(&panels, w, h, &title),
+        ops: cv.ops,
+    };
+    Ok(Value::str(&plotdraw::write(doc, format)))
 }
 
 #[cfg(test)]

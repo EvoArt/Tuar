@@ -7,7 +7,7 @@
 //! lookup per call).
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::time::Instant;
+use crate::clock::Instant;
 
 /// A cheap clock: the CPU time-stamp counter on x86-64 (calibrated against `Instant` when the
 /// report is made), nanoseconds since start elsewhere.
