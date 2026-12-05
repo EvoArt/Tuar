@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 /// (file, modules accepted by `using`)
-const FILES: &[(&str, &[&str])] = &[("distributions.tuar", &["Distributions", "StatsFuns"]), ("linalg.tuar", &["LinearAlgebra"]), ("dataframes.tuar", &["DataFrames", "CSV"]), ("models.tuar", &["GLM", "StatsModels"]), ("display.tuar", &[]), ("brms.tuar", &["PracticalBayesianRegression", "brms"]), ("ppl.tuar", &["PPL", "PracticalBayes"]), ("plotting.tuar", &[]), ("base.tuar", &[]), ("test.tuar", &["Test"])];
+const FILES: &[(&str, &[&str])] = &[("distributions.tuar", &["Distributions", "StatsFuns"]), ("linalg.tuar", &["LinearAlgebra"]), ("dataframes.tuar", &["DataFrames", "CSV"]), ("models.tuar", &["GLM", "StatsModels"]), ("display.tuar", &[]), ("brms.tuar", &["PracticalBayesianRegression", "brms"]), ("ppl.tuar", &["PPL", "PracticalBayes", "Turing"]), ("plotting.tuar", &[]), ("base.tuar", &[]), ("test.tuar", &["Test"])];
 
 fn sym(e: &Expr) -> Option<&str> {
     match e {

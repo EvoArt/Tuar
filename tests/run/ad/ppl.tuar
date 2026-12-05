@@ -93,7 +93,8 @@ rms = [sqrt(sum(abs2, res[g .== k]) / 30) for k in 1:3]
 chs = sample(Random.Xoshiro(12), scales(res, g), NUTS(), 1000)
 println("scales ", all(v -> all(v .> 0), chs[:s]), " ", all(abs.(mean(chs[:s]) .- rms) .< 0.06))
 
-# Gibbs: NUTS blocks, a hand-written kernel for discrete allocations, a conjugate block
+# Gibbs: NUTS blocks, a hand-written kernel for discrete allocations, a conjugate block,
+# automatic blocks
 @model function mixture(y)
     p ~ Beta(1, 1)
     μ ~ Normal(0, 5)
@@ -131,9 +132,69 @@ end
 chm2 = sample(Random.Xoshiro(11), mm, Gibbs(:p => pk, :μ => NUTS(), :z => AllocationKernel()), 600; n_adapts = 300, discard_initial = 300)
 println("conjugate p ", abs(mean(chm2[:p]) - mean(ztrue)) < 0.08, " μ ", abs(mean(chm2[:μ]) - 4) < 0.3)
 
-# every `~` variable must be in exactly one Gibbs block
+# a parameter no block names gets one automatically (μ: NUTS)
+chm3 = sample(Random.Xoshiro(12), mm, Gibbs(:p => NUTS(), :z => AllocationKernel()), 300)
+println(chm3.sampler)
 try
-    sample(mm, Gibbs(:p => NUTS(), :z => AllocationKernel()), 10)
+    sample(mm, Gibbs(:p => NUTS(), (:p, :μ) => NUTS()), 10)
+catch e
+    println(sprint(showerror, e))
+end
+
+# discrete parameters without a kernel: `sample(model, N)` picks NUTS for p and μ and Enumerate
+# for z, which the model's code shows to be independent element by element
+println(PPL._ppl_decomp(mm.def.args[2], :z))
+cha = sample(Random.Xoshiro(13), mm, 1000)
+println(cha.sampler)
+println("auto mixture p ", abs(mean(cha[:p]) - mean(ztrue)) < 0.08, " μ ", abs(mean(cha[:μ]) - 4) < 0.3)
+pz = mean(cha[:z])
+println("P(z) ", length(pz), " ", mean(pz[ztrue]) > 0.9, " ", mean(pz[.!ztrue]) < 0.1)
+
+# exactly: element k's terms, from one pointwise run per value, differ between the two values of
+# z[k] by what the whole log joint differs by
+rec = PPL._ppl_trace(Random.Xoshiro(1), mm, NamedTuple{()}(()))
+vals = (; p = 0.3, μ = 3.5, z = ztrue)
+e = PPL._ppl_enum_setup(mm, rec, vals, :z)
+acc(v) = e.f(Float64[], PPL._ppl_fixvals(mm, e.fixed, merge(vals, (; z = PPL._ppl_fillas(ztrue, v))))..., values(mm.args)...)
+a1, a0 = acc(true), acc(false)
+setk(k, v) = (z = copy(ztrue); z[k] = v; logjoint(mm, merge(vals, (; z = z))))
+println("pointwise ", e.parallel, " ", all(k -> isapprox(a1[k] - a0[k], setk(k, true) - setk(k, false)), 1:200))
+
+# a scalar discrete parameter: a change point; E[k] by enumeration
+@model function change(y)
+    k ~ DiscreteUniform(1, 5)
+    for i in eachindex(y)
+        y[i] ~ Normal(i <= k ? 0.0 : 2.0, 1.0)
+    end
+end
+yc = [0.1, -0.3, 0.2, 2.1, 1.8, 2.5]
+lpk = [sum(logpdf(Normal(i <= k ? 0.0 : 2.0, 1.0), yc[i]) for i in 1:6) for k in 1:5]
+postk = exp.(lpk .- maximum(lpk))
+postk = postk ./ sum(postk)
+chk = sample(Random.Xoshiro(14), change(yc), 4000)
+println(chk.sampler, " E[k] ", abs(mean(chk[:k]) - sum(postk .* (1:5))) < 0.05)
+
+# elements that are not independent (y reads sum(z)) are drawn one at a time; E[Σz] over 8 states
+@model function summed(y)
+    z = Vector{Bool}(undef, 3)
+    for i in 1:3
+        z[i] ~ Bernoulli(0.3)
+    end
+    y ~ Normal(sum(z), 0.5)
+end
+println(PPL._ppl_decomp(summed(2.2).def.args[2], :z))
+states = [[a, b, c] for a in (false, true), b in (false, true), c in (false, true)]
+ws = [prod(x -> x ? 0.3 : 0.7, st) * pdf(Normal(sum(st), 0.5), 2.2) for st in states]
+chs2 = sample(Random.Xoshiro(15), summed(2.2), 4000)
+println("summed E[Σz] ", abs(mean([sum(v) for v in chs2[:z]]) - sum(ws .* [sum(st) for st in states]) / sum(ws)) < 0.05)
+
+# an unbounded discrete parameter needs a kernel
+@model function counts(y)
+    n ~ Poisson(5)
+    y ~ Binomial(n, 0.5)
+end
+try
+    sample(counts(3), 10)
 catch e
     println(sprint(showerror, e))
 end
