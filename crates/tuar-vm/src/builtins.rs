@@ -2030,7 +2030,7 @@ fn b_time_ns(it: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
 }
 
 fn b_time(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let t = crate::clock::since_epoch().map(|d| d.as_secs_f64()).unwrap_or(0.0);
     Ok(Value::Float(t))
 }
 
@@ -2210,7 +2210,7 @@ fn b_tempname(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "tempname", a, 0, 0)?;
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNT: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as u64);
+    let nanos = crate::clock::since_epoch().map_or(0, |d| d.subsec_nanos() as u64);
     let tag = (std::process::id() as u64) << 32 ^ nanos ^ COUNT.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let p = std::env::temp_dir().join(format!("jl_{:x}", tag & 0xFFFF_FFFF_FFFF));
     Ok(Value::str(&p.to_string_lossy()))

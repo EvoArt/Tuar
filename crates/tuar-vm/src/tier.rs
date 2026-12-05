@@ -822,7 +822,7 @@ impl Interp {
                 if let Some(p) = &mut self.prof {
                     p.enter(crate::prof::Where::Compile, fid as usize, || name.to_string());
                 }
-                let t0 = std::time::Instant::now();
+                let t0 = crate::clock::Instant::now();
                 let r = jit.compile(self, fid, m, args);
                 self.compile_ns += t0.elapsed().as_nanos() as u64;
                 self.jit = Some(jit);

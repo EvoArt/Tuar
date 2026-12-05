@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::rc::Rc;
-use std::time::Instant;
+use crate::clock::Instant;
 
 // ------------------------------------------------------------------------------------- errors
 
