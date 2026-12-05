@@ -21,6 +21,11 @@
 
 #let _source(code) = if type(code) == str { code } else { code.text }
 
+// Typst lays a document out more than once. In the first pass the chunk list is not known yet
+// (every chunk would see no earlier code and start a session of its own), so chunks run from the
+// second pass on. The list then holds at least the chunk asking.
+#let _ready() = _chunks.final().len() > 0
+
 #let _run(code, kind) = {
   let earlier = _chunks.get().join("\u{0}", default: "")
   json(_tuar.run_chunk(bytes(earlier), bytes(code), bytes(kind)))
@@ -29,7 +34,7 @@
 // The results of a chunk as content.
 #let tuar(code, echo: false) = {
   let code = _source(code)
-  context {
+  context if _ready() {
     let r = _run(code, "block")
     if echo { raw(code, lang: "julia", block: true) }
     if r.printed != "" { raw(r.printed, block: true) }
@@ -43,7 +48,7 @@
 // The value of an expression, as text. Like a chunk, it runs after the chunks before it.
 #let tuar-inline(code) = {
   let code = _source(code)
-  context {
+  context if _ready() {
     let r = _run(code, "inline")
     if r.error != none { text(fill: red.darken(30%), "??") } else { r.value }
   }

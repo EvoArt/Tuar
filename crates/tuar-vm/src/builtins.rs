@@ -799,7 +799,7 @@ fn b_os_name(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
 /// The environment variables, as a dictionary (`ENV`: a snapshot).
 fn b_env(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
     let mut d = crate::dict::Dict::new(false, Type::String, Type::String);
-    for (k, v) in std::env::vars() {
+    for (k, v) in crate::host::env_vars() {
         d.insert(Value::str(&k), Value::str(&v));
     }
     Ok(Value::Dict(Rc::new(d)))
@@ -2060,7 +2060,8 @@ fn b_exit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         None => 0,
     };
     it.flush_out();
-    std::process::exit(code);
+    crate::host::exit(code);
+    Err(it.err("exit: there is no process to end here"))
 }
 
 // ---------------------------------------------------------------------------------- arrays
@@ -2211,14 +2212,18 @@ fn b_tempname(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let nanos = crate::clock::since_epoch().map_or(0, |d| d.subsec_nanos() as u64);
-    let tag = (std::process::id() as u64) << 32 ^ nanos ^ COUNT.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let p = std::env::temp_dir().join(format!("jl_{:x}", tag & 0xFFFF_FFFF_FFFF));
+    let tag = (crate::host::pid() as u64) << 32 ^ nanos ^ COUNT.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let p = temp_dir(it, "tempname")?.join(format!("jl_{:x}", tag & 0xFFFF_FFFF_FFFF));
     Ok(Value::str(&p.to_string_lossy()))
+}
+
+fn temp_dir(it: &Interp, f: &str) -> Result<std::path::PathBuf, Ctrl> {
+    crate::host::temp_dir().ok_or_else(|| it.err(format!("{f}: there is no temporary directory here")))
 }
 
 fn b_tempdir(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "tempdir", a, 0, 0)?;
-    let d = std::env::temp_dir();
+    let d = temp_dir(it, "tempdir")?;
     Ok(Value::str(d.to_string_lossy().trim_end_matches(['\\', '/'])))
 }
 

@@ -8,6 +8,7 @@ pub mod docshow;
 pub mod foreign;
 pub mod builtins;
 pub mod clock;
+pub(crate) mod host;
 pub mod index;
 pub mod interp;
 pub mod jmath;

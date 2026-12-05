@@ -1,0 +1,13 @@
+[package]
+name = "tuar-typst-snapshot"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Not part of the main workspace: it pulls in wasmtime, which nothing else needs.
+[workspace]
+
+[dependencies]
+wizer = "10"
+wasmtime = "36"
+anyhow = "1"

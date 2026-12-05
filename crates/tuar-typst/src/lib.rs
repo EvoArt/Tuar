@@ -44,6 +44,33 @@ fn reply(bytes: &[u8], status: i32) -> i32 {
 thread_local! {
     /// The session, and the code it has run.
     static SESSION: RefCell<Option<(String, Interp)>> = const { RefCell::new(None) };
+    /// An interpreter with the standard library loaded, made by `init` when the module is
+    /// pre-initialised (tools/typst/snapshot): the first fresh session takes it.
+    static BASE: RefCell<Option<Interp>> = const { RefCell::new(None) };
+}
+
+/// An interpreter with every standard-library file loaded. User code sees the same as in a
+/// fresh one, which loads the library lazily, name by name.
+pub fn preloaded() -> Result<Interp, String> {
+    let mut it = Interp::new();
+    for i in 0..tuar_vm::interp::STDLIB.len() {
+        it.load_stdlib(i).map_err(|e| e.msg)?;
+    }
+    Ok(it)
+}
+
+fn fresh_interp() -> Interp {
+    BASE.with(|b| b.borrow_mut().take()).unwrap_or_else(Interp::new)
+}
+
+/// Run once by the snapshot tool (Wizer), which saves the memory it leaves behind into the
+/// module: the plugin then starts with the standard library loaded.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(export_name = "wizer.initialize")]
+pub extern "C" fn init() {
+    if let Ok(it) = preloaded() {
+        BASE.with(|b| *b.borrow_mut() = Some(it));
+    }
 }
 
 fn chunk(code: &str, inline: bool) -> Chunk {
@@ -57,7 +84,7 @@ pub fn run(earlier: &str, code: &str, inline: bool) -> String {
         let mut session = cell.borrow_mut();
         if !matches!(&*session, Some((ran, _)) if ran == earlier) {
             *session = None;
-            let mut it = Interp::new();
+            let mut it = fresh_interp();
             let before: Vec<Chunk> = earlier.split('\0').filter(|c| !c.trim().is_empty()).map(|c| chunk(c, false)).collect();
             if let Some(e) = run_chunks(&mut it, &before, DisplayMode::Cetz).into_iter().find_map(|o| o.error) {
                 return Outcome { error: Some(format!("an earlier chunk failed:\n{e}")), ..Outcome::default() }.json();
@@ -89,7 +116,32 @@ pub extern "C" fn run_chunk(earlier: usize, code: usize, kind: usize) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::run;
+    use super::{preloaded, run};
+    use tuar_vm::Interp;
+    use tuar_vm::docshow::{Chunk, DisplayMode, run_chunks};
+
+    /// The snapshot's interpreter, with the whole library loaded up front, behaves as one that
+    /// loads it name by name: the same output for every runtime test program.
+    #[test]
+    fn a_preloaded_interpreter_gives_the_same_output() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/run");
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        files.extend(std::fs::read_dir(dir.join("tuar_only")).unwrap().map(|e| e.unwrap().path()));
+        files.retain(|p| p.extension().is_some_and(|e| e == "tuar"));
+        files.sort();
+        assert!(files.len() > 40);
+        let outcome = |mut it: Interp, code: &str| {
+            let chunk = Chunk { id: String::new(), inline: false, code: code.to_string() };
+            let o = run_chunks(&mut it, &[chunk], DisplayMode::Text).remove(0);
+            (o.printed, o.error, o.value)
+        };
+        for f in files {
+            let code = std::fs::read_to_string(&f).unwrap();
+            let lazy = outcome(Interp::new(), &code);
+            let eager = outcome(preloaded().unwrap(), &code);
+            assert_eq!(lazy, eager, "{}", f.display());
+        }
+    }
 
     #[test]
     fn earlier_chunks_set_up_the_session() {
