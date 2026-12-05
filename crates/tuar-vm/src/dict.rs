@@ -82,7 +82,8 @@ pub fn hash(v: &Value, h: u64) -> u64 {
     const MEM: u64 = 0x71e729fd56419c81;
     match v {
         Value::Int(i) => hash_int(*i as u64, h),
-        Value::UInt(..) | Value::BigInt(_) => match crate::ints::hash(v) {
+        Value::BigFloat(x) => hash(&crate::bigfloat::hash_key(x), h),
+        Value::Fix(..) | Value::BigInt(_) => match crate::ints::hash(v) {
             Some(Ok(u)) => hash_int(u, h),
             Some(Err(b)) => memhash(b.to_string().as_bytes(), h as u32).wrapping_add(h ^ 0x0b16_b16b),
             None => unreachable!(),

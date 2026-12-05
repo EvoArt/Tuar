@@ -12,6 +12,7 @@ fancy-regex = "0.20"
 num-bigint = "0.4"
 num-traits = "0.2"
 num-integer = "0.1"
+astro-float = { version = "0.9", default-features = false, features = ["std"] }
 
 [build-dependencies]
 tuar-syntax = { path = "../tuar-syntax" }

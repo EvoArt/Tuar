@@ -1,0 +1,104 @@
+# Int8 ... Int128, UInt128 (PLAN.md decision 3, extended 2026-12-05)
+t(f) = try
+    println(f())
+catch e
+    showerror(stdout, e)
+    println()
+end
+
+# construction, display, types
+for x in (Int8(5), Int16(-300), Int32(70000), Int128(2)^100, UInt128(7), typemin(Int8), typemax(Int128))
+    println(repr(x), " ", typeof(x), " ", string(x), " ", sizeof(typeof(x)))
+end
+show((Int8(1), 0x01, Int32(-2))); println()
+show(Int32[1, 2, 3]); println()
+show([Int8(1), Int16(2)]); println()
+show([Int8(1), 2]); println()
+show([Int8(1), 0x02]); println()
+println(typemax(UInt128), " ", repr(typemax(UInt128)), " ", typemin(Int128))
+println(Int8 <: Signed, " ", Int8 <: Unsigned, " ", UInt128 <: Unsigned, " ", Int128 <: Integer)
+
+# literals too large for Int64 / UInt64
+x = 9223372036854775808
+println(x, " ", typeof(x))
+y = -9223372036854775809
+println(y, " ", typeof(y))
+z = -9223372036854775808
+println(z, " ", typeof(z))
+u = 0x1ffffffffffffffff
+println(u, " ", typeof(u))
+w = 0x00000000000000001
+println(repr(w), " ", typeof(w))
+b = 170141183460469231731687303715884105728
+println(b, " ", typeof(b))
+h = 0x1ffffffffffffffffffffffffffffffff
+println(h, " ", typeof(h))
+
+# arithmetic wraps; promotion
+println(Int8(100) + Int8(100), " ", Int8(1) + 1, " ", typeof(Int8(1) + 1))
+println(typeof(Int32(1) + 0x00000001), " ", typeof(Int32(1) + 0x0001), " ", typeof(Int128(1) + typemax(UInt64)))
+println(Int128(1) + typemax(UInt64), " ", repr(1 + UInt128(1)), " ", repr(typemax(UInt128) + 1))
+println(Int128(2)^100, " ", repr(UInt128(2)^128), " ", Int8(2)^7, " ", Int16(3) / Int16(2))
+println(Int8(-1) >> 1, " ", Int8(-1) >>> 1, " ", Int8(1) << 7, " ", Int16(-8) >> 2, " ", Int128(1) << 100)
+println(Int8(-1) < 0x01, " ", repr(Int8(-5) % UInt8), " ", Int8(1) == 1.0, " ", Int128(2)^70 > 2.0^69)
+println(-Int8(-128), " ", abs(Int8(-128)), " ", ~Int8(0), " ", Int16(5) & Int16(3), " ", xor(Int32(6), 3))
+
+# division and the mixed-sign rules
+for (x, y) in ((Int8(-7), 0x02), (Int8(-7), 0x0002), (0x07, Int8(-2)), (Int32(7), Int16(2)), (Int128(-7), 2))
+    println(typeof.((div(x, y), rem(x, y), mod(x, y), fld(x, y), cld(x, y))), " ", (div(x, y), rem(x, y), mod(x, y)))
+end
+t(() -> div(Int8(-128), Int8(-1)))
+println(rem(Int8(-128), Int8(-1)), " ", gcd(Int8(12), Int8(18)), " ", repr(gcd(0x0c, Int8(18))), " ", lcm(Int16(4), Int16(6)))
+println(powermod(Int8(3), 5, Int8(7)), " ", typeof(powermod(Int8(3), 5, 7)), " ", typeof(powermod(3, 5, 0x07)))
+t(() -> binomial(Int8(10), Int8(5)))
+println(binomial(Int16(10), Int16(5)), " ", typeof(binomial(Int16(10), Int16(5))))
+
+# conversions and their errors
+t(() -> Int8(200))
+t(() -> Int8(-200))
+t(() -> Int8(0xff))
+t(() -> UInt128(-1))
+t(() -> Int128(typemax(UInt128)))
+t(() -> Int8(2.5))
+t(() -> Int32(big(2)^40))
+t(() -> Int64(typemax(UInt128)))
+t(() -> Int64(Int128(2)^100))
+t(() -> UInt64(Int128(-5)))
+t(() -> convert(Int8, 300))
+t(() -> UInt32(Int8(-1)))
+t(() -> Int16(UInt64(70000)))
+t(() -> Int128(big(2)^200))
+t(() -> UInt128(1e40))
+println(Int128(1e30), " ", Int32(Int8(-3)), " ", repr(UInt8(Int16(255))), " ", Int8(true), " ", Char(Int32(65)))
+println(Float64(typemax(UInt128)), " ", BigInt(Int128(-3)), " ", big(typemax(UInt128)) + 1, " ", Int128(3) * big(2))
+println(trunc(Int8, 3.7), " ", round(Int16, -2.5), " ", floor(Int32, -1.5), " ", ceil(Int128, 2.1), " ", Int32(3) % Int8)
+
+# functions
+println(factorial(Int8(5)), " ", typeof(factorial(UInt8(5))), " ", typeof(factorial(Int32(10))), " ", repr(factorial(UInt64(5))))
+println(factorial(Int128(30)), " ", typeof(factorial(Int128(30))))
+t(() -> factorial(Int8(25)))
+println(widen(3), " ", typeof(widen(3)), " ", repr(widen(typemax(UInt64))), " ", typeof(widen(Int128(3))), " ", typeof(widen(Int32(3))))
+println(repr(unsigned(Int8(-1))), " ", signed(0xff), " ", signed(typemax(UInt128)), " ", typeof(signed(UInt64(1))))
+println(bitstring(Int8(-5)), " ", string(Int8(-5), base = 2), " ", string(Int128(255), base = 16, pad = 4))
+println(leading_zeros(Int8(1)), " ", trailing_zeros(Int16(0)), " ", count_ones(Int8(-1)), " ", leading_ones(Int8(-2)), " ", count_zeros(Int128(0)))
+println(sign(Int8(-3)), " ", iseven(Int16(4)), " ", isodd(Int128(3)), " ", zero(Int8), " ", one(UInt128) + 1, " ", isqrt(Int32(17)))
+println(sum(Int8[100, 100]), " ", typeof(sum(Int32[1, 2])), " ", prod(Int16[300, 300]), " ", repr(sum(UInt8[200, 200])))
+println(parse(Int8, "-128"), " ", parse(Int8, "0x1f"), " ", repr(parse(UInt128, "340282366920938463463374607431768211455")))
+t(() -> parse(Int8, "128"))
+println(collect(Int8(1):Int8(3)), " ", Int32(1):Int32(2):Int32(7) |> collect)
+
+# hashing and Dicts
+println(hash(Int8(5)) == hash(5), " ", hash(Int128(2)^70) == hash(big(2)^70), " ", isequal(Int128(5), 5))
+d = Dict(Int8(1) => "a", 2 => "b")
+println(d[1], " ", d[Int128(2)], " ", haskey(d, 0x01))
+
+# typed containers convert on assignment
+v = Int8[1, 2, 3]
+v[1] = 100
+push!(v, 4)
+println(v, " ", eltype(v))
+t(() -> (v[2] = 300))
+z128 = zeros(Int128, 2)
+z128[1] = typemax(Int64)
+z128[1] += 1
+println(z128)

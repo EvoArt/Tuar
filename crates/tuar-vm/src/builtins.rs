@@ -39,7 +39,7 @@ pub fn to_i64(it: &Interp, v: &Value) -> Result<i64, Ctrl> {
         Value::Bool(b) => Ok(*b as i64),
         Value::Float(x) if x.fract() == 0.0 => Ok(*x as i64),
         Value::Float(x) => Err(it.err(format!("InexactError: Int64({})", fmt_float(*x)))),
-        Value::UInt(..) | Value::BigInt(_) => crate::ints::to_i64(v).ok_or_else(|| it.err(format!("InexactError: Int64({})", it.types.print_str(v)))),
+        Value::Fix(..) | Value::BigInt(_) | Value::BigFloat(_) => crate::ints::to_int_s(v).unwrap().map_err(|m| it.err(m)),
         other => {
             let t = it.type_name_of(other);
             Err(it.err(format!("MethodError: expected an integer, got a value of type {t}")))
@@ -87,7 +87,7 @@ pub fn print_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
         return Ok(s);
     }
     match v {
-        Value::Str(_) | Value::Char(_) | Value::Sym(_) | Value::UInt(..) => Ok(it.types.print_str(v)),
+        Value::Str(_) | Value::Char(_) | Value::Sym(_) | Value::Fix(..) => Ok(it.types.print_str(v)),
         Value::Func(fid) => Ok(it.fns[*fid as usize].name.to_string()),
         // a `print` method of its own
         Value::Struct(_) | Value::MStruct(_) if it.has_method("print", &[Type::Any, type_of_simple(v)]) => {
@@ -270,9 +270,10 @@ pub fn egal(a: &Value, b: &Value) -> bool {
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Int(x), Value::Int(y)) => x == y,
         (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
-        (Value::UInt(x, v), Value::UInt(y, w)) => x == y && v == w,
-        // (Julia's BigInts are compared by identity)
+        (Value::Fix(x, v), Value::Fix(y, w)) => x == y && v == w,
+        // (Julia's BigInts and BigFloats are compared by identity)
         (Value::BigInt(x), Value::BigInt(y)) => Rc::ptr_eq(x, y),
+        (Value::BigFloat(x), Value::BigFloat(y)) => Rc::ptr_eq(x, y),
         (Value::Char(x), Value::Char(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Sym(x), Value::Sym(y)) => x == y,
@@ -480,13 +481,20 @@ pub fn convert_to(it: &mut Interp, t: &Type, v: Value) -> R {
             }
         }
         (Type::Int64 | Type::Integer, Value::Bool(b)) => Ok(Value::Int(*b as i64)),
-        (Type::UInt(w), _) => crate::ints::to_uint(it, *w, &v),
+        (Type::Fix(w), _) => crate::ints::to_fix(it, *w, &v),
         (Type::BigInt, _) => crate::ints::to_bigint(it, &v),
-        (Type::Unsigned, Value::Int(_) | Value::Bool(_)) => crate::ints::to_uint(it, UW::U64, &v),
-        (Type::Int64 | Type::Integer | Type::Signed, Value::UInt(..) | Value::BigInt(_)) => crate::ints::to_int(it, &v).unwrap(),
-        (Type::Float64 | Type::AbstractFloat, Value::UInt(..) | Value::BigInt(_)) => Ok(Value::Float(crate::ints::to_f64(&v).unwrap())),
-        (Type::Bool, Value::UInt(0, _)) => Ok(Value::Bool(false)),
-        (Type::Bool, Value::UInt(1, _)) => Ok(Value::Bool(true)),
+        (Type::BigFloat, _) => match crate::ints::convert_s(t, &v) {
+            Ok(Some(x)) => Ok(x),
+            Ok(None) => Err(no_method(it, "BigFloat", &[v.clone()])),
+            Err(m) => Err(it.err(m)),
+        },
+        (Type::Unsigned, Value::Int(_) | Value::Bool(_)) => crate::ints::to_fix(it, IW::U64, &v),
+        (Type::Integer | Type::Signed, Value::Fix(..) | Value::BigInt(_)) => Ok(v),
+        (Type::Unsigned, Value::Fix(_, w)) if !w.signed() => Ok(v),
+        (Type::Int64 | Type::Integer | Type::Signed, Value::Fix(..) | Value::BigInt(_) | Value::BigFloat(_)) => crate::ints::to_int(it, &v).unwrap(),
+        (Type::AbstractFloat | Type::Real | Type::Number, Value::BigFloat(_)) => Ok(v),
+        (Type::Float64 | Type::AbstractFloat, Value::Fix(..) | Value::BigInt(_) | Value::BigFloat(_)) => Ok(Value::Float(crate::ints::to_f64(&v).unwrap())),
+        (Type::Bool, Value::Fix(b, _)) if b.get() <= 1 => Ok(Value::Bool(b.get() == 1)),
         (Type::Bool, Value::Int(0)) => Ok(Value::Bool(false)),
         (Type::Bool, Value::Int(1)) => Ok(Value::Bool(true)),
         // `convert(Union{Missing, Float64}, 1)`
@@ -555,8 +563,9 @@ fn filled(t: &Type, dims: Vec<usize>, v: f64) -> Array {
     let n: usize = dims.iter().product();
     let data = match t {
         Type::Int64 => ArrData::I64(vec![v as i64; n]),
-        Type::UInt(w) => ArrData::Any(AnyVec::typed(vec![Value::UInt(v as u64, *w); n], t)),
+        Type::Fix(w) => ArrData::Any(AnyVec::typed(vec![crate::ints::fix(v as i64 as u128, *w); n], t)),
         Type::BigInt => ArrData::Any(AnyVec::typed(vec![crate::ints::big((v as i64).into()); n], t)),
+        Type::BigFloat => ArrData::Any(AnyVec::typed(vec![crate::ints::promote_to(&Value::Float(v), t); n], t)),
         Type::Bool => ArrData::Bool(vec![v != 0.0; n]),
         Type::Float64 | Type::AbstractFloat | Type::Real | Type::Number => ArrData::F64(vec![v; n]),
         Type::Any => ArrData::Any(AnyVec::typed(vec![if v == 0.0 { Value::Nothing } else { Value::Float(v) }; n], t)),
@@ -638,7 +647,7 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
             let ps = ps.clone();
             construct_param(it, *id, &ps, args, kw)
         }
-        Type::Float64 | Type::Int64 | Type::Bool | Type::UInt(_) | Type::BigInt => {
+        Type::Float64 | Type::Int64 | Type::Bool | Type::Fix(_) | Type::BigInt | Type::BigFloat => {
             nargs(it, &it.types.type_name(t), args, 1, 1)?;
             let v = args.pop().unwrap();
             // `Int(red)` of an `@enum`
@@ -671,7 +680,7 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
         },
         Type::Char => match args.as_slice() {
             [Value::Int(i)] => Ok(Value::Char(char::from_u32(*i as u32).unwrap_or('\u{fffd}'))),
-            [Value::UInt(u, _)] => Ok(Value::Char(char::from_u32(*u as u32).unwrap_or('\u{fffd}'))),
+            [x @ Value::Fix(..)] => Ok(Value::Char(char::from_u32(crate::ints::to_i64(x).unwrap_or(-1) as u32).unwrap_or('\u{fffd}'))),
             _ => Err(no_method(it, "Char", args)),
         },
         Type::Symbol => match args.as_slice() {
@@ -1641,6 +1650,13 @@ int_misc!(b_unsigned, "unsigned");
 int_misc!(b_signed, "signed");
 int_misc!(b_widen, "widen");
 int_misc!(b_invmod, "invmod");
+int_misc!(b_precision, "precision");
+int_misc!(b_setprecision, "setprecision");
+int_misc!(b_exponent, "exponent");
+int_misc!(b_signbit, "signbit");
+fn b_bigconst(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    crate::bigfloat::b_bigconst(it, a)
+}
 fn b_intop(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     crate::ints::intop(it, a)
 }
@@ -1653,7 +1669,7 @@ fn b_sizeof(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             Type::Int64 | Type::Float64 => 8,
             Type::Bool => 1,
             Type::Char => 4,
-            Type::UInt(w) => w.bits() as i64 / 8,
+            Type::Fix(w) => w.bits() as i64 / 8,
             Type::Nothing | Type::Missing => 0,
             _ => return None,
         })
@@ -1674,8 +1690,10 @@ fn b_sizeof(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn b_big(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "big", a, 1, 1)?;
     match &a[0] {
-        Value::Type(t) if matches!(**t, Type::Int64 | Type::Bool | Type::Integer | Type::Signed | Type::Unsigned | Type::UInt(_) | Type::BigInt) => Ok(Value::Type(Rc::new(Type::BigInt))),
-        Value::Float(_) => Err(it.err("BigFloat is not supported in Tuar: big(x) needs an integer")),
+        Value::Type(t) if matches!(**t, Type::Int64 | Type::Bool | Type::Integer | Type::Signed | Type::Unsigned | Type::Fix(_) | Type::BigInt) => Ok(Value::Type(Rc::new(Type::BigInt))),
+        Value::Type(t) if matches!(**t, Type::Float64 | Type::AbstractFloat | Type::BigFloat) => Ok(Value::Type(Rc::new(Type::BigFloat))),
+        Value::Float(x) => Ok(crate::bigfloat::big_float(*x)),
+        Value::BigFloat(_) => Ok(a[0].clone()),
         v => crate::ints::to_bigint(it, v),
     }
 }
@@ -2696,8 +2714,8 @@ fn push_value(it: &mut Interp, arr: &mut Array, v: Value) -> Result<(), Ctrl> {
         (ArrData::I64(d), Value::Int(x)) => d.push(x),
         (ArrData::I64(d), Value::Float(x)) if x.fract() == 0.0 => d.push(x as i64),
         (ArrData::I64(_), Value::Float(x)) => return Err(it.err(format!("InexactError: Int64({})", fmt_float(x)))),
-        (ArrData::I64(d), ref x @ (Value::UInt(..) | Value::BigInt(_))) => d.push(crate::ints::to_int_s(x).unwrap().map_err(|m| it.err(m))?),
-        (ArrData::F64(d), ref x @ (Value::UInt(..) | Value::BigInt(_))) => d.push(crate::ints::to_f64(x).unwrap()),
+        (ArrData::I64(d), ref x @ (Value::Fix(..) | Value::BigInt(_) | Value::BigFloat(_))) => d.push(crate::ints::to_int_s(x).unwrap().map_err(|m| it.err(m))?),
+        (ArrData::F64(d), ref x @ (Value::Fix(..) | Value::BigInt(_) | Value::BigFloat(_))) => d.push(crate::ints::to_f64(x).unwrap()),
         (ArrData::Bool(d), Value::Bool(x)) => d.push(x),
         (ArrData::Any(d), v) => d.push(v),
         (data, v) => {
@@ -4910,12 +4928,18 @@ pub fn register(it: &mut Interp) {
         ("Bool", Type::Bool),
         ("Int", Type::Int64),
         ("Int64", Type::Int64),
-        ("UInt", Type::UInt(UW::U64)),
-        ("UInt8", Type::UInt(UW::U8)),
-        ("UInt16", Type::UInt(UW::U16)),
-        ("UInt32", Type::UInt(UW::U32)),
-        ("UInt64", Type::UInt(UW::U64)),
+        ("UInt", Type::Fix(IW::U64)),
+        ("Int8", Type::Fix(IW::I8)),
+        ("Int16", Type::Fix(IW::I16)),
+        ("Int32", Type::Fix(IW::I32)),
+        ("Int128", Type::Fix(IW::I128)),
+        ("UInt8", Type::Fix(IW::U8)),
+        ("UInt16", Type::Fix(IW::U16)),
+        ("UInt32", Type::Fix(IW::U32)),
+        ("UInt64", Type::Fix(IW::U64)),
+        ("UInt128", Type::Fix(IW::U128)),
         ("BigInt", Type::BigInt),
+        ("BigFloat", Type::BigFloat),
         ("Signed", Type::Signed),
         ("Unsigned", Type::Unsigned),
         ("Float64", Type::Float64),
@@ -5086,6 +5110,11 @@ pub fn register(it: &mut Interp) {
         ("widen", b_widen),
         ("invmod", b_invmod),
         ("_intop", b_intop),
+        ("precision", b_precision),
+        ("setprecision", b_setprecision),
+        ("exponent", b_exponent),
+        ("signbit", b_signbit),
+        ("_bigconst", b_bigconst),
         ("binomial", b_binomial),
         ("print", b_print),
         ("println", b_println),
@@ -5440,7 +5469,7 @@ pub fn error_value(it: &Interp, msg: &str) -> Value {
         let int_type = |s: &str| match s {
             "Int64" => Some(Type::Int64),
             "BigInt" => Some(Type::BigInt),
-            _ => UW::of_name(s).map(Type::UInt),
+            _ => IW::of_name(s).map(Type::Fix),
         };
         let (ty, x) = match x.split_once(", ") {
             Some((t, rest)) if int_type(t).is_some() => (int_type(t).unwrap(), rest),

@@ -1138,7 +1138,8 @@ impl Interp {
                     "Signed" => Type::Signed,
                     "Unsigned" => Type::Unsigned,
                     "BigInt" => Type::BigInt,
-                    "UInt" | "UInt8" | "UInt16" | "UInt32" | "UInt64" => Type::UInt(UW::of_name(s).unwrap()),
+                    "BigFloat" => Type::BigFloat,
+                    "UInt" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "UInt128" | "Int8" | "Int16" | "Int32" | "Int128" => Type::Fix(IW::of_name(s).unwrap()),
                     "AbstractFloat" => Type::AbstractFloat,
                     "AbstractString" => Type::AbstractString,
                     "AbstractArray" => Type::Array(None, None),
@@ -1153,8 +1154,8 @@ impl Interp {
                     "Function" => Type::Function,
                     "AbstractRange" | "UnitRange" | "StepRange" | "StepRangeLen" | "OrdinalRange" => Type::Range,
                     "DataType" | "Type" => Type::DataType,
-                    "Float32" | "Float16" | "Int32" | "Int16" | "Int8" | "UInt128" | "Int128" | "BigFloat" => {
-                        return Err(TuarError::new(format!("`{s}` is not part of Tuar's numeric tower (Bool, Int64, Float64, UInt8 ... UInt64, BigInt)"), line))
+                    "Float32" | "Float16" => {
+                        return Err(TuarError::new(format!("`{s}` is not part of Tuar's numeric tower (Bool, Int8 ... Int128, UInt8 ... UInt128, BigInt, Float64, BigFloat)"), line))
                     }
                     _ => {
                         let k = self.key_of(s);
@@ -1555,7 +1556,7 @@ impl Interp {
         })
     }
 
-    /// A builtin called with a `UInt` or `BigInt` (value or type): `ints::builtin` first.
+    /// A builtin called with a fixed-size integer, `BigInt` or `BigFloat` (value or type): `ints::builtin` first.
     #[inline(never)]
     fn call_builtin_ints(&mut self, fid: u32, b: Builtin, args: &mut Vec<Value>, kw: &[(Sym, Value)]) -> R {
         let name = self.fns[fid as usize].name.clone();

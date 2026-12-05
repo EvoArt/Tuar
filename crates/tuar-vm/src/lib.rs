@@ -11,6 +11,7 @@ pub mod clock;
 pub mod index;
 pub mod interp;
 pub mod ints;
+pub mod bigfloat;
 pub mod jmath;
 pub mod linalg;
 mod measure;

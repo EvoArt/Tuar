@@ -66,6 +66,17 @@ function close(io::IOBuffer)
     end
     nothing
 end
+# `setprecision(BigFloat, n) do ... end`: the precision for the block only (`bigfloat.rs`)
+function setprecision(f::Function, T::Type, n::Integer)
+    old = precision(T)
+    setprecision(T, n)
+    try
+        f()
+    finally
+        setprecision(T, old)
+    end
+end
+setprecision(f::Function, n::Integer) = setprecision(f, BigFloat, n)
 seekstart(io::IOBuffer) = (io.ptr = 1; io)
 seekend(io::IOBuffer) = (io.ptr = ncodeunits(io.data) + 1; io)
 position(io::IOBuffer) = io.ptr - 1

@@ -910,7 +910,7 @@ impl<'a> Lowerer<'a> {
         }
         match e {
             Expr::Int(i) => Ok(Node::Const(Value::Int(*i))),
-            Expr::UInt(u, bits) => Ok(Node::Const(Value::UInt(*u, crate::ints::uw_of_bits(*bits)))),
+            Expr::UInt(u, bits) => Ok(Node::Const(crate::ints::fix(*u as u128, crate::ints::uw_of_bits(*bits)))),
             Expr::Float(x) => Ok(Node::Const(Value::Float(*x))),
             Expr::Bool(b) => Ok(Node::Const(Value::Bool(*b))),
             Expr::Str(s) => Ok(Node::Const(Value::str(s))),
@@ -1368,6 +1368,14 @@ impl<'a> Lowerer<'a> {
         let plain_args = !args.iter().any(|x| x.is_head("parameters") || x.is_head("kw") || x.is_head("..."));
         if let Expr::Sym(name) = f {
             let is_local = self.fns.last().is_some_and(|sc| sc.lookup(name).is_some());
+            // `big(π)`, `BigFloat(ℯ)`: the constant to full precision (Tuar's `π` is a `Float64`)
+            if !is_local && plain_args && (name == "big" || name == "BigFloat") && args.len() == 1 {
+                if let Some(c @ ("π" | "pi" | "ℯ")) = args[0].as_sym() {
+                    if !self.is_local(c) {
+                        return self.lower_call(&[Expr::sym("_bigconst"), Expr::node("quote", vec![Expr::sym(c)])]);
+                    }
+                }
+            }
             if !is_local && plain_args {
                 // `A' * B * ...`: `_tmul(A, B, ...)` multiplies by A' without forming it, and
                 // treats a vector's adjoint as a row vector (`x'y` and `x'A*x` are scalars)
@@ -2196,13 +2204,14 @@ impl<'a> Lowerer<'a> {
                 // performance annotations are not needed in Tuar (the compiler decides)
                 self.lower_block(args)
             }
-            // `big"123..."`: a BigInt constant (a decimal point would make Julia's BigFloat)
-            "@big_str" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
-                Some(Expr::Str(s)) => match crate::ints::parse_shown(&s.replace('_', "")) {
-                    Some(v @ (Value::Int(_) | Value::BigInt(_))) => Ok(Node::Const(crate::ints::to_bigint_s(&v).ok().flatten().unwrap())),
-                    _ => err(line, "big\"...\" supports integers only (BigFloat is not supported in Tuar)"),
+            // `big"123..."` (a `BigInt`; with a point or an exponent, a `BigFloat`), and the
+            // integer literals too large for `Int64`/`UInt64` (`Core.@int128_str` ...)
+            "@big_str" | "Core.@big_str" | "Core.@int128_str" | "Core.@uint128_str" => match args.iter().find(|e| !matches!(e, Expr::Line(_) | Expr::Nothing)) {
+                Some(Expr::Str(s)) => match crate::ints::literal(name.trim_start_matches("Core."), &s.replace('_', "")) {
+                    Some(v) => Ok(Node::Const(v)),
+                    None => err(line, format!("invalid {} literal \"{s}\"", if name.contains("128") { "128-bit integer" } else { "BigInt or BigFloat" })),
                 },
-                _ => err(line, "invalid BigInt literal"),
+                _ => err(line, "invalid big literal"),
             },
             "@v_str" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
                 Some(Expr::Str(s)) => {
