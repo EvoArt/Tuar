@@ -1,0 +1,18 @@
+# Rust translations of bench/{scalar_loop,rwmh,array_loop,fib}.tuar using Tuar's own math: a
+# stand-in for Tuar code compiled to wasm ahead of time (see docs/wasm.md). Not in the workspace.
+[package]
+name = "proxy"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tuar-vm = { path = "../../../../crates/tuar-vm" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[workspace]
