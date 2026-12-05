@@ -1,0 +1,187 @@
+# Julia's `Test` standard library, the parts package test suites use. `@test`, `@test_throws`,
+# `@test_broken`, `@test_skip`, `@test_nowarn`, `@test_logs`, `@inferred` and `@testset` (`begin`
+# and `for` forms) are lowered (lower.rs `test_macro`) to calls of the functions below.
+# Failures print as Julia's do (without the stack trace); the summary table is Tuar's own layout.
+
+# the value of a tested expression: `@test x`, `@test a op b` (both sides kept), or what it threw
+struct _TestValue
+    v
+end
+struct _TestCmp
+    v
+    a
+    b
+    op::String
+end
+struct _TestThrew
+    err
+end
+struct _TestNoThrow end
+
+mutable struct _TestSet
+    name::String
+    pass::Int
+    fail::Int
+    error::Int
+    broken::Int
+    t0::Int
+    secs::Float64
+    children::Vector{Any}
+end
+
+mutable struct _TestState
+    sets::Vector{Any}
+end
+const _TESTS = _TestState(Any[])
+
+struct TestSetException <: Exception
+    pass::Int
+    fail::Int
+    error::Int
+    broken::Int
+end
+showerror(io::IO, e::TestSetException) =
+    print(io, "Some tests did not pass: ", e.pass, " passed, ", e.fail, " failed, ", e.error, " errored, ", e.broken, " broken.")
+
+function _testset_begin(name)
+    ts = _TestSet(string(name), 0, 0, 0, 0, time_ns(), 0.0, Any[])
+    if !isempty(_TESTS.sets)
+        parent = _TESTS.sets[end]
+        push!(parent.children, ts)
+    end
+    push!(_TESTS.sets, ts)
+    ts
+end
+
+# an exception thrown in a test set's body outside any `@test`
+function _testset_error(ts, err, file, line)
+    ts.error += 1
+    println(ts.name, ": Error During Test at ", file, ":", line)
+    println("  Got exception outside of a @test")
+    println("  ", sprint(showerror, err))
+    nothing
+end
+
+_testset_totals(ts) = foldl((t, c) -> t .+ _testset_totals(c), ts.children; init = (ts.pass, ts.fail, ts.error, ts.broken))
+
+function _testset_end(ts)
+    ts.secs = (time_ns() - ts.t0) / 1e9
+    pop!(_TESTS.sets)
+    if isempty(_TESTS.sets)
+        _testset_summary(ts)
+        p, f, e, b = _testset_totals(ts)
+        f + e > 0 && throw(TestSetException(p, f, e, b))
+    end
+    ts
+end
+
+function _testset_rows!(rows, ts, depth, all)
+    t = _testset_totals(ts)
+    push!(rows, (" "^(2 * depth) * ts.name, t, ts.secs))
+    if all || t[2] + t[3] > 0
+        for c in ts.children
+            _testset_rows!(rows, c, depth + 1, false)
+        end
+    end
+    rows
+end
+
+function _testset_secs(s)
+    s < 60 ? string(round(s; digits = 1), "s") : string(floor(Int, s / 60), "m", round(s - 60 * floor(s / 60); digits = 1), "s")
+end
+
+function _testset_summary(ts)
+    rows = _testset_rows!(Any[], ts, 0, false)
+    t = rows[1][2]
+    heads = ["Pass", "Fail", "Error", "Broken"]
+    cols = [k for k in 1:4 if t[k] > 0]
+    namew = max(length("Test Summary:"), maximum(length(r[1]) for r in rows))
+    cell(k, v) = lpad(v == 0 ? "" : string(v), max(length(heads[k]), ndigits(t[k])))
+    totw = max(5, ndigits(sum(t)))  # Julia's layout: `| Pass  Fail  Total  Time`
+    timew = maximum(length(_testset_secs(r[3])) for r in rows)
+    print(rpad("Test Summary:", namew), " |")
+    for k in cols
+        print(" ", heads[k], " ")
+    end
+    println(" ", lpad("Total", totw), "  ", lpad("Time", timew))
+    for r in rows
+        print(rpad(r[1], namew), " |")
+        for k in cols
+            print(" ", cell(k, r[2][k]), " ")
+        end
+        println(" ", lpad(string(sum(r[2])), totw), "  ", lpad(_testset_secs(r[3]), timew))
+    end
+    nothing
+end
+
+function _test_where(ts, what, file, line)
+    ts === nothing || print(ts.name, ": ")
+    println(what, " at ", file, ":", line)
+end
+
+function _test_record(r, text, file, line, broken::Bool)
+    ts = isempty(_TESTS.sets) ? nothing : _TESTS.sets[end]
+    ok = r isa _TestThrew ? nothing : r.v
+    if broken
+        if ok === true
+            _test_where(ts, "Unexpected Pass", file, line)
+            println("  Expression: ", text)
+            println("  Got correct result, please change to @test if no longer broken.")
+            return _test_count(ts, :error)
+        end
+        return _test_count(ts, :broken)
+    end
+    ok === true && return _test_count(ts, :pass)
+    if r isa _TestThrew
+        _test_where(ts, "Error During Test", file, line)
+        println("  Test threw exception")
+        println("  Expression: ", text)
+        println("  ", sprint(showerror, r.err))
+        return _test_count(ts, :error)
+    elseif !(ok isa Bool)
+        _test_where(ts, "Error During Test", file, line)
+        println("  Expression evaluated to non-Boolean")
+        println("  Expression: ", text)
+        println("       Value: ", repr(ok))
+        return _test_count(ts, :error)
+    end
+    _test_where(ts, "Test Failed", file, line)
+    println("  Expression: ", text)
+    r isa _TestCmp && println("   Evaluated: ", repr(r.a), " ", r.op, " ", repr(r.b))
+    println()
+    _test_count(ts, :fail)
+end
+
+# `@test_throws T ex`: `T` a type, or an exception value compared with `==`
+function _test_throws_record(T, r, text, file, line)
+    ts = isempty(_TESTS.sets) ? nothing : _TESTS.sets[end]
+    if r isa _TestThrew && (T isa DataType ? r.err isa T : r.err == T)
+        return _test_count(ts, :pass)
+    end
+    _test_where(ts, "Test Failed", file, line)
+    println("  Expression: ", text)
+    if r isa _TestThrew
+        println("    Expected: ", T)
+        println("      Thrown: ", typeof(r.err))
+    else
+        println("    Expected: ", T)
+        println("  No exception thrown")
+    end
+    println()
+    _test_count(ts, :fail)
+end
+
+function _test_count(ts, what::Symbol)
+    if ts === nothing
+        what === :fail || what === :error ? error("There was an error during testing") : nothing
+    elseif what === :pass
+        ts.pass += 1
+    elseif what === :fail
+        ts.fail += 1
+    elseif what === :error
+        ts.error += 1
+    else
+        ts.broken += 1
+    end
+    nothing
+end

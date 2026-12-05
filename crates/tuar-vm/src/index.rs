@@ -259,6 +259,9 @@ pub fn getindex(b: &Value, idx: &[Value]) -> Result<Value, String> {
                 if i < 1 || i > s.len() {
                     return Err(format!("BoundsError: attempt to access {}-codeunit String at index [{i}]", s.len()));
                 }
+                if !s.is_char_boundary(i - 1) {
+                    return Err(crate::builtins::str_index_err(s, i as i64));
+                }
                 s[i - 1..].chars().next().map(Value::Char).ok_or_else(|| "StringIndexError".into())
             }
             [Value::Range(r)] => {
@@ -268,7 +271,12 @@ pub fn getindex(b: &Value, idx: &[Value]) -> Result<Value, String> {
                 let (Value::Int(a), Value::Int(b)) = (r.get(0), r.get(r.len() - 1)) else { return Err("invalid string range".into()) };
                 let (a, b) = (a as usize, b as usize);
                 if a < 1 || b > s.len() {
-                    return Err("BoundsError: string index out of range".into());
+                    return Err(format!("BoundsError: attempt to access {}-codeunit String at index [{a}:{b}]", s.len()));
+                }
+                for k in [a, b] {
+                    if !s.is_char_boundary(k - 1) {
+                        return Err(crate::builtins::str_index_err(s, k as i64));
+                    }
                 }
                 let end = b - 1 + s[b - 1..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
                 Ok(Value::str(&s[a - 1..end]))

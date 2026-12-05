@@ -289,3 +289,17 @@ Hermitian(A::AbstractMatrix, uplo::Symbol) = _symmetric(A, uplo === :U)
 UpperTriangular(A::AbstractMatrix) = triu(A)
 LowerTriangular(A::AbstractMatrix) = tril(A)
 Diagonal(v::AbstractVector) = diagm(v)
+
+# `mul!(C, A, B[, α, β])`: in-out, so the caller's `C` becomes `A * B` (or `α A B + β C`)
+function mul!(C::AbstractArray, A, B)
+    C .= A * B
+    C
+end
+function mul!(C::AbstractArray, A, B, α::Number, β::Number)
+    if iszero(β)
+        C .= α .* (A * B)
+    else
+        C .= α .* (A * B) .+ β .* C
+    end
+    C
+end

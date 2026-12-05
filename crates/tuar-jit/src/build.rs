@@ -1384,6 +1384,7 @@ fn scan<'n>(n: &'n Node, s: &mut Scan<'n>) {
     s.nodes += 1;
     match n {
         Const(_) | Local(_) | Global(_) | Line(_) | NewStruct(..) | TypeVal(_) => {}
+        SelfClosure => s.complex = true,
         SetLocal(v, x) => {
             s.assigned.insert(*v);
             scan(x, s);

@@ -1228,7 +1228,9 @@ impl Parser {
             if self.at_stmt_end() {
                 break;
             }
-            let a = self.parse_eq_star();
+            // each argument is a full assignment with commas (JuliaSyntax's `parse_eq`):
+            // `@m a, b` is `@m((a, b))`, `@inline f(x) = a, b` returns a tuple
+            let a = self.parse_eq();
             match a {
                 Ok(a) => args.push(a),
                 Err(e) => {

@@ -75,6 +75,9 @@ fn mutation_warnings() {
         "f(r) = (r[] += 1; nothing)\n",
         "struct W\n v\nend\nfunction W(n::Int, v)\n v[1] = n\n W(v)\nend\n",
         "function f(x)\n y = @view x[1:2]\n sum(y)\nend\n",
+        // the operator `!` is not an in-out `f!` function
+        "f(s1, s2) = s1 && !s2\n",
+        "function h(x)\n y = !x\n y\nend\n",
         "update!(m, x) = (m.a = x)\nf(m) = (update!(m, 1); nothing)\n",
     ] {
         let w = warnings(quiet);
@@ -85,6 +88,59 @@ fn mutation_warnings() {
     assert!(s.contains("cannot modify `v` inside a closure"), "{s}");
     let s = run_capture("f() = begin\n [1][1].x[1] = 2\nend\nf()\n");
     assert!(s.contains("has no field x"), "{s}");
+}
+
+/// Julia's `Test` macros (`stdlib/test.tuar`): counts, failure reports, the summary (times masked)
+/// and the exception a failing top-level test set throws.
+#[test]
+fn test_macros() {
+    let src = r#"using Test
+@test 1 + 1 == 2
+@testset "outer" begin
+    x = [1, 2, 3]
+    @test length(x) == 3
+    @test sum(x) ≈ 6.0001 atol = 0.01
+    @test_throws ArgumentError throw(ArgumentError("no"))
+    @test_throws DomainError sqrt(-1.0)
+    @test_broken 1 == 2
+    @test_skip 1 == 2
+    @testset "inner $i" for i in 1:2
+        @test i > 0
+        @test iseven(i)
+    end
+    @test_throws BoundsError x[1]
+    @test x[2] + 1
+    @test error("boom")
+    v = @inferred sum(x)
+    @test v == 6
+    @test_nowarn v + 1
+end
+"#;
+    let out = run_capture(src);
+    // the Time column: `0.0s` -> `Ts`
+    let masked: String = out
+        .lines()
+        .map(|l| match l.rsplit_once("  ") {
+            Some((a, t)) if t.trim().ends_with('s') && t.trim().trim_end_matches('s').parse::<f64>().is_ok() => format!("{a}  Ts"),
+            _ => l.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for part in [
+        "inner 1: Test Failed at none:13\n  Expression: iseven(i)\n",
+        "outer: Test Failed at none:15\n  Expression: x[1]\n    Expected: BoundsError\n  No exception thrown",
+        "outer: Error During Test at none:16\n  Expression evaluated to non-Boolean\n  Expression: x[2] + 1\n       Value: 3",
+        "outer: Error During Test at none:17\n  Test threw exception\n  Expression: error(\"boom\")\n  boom",
+        "outer         |    9     2      2       2     15  Ts\n  inner 1     |    1     1                     2  Ts\n  inner 2     |    2                           2  Ts",
+        "Some tests did not pass: 9 passed, 2 failed, 2 errored, 2 broken.",
+    ] {
+        assert!(masked.contains(part), "missing:\n{part}\n--- in ---\n{masked}");
+    }
+    // a passing top-level set prints one row and throws nothing; a failing `@test` outside a set throws
+    let ok = run_capture("using Test\n@testset \"a\" begin\n @test true\n @testset \"b\" begin\n @test 2 > 1\n end\nend\nprintln(\"after\")\n");
+    assert!(ok.contains("a             |    2      2") && ok.contains("after") && !ok.contains("  b "), "{ok}");
+    let bad = run_capture("using Test\n@test 1 == 2\nprintln(\"not reached\")\n");
+    assert!(bad.contains("Test Failed at none:2") && bad.contains("Evaluated: 1 == 2") && !bad.contains("not reached"), "{bad}");
 }
 
 /// Frames of an included file name that file, and `include` gives the caller its line back.

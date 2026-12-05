@@ -588,3 +588,19 @@ end
 (f::NoInverse)(x) = 1
 #---
 GC.@preserve t unsafe_load(p, i)
+#---
+@inline products(a, b) = a * b, a * a, b * b
+#---
+@inbounds x = 1, 2
+#---
+@m a, b
+#---
+@m a b, c
+#---
+@m begin end, 3
+#---
+f(@m a, b)
+#---
+[@m a, b]
+#---
+@m a = b, c d

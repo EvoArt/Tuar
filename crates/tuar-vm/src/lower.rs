@@ -144,6 +144,8 @@ pub enum Node {
     /// Evaluate, then clear these (temporary) slots, so that they keep no reference alive.
     Release(Vec<u32>, Box<Node>),
     MakeClosure { lam: Rc<Lambda>, captures: Vec<Node> },
+    /// The running closure, in the body of a local function that calls itself.
+    SelfClosure,
     StrCat(Vec<Node>),
     /// `f.(args...)` / `a .+ b`
     Broadcast { f: Box<Node>, op: Option<BinOp>, args: Vec<Node>, kw: Vec<(Sym, Node)> },
@@ -234,6 +236,9 @@ pub struct Lambda {
     pub line: u32,
     /// The file it was defined in (empty in the standard library).
     pub file: Sym,
+    /// A local function that calls itself by name: its name in its body is the running closure
+    /// (`Node::SelfClosure`), not a capture (which would be undefined when the closure is made).
+    pub self_ref: bool,
     /// Tier state per argument-type key (see `tier.rs`).
     pub tier: std::cell::RefCell<Vec<crate::tier::TierSlot>>,
 }
@@ -241,6 +246,7 @@ pub struct Lambda {
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
     "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys", "StaticArrays",
+    "Test", "Docs",
 ];
 
 /// Module-qualified names that are not the plain name in Tuar's flat namespace (`CSV.read` is not
@@ -261,6 +267,8 @@ pub fn qualified_name(module: &str, name: &str) -> Option<&'static str> {
         ("Iterators", "takewhile") => "_iter_takewhile",
         ("Iterators", "dropwhile") => "_iter_dropwhile",
         ("Meta", "parse") => "_meta_parse",
+        // Julia's hook for computed docstrings; its default (`nothing`), as Tuar keeps no docstrings
+        ("Docs", "getdoc") => "_docs_getdoc",
         ("Meta", "isexpr") => "_meta_isexpr",
         ("Sys", "iswindows") => "_iswindows",
         ("Sys", "islinux") => "_islinux",
@@ -371,11 +379,14 @@ struct FnScope {
     ret: Option<Expr>,
     /// The `kwargs...` parameter, which iterates as pairs.
     kwrest: Option<String>,
+    /// A local function's own name, and whether its body uses it (see `Lambda::self_ref`).
+    self_name: Option<String>,
+    self_used: bool,
 }
 
 impl FnScope {
     fn new(toplevel: bool) -> Self {
-        FnScope { slot_names: Vec::new(), scopes: vec![HashMap::new()], captures: Vec::new(), globals: HashSet::new(), toplevel, ret: None, kwrest: None }
+        FnScope { slot_names: Vec::new(), scopes: vec![HashMap::new()], captures: Vec::new(), globals: HashSet::new(), toplevel, ret: None, kwrest: None, self_name: None, self_used: false }
     }
     fn new_slot(&mut self, name: &str) -> u32 {
         self.slot_names.push(Rc::from(name));
@@ -410,6 +421,8 @@ pub struct Lowerer<'a> {
     line: u32,
     /// Inside `@views`.
     views: bool,
+    /// The name of the local function whose lambda is lowered next (`FnScope::self_name`).
+    next_self: Option<String>,
     /// Global variables indexed by an expression with `end`: `#base<n>` -> global.
     base_globals: HashMap<String, u32>,
 }
@@ -428,7 +441,7 @@ fn err<T>(line: u32, msg: impl Into<String>) -> LResult<T> {
 
 impl<'a> Lowerer<'a> {
     pub fn new(it: &'a mut Interp) -> Self {
-        Lowerer { it, fns: Vec::new(), line: 0, views: false, base_globals: HashMap::new() }
+        Lowerer { it, fns: Vec::new(), line: 0, views: false, next_self: None, base_globals: HashMap::new() }
     }
 
     fn cur(&mut self) -> &mut FnScope {
@@ -455,6 +468,7 @@ impl<'a> Lowerer<'a> {
             slot_names: sc.slot_names,
             line,
             file: self.it.file_sym(),
+            self_ref: false,
             tier: Default::default(),
         })
     }
@@ -469,6 +483,7 @@ impl<'a> Lowerer<'a> {
     pub fn lower_lambda_ret(&mut self, name: &str, params: &[ParamSpec], kwparams: &[(Sym, Option<Expr>)], body: &Expr, ret: Option<&Expr>, line: u32) -> LResult<(Lambda, Vec<Node>)> {
         let toplevel_parent = self.fns.is_empty();
         let mut sc = FnScope::new(false);
+        sc.self_name = self.next_self.take();
         sc.ret = ret.cloned();
         sc.kwrest = kwparams.iter().find_map(|(k, _)| k.strip_suffix("...").map(String::from));
         for p in params {
@@ -559,10 +574,11 @@ impl<'a> Lowerer<'a> {
             nslots: sc.slot_names.len(),
             body,
             // `f!(x, ...)` writes its first argument back (there is none in `f!()`)
-            inout: name.ends_with('!') && !params.is_empty(),
+            inout: is_inout(name) && !params.is_empty(),
             slot_names: sc.slot_names,
             line,
             file: self.it.file_sym(),
+            self_ref: sc.self_used,
             tier: Default::default(),
         };
         Ok((lam, cap_nodes))
@@ -594,6 +610,10 @@ impl<'a> Lowerer<'a> {
         if let Some(s) = self.fns[depth - 1].lookup(name) {
             return Ok(Node::Local(s));
         }
+        if self.fns[depth - 1].self_name.as_deref() == Some(name) {
+            self.fns[depth - 1].self_used = true;
+            return Ok(Node::SelfClosure);
+        }
         if let Some(g) = self.base_globals.get(name) {
             return Ok(Node::Global(*g));
         }
@@ -603,7 +623,7 @@ impl<'a> Lowerer<'a> {
         // search enclosing functions
         let mut found = None;
         for i in (0..depth - 1).rev() {
-            if self.fns[i].lookup(name).is_some() {
+            if self.fns[i].lookup(name).is_some() || self.fns[i].self_name.as_deref() == Some(name) {
                 found = Some(i);
                 break;
             }
@@ -1289,6 +1309,18 @@ impl<'a> Lowerer<'a> {
             Expr::Node(h, a) if h == "curly" => a.iter().any(|x| self.mentions_local(x)),
             // `Tuple{typeof(x)}`
             Expr::Node(h, a) if h == "call" && a.len() == 2 && a[0].as_sym() == Some("typeof") => self.mentions_local(&a[1]),
+            // `Vector{result_type(m, a, b)}`, `Vector{eltype(x)}`: a call on locals, evaluated when it runs
+            Expr::Node(h, a) if h == "call" => a[1..].iter().any(|x| self.uses_local(x)),
+            _ => false,
+        }
+    }
+
+    /// Does an ordinary expression read a local variable?
+    fn uses_local(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Sym(s) => self.is_local(s),
+            Expr::Node(h, _) if h == "->" || h == "quote" || h == "inert" => false,
+            Expr::Node(_, a) => a.iter().any(|x| self.uses_local(x)),
             _ => false,
         }
     }
@@ -1422,7 +1454,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             // `push!(get!(d, k, default), x)`: change the element in the dictionary
-            if name.ends_with('!') && plain_args && !args.is_empty() {
+            if is_inout(name) && plain_args && !args.is_empty() {
                 if let Expr::Node(h, g) = &args[0] {
                     let lambda = g.get(1).is_some_and(|x| x.is_head("->"));
                     if h == "call" && g.len() == 4 && g[0].as_sym() == Some("get!") && self.is_builtin("get!") && self.is_place(&g[1 + lambda as usize])? {
@@ -1439,7 +1471,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             // in-out call: `f!(x, ...)` with `x` a variable or a nested place (`f!(c.v, ...)`)
-            if name.ends_with('!') {
+            if is_inout(name) {
                 let first = args.iter().position(|x| !x.is_head("parameters"));
                 match first.map(|k| &args[k]) {
                     Some(Expr::Sym(target)) if !self.is_captured(target) => {
@@ -1656,6 +1688,7 @@ impl<'a> Lowerer<'a> {
                 let name = sig.name.clone();
                 let prelude = static_params(&mut sig.params, &sig.where_vars, &sig.kwtypes, rhs);
                 let body = with_prelude(prelude, rhs);
+                self.next_self = Some(name.to_string());
                 let (lam, caps) = self.lower_lambda_ret(&name, &sig.params, &sig.kwparams, &body, sig.ret.as_ref(), line)?;
                 let lv = self.lvalue(&name)?;
                 let node = Node::MakeClosure { lam: Rc::new(lam), captures: caps };
@@ -1899,6 +1932,114 @@ impl<'a> Lowerer<'a> {
         Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args, kw: vec![], cache: CallCache::default() })
     }
 
+    /// Julia's `Test` macros as code calling `stdlib/test.tuar`.
+    fn test_macro(&mut self, name: &str, args: &[Expr], line: u32) -> LResult<Expr> {
+        let args: Vec<&Expr> = args.iter().filter(|e| !matches!(e, Expr::Line(_))).collect();
+        let file = Expr::Str(self.it.file_sym().to_string());
+        let ln = Expr::Int(line as i64);
+        let sym = Expr::sym;
+        let block = |v: Vec<Expr>| Expr::node("block", v);
+        let set = |a: Expr, b: Expr| Expr::node("=", vec![a, b]);
+        // `let r = nothing; try r = body catch e; r = _TestThrew(e) end; tail(r) end`
+        let guarded = |body: Expr, tail: Expr| {
+            Expr::node(
+                "let",
+                vec![
+                    block(vec![set(sym("#tr"), Expr::Nothing)]),
+                    block(vec![
+                        Expr::node("try", vec![block(vec![body]), sym("#te"), block(vec![set(sym("#tr"), Expr::call("_TestThrew", vec![sym("#te")]))])]),
+                        tail,
+                    ]),
+                ],
+            )
+        };
+        let Some(&first) = args.first() else { return err(line, format!("{name} needs an expression")) };
+        match name {
+            "@test" | "@test_broken" | "@test_skip" => {
+                // trailing `atol = x` become keyword arguments of the tested call
+                let mut ex = first.clone();
+                let kws: Vec<Expr> = args[1..].iter().filter(|e| e.is_head("=")).map(|e| Expr::node("kw", e.args().to_vec())).collect();
+                if !kws.is_empty() {
+                    if let Expr::Node(h, a) = &mut ex
+                        && h == "call"
+                    {
+                        // `a ≈ b atol = x` is `isapprox(a, b; atol = x)`
+                        if a[0].as_sym() == Some("≈") {
+                            a[0] = sym("isapprox");
+                        }
+                        a.extend(kws);
+                    } else {
+                        return err(line, format!("{name}: keyword arguments need a call, as in `@test a ≈ b atol = 1e-8`"));
+                    }
+                }
+                let text = Expr::Str(crate::meta::code_of(self.it, &ex));
+                let broken = Expr::Bool(name != "@test");
+                if name == "@test_skip" {
+                    return Ok(Expr::call("_test_record", vec![Expr::call("_TestValue", vec![Expr::Bool(false)]), text, file, ln, broken]));
+                }
+                const CMP: &[&str] = &["==", "!=", "≠", "===", "!==", "≈", "≉", "<", "<=", "≤", ">", ">=", "≥", "isapprox", "in", "∈", "∉", "isequal", "startswith", "endswith", "occursin"];
+                let value = match &ex {
+                    Expr::Node(h, a)
+                        if h == "call" && a.len() >= 3 && a[0].as_sym().is_some_and(|f| CMP.contains(&f)) && a[1..3].iter().all(|x| !x.is_head("...") && !x.is_head("parameters")) =>
+                    {
+                        let mut call = a.clone();
+                        call[1] = sym("#ta");
+                        call[2] = sym("#tb");
+                        Expr::node(
+                            "let",
+                            vec![
+                                block(vec![set(sym("#ta"), a[1].clone()), set(sym("#tb"), a[2].clone())]),
+                                block(vec![Expr::call("_TestCmp", vec![Expr::node("call", call), sym("#ta"), sym("#tb"), Expr::Str(a[0].as_sym().unwrap().to_string())])]),
+                            ],
+                        )
+                    }
+                    _ => Expr::call("_TestValue", vec![ex.clone()]),
+                };
+                Ok(guarded(set(sym("#tr"), value), Expr::call("_test_record", vec![sym("#tr"), text, file, ln, broken])))
+            }
+            "@test_throws" => {
+                let Some(&ex) = args.get(1) else { return err(line, "@test_throws needs an exception type and an expression") };
+                let text = Expr::Str(crate::meta::code_of(self.it, ex));
+                let body = block(vec![ex.clone(), set(sym("#tr"), Expr::call("_TestNoThrow", vec![]))]);
+                Ok(guarded(body, Expr::call("_test_throws_record", vec![first.clone(), sym("#tr"), text, file, ln])))
+            }
+            // the expression's value; `@test_nowarn`/`@test_logs` count as a passing test when it does not throw
+            "@inferred" => Ok(args.last().copied().unwrap().clone()),
+            _ if name != "@testset" => {
+                let ex = args.last().copied().unwrap().clone();
+                let text = Expr::Str(crate::meta::code_of(self.it, &ex));
+                let body = block(vec![set(sym("#tv"), ex), set(sym("#tr"), Expr::call("_TestValue", vec![Expr::Bool(true)]))]);
+                let tail = block(vec![Expr::call("_test_record", vec![sym("#tr"), text, file, ln, Expr::Bool(false)]), sym("#tv")]);
+                Ok(Expr::node("let", vec![block(vec![set(sym("#tv"), Expr::Nothing)]), block(vec![guarded(body, tail)])]))
+            }
+            _ => {
+                // `@testset [opts...] ["name"] begin ... end` or `... for x in xs ... end`
+                let rest: Vec<&Expr> = args.iter().copied().filter(|e| !e.is_head("=")).collect();
+                let (title, body) = match rest.as_slice() {
+                    [b] => (Expr::Str("test set".into()), (*b).clone()),
+                    [t, b] => ((*t).clone(), (*b).clone()),
+                    _ => return err(line, "@testset needs an optional name and a `begin ... end` or `for` block"),
+                };
+                let one = |inner: Expr, title: Expr| {
+                    Expr::node(
+                        "let",
+                        vec![
+                            block(vec![set(sym("#ts"), Expr::call("_testset_begin", vec![title]))]),
+                            block(vec![
+                                Expr::node("try", vec![block(vec![inner]), sym("#tse"), block(vec![Expr::call("_testset_error", vec![sym("#ts"), sym("#tse"), file.clone(), ln.clone()])])]),
+                                Expr::call("_testset_end", vec![sym("#ts")]),
+                            ]),
+                        ],
+                    )
+                };
+                Ok(match body {
+                    Expr::Node(h, a) if h == "for" => Expr::node("for", vec![a[0].clone(), block(vec![one(a[1].clone(), title)])]),
+                    b => one(b, title),
+                })
+            }
+        }
+    }
+
     fn lower_macro(&mut self, a: &[Expr]) -> LResult<Node> {
         let line = self.line;
         let name = match &a[0] {
@@ -1997,6 +2138,10 @@ impl<'a> Lowerer<'a> {
                 }
                 _ => err(line, format!("{name} needs a function call, e.g. `{name} f(1.0)`")),
             },
+            "@test" | "@test_broken" | "@test_skip" | "@test_throws" | "@test_nowarn" | "@test_logs" | "@inferred" | "@testset" => {
+                let e = self.test_macro(&name, args, line)?;
+                self.lower(&e)
+            }
             "@assert" => {
                 let msg = match args.get(1) {
                     Some(Expr::Str(s)) => s.clone(),
@@ -2370,6 +2515,11 @@ pub(crate) fn collect_lhs(lhs: &Expr, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+/// Is `name` an in-out `f!` function (whose first argument is written back)? Not the operator `!`.
+pub fn is_inout(name: &str) -> bool {
+    name.len() > 1 && name.ends_with('!')
 }
 
 /// The indexing arguments of `@view x[i...]` and `view(x, i...)`: `x`, then the indices.

@@ -4,6 +4,48 @@ ismissing(x) = x === missing
 isnothing(x) = x === nothing
 mod1(x, n) = (m = mod(x, n); m == 0 ? n : m)
 allunique(xs) = length(unique(xs)) == length(xs)
+# Tuar's numbers have no units: `oneunit` is `one`
+oneunit(x) = one(x)
+# Tuar has no complex numbers: every number is real
+real(x::Number) = x
+real(x::AbstractArray) = x
+real(T::Type) = T
+imag(x::Number) = zero(x)
+conj(x::Number) = x
+conj(x::AbstractArray) = x
+isreal(x::Number) = true
+# every Tuar array is indexed from 1
+has_offset_axes(A...) = false
+require_one_based_indexing(A...) = true
+# IO properties (`:compact`, `:limit`) are only set by an IOContext, which Tuar does not have
+# (on IOBuffer only: Tuar's `IO` accepts any value)
+get(io::IOBuffer, key::Symbol, default) = default
+issorted(v; lt = isless, by = identity, rev::Bool = false) = all(i -> !(rev ? lt(by(v[i]), by(v[i + 1])) : lt(by(v[i + 1]), by(v[i]))), 1:length(v) - 1)
+# in-out: the caller's vector becomes `v`'s final value
+function unique!(v::AbstractVector)
+    v = unique(v)
+    v
+end
+# Read through a view: a copy of the slice (writes through `view`/`@view` arguments of `!`
+# functions are written back by the lowering; a variable bound to a view warns when written).
+view(A, I...) = A[I...]
+_docs_getdoc(x, sig...) = nothing
+# Tuar loads no package extensions; Julia gives `nothing` for one that is not loaded. Packages
+# that test `isdefined(Base, :get_extension)` then skip their pre-1.9 `include` of the extension.
+get_extension(m, s::Symbol) = nothing
+
+# `open(f, path, mode)` and `open(path, mode) do io ... end` for writing: `f` gets an IOBuffer
+# collecting what it writes, which goes to the file when `f` returns ("w", "a"). Not supported
+# yet: reading through a stream (Tuar's IOBuffer has no read side) and `open(path)` + `close`.
+function open(f::Function, path::AbstractString, mode::AbstractString = "r")
+    mode == "r" && error("reading a file through `open` is not supported in Tuar yet: use read(path, String) or readlines(path)")
+    mode in ("w", "a") || throw(ArgumentError("open: mode \"$mode\" is not supported in Tuar (use \"r\", \"w\" or \"a\")"))
+    io = IOBuffer()
+    r = f(io)
+    s = String(take!(io))
+    write(path, mode == "a" && isfile(path) ? read(path, String) * s : s)
+    r
+end
 
 const ENV = _env()
 
@@ -244,6 +286,12 @@ struct IsInfinite <: IteratorSize end
 struct HasShape{N} <: IteratorSize end
 IteratorSize(x) = IteratorSize(typeof(x))
 IteratorSize(::Type) = HasLength()
+
+# `IndexStyle`: every Tuar array is a dense column-major array, indexed linearly
+abstract type IndexStyle end
+struct IndexLinear <: IndexStyle end
+struct IndexCartesian <: IndexStyle end
+IndexStyle(A::AbstractArray, B::AbstractArray...) = IndexLinear()
 abstract type IteratorEltype end
 struct EltypeUnknown <: IteratorEltype end
 struct HasEltype <: IteratorEltype end

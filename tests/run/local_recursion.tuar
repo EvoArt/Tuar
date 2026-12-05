@@ -1,0 +1,47 @@
+# Local functions that call themselves by name
+function tree_sizes(children, root)
+    sizes = zeros(Int, length(children))
+    function visit(i)
+        s = 1
+        for c in children[i]
+            s += visit(c)
+        end
+        s
+    end
+    [visit(i) for i in 1:length(children)], visit(root)
+end
+println(tree_sizes([[2, 3], [4], Int[], Int[]], 1))
+
+function fibs(n)
+    fib(k) = k < 2 ? k : fib(k - 1) + fib(k - 2)
+    map(fib, 0:n)
+end
+println(fibs(10))
+
+# keyword arguments, and a closure inside the recursive function that calls it
+function depths(children)
+    function walk(i; depth = 0)
+        vcat([(i, depth)], map(c -> walk(c; depth = depth + 1), children[i])...)
+    end
+    walk(1)
+end
+println(depths([[2, 3], [4], Int[], Int[]]))
+
+# the recursive function escapes the function that made it
+function make_counter(limit)
+    function count_down(k)
+        k <= 0 && return [limit]
+        vcat([k], count_down(k - 1))
+    end
+    count_down
+end
+cd = make_counter(7)
+println(cd(3), " ", cd(0))
+
+# a local name that is only assigned after the definition is not the function itself
+function shadow()
+    g(x) = x <= 0 ? 0 : 1 + g(x - 1)
+    r = g(4)
+    r
+end
+println(shadow())

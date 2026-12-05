@@ -480,7 +480,7 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
     let num = |k: Kind| matches!(k, Int | Float);
     let arr = |k: Kind| elt_kind(k).is_some();
     let k = match (name, ks) {
-        _ if inout != name.ends_with('!') => return bail(format!("in-out call of builtin {name}")),
+        _ if inout != tuar_vm::lower::is_inout(name) => return bail(format!("in-out call of builtin {name}")),
         // Julia sums Bools with `+`, which gives an Int
         ("sum", [VecB]) => Int,
         ("sum" | "prod" | "maximum" | "minimum", [a]) if arr(*a) => elt_kind(*a).unwrap(),
@@ -1274,6 +1274,7 @@ pub fn node_name(n: &Node) -> &'static str {
         SetPath { .. } => "nested assignment",
         Release(..) => "block",
         MakeClosure { .. } => "closure",
+        SelfClosure => "recursive local function",
         StrCat(_) => "string interpolation",
         Broadcast { .. } | BroadcastAssign { .. } => "broadcast",
         Destructure { .. } => "destructuring",

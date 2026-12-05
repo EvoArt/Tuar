@@ -23,7 +23,7 @@ pub fn check_function(it: &mut Interp, name: &str, params: &[ParamSpec], body: &
     let mut assigned = Vec::new();
     plain_assignments(body, &mut assigned);
     let anonymous = name.starts_with('#');
-    let inout = name.ends_with('!');
+    let inout = crate::lower::is_inout(name);
     for (k, p) in params.iter().enumerate() {
         let Some(pname) = &p.name else { continue };
         if !writes.contains(pname) || (inout && k == 0) || p.vararg || assigned.contains(pname) || !may_be_array(p.ty.as_ref()) || is_returned(body, pname) {
@@ -87,7 +87,7 @@ impl Check<'_> {
             _ if h.ends_with('=') && a.len() == 2 && !matches!(h.as_str(), "==" | "<=" | ">=" | "!=" | "===" | "!==") => self.target(&a[0], h.starts_with('.')),
             "call" => {
                 if let Some(Expr::Sym(f)) = a.first() {
-                    if f.ends_with('!') {
+                    if crate::lower::is_inout(f) {
                         if let Some(Expr::Sym(x)) = a[1..].iter().find(|x| !x.is_head("parameters")) {
                             // a standard-library function that changes arrays (a user's may be
                             // given a mutable struct)
@@ -182,7 +182,7 @@ fn is_returned(body: &Expr, p: &str) -> bool {
                     Expr::Node(h, _) => h == "curly",
                     _ => false,
                 };
-                (ctor || a[0].as_sym().is_some_and(|f| f.ends_with('!'))) && a[1..].iter().any(|x| mentions(x, p))
+                (ctor || a[0].as_sym().is_some_and(crate::lower::is_inout)) && a[1..].iter().any(|x| mentions(x, p))
             }
             _ => false,
         }

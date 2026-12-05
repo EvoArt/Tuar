@@ -92,6 +92,8 @@ pub struct Interp {
     pub stack: Vec<Value>,
     pub base: usize,
     depth: usize,
+    /// The running closure of a `self_ref` local function (`Node::SelfClosure`).
+    self_closure: Value,
     pub line: u32,
     pub epoch: u32,
     pub rng: crate::rng::Xoshiro,
@@ -196,6 +198,7 @@ impl Interp {
             stack: Vec::with_capacity(1 << 16),
             base: 0,
             depth: 0,
+            self_closure: Value::Nothing,
             line: 0,
             epoch: 0,
             rng: crate::rng::Xoshiro::from_seed(42),
@@ -994,6 +997,7 @@ impl Interp {
             slot_names: fields.clone(),
             line,
             file: self.file_sym(),
+            self_ref: false,
             tier: Default::default(),
         };
         // With inner constructors there is no default constructor: `new(...)` in their bodies
@@ -1655,6 +1659,7 @@ impl Interp {
         for (i, s) in lam.capture_slots.iter().enumerate() {
             self.stack[base + *s as usize] = caps[i].clone();
         }
+        let saved_self = if lam.self_ref { Some(std::mem::replace(&mut self.self_closure, Value::Closure(Rc::new(Closure::new(lam.clone(), caps.to_vec()))))) } else { None };
         if let Some(p) = &mut self.prof {
             p.enter(crate::prof::Where::T0, Rc::as_ptr(lam) as usize, || if lam.line > 0 { format!("{} (line {})", lam.name, lam.line) } else { lam.name.to_string() });
         }
@@ -1716,6 +1721,9 @@ impl Interp {
         self.base = saved_base;
         self.line = saved_line;
         self.depth -= 1;
+        if let Some(v) = saved_self {
+            self.self_closure = v;
+        }
         if let Some(p) = &mut self.prof {
             p.exit();
         }
@@ -2130,6 +2138,7 @@ impl Interp {
             for x in idx {
                 iv.push(self.eval(x)?);
             }
+            self.colon_indices(&mut iv);
             let b = &self.stack[self.base + s as usize];
             return crate::index::getindex(b, &iv).map_err(|m| self.err(m));
         }
@@ -2231,7 +2240,23 @@ impl Interp {
                 [Value::Int(2)] => Ok(p.1.clone()),
                 _ => Err(self.err("BoundsError: attempt to access Pair at an index other than 1 or 2")),
             },
-            _ => crate::index::getindex(b, &iv).map_err(|m| self.err(m)),
+            _ => {
+                let mut iv = iv;
+                self.colon_indices(&mut iv);
+                crate::index::getindex(b, &iv).map_err(|m| self.err(m))
+            }
+        }
+    }
+
+    /// `(:)` passed as a value (`I = (:, 2); A[I...]`, `view(A, :, j)`) indexes like a literal `:`.
+    fn colon_indices(&mut self, iv: &mut [Value]) {
+        if iv.iter().any(|v| matches!(v, Value::Func(_))) {
+            let colon = self.builtin_fid(":");
+            for v in iv.iter_mut() {
+                if matches!(v, Value::Func(f) if *f == colon) {
+                    *v = Value::Sym(Rc::from(":"));
+                }
+            }
         }
     }
 
@@ -2673,6 +2698,7 @@ impl Interp {
                 }
                 r
             }
+            Node::SelfClosure => Ok(self.self_closure.clone()),
             Node::MakeClosure { lam, captures } => {
                 let mut caps = Vec::with_capacity(captures.len());
                 for c in captures {

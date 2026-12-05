@@ -1968,6 +1968,9 @@ fn b_eltype(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         Value::Tuple(t) => t.iter().map(type_of_simple).reduce(|a, b| typejoin(&a, &b)).unwrap_or(Type::Union(vec![])),
         Value::Type(t) => match &**t {
             Type::Array(Some(e), _) => (**e).clone(),
+            Type::String | Type::AbstractString | Type::Char => Type::Char,
+            // a number type is its own element type, as Julia's `eltype(::Type{<:Number})`
+            n if it.types.subtype(n, &Type::Number) => n.clone(),
             _ => Type::Any,
         },
         v @ (Value::Int(_) | Value::Float(_) | Value::Bool(_)) => type_of_simple(v),
@@ -2082,6 +2085,103 @@ fn b_ncodeunits(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         [Value::Str(s)] => Ok(Value::Int(s.len() as i64)),
         _ => Err(no_method(it, "ncodeunits", a)),
     }
+}
+
+/// Julia's BoundsError text for byte index `i` of `s`.
+fn str_bounds_err(s: &str, i: i64) -> String {
+    format!("BoundsError: attempt to access {}-codeunit String at index [{i}]", s.len())
+}
+
+/// Julia's `StringIndexError` text for a byte index `i` (1-based) inside a character of `s`.
+pub(crate) fn str_index_err(s: &str, i: i64) -> String {
+    let mut m = format!("StringIndexError: invalid index [{i}]");
+    if i >= 1 && i as usize <= s.len() {
+        let p = str_thisind(s, i).unwrap_or(i);
+        let c = |j: i64| s[j as usize - 1..].chars().next().map(|c| c.escape_debug().to_string()).unwrap_or_default();
+        let n = str_next(s, p, 1);
+        if n as usize <= s.len() {
+            m += &format!(", valid nearby indices [{p}]=>'{}', [{n}]=>'{}'", c(p), c(n));
+        } else {
+            m += &format!(", valid nearby index [{p}]=>'{}'", c(p));
+        }
+    }
+    m
+}
+
+fn str_isvalid(s: &str, i: i64) -> bool {
+    i >= 1 && i as usize <= s.len() && s.is_char_boundary(i as usize - 1)
+}
+
+/// Julia's `thisind(s, i)`: the first byte of the character that byte `i` belongs to.
+fn str_thisind(s: &str, i: i64) -> Result<i64, String> {
+    let z = s.len() as i64;
+    if i == 0 || i == z + 1 {
+        return Ok(i);
+    }
+    if i < 1 || i > z {
+        return Err(str_bounds_err(s, i));
+    }
+    let mut j = i as usize - 1;
+    while !s.is_char_boundary(j) {
+        j -= 1;
+    }
+    Ok(j as i64 + 1)
+}
+
+/// `nextind(s, i, n)` for `0 <= i <= ncodeunits(s)` and `n >= 1` (past the end it counts bytes).
+fn str_next(s: &str, mut i: i64, mut n: i64) -> i64 {
+    let z = s.len() as i64;
+    while n > 0 && i < z {
+        i += 1;
+        n -= str_isvalid(s, i) as i64;
+    }
+    i + n
+}
+
+/// `nextind`, `prevind`, `thisind` and `isvalid` on a string, as Julia's Base.
+fn b_strind(it: &mut Interp, a: &mut Vec<Value>, name: &str) -> R {
+    let (s, i, n) = match a.as_slice() {
+        [Value::Str(s), Value::Int(i)] => (s.clone(), *i, 1),
+        [Value::Str(s), Value::Int(i), Value::Int(n)] if name == "nextind" || name == "prevind" => (s.clone(), *i, *n),
+        _ => return Err(no_method(it, name, a)),
+    };
+    let s: &str = &s;
+    let z = s.len() as i64;
+    let at = |i: i64| -> Result<i64, String> {
+        if str_thisind(s, i)? == i { Ok(i) } else { Err(str_index_err(s, i)) }
+    };
+    let r = match name {
+        "isvalid" => return Ok(Value::Bool(str_isvalid(s, i))),
+        "thisind" => str_thisind(s, i),
+        _ if n < 0 => Err(format!("ArgumentError: n cannot be negative: {n}")),
+        "nextind" if !(0..=z).contains(&i) => Err(str_bounds_err(s, i)),
+        "nextind" if n == 0 => at(i),
+        "nextind" => Ok(str_next(s, i, n)),
+        _ if !(1..=z + 1).contains(&i) => Err(str_bounds_err(s, i)),
+        _ if n == 0 => at(i),
+        _ => {
+            let (mut i, mut n) = (i, n);
+            while n > 0 && i > 1 {
+                i -= 1;
+                n -= str_isvalid(s, i) as i64;
+            }
+            Ok(i - n)
+        }
+    };
+    r.map(Value::Int).map_err(|m| it.err(m))
+}
+
+fn b_nextind(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    b_strind(it, a, "nextind")
+}
+fn b_prevind(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    b_strind(it, a, "prevind")
+}
+fn b_thisind(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    b_strind(it, a, "thisind")
+}
+fn b_isvalid(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    b_strind(it, a, "isvalid")
 }
 
 fn b_textwidth(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -2498,6 +2598,41 @@ fn b_pop(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(v)
 }
 
+/// `popat!(a, i[, default])`: remove element `i` and return it (`default` when `i` is out of range).
+fn b_popat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "popat!", a, 2, 3)?;
+    let Value::Int(i) = a[1] else { return Err(no_method(it, "popat!", a)) };
+    let default = a.get(2).cloned();
+    let arr = arr_mut(it, &mut a[0], "popat!")?;
+    if i < 1 || i as usize > arr.len() {
+        return match default {
+            Some(d) => Ok(d),
+            None => {
+                let m = crate::index::bounds_err(arr, &[Value::Int(i)]);
+                Err(it.err(m))
+            }
+        };
+    }
+    let k = i as usize - 1;
+    let v = arr.get(k);
+    match &mut arr.data {
+        ArrData::F64(d) => {
+            d.remove(k);
+        }
+        ArrData::I64(d) => {
+            d.remove(k);
+        }
+        ArrData::Bool(d) => {
+            d.remove(k);
+        }
+        ArrData::Any(d) => {
+            d.remove(k);
+        }
+    }
+    arr.dims = vec![arr.len()];
+    Ok(v)
+}
+
 fn b_popfirst(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "popfirst!", a, 1, 1)?;
     let arr = arr_mut(it, &mut a[0], "popfirst!")?;
@@ -2655,6 +2790,14 @@ fn dims_kw(it: &mut Interp, kw: Kw) -> Result<Option<usize>, Ctrl> {
     }
 }
 
+/// The array a `dims` reduction works on: `A`, or `f.(A)` for `sum(f, A; dims)`.
+fn dims_input(it: &mut Interp, a: &[Value]) -> R {
+    match a {
+        [f @ (Value::Func(_) | Value::Closure(_)), x] => crate::broadcast::broadcast_kw(it, f, None, vec![x.clone()], &[]),
+        _ => Ok(a[0].clone()),
+    }
+}
+
 /// Reduce a matrix along `dims` with `f` applied to each column/row vector.
 fn reduce_dims(it: &mut Interp, v: &Value, dim: usize, f: &dyn Fn(&mut Interp, Vec<f64>) -> Result<f64, Ctrl>) -> R {
     let Value::Arr(arr) = v else { return Err(it.err("dims keyword needs an array")) };
@@ -2689,7 +2832,8 @@ fn reduce_dims(it: &mut Interp, v: &Value, dim: usize, f: &dyn Fn(&mut Interp, V
 
 fn b_sum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     if let Some(d) = dims_kw(it, kw)? {
-        return reduce_dims(it, &a[0].clone(), d, &|_, x| Ok(pairwise_sum(&x)));
+        let v = dims_input(it, a)?;
+        return reduce_dims(it, &v, d, &|_, x| Ok(pairwise_sum(&x)));
     }
     if a.len() == 1 {
         if let Value::Arr(x) = &a[0] {
@@ -2778,7 +2922,8 @@ fn extreme(it: &mut Interp, a: &mut Vec<Value>, kw: Kw, name: &str, want_max: bo
         } else {
             &|_, x| Ok(x.iter().cloned().fold(f64::INFINITY, f64::min))
         };
-        return reduce_dims(it, &a[0].clone(), d, f);
+        let v = dims_input(it, a)?;
+        return reduce_dims(it, &v, d, f);
     }
     let (mut vals, _) = mapped(it, a, name)?;
     // `init` (Julia: the reduction starts from it, so it is also the result for an empty collection)
@@ -4137,16 +4282,137 @@ fn b_split(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     if let Some(r) = crate::regex::string_fn(it, "split", a, kw) {
         return r;
     }
-    nargs(it, "split", a, 1, 2)?;
-    let s = str_arg(it, &a[0], "split")?.to_string();
-    let parts: Vec<Value> = match a.get(1) {
-        None => s.split_whitespace().map(Value::str).collect(),
-        Some(Value::Str(d)) => s.split(&**d).map(Value::str).collect(),
-        Some(Value::Char(c)) => s.split(*c).map(Value::str).collect(),
-        Some(_) => return Err(no_method(it, "split", a)),
+    split_impl(it, a, kw, "split")
+}
+
+fn b_rsplit(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    split_impl(it, a, kw, "rsplit")
+}
+
+/// A `split` delimiter: a string, or characters (a Char, a collection of Chars, `isspace` by
+/// default, or a predicate on Chars).
+enum Delim {
+    Str(String),
+    Chars(Vec<char>),
+    Space,
+    Pred(Value),
+}
+
+impl Delim {
+    fn is(&self, it: &mut Interp, c: char) -> Result<bool, Ctrl> {
+        Ok(match self {
+            Delim::Chars(cs) => cs.contains(&c),
+            Delim::Space => c.is_whitespace(),
+            Delim::Pred(f) => matches!(it.call_value(f, &mut vec![Value::Char(c)], &[])?, Value::Bool(true)),
+            Delim::Str(_) => unreachable!(),
+        })
+    }
+    /// The first match starting at byte `k` or later: its byte range.
+    fn next(&self, it: &mut Interp, s: &str, k: usize) -> Result<Option<(usize, usize)>, Ctrl> {
+        if let Delim::Str(d) = self {
+            return Ok(s[k..].find(d.as_str()).map(|p| (k + p, k + p + d.len())));
+        }
+        for (p, c) in s[k..].char_indices() {
+            if self.is(it, c)? {
+                return Ok(Some((k + p, k + p + c.len_utf8())));
+            }
+        }
+        Ok(None)
+    }
+    /// The last match ending at byte `n` or earlier.
+    fn prev(&self, it: &mut Interp, s: &str, n: usize) -> Result<Option<(usize, usize)>, Ctrl> {
+        if let Delim::Str(d) = self {
+            return Ok(s[..n].rfind(d.as_str()).map(|p| (p, p + d.len())));
+        }
+        for (p, c) in s[..n].char_indices().rev() {
+            if self.is(it, c)? {
+                return Ok(Some((p, p + c.len_utf8())));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// `split`/`rsplit` of a string, as Julia's `_split`/`_rsplit` (`limit`, `keepempty`).
+fn split_impl(it: &mut Interp, a: &mut Vec<Value>, kw: Kw, name: &str) -> R {
+    nargs(it, name, a, 1, 2)?;
+    let s = str_arg(it, &a[0], name)?.to_string();
+    let d = match a.get(1) {
+        None => Delim::Space,
+        Some(Value::Str(d)) => Delim::Str(d.to_string()),
+        Some(Value::Char(c)) => Delim::Chars(vec![*c]),
+        Some(f @ (Value::Func(_) | Value::Closure(_))) => Delim::Pred(f.clone()),
+        Some(v) => {
+            let mut cs = Vec::new();
+            for x in values_of(it, v)? {
+                let Value::Char(c) = x else { return Err(no_method(it, name, a)) };
+                cs.push(c);
+            }
+            Delim::Chars(cs)
+        }
     };
-    let n = parts.len();
-    Ok(Value::arr(Array::from_values(parts, vec![n])))
+    let limit = match kwarg(kw, "limit") {
+        Some(v) => to_i64(it, v)?,
+        None => 0,
+    };
+    let keepempty = match kwarg(kw, "keepempty") {
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(it.err("TypeError: keepempty must be a Bool")),
+        None => a.len() == 2,
+    };
+    if let Some((k, _)) = kw.iter().find(|(k, _)| &**k != "limit" && &**k != "keepempty") {
+        return Err(it.err(format!("MethodError: {name} got unsupported keyword argument \"{k}\"")));
+    }
+    let mut out: Vec<String> = Vec::new();
+    let n = s.len();
+    if name == "split" {
+        let next_char = |j: usize| j + s[j..].chars().next().map_or(1, |c| c.len_utf8());
+        let mut i = 0;
+        if let Some((mut j, mut k)) = d.next(it, &s, 0)? {
+            while j < n && out.len() as i64 != limit - 1 {
+                if i < k {
+                    if keepempty || i < j {
+                        out.push(s[i..j].to_string());
+                    }
+                    i = k;
+                }
+                if k <= j {
+                    k = next_char(j);
+                }
+                if k > n {
+                    break;
+                }
+                match d.next(it, &s, k)? {
+                    Some((j2, k2)) => (j, k) = (j2, k2),
+                    None => break,
+                }
+            }
+        }
+        if keepempty || i < n {
+            out.push(s[i..].to_string());
+        }
+    } else {
+        if matches!(&d, Delim::Str(x) if x.is_empty()) {
+            return Err(it.err("rsplit with an empty delimiter is not supported in Tuar"));
+        }
+        let mut end = n;
+        let mut r = d.prev(it, &s, end)?;
+        while let Some((j, k)) = r {
+            if out.len() as i64 == limit - 1 {
+                break;
+            }
+            if keepempty || k < end {
+                out.insert(0, s[k..end].to_string());
+            }
+            end = j;
+            r = d.prev(it, &s, end)?;
+        }
+        if keepempty || end > 0 {
+            out.insert(0, s[..end].to_string());
+        }
+    }
+    let parts: Vec<Value> = out.iter().map(|x| Value::str(x)).collect();
+    Ok(Value::arr(Array { dims: vec![parts.len()], data: ArrData::Any(AnyVec::typed(parts, &Type::String)) }))
 }
 
 fn b_join(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -4257,17 +4523,61 @@ fn b_contains(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     Ok(Value::Bool(s.contains(&p)))
 }
 
+/// `strip`, `lstrip`, `rstrip`: whitespace, or the characters in `chars` (a Char, a collection of
+/// Chars, or a predicate), as Julia's.
+fn strip_impl(it: &mut Interp, a: &mut Vec<Value>, name: &str, left: bool, right: bool) -> R {
+    nargs(it, name, a, 1, 2)?;
+    // `strip(pred, s)`: Julia's predicate form
+    if a.len() == 2 && matches!(a[0], Value::Func(_) | Value::Closure(_)) {
+        a.swap(0, 1);
+    }
+    let s = str_arg(it, &a[0], name)?.to_string();
+    let set: Option<Vec<char>> = match a.get(1) {
+        None => return Ok(Value::str(if left && right { s.trim() } else if left { s.trim_start() } else { s.trim_end() })),
+        Some(Value::Char(c)) => Some(vec![*c]),
+        Some(Value::Func(_) | Value::Closure(_)) => None,
+        Some(v) => {
+            let mut cs = Vec::new();
+            for x in values_of(it, v)? {
+                match x {
+                    Value::Char(c) => cs.push(c),
+                    _ => return Err(no_method(it, name, a)),
+                }
+            }
+            Some(cs)
+        }
+    };
+    let f = a[1].clone();
+    let mut strip = |it: &mut Interp, c: char| -> Result<bool, Ctrl> {
+        match &set {
+            Some(cs) => Ok(cs.contains(&c)),
+            None => Ok(matches!(it.call_value(&f, &mut vec![Value::Char(c)], &[])?, Value::Bool(true))),
+        }
+    };
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let (mut lo, mut hi) = (0, chars.len());
+    if left {
+        while lo < hi && strip(it, chars[lo].1)? {
+            lo += 1;
+        }
+    }
+    if right {
+        while hi > lo && strip(it, chars[hi - 1].1)? {
+            hi -= 1;
+        }
+    }
+    let start = chars.get(lo).map_or(s.len(), |c| c.0);
+    let end = chars.get(hi).map_or(s.len(), |c| c.0);
+    Ok(Value::str(&s[start..end.max(start)]))
+}
 fn b_strip(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    nargs(it, "strip", a, 1, 1)?;
-    Ok(Value::str(str_arg(it, &a[0], "strip")?.trim()))
+    strip_impl(it, a, "strip", true, true)
 }
 fn b_lstrip(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    nargs(it, "lstrip", a, 1, 1)?;
-    Ok(Value::str(str_arg(it, &a[0], "lstrip")?.trim_start()))
+    strip_impl(it, a, "lstrip", true, false)
 }
 fn b_rstrip(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    nargs(it, "rstrip", a, 1, 1)?;
-    Ok(Value::str(str_arg(it, &a[0], "rstrip")?.trim_end()))
+    strip_impl(it, a, "rstrip", false, true)
 }
 fn b_chomp(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "chomp", a, 1, 1)?;
@@ -4608,6 +4918,10 @@ pub fn register(it: &mut Interp) {
         ("exit", b_exit),
         ("length", b_length),
         ("ncodeunits", b_ncodeunits),
+        ("nextind", b_nextind),
+        ("prevind", b_prevind),
+        ("thisind", b_thisind),
+        ("isvalid", b_isvalid),
         ("textwidth", b_textwidth),
         ("tempname", b_tempname),
         ("tempdir", b_tempdir),
@@ -4648,6 +4962,7 @@ pub fn register(it: &mut Interp) {
         ("append!", b_append),
         ("pop!", b_pop),
         ("popfirst!", b_popfirst),
+        ("popat!", b_popat),
         ("pushfirst!", b_pushfirst),
         ("insert!", b_insert),
         ("deleteat!", b_deleteat),
@@ -4737,6 +5052,7 @@ pub fn register(it: &mut Interp) {
         ("uppercase", b_uppercase),
         ("lowercase", b_lowercase),
         ("split", b_split),
+        ("rsplit", b_rsplit),
         ("join", b_join),
         ("replace", b_replace),
         ("startswith", b_startswith),
@@ -4880,6 +5196,15 @@ pub fn error_message(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
             }
             _ => {}
         }
+    }
+    // a `showerror(io, e::T)` method for the exception's own type
+    if matches!(v, Value::Struct(_) | Value::MStruct(_))
+        && let Some(Value::Func(f)) = it.global_value("showerror").cloned()
+        && it.fns[f as usize].methods.iter().any(|m| m.sig.len() == 2 && !matches!(m.sig[1], Type::Any) && it.types.isa(v, &m.sig[1]))
+    {
+        let fid = it.builtin_fid("sprint");
+        let r = it.call_fid(fid, &mut vec![Value::Func(f), v.clone()], &[], None)?;
+        return print_string(it, &r);
     }
     print_string(it, v)
 }

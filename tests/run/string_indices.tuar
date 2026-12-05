@@ -1,0 +1,53 @@
+# nextind, prevind, thisind, isvalid on strings with multi-byte characters; index errors; plain `view` reads
+s = "aé中😀b"
+println(ncodeunits(s), " ", [isvalid(s, i) for i in 0:ncodeunits(s) + 1])
+println([nextind(s, i) for i in 0:ncodeunits(s)])
+println([prevind(s, i) for i in 1:ncodeunits(s) + 1])
+println([thisind(s, i) for i in 0:ncodeunits(s) + 1])
+println(nextind(s, 0, 3), " ", nextind(s, 1, 10), " ", nextind(s, 2, 0), " ", prevind(s, 12, 2), " ", prevind(s, 3, 5), " ", prevind(s, 4, 0))
+println(nextind("", 0), " ", prevind("", 1), " ", thisind("", 0), " ", thisind("", 1))
+
+# walking a string by byte index, as hand-written parsers do
+function tokens(s)
+    out = String[]
+    i = firstindex(s)
+    while i <= ncodeunits(s)
+        j = i
+        while j <= ncodeunits(s) && s[j] != ','
+            j = nextind(s, j)
+        end
+        push!(out, s[i:prevind(s, j)])
+        j > ncodeunits(s) && break
+        i = nextind(s, j)
+    end
+    out
+end
+println(tokens("ab,cé,中😀,,d"))
+
+function err(f)
+    try
+        f()
+    catch e
+        println(typeof(e), ": ", sprint(showerror, e))
+    end
+end
+err(() -> nextind(s, 13))
+err(() -> nextind(s, -1))
+err(() -> prevind(s, 0))
+err(() -> prevind(s, 13))
+err(() -> thisind(s, 14))
+err(() -> nextind(s, 3, 0))
+err(() -> nextind(s, 1, -1))
+err(() -> s[3])
+err(() -> s[4])
+err(() -> s[11])
+err(() -> s[2:3])
+err(() -> s[1:4])
+err(() -> s[2:20])
+err(() -> "é"[2])
+
+# view in read position is the slice's values
+A = [1 2 3; 4 5 6]
+println(view(A, :, 2), " ", abs.(view(A, 2, :)), " ", sum(view(A, 1, 2:3)), " ", view([10, 20, 30], 2:3))
+f(X) = [sum(view(X, :, j)) for j in 1:size(X, 2)]
+println(f(A))
