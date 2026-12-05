@@ -13,6 +13,8 @@ pub enum StrPart {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
     Int(i64),
+    /// `0x..`, `0b..`, `0o..`: the value and its width in bits (8, 16, 32, 64), as Julia types them
+    UInt(u64, u8),
     Float(f64),
     Str(Vec<StrPart>),
     Char(char),
@@ -271,7 +273,7 @@ impl<'a> Lexer<'a> {
     fn prev_is_value(&self) -> bool {
         matches!(
             self.toks.last().map(|t| &t.tok),
-            Some(Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Prime | Tok::Str(_))
+            Some(Tok::Ident(_) | Tok::Int(_) | Tok::UInt(..) | Tok::Float(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Prime | Tok::Str(_))
         )
     }
 
@@ -281,7 +283,7 @@ impl<'a> Lexer<'a> {
         }
         match self.toks.last().map(|t| &t.tok) {
             Some(Tok::Ident(s)) => !crate::parser::is_reserved(s) || s == "end",
-            Some(Tok::Int(_) | Tok::Float(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Prime) => true,
+            Some(Tok::Int(_) | Tok::UInt(..) | Tok::Float(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Prime) => true,
             _ => false,
         }
     }
@@ -349,8 +351,24 @@ impl<'a> Lexer<'a> {
                 }
                 self.i += 1;
             }
+            // Julia's type: the fewest bits that hold the value and the same number of digits with
+            // a leading 1 (`0x01` is a `UInt8`, `0x001` a `UInt16`)
+            let per = match radix {
+                16 => 4,
+                8 => 3,
+                _ => 1,
+            };
+            let need = (digits.len().max(1) as u32 - 1) * per + 1;
             return match u64::from_str_radix(&digits, radix) {
-                Ok(v) => Ok(Tok::Int(v as i64)),
+                Ok(v) => {
+                    let need = need.max(64 - v.leading_zeros());
+                    if need > 64 {
+                        return self.err("unsigned literals wider than 64 bits (UInt128, BigInt) are not supported", false);
+                    }
+                    let bits = [8u8, 16, 32, 64].into_iter().find(|b| *b as u32 >= need).unwrap();
+                    Ok(Tok::UInt(v, bits))
+                }
+                Err(_) if !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix)) => self.err("unsigned literals wider than 64 bits (UInt128, BigInt) are not supported", false),
                 Err(_) => self.err("invalid integer literal", false),
             };
         }

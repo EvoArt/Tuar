@@ -298,6 +298,7 @@ fn set_elem(data: &mut ArrData, i: usize, v: Value) -> Result<(), String> {
             Value::Float(x) => d[i] = x,
             Value::Int(x) => d[i] = x as f64,
             Value::Bool(b) => d[i] = b as i64 as f64,
+            Value::UInt(u, _) => d[i] = u as f64,
             other => return Err(convert_err(&other, "Float64")),
         },
         ArrData::I64(d) => match v {
@@ -305,6 +306,7 @@ fn set_elem(data: &mut ArrData, i: usize, v: Value) -> Result<(), String> {
             Value::Bool(b) => d[i] = b as i64,
             Value::Float(x) if x.fract() == 0.0 && x.abs() < 9.2e18 => d[i] = x as i64,
             Value::Float(x) => return Err(format!("InexactError: Int64({})", tuar_syntax::fmt::fmt_float(x))),
+            ref x @ (Value::UInt(..) | Value::BigInt(_)) => d[i] = crate::ints::to_int_s(x).unwrap()?,
             other => return Err(convert_err(&other, "Int64")),
         },
         ArrData::Bool(d) => match v {
@@ -319,6 +321,8 @@ fn set_elem(data: &mut ArrData, i: usize, v: Value) -> Result<(), String> {
                 (Some(Type::String), v) if !matches!(v, Value::Str(_)) => return Err(convert_err(&v, "String")),
                 (Some(Type::Symbol), v) if !matches!(v, Value::Sym(_)) => return Err(convert_err(&v, "Symbol")),
                 (Some(Type::Char), v) if !matches!(v, Value::Char(_)) => return Err(convert_err(&v, "Char")),
+                (Some(Type::UInt(w)), v) => crate::ints::to_uint_s(*w, &v)?.ok_or_else(|| convert_err(&v, w.name()))?,
+                (Some(Type::BigInt), v) => crate::ints::to_bigint_s(&v)?.ok_or_else(|| convert_err(&v, "BigInt"))?,
                 (Some(Type::Union(ts)), Value::Int(x)) if ts.contains(&Type::Float64) && !ts.contains(&Type::Int64) => Value::Float(x as f64),
                 (_, v) => v,
             };

@@ -10,6 +10,7 @@ pub mod builtins;
 pub mod clock;
 pub mod index;
 pub mod interp;
+pub mod ints;
 pub mod jmath;
 pub mod linalg;
 mod measure;

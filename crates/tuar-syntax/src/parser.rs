@@ -1088,6 +1088,10 @@ impl Parser {
                 self.next();
                 Ok(Expr::Int(*i))
             }
+            Tok::UInt(u, bits) => {
+                self.next();
+                Ok(Expr::UInt(*u, *bits))
+            }
             Tok::Float(x) => {
                 self.next();
                 Ok(Expr::Float(*x))
@@ -1866,6 +1870,7 @@ fn raw_concat(parts: &[StrPart]) -> String {
 fn describe(t: &Tok) -> String {
     match t {
         Tok::Int(i) => format!("`{i}`"),
+        Tok::UInt(u, _) => format!("`0x{u:x}`"),
         Tok::Float(x) => format!("`{x}`"),
         Tok::Str(_) => "string".into(),
         Tok::Char(c) => format!("`'{c}'`"),

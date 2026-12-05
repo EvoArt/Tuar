@@ -61,6 +61,7 @@ fn to_value(it: &Interp, e: &Expr, depth: u32, subst: &mut std::vec::IntoIter<Va
     match e {
         Expr::Int(i) => Value::Int(*i),
         Expr::Float(x) => Value::Float(*x),
+        Expr::UInt(u, bits) => Value::UInt(*u, crate::ints::uw_of_bits(*bits)),
         Expr::Str(s) => Value::str(s),
         Expr::Char(c) => Value::Char(*c),
         Expr::Bool(b) => Value::Bool(*b),
@@ -134,6 +135,7 @@ pub fn from_value(it: &mut Interp, v: &Value) -> Expr {
     match v {
         Value::Int(i) => Expr::Int(*i),
         Value::Float(x) => Expr::Float(*x),
+        Value::UInt(u, w) => Expr::UInt(*u, w.bits() as u8),
         Value::Bool(b) => Expr::Bool(*b),
         Value::Str(s) => Expr::Str(s.to_string()),
         Value::Char(c) => Expr::Char(*c),

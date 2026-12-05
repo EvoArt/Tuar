@@ -909,6 +909,7 @@ impl<'a> Lowerer<'a> {
         }
         match e {
             Expr::Int(i) => Ok(Node::Const(Value::Int(*i))),
+            Expr::UInt(u, bits) => Ok(Node::Const(Value::UInt(*u, crate::ints::uw_of_bits(*bits)))),
             Expr::Float(x) => Ok(Node::Const(Value::Float(*x))),
             Expr::Bool(b) => Ok(Node::Const(Value::Bool(*b))),
             Expr::Str(s) => Ok(Node::Const(Value::str(s))),
@@ -1284,7 +1285,7 @@ impl<'a> Lowerer<'a> {
     fn lower_quote(&mut self, e: &Expr) -> LResult<Node> {
         match e {
             Expr::Sym(s) => return Ok(Node::Const(Value::Sym(Rc::from(s.as_str())))),
-            Expr::Int(_) | Expr::Float(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Nothing => return self.lower(e),
+            Expr::Int(_) | Expr::UInt(..) | Expr::Float(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Nothing => return self.lower(e),
             _ => {}
         }
         let mut xs = Vec::new();
@@ -2192,6 +2193,14 @@ impl<'a> Lowerer<'a> {
                 // performance annotations are not needed in Tuar (the compiler decides)
                 self.lower_block(args)
             }
+            // `big"123..."`: a BigInt constant (a decimal point would make Julia's BigFloat)
+            "@big_str" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
+                Some(Expr::Str(s)) => match crate::ints::parse_shown(&s.replace('_', "")) {
+                    Some(v @ (Value::Int(_) | Value::BigInt(_))) => Ok(Node::Const(crate::ints::to_bigint_s(&v).ok().flatten().unwrap())),
+                    _ => err(line, "big\"...\" supports integers only (BigFloat is not supported in Tuar)"),
+                },
+                _ => err(line, "invalid BigInt literal"),
+            },
             "@v_str" => match args.iter().find(|e| !matches!(e, Expr::Line(_))) {
                 Some(Expr::Str(s)) => {
                     let f = self.it.global_id("VersionNumber");
@@ -2609,6 +2618,7 @@ fn julia_text(e: &Expr) -> String {
         Expr::Sym(s) => s.clone(),
         Expr::Int(i) => i.to_string(),
         Expr::Float(x) => tuar_syntax::fmt::fmt_float(*x),
+        Expr::UInt(u, bits) => format!("0x{u:0w$x}", w = (*bits / 4) as usize),
         Expr::Bool(b) => b.to_string(),
         Expr::Str(s) => format!("{s:?}"),
         Expr::Node(h, a) if h == "call" && a.len() == 3 && prec(e).is_some() => {

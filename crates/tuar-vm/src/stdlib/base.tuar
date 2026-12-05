@@ -219,7 +219,7 @@ function powermod(x::Int, p::Int, m::Int)
     end
     r
 end
-function digits(n::Int; base::Int = 10, pad::Int = 1)
+function digits(n::Integer; base::Int = 10, pad::Int = 1)
     out = Int[]
     while n != 0 || length(out) < pad
         push!(out, rem(n, base))
@@ -229,7 +229,11 @@ function digits(n::Int; base::Int = 10, pad::Int = 1)
 end
 trailing_zeros(x::Int) = x == 0 ? 64 : count_ones((x & -x) - 1)
 leading_zeros(x::Int) = x < 0 ? 0 : 64 - ndigits(x, base = 2) + (x == 0 ? 1 : 0)
-function ndigits(n::Int; base::Int = 10)
+# UInt8 ... UInt64 and BigInt (ints.rs)
+trailing_zeros(x::Union{Unsigned, BigInt}) = _intop(:trailing_zeros, x)
+leading_zeros(x::Unsigned) = _intop(:leading_zeros, x)
+powermod(x::Integer, p::Integer, m::Integer) = _intop(:powermod, x, p, m)
+function ndigits(n::Integer; base::Int = 10)
     k = 1
     n = abs(n)
     while n >= base

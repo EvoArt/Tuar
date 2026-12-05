@@ -82,6 +82,11 @@ pub fn hash(v: &Value, h: u64) -> u64 {
     const MEM: u64 = 0x71e729fd56419c81;
     match v {
         Value::Int(i) => hash_int(*i as u64, h),
+        Value::UInt(..) | Value::BigInt(_) => match crate::ints::hash(v) {
+            Some(Ok(u)) => hash_int(u, h),
+            Some(Err(b)) => memhash(b.to_string().as_bytes(), h as u32).wrapping_add(h ^ 0x0b16_b16b),
+            None => unreachable!(),
+        },
         Value::Bool(b) => hash_int(*b as u64, h),
         Value::Float(x) => {
             let x = *x;
@@ -164,6 +169,10 @@ pub fn hash1(v: &Value) -> u64 {
 
 /// Julia's `isequal`: `NaN` equals itself, `-0.0` and `0.0` differ, `missing` equals itself.
 pub fn isequal(a: &Value, b: &Value) -> bool {
+    if let Some(r) = crate::ints::num_eq(a, b) {
+        // (no `-0.0` among them: a float equal to an integer is `isequal` to it unless it is -0.0)
+        return r && !matches!((a, b), (Value::Float(x), _) | (_, Value::Float(x)) if *x == 0.0 && x.is_sign_negative());
+    }
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,

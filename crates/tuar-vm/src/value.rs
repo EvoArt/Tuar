@@ -6,6 +6,48 @@ use std::rc::Rc;
 
 pub type Sym = Rc<str>;
 
+/// The width of an unsigned integer type (`UInt8` ... `UInt64`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum UW {
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+impl UW {
+    pub const ALL: [UW; 4] = [UW::U8, UW::U16, UW::U32, UW::U64];
+    pub fn bits(self) -> u32 {
+        match self {
+            UW::U8 => 8,
+            UW::U16 => 16,
+            UW::U32 => 32,
+            UW::U64 => 64,
+        }
+    }
+    /// The largest value (`typemax`).
+    pub fn maxval(self) -> u64 {
+        u64::MAX >> (64 - self.bits())
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            UW::U8 => "UInt8",
+            UW::U16 => "UInt16",
+            UW::U32 => "UInt32",
+            UW::U64 => "UInt64",
+        }
+    }
+    pub fn of_name(s: &str) -> Option<UW> {
+        Some(match s {
+            "UInt8" => UW::U8,
+            "UInt16" => UW::U16,
+            "UInt32" => UW::U32,
+            "UInt64" | "UInt" => UW::U64,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub enum Value {
     /// Unassigned local or global (reading it is an `UndefVarError`).
@@ -15,6 +57,10 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
+    /// `UInt8` ... `UInt64`: the value (never wider than its width) and the width (`ints.rs`).
+    UInt(u64, UW),
+    /// `BigInt` (`ints.rs`)
+    BigInt(Rc<num_bigint::BigInt>),
     Char(char),
     Str(Rc<str>),
     Sym(Sym),
@@ -278,7 +324,20 @@ impl Array {
         } else if !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Bool(_))) {
             ArrData::Bool(vals.iter().map(|v| matches!(v, Value::Bool(true))).collect())
         } else {
+            // numbers with a `UInt` or `BigInt` among them: promoted, as Julia does
+            if let Some(t) = crate::ints::promote_all(&vals) {
+                let v: Vec<Value> = vals.iter().map(|x| crate::ints::promote_to(x, &t)).collect();
+                return Array::from_values_typed(v, dims, &t);
+            }
             ArrData::Any(vals.into())
+        };
+        Array { dims, data }
+    }
+    fn from_values_typed(vals: Vec<Value>, dims: Vec<usize>, t: &Type) -> Array {
+        let data = match t {
+            Type::Int64 => ArrData::I64(vals.iter().map(|v| v.as_i64().unwrap_or(0)).collect()),
+            Type::Float64 => ArrData::F64(vals.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect()),
+            _ => ArrData::Any(AnyVec::typed(vals, t)),
         };
         Array { dims, data }
     }
@@ -321,6 +380,7 @@ impl Value {
         match *self {
             Value::Float(x) => Some(x),
             Value::Int(i) => Some(i as f64),
+            Value::UInt(u, _) => Some(u as f64),
             Value::Bool(b) => Some(b as i64 as f64),
             _ => None,
         }
@@ -362,6 +422,12 @@ pub enum Type {
     Bool,
     Int64,
     Float64,
+    /// `UInt8` ... `UInt64`
+    UInt(UW),
+    BigInt,
+    /// the abstract `Signed` and `Unsigned` (subtypes of `Integer`)
+    Signed,
+    Unsigned,
     Char,
     String,
     Symbol,
@@ -602,6 +668,8 @@ pub fn type_of_simple(v: &Value) -> Type {
         Value::Bool(_) => Type::Bool,
         Value::Int(_) => Type::Int64,
         Value::Float(_) => Type::Float64,
+        Value::UInt(_, w) => Type::UInt(*w),
+        Value::BigInt(_) => Type::BigInt,
         Value::Char(_) => Type::Char,
         Value::Str(_) => Type::String,
         Value::Sym(_) => Type::Symbol,
@@ -684,6 +752,10 @@ impl TypeRegistry {
             }
             Type::Bool => "Bool".into(),
             Type::Int64 => "Int64".into(),
+            Type::UInt(w) => w.name().into(),
+            Type::BigInt => "BigInt".into(),
+            Type::Signed => "Signed".into(),
+            Type::Unsigned => "Unsigned".into(),
             Type::Float64 => "Float64".into(),
             Type::Char => "Char".into(),
             Type::String => "String".into(),
@@ -764,7 +836,7 @@ impl TypeRegistry {
         }
         let rank = |t: &Type| match t {
             Type::Nothing | Type::Missing => 0,
-            Type::Bool | Type::Char | Type::Int64 | Type::Float64 => 1,
+            Type::Bool | Type::Char | Type::Int64 | Type::Float64 | Type::UInt(_) => 1,
             _ => 2,
         };
         out.sort_by_cached_key(|t| (rank(t), self.type_name(t)));
@@ -799,7 +871,8 @@ impl TypeRegistry {
         match (a, b) {
             (Type::Union(xs), _) => xs.iter().all(|x| self.subtype(x, b)),
             (_, Type::Union(ys)) => ys.iter().any(|y| self.subtype(a, y)),
-            (Type::Int64 | Type::Bool, Type::Integer | Type::Real | Type::Number) => true,
+            (Type::Int64 | Type::Bool | Type::UInt(_) | Type::BigInt | Type::Signed | Type::Unsigned, Type::Integer | Type::Real | Type::Number) => true,
+            (Type::Int64 | Type::BigInt, Type::Signed) | (Type::UInt(_), Type::Unsigned) => true,
             (Type::Float64, Type::AbstractFloat | Type::Real | Type::Number) => true,
             (Type::Integer | Type::AbstractFloat, Type::Real | Type::Number) => true,
             (Type::Real, Type::Number) => true,
@@ -924,6 +997,7 @@ impl TypeRegistry {
             Value::Str(s) => s.to_string(),
             Value::Char(c) => c.to_string(),
             Value::Sym(s) => s.to_string(),
+            Value::UInt(u, _) => u.to_string(),
             _ => self.show(v),
         }
     }
@@ -951,6 +1025,12 @@ impl TypeRegistry {
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Value::Int(i) => {
                 let _ = write!(out, "{i}");
+            }
+            Value::UInt(u, w) => {
+                let _ = write!(out, "0x{u:0width$x}", width = (w.bits() / 4) as usize);
+            }
+            Value::BigInt(b) => {
+                let _ = write!(out, "{b}");
             }
             Value::Float(x) => out.push_str(&fmt_float(*x)),
             Value::Char(c) => out.push_str(&repr_char(*c)),

@@ -39,6 +39,7 @@ pub fn to_i64(it: &Interp, v: &Value) -> Result<i64, Ctrl> {
         Value::Bool(b) => Ok(*b as i64),
         Value::Float(x) if x.fract() == 0.0 => Ok(*x as i64),
         Value::Float(x) => Err(it.err(format!("InexactError: Int64({})", fmt_float(*x)))),
+        Value::UInt(..) | Value::BigInt(_) => crate::ints::to_i64(v).ok_or_else(|| it.err(format!("InexactError: Int64({})", it.types.print_str(v)))),
         other => {
             let t = it.type_name_of(other);
             Err(it.err(format!("MethodError: expected an integer, got a value of type {t}")))
@@ -86,7 +87,7 @@ pub fn print_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
         return Ok(s);
     }
     match v {
-        Value::Str(_) | Value::Char(_) | Value::Sym(_) => Ok(it.types.print_str(v)),
+        Value::Str(_) | Value::Char(_) | Value::Sym(_) | Value::UInt(..) => Ok(it.types.print_str(v)),
         Value::Func(fid) => Ok(it.fns[*fid as usize].name.to_string()),
         // a `print` method of its own
         Value::Struct(_) | Value::MStruct(_) if it.has_method("print", &[Type::Any, type_of_simple(v)]) => {
@@ -263,6 +264,9 @@ pub fn egal(a: &Value, b: &Value) -> bool {
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Int(x), Value::Int(y)) => x == y,
         (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+        (Value::UInt(x, v), Value::UInt(y, w)) => x == y && v == w,
+        // (Julia's BigInts are compared by identity)
+        (Value::BigInt(x), Value::BigInt(y)) => Rc::ptr_eq(x, y),
         (Value::Char(x), Value::Char(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Sym(x), Value::Sym(y)) => x == y,
@@ -282,6 +286,9 @@ pub fn egal(a: &Value, b: &Value) -> bool {
 }
 
 fn values_equal(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
+    if let Some(r) = crate::ints::num_eq(a, b) {
+        return Ok(r);
+    }
     Ok(match (a, b) {
         (Value::Int(_) | Value::Float(_) | Value::Bool(_), Value::Int(_) | Value::Float(_) | Value::Bool(_)) => match (a, b) {
             (Value::Int(x), Value::Int(y)) => x == y,
@@ -405,6 +412,9 @@ fn dims_of(v: &Value) -> Vec<usize> {
 
 /// Julia `isless` ordering (NaN last, strings lexicographic, tuples lexicographic).
 pub fn isless(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
+    if let Some(r) = crate::ints::isless(a, b) {
+        return Ok(r);
+    }
     Ok(match (a, b) {
         (Value::Int(x), Value::Int(y)) => x < y,
         (Value::Missing, _) => false,
@@ -464,6 +474,13 @@ pub fn convert_to(it: &mut Interp, t: &Type, v: Value) -> R {
             }
         }
         (Type::Int64 | Type::Integer, Value::Bool(b)) => Ok(Value::Int(*b as i64)),
+        (Type::UInt(w), _) => crate::ints::to_uint(it, *w, &v),
+        (Type::BigInt, _) => crate::ints::to_bigint(it, &v),
+        (Type::Unsigned, Value::Int(_) | Value::Bool(_)) => crate::ints::to_uint(it, UW::U64, &v),
+        (Type::Int64 | Type::Integer | Type::Signed, Value::UInt(..) | Value::BigInt(_)) => crate::ints::to_int(it, &v).unwrap(),
+        (Type::Float64 | Type::AbstractFloat, Value::UInt(..) | Value::BigInt(_)) => Ok(Value::Float(crate::ints::to_f64(&v).unwrap())),
+        (Type::Bool, Value::UInt(0, _)) => Ok(Value::Bool(false)),
+        (Type::Bool, Value::UInt(1, _)) => Ok(Value::Bool(true)),
         (Type::Bool, Value::Int(0)) => Ok(Value::Bool(false)),
         (Type::Bool, Value::Int(1)) => Ok(Value::Bool(true)),
         // `convert(Union{Missing, Float64}, 1)`
@@ -532,6 +549,8 @@ fn filled(t: &Type, dims: Vec<usize>, v: f64) -> Array {
     let n: usize = dims.iter().product();
     let data = match t {
         Type::Int64 => ArrData::I64(vec![v as i64; n]),
+        Type::UInt(w) => ArrData::Any(AnyVec::typed(vec![Value::UInt(v as u64, *w); n], t)),
+        Type::BigInt => ArrData::Any(AnyVec::typed(vec![crate::ints::big((v as i64).into()); n], t)),
         Type::Bool => ArrData::Bool(vec![v != 0.0; n]),
         Type::Float64 | Type::AbstractFloat | Type::Real | Type::Number => ArrData::F64(vec![v; n]),
         Type::Any => ArrData::Any(AnyVec::typed(vec![if v == 0.0 { Value::Nothing } else { Value::Float(v) }; n], t)),
@@ -613,7 +632,7 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
             let ps = ps.clone();
             construct_param(it, *id, &ps, args, kw)
         }
-        Type::Float64 | Type::Int64 | Type::Bool => {
+        Type::Float64 | Type::Int64 | Type::Bool | Type::UInt(_) | Type::BigInt => {
             nargs(it, &it.types.type_name(t), args, 1, 1)?;
             let v = args.pop().unwrap();
             // `Int(red)` of an `@enum`
@@ -646,6 +665,7 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
         },
         Type::Char => match args.as_slice() {
             [Value::Int(i)] => Ok(Value::Char(char::from_u32(*i as u32).unwrap_or('\u{fffd}'))),
+            [Value::UInt(u, _)] => Ok(Value::Char(char::from_u32(*u as u32).unwrap_or('\u{fffd}'))),
             _ => Err(no_method(it, "Char", args)),
         },
         Type::Symbol => match args.as_slice() {
@@ -898,6 +918,9 @@ fn arith(it: &mut Interp, op: BinOp, a: &mut Vec<Value>) -> R {
     if matches!(x, Value::Int(_) | Value::Float(_)) && matches!(y, Value::Int(_) | Value::Float(_)) {
         return it.binop(op, fid, x, y);
     }
+    if let Some(r) = crate::ints::binop(it, op, &x, &y) {
+        return r;
+    }
     match (&x, &y) {
         (Value::Bool(_), _) | (_, Value::Bool(_)) if x.as_f64().is_some() && y.as_f64().is_some() => {
             let p = if let Value::Bool(b) = x { Value::Int(b as i64) } else { x };
@@ -978,6 +1001,9 @@ fn neg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if a.len() == 2 {
         return arith(it, BinOp::Sub, a);
     }
+    if let Some(r) = crate::ints::unary(it, "-", &a[0]) {
+        return r;
+    }
     match a.pop().unwrap() {
         Value::Int(i) => Ok(Value::Int(-i)),
         Value::Float(x) => Ok(Value::Float(-x)),
@@ -1034,6 +1060,9 @@ fn b_isless(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn b_colon(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, ":", a, 2, 3)?;
     let (start, step, stop) = if a.len() == 2 { (&a[0], None, &a[1]) } else { (&a[0], Some(&a[1]), &a[2]) };
+    if let Some(r) = crate::ints::range(it, start, step, stop) {
+        return r;
+    }
     let all_int = matches!(start, Value::Int(_)) && matches!(stop, Value::Int(_)) && step.is_none_or(|s| matches!(s, Value::Int(_)));
     if all_int {
         let s = step.map(|x| x.as_i64().unwrap()).unwrap_or(1);
@@ -1587,6 +1616,61 @@ fn b_typemin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             _ => Err(no_method(it, "typemin", a)),
         },
         _ => Err(no_method(it, "typemin", a)),
+    }
+}
+
+macro_rules! int_misc {
+    ($fname:ident, $name:expr) => {
+        fn $fname(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+            crate::ints::misc(it, $name, a)
+        }
+    };
+}
+int_misc!(b_bitstring, "bitstring");
+int_misc!(b_count_zeros, "count_zeros");
+int_misc!(b_leading_ones, "leading_ones");
+int_misc!(b_trailing_ones, "trailing_ones");
+int_misc!(b_isqrt, "isqrt");
+int_misc!(b_unsigned, "unsigned");
+int_misc!(b_signed, "signed");
+int_misc!(b_widen, "widen");
+int_misc!(b_invmod, "invmod");
+fn b_intop(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    crate::ints::intop(it, a)
+}
+
+/// `sizeof(T)` of a bits type, `sizeof(x)` of a number, string or array of bits types (bytes).
+fn b_sizeof(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "sizeof", a, 1, 1)?;
+    fn of_type(t: &Type) -> Option<i64> {
+        Some(match t {
+            Type::Int64 | Type::Float64 => 8,
+            Type::Bool => 1,
+            Type::Char => 4,
+            Type::UInt(w) => w.bits() as i64 / 8,
+            Type::Nothing | Type::Missing => 0,
+            _ => return None,
+        })
+    }
+    let n = match &a[0] {
+        Value::Type(t) => of_type(t),
+        Value::Str(s) => Some(s.len() as i64),
+        Value::Arr(x) => of_type(&x.eltype()).map(|e| e * x.len() as i64),
+        v => of_type(&type_of_simple(v)),
+    };
+    match n {
+        Some(n) => Ok(Value::Int(n)),
+        None => Err(no_method(it, "sizeof", a)),
+    }
+}
+
+/// `big(x)`: `x` as a `BigInt` (`big(T)` of an integer type is `BigInt`; floats would be `BigFloat`).
+fn b_big(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "big", a, 1, 1)?;
+    match &a[0] {
+        Value::Type(t) if matches!(**t, Type::Int64 | Type::Bool | Type::Integer | Type::Signed | Type::Unsigned | Type::UInt(_) | Type::BigInt) => Ok(Value::Type(Rc::new(Type::BigInt))),
+        Value::Float(_) => Err(it.err("BigFloat is not supported in Tuar: big(x) needs an integer")),
+        v => crate::ints::to_bigint(it, v),
     }
 }
 
@@ -2525,6 +2609,8 @@ fn push_value(it: &mut Interp, arr: &mut Array, v: Value) -> Result<(), Ctrl> {
         (ArrData::I64(d), Value::Int(x)) => d.push(x),
         (ArrData::I64(d), Value::Float(x)) if x.fract() == 0.0 => d.push(x as i64),
         (ArrData::I64(_), Value::Float(x)) => return Err(it.err(format!("InexactError: Int64({})", fmt_float(x)))),
+        (ArrData::I64(d), ref x @ (Value::UInt(..) | Value::BigInt(_))) => d.push(crate::ints::to_int_s(x).unwrap().map_err(|m| it.err(m))?),
+        (ArrData::F64(d), ref x @ (Value::UInt(..) | Value::BigInt(_))) => d.push(crate::ints::to_f64(x).unwrap()),
         (ArrData::Bool(d), Value::Bool(x)) => d.push(x),
         (ArrData::Any(d), v) => d.push(v),
         (data, v) => {
@@ -2873,11 +2959,11 @@ fn b_sum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     let mut first = kwarg(kw, "init").is_none();
     for v in vals {
         if first {
-            acc = if let Value::Bool(b) = v { Value::Int(b as i64) } else { v };
+            acc = if let Value::Bool(b) = v { Value::Int(b as i64) } else { crate::ints::widen_small(v) };
             first = false;
             continue;
         }
-        acc = it.binop(BinOp::Add, fid, acc, v)?;
+        acc = it.binop(BinOp::Add, fid, acc, crate::ints::widen_small(v))?;
     }
     Ok(acc)
 }
@@ -2909,8 +2995,9 @@ fn b_prod(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let (vals, _) = mapped(it, a, "prod")?;
     let fid = it.builtin_fid("*");
     let mut acc = Value::Int(1);
-    for v in vals {
-        acc = it.binop(BinOp::Mul, fid, acc, v)?;
+    for (i, v) in vals.into_iter().enumerate() {
+        let v = crate::ints::widen_small(v);
+        acc = if i == 0 && crate::ints::is_ext(&v) { v } else { it.binop(BinOp::Mul, fid, acc, v)? };
     }
     Ok(acc)
 }
@@ -4675,6 +4762,9 @@ fn b_islowercase(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 fn bitop(it: &mut Interp, name: &str, a: &[Value], fi: fn(i64, i64) -> i64, fb: Option<fn(bool, bool) -> bool>) -> R {
     nargs(it, name, a, 2, 2)?;
+    if let Some(r) = crate::ints::bitop(it, name, &a[0], &a[1]) {
+        return r;
+    }
     match (&a[0], &a[1]) {
         (Value::Bool(x), Value::Bool(y)) => match fb {
             Some(f) => Ok(Value::Bool(f(*x, *y))),
@@ -4708,6 +4798,9 @@ bit_builtin!(b_ushr, ">>>", |x, y| if (0..64).contains(&y) { ((x as u64) >> y) a
 
 fn b_bnot(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "~", a, 1, 1)?;
+    if let Some(r) = crate::ints::unary(it, "~", &a[0]) {
+        return r;
+    }
     match &a[0] {
         Value::Int(x) => Ok(Value::Int(!x)),
         Value::Bool(b) => Ok(Value::Bool(!b)),
@@ -4730,6 +4823,14 @@ pub fn register(it: &mut Interp) {
         ("Bool", Type::Bool),
         ("Int", Type::Int64),
         ("Int64", Type::Int64),
+        ("UInt", Type::UInt(UW::U64)),
+        ("UInt8", Type::UInt(UW::U8)),
+        ("UInt16", Type::UInt(UW::U16)),
+        ("UInt32", Type::UInt(UW::U32)),
+        ("UInt64", Type::UInt(UW::U64)),
+        ("BigInt", Type::BigInt),
+        ("Signed", Type::Signed),
+        ("Unsigned", Type::Unsigned),
         ("Float64", Type::Float64),
         ("Char", Type::Char),
         ("String", Type::String),
@@ -4886,6 +4987,18 @@ pub fn register(it: &mut Interp) {
         ("typemax", b_typemax),
         ("typemin", b_typemin),
         ("factorial", b_factorial),
+        ("big", b_big),
+        ("sizeof", b_sizeof),
+        ("bitstring", b_bitstring),
+        ("count_zeros", b_count_zeros),
+        ("leading_ones", b_leading_ones),
+        ("trailing_ones", b_trailing_ones),
+        ("isqrt", b_isqrt),
+        ("unsigned", b_unsigned),
+        ("signed", b_signed),
+        ("widen", b_widen),
+        ("invmod", b_invmod),
+        ("_intop", b_intop),
         ("binomial", b_binomial),
         ("print", b_print),
         ("println", b_println),
@@ -5234,14 +5347,23 @@ pub fn error_value(it: &Interp, msg: &str) -> Value {
         }
     }
     if let Some((func, x)) = msg.strip_prefix("InexactError: ").and_then(|r| r.strip_suffix(')')).and_then(|r| r.split_once('(')) {
-        let x = x.strip_prefix("Int64, ").unwrap_or(x);
+        // the target type: the first argument (`trunc(UInt8, 256)`) or the function (`UInt8(2.5)`)
+        let int_type = |s: &str| match s {
+            "Int64" => Some(Type::Int64),
+            "BigInt" => Some(Type::BigInt),
+            _ => UW::of_name(s).map(Type::UInt),
+        };
+        let (ty, x) = match x.split_once(", ") {
+            Some((t, rest)) if int_type(t).is_some() => (int_type(t).unwrap(), rest),
+            _ => (int_type(func).unwrap_or(Type::Int64), x),
+        };
         // `round(Int64, x, RoundingMode{:ToZero}())`: Julia's `trunc(Int, x)`, `floor(Int, x)`, ...
         let (x, mode) = match x.split_once(", RoundingMode{:") {
             Some((x, m)) => (x, m.strip_suffix("}()")),
             None => (x, None),
         };
-        if let (Ok(x), false) = (x.parse::<f64>(), func.contains(' ')) {
-            let mut args = vec![Value::Type(Rc::new(Type::Int64)), Value::Float(x)];
+        if let (Some(x), false) = (crate::ints::parse_shown(x), func.contains(' ')) {
+            let mut args = vec![Value::Type(Rc::new(ty)), x];
             if let (Some(_), Some(m)) = (mode, it.global_value("RoundToZero")) {
                 args.push(m.clone());
             }

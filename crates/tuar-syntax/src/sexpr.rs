@@ -11,6 +11,7 @@ pub fn sexpr(e: &Expr) -> String {
 fn write(e: &Expr, out: &mut String) {
     match e {
         Expr::Int(i) => out.push_str(&i.to_string()),
+        Expr::UInt(u, bits) => out.push_str(&format!("0x{u:0w$x}", w = (*bits / 4) as usize)),
         Expr::Float(x) => out.push_str(&fmt_float(*x)),
         Expr::Str(s) => out.push_str(&repr_str(s)),
         Expr::Char(c) => out.push_str(&repr_char(*c)),
