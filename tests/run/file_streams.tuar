@@ -1,0 +1,73 @@
+# Reading and writing files through `open` and IOBuffer streams
+path = tempname()
+open(path, "w") do io
+    println(io, "first line")
+    print(io, "second ")
+    write(io, "line\n")
+    write(io, 'x')
+    println(io)
+    println(io, 42)
+end
+println(repr(read(path, String)))
+
+# a do block reading line by line
+open(path) do io
+    while !eof(io)
+        println("> ", readline(io))
+    end
+    println(repr(readline(io)), " ", eof(io))
+end
+n = open(path, "r") do io
+    length(readlines(io))
+end
+println(n)
+f = open(path)
+for l in eachline(f)
+    println(length(l), " ", l)
+end
+close(f)
+
+# open + close, append mode
+io = open(path, "a")
+println(io, "appended")
+close(io)
+println(readlines(path))
+io = open(path)
+println(repr(readline(io; keep = true)))
+println(repr(read(io, String)))
+println(eof(io), " ", repr(read(io, String)))
+close(io)
+
+# "w" truncates at once
+close(open(path, "w"))
+println(repr(read(path, String)), " ", isfile(path))
+
+# IOBuffer as a stream
+b = IOBuffer("a\nb\r\nc")
+println(repr(readline(b)), " ", repr(readline(b)), " ", repr(readline(b)), " ", eof(b))
+b = IOBuffer()
+print(b, "x = ", 1, "\n", "y = ", 2)
+println(repr(read(b, String)))
+seekstart(b)
+println(readlines(b))
+seekstart(b)
+println(repr(readline(b)), " ", position(b))
+println(String(take!(b)))
+
+# the value of the do block, and closing on an error
+r = open(path, "w") do io
+    print(io, "kept")
+    :done
+end
+println(r, " ", read(path, String))
+try
+    open(path, "w") do io
+        print(io, "before the error")
+        error("boom")
+    end
+catch e
+    println(e.msg)
+end
+println(read(path, String))
+rm(path)
+println(isfile(path))

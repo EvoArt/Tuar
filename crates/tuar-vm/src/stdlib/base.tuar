@@ -34,18 +34,41 @@ _docs_getdoc(x, sig...) = nothing
 # that test `isdefined(Base, :get_extension)` then skip their pre-1.9 `include` of the extension.
 get_extension(m, s::Symbol) = nothing
 
-# `open(f, path, mode)` and `open(path, mode) do io ... end` for writing: `f` gets an IOBuffer
-# collecting what it writes, which goes to the file when `f` returns ("w", "a"). Not supported
-# yet: reading through a stream (Tuar's IOBuffer has no read side) and `open(path)` + `close`.
-function open(f::Function, path::AbstractString, mode::AbstractString = "r")
-    mode == "r" && error("reading a file through `open` is not supported in Tuar yet: use read(path, String) or readlines(path)")
-    mode in ("w", "a") || throw(ArgumentError("open: mode \"$mode\" is not supported in Tuar (use \"r\", \"w\" or \"a\")"))
+# Files: `open(path)` reads the whole file into an IOBuffer (`readline`, `readlines`, `eachline`,
+# `eof`, `read(io, String)` read it); `open(path, "w"/"a")` gives an IOBuffer that `close` writes
+# to the file. `open(f, path, mode)` (and its `do` block) closes the buffer when `f` returns or
+# throws, as Julia does.
+function open(path::AbstractString, mode::AbstractString = "r")
+    mode in ("r", "w", "a") || throw(ArgumentError("open: mode \"$mode\" is not supported in Tuar (use \"r\", \"w\" or \"a\")"))
+    if mode == "r"
+        return IOBuffer(read(path, String))
+    end
+    s = mode == "a" && isfile(path) ? read(path, String) : ""
+    # (the file exists, empty for "w", from here on, as in Julia)
+    write(path, s)
     io = IOBuffer()
-    r = f(io)
-    s = String(take!(io))
-    write(path, mode == "a" && isfile(path) ? read(path, String) * s : s)
-    r
+    print(io, s)
+    io.path = String(path)
+    io
 end
+function open(f::Function, path::AbstractString, mode::AbstractString = "r")
+    io = open(path, mode)
+    try
+        f(io)
+    finally
+        close(io)
+    end
+end
+function close(io::IOBuffer)
+    if io.path !== nothing
+        write(io.path, io.data)
+        io.path = nothing
+    end
+    nothing
+end
+seekstart(io::IOBuffer) = (io.ptr = 1; io)
+seekend(io::IOBuffer) = (io.ptr = ncodeunits(io.data) + 1; io)
+position(io::IOBuffer) = io.ptr - 1
 
 const ENV = _env()
 

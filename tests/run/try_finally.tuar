@@ -1,0 +1,56 @@
+# `try ... finally ... end` without `catch`: the error propagates after the `finally` block
+function g()
+    try
+        error("boom")
+    finally
+        println("cleanup")
+    end
+end
+try
+    g()
+catch e
+    println("caught ", e.msg)
+end
+function h(f)
+    try
+        f()
+    finally
+        println("cleanup2")
+    end
+end
+try
+    h(() -> error("boom2"))
+catch e
+    println("caught ", e.msg)
+end
+println(h(() -> 5))
+# an error in the catch block also runs `finally` first
+try
+    try
+        error("first")
+    catch e
+        error("second after " * e.msg)
+    finally
+        println("finally runs")
+    end
+catch e
+    println("caught ", e.msg)
+end
+# a return from inside `try` runs `finally`
+function k()
+    try
+        return 1
+    finally
+        println("finally before return")
+    end
+end
+println(k())
+# loops: break and continue through `finally`
+for i in 1:3
+    try
+        i == 2 && continue
+        println("i = ", i)
+    finally
+        println("done ", i)
+    end
+end

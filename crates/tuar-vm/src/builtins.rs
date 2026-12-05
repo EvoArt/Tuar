@@ -206,10 +206,12 @@ fn user_show(it: &mut Interp, v: &Value) -> Result<Option<String>, Ctrl> {
     Ok(Some(take_iobuffer(&io)))
 }
 
-// IO buffers are mutable structs with one String field, registered at startup.
+// IO buffers are mutable structs registered at startup: `data` (the contents), `ptr` (the byte
+// index of the next read; writes append and move it to the end, as Julia's position) and `path`
+// (`nothing`, or the file `close` writes `data` to: `open(path, "w")`).
 fn new_iobuffer(it: &mut Interp) -> Value {
     let def = iobuffer_def(it);
-    Value::MStruct(Rc::new(std::cell::RefCell::new(StructVal { def, fields: vec![Value::str("")] })))
+    Value::MStruct(Rc::new(std::cell::RefCell::new(StructVal { def, fields: vec![Value::str(""), Value::Int(1), Value::Nothing] })))
 }
 
 fn iobuffer_def(it: &Interp) -> u32 {
@@ -249,6 +251,10 @@ fn io_write(it: &mut Interp, io: &Value, s: &str) {
                 _ => String::new(),
             };
             b.fields[0] = Value::str(&(cur + s));
+            let n = b.fields[0].clone();
+            if let Value::Str(x) = n {
+                b.fields[1] = Value::Int(x.len() as i64 + 1);
+            }
         }
         _ => it.write_out(s),
     }
@@ -1829,6 +1835,7 @@ fn b_take(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let s = take_iobuffer(&a[0]);
     if let Value::MStruct(m) = &a[0] {
         m.borrow_mut().fields[0] = Value::str("");
+        m.borrow_mut().fields[1] = Value::Int(1);
     }
     Ok(Value::str(&s))
 }
@@ -2322,13 +2329,87 @@ fn b_rm(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn b_read(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     match a.as_slice() {
         [Value::Str(p), Value::Type(t)] if **t == Type::String => std::fs::read_to_string(&**p).map(|s| Value::str(&s)).map_err(|e| io_err(it, "opening file", p, e)),
+        [io @ Value::MStruct(_), Value::Type(t)] if **t == Type::String && is_io(it, io) => {
+            let (s, i) = io_read_state(io);
+            set_io_ptr(io, s.len() + 1);
+            Ok(Value::str(&s[(i - 1).min(s.len())..]))
+        }
         _ => Err(no_method(it, "read", a)),
     }
+}
+
+/// An IOBuffer's contents and read position.
+fn io_read_state(io: &Value) -> (String, usize) {
+    match io {
+        Value::MStruct(m) => {
+            let b = m.borrow();
+            let s = match &b.fields[0] {
+                Value::Str(s) => s.to_string(),
+                _ => String::new(),
+            };
+            let i = match b.fields.get(1) {
+                Some(Value::Int(i)) => (*i).max(1) as usize,
+                _ => 1,
+            };
+            (s, i)
+        }
+        _ => (String::new(), 1),
+    }
+}
+
+fn set_io_ptr(io: &Value, i: usize) {
+    if let Value::MStruct(m) = io {
+        if let Some(f) = m.borrow_mut().fields.get_mut(1) {
+            *f = Value::Int(i as i64);
+        }
+    }
+}
+
+/// The next line of an IOBuffer (`None` at its end); without its line end unless `keep`.
+fn io_readline(io: &Value, keep: bool) -> Option<String> {
+    let (s, i) = io_read_state(io);
+    if i > s.len() {
+        return None;
+    }
+    let rest = &s[i - 1..];
+    let (line, used) = match rest.find('\n') {
+        Some(j) => (&rest[..=j], j + 1),
+        None => (rest, rest.len()),
+    };
+    set_io_ptr(io, i + used);
+    Some(if keep { line.to_string() } else { line.strip_suffix('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).unwrap_or(line).to_string() })
+}
+
+/// `readline(io; keep = false)`: the next line of an IOBuffer (`""` at its end, as Julia).
+fn b_readline(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    nargs(it, "readline", a, 1, 1)?;
+    if !is_io(it, &a[0]) || !matches!(a[0], Value::MStruct(_)) {
+        return Err(no_method(it, "readline", a));
+    }
+    let keep = matches!(kwarg(kw, "keep"), Some(Value::Bool(true)));
+    Ok(Value::str(&io_readline(&a[0], keep).unwrap_or_default()))
+}
+
+/// `eof(io)`: has an IOBuffer been read to its end?
+fn b_eof(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "eof", a, 1, 1)?;
+    if !is_io(it, &a[0]) || !matches!(a[0], Value::MStruct(_)) {
+        return Err(no_method(it, "eof", a));
+    }
+    let (s, i) = io_read_state(&a[0]);
+    Ok(Value::Bool(i > s.len()))
 }
 
 /// `readlines(path)`: the lines without their line ends.
 fn b_readlines(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "readlines", a, 1, 1)?;
+    if is_io(it, &a[0]) && matches!(a[0], Value::MStruct(_)) {
+        let mut lines = Vec::new();
+        while let Some(l) = io_readline(&a[0], false) {
+            lines.push(Value::str(&l));
+        }
+        return Ok(Value::arr(Array { dims: vec![lines.len()], data: ArrData::Any(AnyVec::typed(lines, &Type::String)) }));
+    }
     let p = path_arg(it, "readlines", a)?;
     let s = std::fs::read_to_string(&*p).map_err(|e| io_err(it, "opening file", &p, e))?;
     let lines: Vec<Value> = s.lines().map(Value::str).collect();
@@ -2338,6 +2419,12 @@ fn b_readlines(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 /// `write(path, s::String)`: the number of bytes written.
 fn b_write(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     match a.as_slice() {
+        // `write(io, s)`: text into an IOBuffer or stdout (the number of bytes)
+        [io, Value::Str(_) | Value::Char(_)] if is_io(it, io) => {
+            let (io, s) = (io.clone(), it.types.print_str(&a[1]));
+            io_write(it, &io, &s);
+            Ok(Value::Int(s.len() as i64))
+        }
         [Value::Str(p), Value::Str(s)] => {
             std::fs::write(&**p, s.as_bytes()).map_err(|e| io_err(it, "opening file", p, e))?;
             Ok(Value::Int(s.len() as i64))
@@ -4882,11 +4969,11 @@ pub fn register(it: &mut Interp) {
         it.global_const[id as usize] = true;
     }
 
-    // IOBuffer is a built-in mutable struct with one string field
+    // IOBuffer is a built-in mutable struct (see `new_iobuffer`)
     let sid = it.types.structs.len() as u32;
     let ctor = it.builtin_fid("IOBuffer");
     it.def_builtin("IOBuffer", b_iobuffer);
-    it.types.structs.push(StructDef { name: Rc::from("IOBuffer"), fields: vec![Rc::from("data")], types: vec![Type::String], mutable: true, supertype: None, ctor, newf: ctor });
+    it.types.structs.push(StructDef { name: Rc::from("IOBuffer"), fields: vec![Rc::from("data"), Rc::from("ptr"), Rc::from("path")], types: vec![Type::String, Type::Int64, Type::Any], mutable: true, supertype: None, ctor, newf: ctor });
     it.set_global("IOBuffer", Value::Type(Rc::new(Type::Struct(sid))));
     it.set_global("IO", Value::Type(Rc::new(Type::Any)));
 
@@ -5042,6 +5129,8 @@ pub fn register(it: &mut Interp) {
         ("rm", b_rm),
         ("read", b_read),
         ("readlines", b_readlines),
+        ("readline", b_readline),
+        ("eof", b_eof),
         ("write", b_write),
         ("size", b_size),
         ("ndims", b_ndims),

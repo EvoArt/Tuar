@@ -1,0 +1,26 @@
+"first line\nsecond line\nx\n42\n"
+> first line
+> second line
+> x
+> 42
+"" true
+4
+10 first line
+11 second line
+1 x
+2 42
+["first line", "second line", "x", "42", "appended"]
+"first line\n"
+"second line\nx\n42\nappended\n"
+true ""
+"" true
+"a" "b" "c" true
+""
+["x = 1", "y = 2"]
+"x = 1" 6
+x = 1
+y = 2
+done kept
+boom
+before the error
+false

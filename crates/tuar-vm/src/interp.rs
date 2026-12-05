@@ -2775,8 +2775,8 @@ impl Interp {
             }
             Node::Try { body, var, catch, finally } => {
                 let r = self.eval(body);
-                let r = match r {
-                    Err(Ctrl::Err(e)) => {
+                let r = match (r, catch) {
+                    (Err(Ctrl::Err(e)), Some(catch)) => {
                         if let Some(v) = var {
                             let ev = match e.value.clone() {
                                 Some(v) => v,
@@ -2786,7 +2786,7 @@ impl Interp {
                         }
                         self.eval(catch)
                     }
-                    other => other,
+                    (other, _) => other,
                 };
                 if let Some(f) = finally {
                     self.eval(f)?;

@@ -153,7 +153,8 @@ pub enum Node {
     Destructure { targets: Vec<LValue>, val: Box<Node> },
     /// `x::T`; convert instead of raising (`x::T = v`, a function's return type)?
     TypeAssert(Box<Node>, Type, bool),
-    Try { body: Box<Node>, var: Option<LValue>, catch: Box<Node>, finally: Option<Box<Node>> },
+    /// `catch: None`: `try ... finally ... end`, which rethrows after the `finally` block
+    Try { body: Box<Node>, var: Option<LValue>, catch: Option<Box<Node>>, finally: Option<Box<Node>> },
     /// `@time`, `@elapsed`, `@allocated`, `@allocations`
     Measure(Measure, Box<Node>),
     /// `@btime` / `@belapsed` (BenchmarkTools): evaluate `body` repeatedly, `setup` before each
@@ -1215,15 +1216,17 @@ impl<'a> Lowerer<'a> {
                     Expr::Sym(s) => Some(self.lvalue(s)?),
                     _ => None,
                 };
+                // `false`: no `catch` clause (only with `finally`, so the error propagates after it)
                 let catch = match &a[2] {
-                    Expr::Bool(false) => Node::Const(Value::Nothing),
-                    c => self.lower(c)?,
+                    Expr::Bool(false) if a.len() > 3 => None,
+                    Expr::Bool(false) => Some(Box::new(Node::Const(Value::Nothing))),
+                    c => Some(Box::new(self.lower(c)?)),
                 };
                 let finally = match a.get(3) {
                     Some(f) => Some(Box::new(self.lower(f)?)),
                     None => None,
                 };
-                Ok(Node::Try { body: Box::new(body), var, catch: Box::new(catch), finally })
+                Ok(Node::Try { body: Box::new(body), var, catch, finally })
             }
             "inert" => match &a[0] {
                 Expr::Sym(s) => Ok(Node::Const(Value::Sym(Rc::from(s.as_str())))),
@@ -2251,7 +2254,7 @@ impl<'a> Lowerer<'a> {
                 Some(Expr::Sym(s)) => {
                     let read = self.read_var(s)?;
                     let body = Node::Block(vec![read, Node::Const(Value::Bool(true))]);
-                    Ok(Node::Try { body: Box::new(body), var: None, catch: Box::new(Node::Const(Value::Bool(false))), finally: None })
+                    Ok(Node::Try { body: Box::new(body), var: None, catch: Some(Box::new(Node::Const(Value::Bool(false)))), finally: None })
                 }
                 _ => err(line, "@isdefined needs a variable name"),
             },
