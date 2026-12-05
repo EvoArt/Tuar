@@ -1,0 +1,139 @@
+# PPL (`using PPL`, also `using PracticalBayes`): Turing-style models, NUTS, Gibbs blocks.
+# Sampled results are checked against exact posteriors within a tolerance (printed as `true`),
+# so the output does not depend on the last digits of the draws.
+using PPL, Distributions, Random, Statistics
+
+# a normal mean with known σ = 1 and a Normal(0, 10) prior: posterior Normal(Σy / (n + 0.01), 1 / √(n + 0.01))
+@model function normal_mean(y)
+    μ ~ Normal(0, 10)
+    for i in eachindex(y)
+        y[i] ~ Normal(μ, 1)
+    end
+end
+y = 2 .+ randn(Random.Xoshiro(1), 40)
+m = normal_mean(y)
+println(m)
+println(parameters(m))
+post = sum(y) / (40 + 0.01)
+ch = sample(Random.Xoshiro(2), m, NUTS(), 2000)
+println(size(ch), " ", keys(ch))
+println("μ mean ", abs(mean(ch[:μ]) - post) < 0.03, ", sd ", abs(std(ch[:μ]) - 1 / sqrt(40.01)) < 0.03)
+
+# logjoint by hand
+lj = logpdf(Normal(0, 10), 1.5) + sum(logpdf.(Normal(1.5, 1), y))
+println("logjoint ", isapprox(logjoint(m, (; μ = 1.5)), lj))
+
+# a constrained parameter (σ > 0) and `.~` with a broadcast distribution
+@model function linreg(x, y)
+    α ~ Normal(0, 10)
+    β ~ Normal(0, 10)
+    σ ~ Exponential(1)
+    y .~ Normal.(α .+ β .* x, σ)
+end
+x = collect(range(0, 1; length = 50))
+yr = 1 .+ 2 .* x .+ 0.3 .* randn(Random.Xoshiro(3), 50)
+X = hcat(ones(50), x)
+ols = (X' * X) \ (X' * yr)
+chl = sample(Random.Xoshiro(4), linreg(x, yr), NUTS(), MCMCSerial(), 1000, 2)
+println(size(chl), " α ", abs(mean(chl[:α]) - ols[1]) < 0.1, " β ", abs(mean(chl[:β]) - ols[2]) < 0.15, " σ > 0 ", all(chl[:σ] .> 0))
+
+# conditioning fixes a parameter
+mc = linreg(x, yr) | (; σ = 0.3)
+println(parameters(mc))
+chc = sample(Random.Xoshiro(5), mc, NUTS(), 500)
+println(keys(chc))
+
+# a coin: Beta(1, 1) prior, posterior mean (s + 1) / (n + 2)
+@model function coin(y)
+    p ~ Beta(1, 1)
+    for i in eachindex(y)
+        y[i] ~ Bernoulli(p)
+    end
+end
+flips = [true, true, false, true, true, false, true, true, true, false]
+chp = sample(Random.Xoshiro(6), coin(flips), NUTS(), 2000)
+println("p ", abs(mean(chp[:p]) - 8 / 12) < 0.03)
+
+# filldist
+@model function groups(y, g)
+    a ~ filldist(Normal(0, 10), 3)
+    for i in eachindex(y)
+        y[i] ~ Normal(a[g[i]], 1)
+    end
+end
+g = repeat(1:3, 30)
+yg = [Float64(k) for k in g] .+ 0.5 .* randn(Random.Xoshiro(7), 90)
+chg = sample(Random.Xoshiro(8), groups(yg, g), NUTS(), 1000)
+means = [sum(yg[g .== k]) / (30 + 0.01) for k in 1:3]
+println("filldist ", size(chg[:a]), " ", all(abs.(mean(chg[:a]) .- means) .< 0.1))
+
+# the same model written three other ways has the same density, so the same seed gives the same draws
+@model function groups_dot(y, g)
+    a = Vector{Float64}(undef, 3)
+    a .~ Normal(0, 10)
+    y .~ Normal.(a[g], 1)
+end
+@model function groups_family(y, g)
+    a = Vector{Float64}(undef, 3)
+    for k in 1:3
+        a[k] ~ Normal(0, 10)
+    end
+    y ~ arraydist(Normal.(a[g], 1))
+end
+same = m -> sample(Random.Xoshiro(8), m, NUTS(), 1000)[:a] == chg[:a]
+println("same draws ", same(groups_dot(yg, g)), " ", same(groups_family(yg, g)))
+
+# positive vector parameters: arraydist of a broadcast, with the log transform per element
+@model function scales(y, g)
+    s ~ arraydist(Exponential.([1.0, 2.0, 3.0]))
+    y .~ Normal.(0, s[g])
+end
+res = yg .- [Float64(k) for k in g]
+rms = [sqrt(sum(abs2, res[g .== k]) / 30) for k in 1:3]
+chs = sample(Random.Xoshiro(12), scales(res, g), NUTS(), 1000)
+println("scales ", all(v -> all(v .> 0), chs[:s]), " ", all(abs.(mean(chs[:s]) .- rms) .< 0.06))
+
+# Gibbs: NUTS blocks, a hand-written kernel for discrete allocations, a conjugate block
+@model function mixture(y)
+    p ~ Beta(1, 1)
+    μ ~ Normal(0, 5)
+    z = Vector{Bool}(undef, length(y))
+    for i in eachindex(y)
+        z[i] ~ Bernoulli(p)
+    end
+    y .~ Normal.(ifelse.(z, μ, 0.0), 1.0)
+end
+
+struct AllocationKernel <: AbstractGibbsKernel end
+
+function gibbs_step(rng, ::AllocationKernel, names, cond::ModelConditional)
+    y, p, μ = cond.model.args.y, cond.values.p, cond.values.μ
+    z = map(y) do yi
+        l1 = log(p) + logpdf(Normal(μ, 1), yi)
+        l0 = log1p(-p) + logpdf(Normal(0, 1), yi)
+        rand(rng) < 1 / (1 + exp(l0 - l1))
+    end
+    return (; z = z)
+end
+
+rng = Random.Xoshiro(9)
+ztrue = rand(rng, 200) .< 0.3
+ym = [zi ? 4.0 + randn(rng) : randn(rng) for zi in ztrue]
+mm = mixture(ym)
+println(parameters(mm))
+chm = sample(Random.Xoshiro(10), mm, Gibbs(:p => NUTS(), :μ => NUTS(), :z => AllocationKernel()), 600; n_adapts = 300, discard_initial = 300)
+println("mixture p ", abs(mean(chm[:p]) - mean(ztrue)) < 0.08, " μ ", abs(mean(chm[:μ]) - 4) < 0.3)
+println(occursin("Discrete, not summarised: z (200)", sprint(show, chm)))
+pk = ConjugateGibbs(:p, :beta, (1, 1)) do c
+    s = count(c.values.z)
+    (s, length(c.values.z) - s)
+end
+chm2 = sample(Random.Xoshiro(11), mm, Gibbs(:p => pk, :μ => NUTS(), :z => AllocationKernel()), 600; n_adapts = 300, discard_initial = 300)
+println("conjugate p ", abs(mean(chm2[:p]) - mean(ztrue)) < 0.08, " μ ", abs(mean(chm2[:μ]) - 4) < 0.3)
+
+# every `~` variable must be in exactly one Gibbs block
+try
+    sample(mm, Gibbs(:p => NUTS(), :z => AllocationKernel()), 10)
+catch e
+    println(sprint(showerror, e))
+end

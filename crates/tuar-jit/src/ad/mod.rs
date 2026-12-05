@@ -171,7 +171,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
                 }
             }
         }
-        if calls.is_empty() && expand_broadcasts(it, &mut f, &t) {
+        if calls.is_empty() && (expand_gathers(it, &mut f, &t) || expand_broadcasts(it, &mut f, &t)) {
             f.compute_rpo();
             continue;
         }
@@ -488,6 +488,77 @@ fn expand_broadcasts(it: &Interp, f: &mut Func, t: &Typed) -> bool {
         f.blocks[body as usize].term = Some(Term::Jump(Edge { to: h, args: vec![i2, y2] }));
         let mut subst = HashMap::new();
         subst.insert(dst, y);
+        apply_subst(f, &subst);
+    }
+    any
+}
+
+/// Turn each gather `v[g]` (a vector indexed by an Int vector, typed as a vector only while
+/// flattening) into a loop that reads `v[g[i]]` with a bounds check, so the derivative is that
+/// of scalar reads. Returns whether any changed.
+fn expand_gathers(it: &Interp, f: &mut Func, t: &Typed) -> bool {
+    let is = |v: V, k: Kind| t.tys.get(v as usize) == Some(&Ty::K(k));
+    let mut todo = Vec::new();
+    for &b in &f.rpo {
+        if !t.reach[b as usize] {
+            continue;
+        }
+        for (k, inst) in f.blocks[b as usize].insts.iter().enumerate() {
+            if let Op::Index(a, idx) = &inst.op {
+                if idx.len() == 1 && is(idx[0], Kind::VecI) && (is(*a, Kind::VecF) || is(*a, Kind::VecI) || is(*a, Kind::VecB)) {
+                    todo.push((b, k, inst.dst, *a, idx[0]));
+                }
+            }
+        }
+    }
+    // last first, so the positions of the others stay valid
+    todo.sort_by(|x, y| (y.0, y.1).cmp(&(x.0, x.1)));
+    let any = !todo.is_empty();
+    for (b, k, dst, a, g) in todo {
+        let line = f.blocks[b as usize].insts[k].line;
+        let tail = f.blocks[b as usize].insts.split_off(k + 1);
+        f.blocks[b as usize].insts.pop();
+        let term = f.blocks[b as usize].term.take();
+        let nb = f.blocks.len() as B;
+        let (h, body, exit) = (nb, nb + 1, nb + 2);
+        f.blocks.extend([Block::default(), Block::default(), Block { params: vec![], insts: tail, term }]);
+        let push = |f: &mut Func, blk: B, op: Op| {
+            let d = f.new_val(None);
+            f.blocks[blk as usize].insts.push(Inst::new(d, op, line));
+            d
+        };
+        let one = push(f, b, Op::Const(Lit::Int(1)));
+        let n = push(f, b, Op::Len(g));
+        let y0 = push(f, b, Op::NewVec { len: n, like: n, any: false });
+        let y0_at = f.blocks[b as usize].insts.len() - 1;
+        f.blocks[b as usize].term = Some(Term::Jump(Edge { to: h, args: vec![one, y0] }));
+        let i = f.new_val(None);
+        let y = f.new_val(None);
+        f.blocks[h as usize].params = vec![i, y];
+        let c = push(f, h, Op::Bin(BinOp::Le, i, n));
+        f.blocks[h as usize].term = Some(Term::Br(c, Edge { to: body, args: vec![] }, Edge { to: exit, args: vec![] }));
+        let gi = push(f, body, Op::Elt(g, vec![i]));
+        let r = push(f, body, Op::Index(a, vec![gi]));
+        if let Op::NewVec { like, .. } = &mut f.blocks[b as usize].insts[y0_at].op {
+            *like = r;
+        }
+        let y2 = push(f, body, Op::SetElt(y, vec![i], r));
+        let one2 = push(f, body, Op::Const(Lit::Int(1)));
+        let i2 = push(f, body, Op::Bin(BinOp::Add, i, one2));
+        f.blocks[body as usize].term = Some(Term::Jump(Edge { to: h, args: vec![i2, y2] }));
+        // a Float64 result is copied in the exit block, so that, when the loop runs once (not
+        // inside another loop or a branch), the reverse sweep can read it there (it cannot read
+        // the loop's parameter)
+        let mut out = y;
+        if let (true, Some(cf)) = (is(a, Kind::VecF), it.builtin_id("copy")) {
+            out = f.new_val(None);
+            let site = f.ncalls;
+            f.ncalls += 1;
+            let call = Op::Call { f: Value::Func(cf), name: Rc::from("copy"), args: vec![y], site, inout: false };
+            f.blocks[exit as usize].insts.insert(0, Inst::new(out, call, line));
+        }
+        let mut subst = HashMap::new();
+        subst.insert(dst, out);
         apply_subst(f, &subst);
     }
     any

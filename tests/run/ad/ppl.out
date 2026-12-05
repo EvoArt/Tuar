@@ -1,0 +1,17 @@
+Model normal_mean(y)
+[:μ]
+(2000, 1) [:μ, :logjoint, :acceptance_rate, :step_size, :tree_depth, :n_steps, :numerical_error, :hamiltonian_energy]
+μ mean true, sd true
+logjoint true
+(1000, 2) α true β true σ > 0 true
+[:α, :β]
+[:α, :β, :logjoint, :acceptance_rate, :step_size, :tree_depth, :n_steps, :numerical_error, :hamiltonian_energy]
+p true
+filldist (1000, 1) true
+same draws true true
+scales true true
+[:p, :μ, :z]
+mixture p true μ true
+true
+conjugate p true μ true
+Gibbs: every parameter needs a block; not in any: μ

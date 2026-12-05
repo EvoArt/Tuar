@@ -247,8 +247,29 @@ pub struct Lambda {
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
     "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys", "StaticArrays",
-    "Test", "Docs",
+    "Test", "Docs", "PPL",
 ];
+
+thread_local! {
+    /// Julia packages that Tuar's standard library stands in for in this run, because a
+    /// `Project.toml` asked for it (`[tuar] replace = "stdlib"`, docs/packages.md).
+    static REPLACED_MODULES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether `s` names one of Tuar's standard-library modules (`using s` reads no package).
+pub fn is_known_module(s: &str) -> bool {
+    KNOWN_MODULES.contains(&s) || REPLACED_MODULES.with(|r| r.borrow().iter().any(|x| x == s))
+}
+
+/// From now on, `using s` is Tuar's standard library (a package replaced by it).
+pub fn add_known_module(s: &str) {
+    REPLACED_MODULES.with(|r| {
+        let mut r = r.borrow_mut();
+        if !r.iter().any(|x| x == s) {
+            r.push(s.to_string());
+        }
+    })
+}
 
 /// Module-qualified names that are not the plain name in Tuar's flat namespace (`CSV.read` is not
 /// Base's `read`).
@@ -284,9 +305,9 @@ pub fn qualified_name(module: &str, name: &str) -> Option<&'static str> {
 /// The standard-library module an expression names: `Iterators`, `Base.Iterators`.
 fn known_module(e: &Expr) -> Option<&str> {
     match e {
-        Expr::Sym(s) if KNOWN_MODULES.contains(&s.as_str()) => Some(s),
+        Expr::Sym(s) if is_known_module(s) => Some(s),
         Expr::Node(h, a) if h == "." && a.len() == 2 && known_module(&a[0]).is_some() => match &a[1] {
-            Expr::Node(ih, n) if ih == "inert" => n[0].as_sym().filter(|s| KNOWN_MODULES.contains(s)),
+            Expr::Node(ih, n) if ih == "inert" => n[0].as_sym().filter(|s| is_known_module(s)),
             _ => None,
         },
         _ => None,
@@ -707,7 +728,7 @@ impl<'a> Lowerer<'a> {
                     self.note_write(g);
                     return Ok((PathRoot::Var(LValue::Global(g)), Vec::new()));
                 }
-                if a[0].as_sym().is_some_and(|m| KNOWN_MODULES.contains(&m) && self.fns.last().is_none_or(|sc| sc.lookup(m).is_none())) {
+                if a[0].as_sym().is_some_and(|m| is_known_module(m) && self.fns.last().is_none_or(|sc| sc.lookup(m).is_none())) {
                     return Ok((PathRoot::Value(Box::new(self.lower(e)?), Rc::from("")), Vec::new()));
                 }
                 let field = a[1].args()[0].as_sym().unwrap_or("?").to_string();
@@ -925,7 +946,7 @@ impl<'a> Lowerer<'a> {
                     return err(self.line, format!("`{s}` used outside of indexing"));
                 }
                 // a module as a value is its name
-                if s.starts_with(char::is_uppercase) && (KNOWN_MODULES.contains(&s.as_str()) || self.it.find_module(s).is_some()) && !self.is_local(s) && self.it.global_value_in(s).is_none() {
+                if s.starts_with(char::is_uppercase) && (is_known_module(s) || self.it.find_module(s).is_some()) && !self.is_local(s) && self.it.global_value_in(s).is_none() {
                     let name = match self.it.find_module(s) {
                         Some(m) => self.it.module_name(m),
                         None => s.clone(),
@@ -1600,7 +1621,7 @@ impl<'a> Lowerer<'a> {
             root = root.args().first()?;
         }
         let r = root.as_sym()?;
-        if KNOWN_MODULES.contains(&r) || self.fns.last().is_some_and(|sc| sc.lookup(r).is_some()) {
+        if is_known_module(r) || self.fns.last().is_some_and(|sc| sc.lookup(r).is_some()) {
             return None;
         }
         let m = self.it.module_of_expr(obj)?;

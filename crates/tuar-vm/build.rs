@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 /// (file, modules accepted by `using`)
-const FILES: &[(&str, &[&str])] = &[("distributions.tuar", &["Distributions", "StatsFuns"]), ("linalg.tuar", &["LinearAlgebra"]), ("dataframes.tuar", &["DataFrames", "CSV"]), ("models.tuar", &["GLM", "StatsModels"]), ("display.tuar", &[]), ("brms.tuar", &["PracticalBayesianRegression", "brms"]), ("plotting.tuar", &[]), ("base.tuar", &[]), ("test.tuar", &["Test"])];
+const FILES: &[(&str, &[&str])] = &[("distributions.tuar", &["Distributions", "StatsFuns"]), ("linalg.tuar", &["LinearAlgebra"]), ("dataframes.tuar", &["DataFrames", "CSV"]), ("models.tuar", &["GLM", "StatsModels"]), ("display.tuar", &[]), ("brms.tuar", &["PracticalBayesianRegression", "brms"]), ("ppl.tuar", &["PPL", "PracticalBayes"]), ("plotting.tuar", &[]), ("base.tuar", &[]), ("test.tuar", &["Test"])];
 
 fn sym(e: &Expr) -> Option<&str> {
     match e {
@@ -50,6 +50,8 @@ fn defined(e: &Expr, out: &mut Vec<String>) {
         Expr::Node(h, a) if h == "struct" => out.extend(sym(&a[1]).map(String::from)),
         Expr::Node(h, a) if h == "abstract" => out.extend(sym(&a[0]).map(String::from)),
         Expr::Node(h, a) if h == "const" => defined(&a[0], out),
+        // `macro m(...)` defines `@m`
+        Expr::Node(h, a) if h == "macro" => out.extend(sym(&a[0]).or_else(|| match &a[0] { Expr::Node(c, x) if c == "call" => sym(&x[0]), _ => None }).map(|s| format!("@{s}"))),
         Expr::Node(h, a) if (h == "function" || h == "=") && def_call(e).is_none() => {
             if let Expr::Sym(s) = &a[0] {
                 out.push(s.clone());
@@ -116,6 +118,8 @@ fn types_defined(e: &Expr, out: &mut HashSet<String>) {
     match e {
         Expr::Node(h, a) if h == "struct" => out.extend(sym(&a[1]).map(String::from)),
         Expr::Node(h, a) if h == "abstract" => out.extend(sym(&a[0]).map(String::from)),
+        // a documented type: `"""..."""` before `struct T`
+        Expr::Node(h, a) if h == "macrocall" => a[1..].iter().for_each(|x| types_defined(x, out)),
         _ => {}
     }
 }

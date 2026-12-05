@@ -10,3 +10,7 @@ fused: -3.246816 [1.2, 2.9, -2.02]
   by hand: -3.246816 [1.2, 2.9, -2.02]
 DimensionMismatch: arrays could not be broadcast to a common size
 value_and_gradient: cannot differentiate `twice`: a broadcast giving an array of structs (`Normal.(μ, σ)`): use it once, inside another broadcast such as `logpdf.(Normal.(μ, σ), y)`, or write a loop
+gather: 23.0 [2.0, 4.0, 12.0]
+gather in a broadcast: -3.381816 [0.5, 1.0]
+  by hand: -3.381816
+BoundsError: attempt to access 2-element Vector{Float64} at index [3]

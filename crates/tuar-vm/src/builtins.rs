@@ -1172,6 +1172,7 @@ pub const MATH1: &[(&str, fn(f64) -> f64, bool)] = &[
     ("lstirling_asym", crate::specfun::lstirling_asym, true),
     ("log", crate::jmath::log, false),
     ("atan", libm::atan, false),
+    ("inv", |x| 1.0 / x, false),
 ];
 
 /// Two-argument Float64 functions compiled code calls natively (T0 registers them as builtins
@@ -4812,7 +4813,15 @@ fn b_repeat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         Value::Char(c) => Ok(Value::str(&c.to_string().repeat(n))),
         v => {
             let vals = values_of(it, v)?;
-            let et = if let Value::Arr(x) = v { x.eltype() } else { Type::Any };
+            let et = match v {
+                Value::Arr(x) => x.eltype(),
+                // `repeat(1:5, 2)` is a Vector{Int64}, as in Julia
+                Value::Range(r) => match **r {
+                    Range::Int { .. } => Type::Int64,
+                    Range::Float { .. } => Type::Float64,
+                },
+                _ => Type::Any,
+            };
             let out: Vec<Value> = (0..n).flat_map(|_| vals.clone()).collect();
             let m = out.len();
             Ok(Value::arr(typed_array(it, &et, out, vec![m])?))

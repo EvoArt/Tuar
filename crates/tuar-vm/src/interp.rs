@@ -731,7 +731,7 @@ impl Interp {
         // the current module's own `f` (or one it imported)
         let key = match &sig.qual {
             Some(q) => match self.module_of_expr(q) {
-                Some(m) if !q.as_sym().is_some_and(|s| crate::lower::KNOWN_MODULES.contains(&s)) => self.member_key(m, &sig.name),
+                Some(m) if !q.as_sym().is_some_and(|s| crate::lower::is_known_module(s)) => self.member_key(m, &sig.name),
                 _ => sig.name.clone(),
             },
             None if !self.base_mode && self.cur_module == crate::modules::MAIN && self.is_tuar_stdlib_name(&sig.name) && !self.modules[0].shadows.contains(sig.name.as_str()) => {
@@ -1279,7 +1279,7 @@ impl Interp {
                     Expr::Node(h, p) if h == "." => match p.get(1) {
                         Some(Expr::Node(q, n)) if q == "inert" => {
                             let name = n[0].as_sym().unwrap_or("").to_string();
-                            let known = p[0].as_sym().is_some_and(|s| crate::lower::KNOWN_MODULES.contains(&s));
+                            let known = p[0].as_sym().is_some_and(|s| crate::lower::is_known_module(s));
                             let key = match self.module_of_expr(&p[0]) {
                                 Some(m) if !known => self.member_key(m, &name),
                                 _ => name,
@@ -1311,7 +1311,7 @@ impl Interp {
                 match a.get(1) {
                     Some(Expr::Node(ih, n)) if ih == "inert" => {
                         if let (Some(m), Some(tn)) = (self.module_of_expr(&a[0]), n[0].as_sym()) {
-                            if !a[0].as_sym().is_some_and(|s| crate::lower::KNOWN_MODULES.contains(&s)) {
+                            if !a[0].as_sym().is_some_and(|s| crate::lower::is_known_module(s)) {
                                 let k = self.member_key(m, tn);
                                 if k != tn {
                                     return match self.global_value(&k) {

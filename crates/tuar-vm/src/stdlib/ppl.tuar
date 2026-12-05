@@ -1,0 +1,1147 @@
+# Probabilistic programming: Turing-style models (`@model`, `~`) sampled with NUTS, on their own or
+# as blocks of a Gibbs sampler next to exact kernels for discrete or conjugate blocks. The API is
+# PracticalBayes.jl's (`using PracticalBayes` loads this file when PracticalBayes's Project.toml
+# asks for it, docs/packages.md), so models and Gibbs kernels written for it run unchanged.
+#
+#     @model function linreg(x, y)
+#         α ~ Normal(0, 10)
+#         β ~ Normal(0, 10)
+#         σ ~ Exponential(1)
+#         y .~ Normal.(α .+ β .* x, σ)
+#     end
+#     chn = sample(linreg(x, y), NUTS(), 1000)
+#
+# How it works. `@model function m(args...) ... end` keeps the function's code and defines
+# `m(args...)`, which returns a `Model`: that code and the arguments. When a model is sampled, Tuar
+# writes ordinary Tuar functions from the code, one for each job, and caches them:
+#
+#   :lp      f(θ, fixed..., args...) -> the log density of the parameters held in θ (a
+#            Vector{Float64} on the unconstrained scale), every other parameter fixed at the value
+#            given for it. Tuar's AD differentiates it for NUTS.
+#   :values  the same walk, recording the constrained values of the parameters in θ, and
+#            returning the log joint without the Jacobian.
+#   :trace   a first run that finds the parameters, their sizes and starting values.
+#
+# Every `x ~ d` becomes plain code in each version (a read from θ with its change of variables, a
+# `logpdf`, or a draw), so the log density the AD sees is straight-line Tuar code with no per-site
+# dispatch. A Gibbs block gets its own versions: the block's parameters in θ, the others fixed.
+# What PracticalBayes does at run time (evaluation modes, a layout per block, prepared AD) is
+# done here by writing the code for the case at hand.
+#
+# Not yet: GradMode (closed-form GLM gradients; brm has them), MAP / Laplace, `predict` and
+# `returned`, multivariate distributions other than `filldist` / `arraydist`, `:=` values in the
+# chain, chains on threads (`MCMCThreads()` runs them one after the other).
+
+# ------------------------------------------------------------------------------------ model
+
+"""
+    Model
+
+A model with its arguments bound, as returned by calling a function defined with
+[`@model`](@ref). `m.args` holds the arguments by name (an argument holding `missing` is a
+parameter, not data); `m.conditioned` the values bound with [`condition`](@ref).
+"""
+struct Model
+    name::Symbol
+    def
+    mod::Symbol
+    args
+    conditioned
+end
+
+function Base.show(io::IO, m::Model)
+    print(io, "Model ", m.name, "(", join([string(k) for k in keys(m.args)], ", "), ")")
+    length(keys(m.conditioned)) > 0 && print(io, " | ", join([string(k) for k in keys(m.conditioned)], ", "))
+end
+
+"""
+    condition(model, nt::NamedTuple) -> Model
+    model | nt -> Model
+
+The model with the variables named in `nt` observed at the given values.
+"""
+condition(m::Model, nt) = Model(m.name, m.def, m.mod, m.args, merge(m.conditioned, nt))
+Base.:|(m::Model, nt::NamedTuple) = condition(m, nt)
+
+"""
+    decondition(model[, names...]) -> Model
+
+The model with the variables `names` (all, without names) parameters again.
+"""
+decondition(m::Model) = Model(m.name, m.def, m.mod, m.args, NamedTuple{()}(()))
+function decondition(m::Model, names::Symbol...)
+    ks = [k for k in keys(m.conditioned) if !(k in names)]
+    Model(m.name, m.def, m.mod, m.args, NamedTuple{Tuple(ks)}(Tuple([m.conditioned[k] for k in ks])))
+end
+
+"""
+    paramtype(mode)
+
+The element type of a container of continuous parameters: `x = Vector{paramtype(__mode__)}(undef,
+n)` before `x[i] ~ ...`, as in PracticalBayes. Always `Float64` in Tuar (AD needs no special
+number type).
+"""
+paramtype(mode) = Float64
+
+"""
+    @model function name(args...; kwargs...) ... end
+
+Define a model. Calling `name(args...)` returns a [`Model`](@ref). In the body:
+
+- `x ~ dist`: if `x` is an argument holding data (or is bound with [`condition`](@ref)), it is
+  observed and `logpdf(dist, x)` is added; otherwise `x` is a parameter.
+- `x[i] ~ dist`: one element of an indexed family; create the container first
+  (`x = Vector{Float64}(undef, n)`, `z = Vector{Bool}(undef, n)`).
+- `y .~ dists`: observe every element of the data `y` (`dists` one distribution, or a broadcast
+  such as `Normal.(μ, σ)`).
+- `z := expr`: assign `z`, treated as data afterwards.
+- `@addlogprob! expr`: add `expr` to the log density.
+
+Continuous parameters are sampled on the unconstrained scale (log for positive, logit for
+bounded supports, with the Jacobian). Discrete parameters need a Gibbs kernel ([`Gibbs`](@ref)).
+"""
+macro model(def)
+    return esc(_ppl_model_expr(def, __module__))
+end
+
+function _ppl_unwrap_sig(sig)
+    while sig isa Expr && (sig.head == :where || sig.head == :(::))
+        sig = sig.args[1]
+    end
+    return sig
+end
+
+function _ppl_argname(a)
+    a isa Symbol && return a
+    if a isa Expr
+        (a.head == :kw || a.head == :(=)) && return _ppl_argname(a.args[1])
+        a.head == :(::) && length(a.args) == 2 && return _ppl_argname(a.args[1])
+    end
+    error("@model: unsupported argument `" * string(a) * "`")
+end
+
+function _ppl_model_expr(def, mod)
+    usage = "@model needs a function definition: @model function name(args...) ... end"
+    (def isa Expr && (def.head == :function || def.head == :(=))) || error(usage)
+    call = _ppl_unwrap_sig(def.args[1])
+    (call isa Expr && call.head == :call) || error(usage)
+    names = Symbol[]
+    for a in call.args[2:end]
+        if a isa Expr && a.head == :parameters
+            for k in a.args
+                push!(names, _ppl_argname(k))
+            end
+        else
+            push!(names, _ppl_argname(a))
+        end
+    end
+    nt = Expr(:call, Expr(:curly, :NamedTuple, Expr(:tuple, [QuoteNode(n) for n in names]...)), Expr(:tuple, names...))
+    ctor = Expr(:call, :Model, QuoteNode(call.args[1]), QuoteNode(def), QuoteNode(mod), nt, :(NamedTuple{()}(())))
+    return Expr(:function, def.args[1], Expr(:block, ctor))
+end
+
+# ------------------------------------------------------------------------- reading the body
+
+_ppl_is_tilde(e) = e isa Expr && e.head == :call && length(e.args) == 3 && e.args[1] == :~
+_ppl_is_dottilde(e) = e isa Expr && (e.head == Symbol(".~") || (e.head == :call && length(e.args) == 3 && e.args[1] == Symbol(".~")))
+
+function _ppl_dottilde_parts(e)
+    e.head == :call && return (e.args[2], e.args[3])
+    return (e.args[1], e.args[2])
+end
+
+function _ppl_base(lhs)
+    lhs isa Symbol && return lhs
+    lhs isa Expr && lhs.head == :ref && return _ppl_base(lhs.args[1])
+    error("@model: cannot assign to `" * string(lhs) * "` with ~")
+end
+
+function _ppl_is_addlogprob(e)
+    e isa Expr && e.head == :macrocall || return false
+    m = e.args[1]
+    m == Symbol("@addlogprob!") && return true
+    return m isa Expr && m.head == :. && length(m.args) == 2 && (m.args[2] == QuoteNode(Symbol("@addlogprob!")) || m.args[2] == Symbol("@addlogprob!"))
+end
+
+# The variables `~` assigns (in order, once each) and the `:=` names.
+mutable struct _PPLScan
+    tildes::Vector{Symbol}
+    walrus::Vector{Symbol}
+    indexed::Vector{Symbol}   # `x[i] ~ ...` families
+end
+
+function _ppl_scan!(s::_PPLScan, e)
+    e isa Expr || return nothing
+    if _ppl_is_tilde(e)
+        b = _ppl_base(e.args[2])
+        b in s.tildes || push!(s.tildes, b)
+        e.args[2] isa Expr && !(b in s.indexed) && push!(s.indexed, b)
+    elseif _ppl_is_dottilde(e)
+        b = _ppl_base(_ppl_dottilde_parts(e)[1])
+        b in s.tildes || push!(s.tildes, b)
+        b in s.indexed || push!(s.indexed, b)
+    elseif e.head == :(:=)
+        e.args[1] isa Symbol && push!(s.walrus, e.args[1])
+    elseif e.head == :function || e.head == Symbol("->")
+        return nothing
+    end
+    for a in e.args
+        _ppl_scan!(s, a)
+    end
+    return nothing
+end
+
+# What each `~` variable is, given the parameters held in θ: :data (an argument holding data, or
+# assigned with `:=`), :cond (bound with `condition`), :theta (in θ) or :fixed (a parameter held
+# at a given value).
+function _ppl_roles(m::Model, θnames)
+    s = _PPLScan(Symbol[], Symbol[], Symbol[])
+    _ppl_scan!(s, m.def.args[2])
+    tildes = s.tildes
+    walrus = s.walrus
+    roles = Dict{Symbol,Symbol}()
+    for v in tildes
+        r = :fixed
+        if haskey(m.conditioned, v)
+            r = :cond
+        elseif v in walrus || (haskey(m.args, v) && !(m.args[v] === missing))
+            r = :data
+        elseif v in θnames
+            r = :theta
+        end
+        roles[v] = r
+    end
+    return tildes, roles, s.indexed
+end
+
+"""
+    parameters(model) -> Vector{Symbol}
+
+The model's parameters (its `~` variables that are not data), in the order the body names them.
+"""
+function parameters(m::Model)
+    tildes, roles, _ = _ppl_roles(m, Symbol[])
+    return [v for v in tildes if roles[v] == :fixed]
+end
+
+# ------------------------------------------------------------------------- writing the code
+
+const _PPL_LP = Symbol("#ppl#lp")
+const _PPL_K = Symbol("#ppl#k")
+const _PPL_TH = Symbol("#ppl#θ")
+const _PPL_REC = Symbol("#ppl#rec")
+const _PPL_CACHE = Ref(Dict{String,Any}())
+const _PPL_COUNT = Ref(0)
+
+_ppl_fixsym(v) = Symbol("#ppl#fix#", v)
+
+struct _PPLGen
+    mode::Symbol
+    roles
+    indexed
+    n
+end
+
+function _ppl_fresh(c::_PPLGen)
+    c.n[] = c.n[] + 1
+    return Symbol("#ppl#t", c.n[])
+end
+
+_ppl_is_container(e, c) = e.args[1] isa Symbol && e.args[1] in c.indexed && haskey(c.roles, e.args[1]) &&
+    e.args[2] isa Expr && e.args[2].head == :call && length(e.args[2].args) >= 2 && e.args[2].args[2] == :undef
+
+_ppl_add_lp(x) = Expr(:(=), _PPL_LP, Expr(:call, :+, _PPL_LP, x))
+
+function _ppl_rw(e, c::_PPLGen)
+    e isa Expr || return e
+    h = e.head
+    if _ppl_is_tilde(e)
+        return _ppl_tilde(e.args[2], e.args[3], c)
+    elseif _ppl_is_dottilde(e)
+        lhs, rhs = _ppl_dottilde_parts(e)
+        return _ppl_dottilde(lhs, rhs, c)
+    elseif h == :(:=)
+        return Expr(:(=), e.args[1], _ppl_rw(e.args[2], c))
+    elseif h == :(=) && c.mode != :trace && _ppl_is_container(e, c)
+        # `z = Vector{Bool}(undef, n)` before `z[i] ~ ...`: a fixed family is its value; a sampled
+        # one starts as zeros (the AD does not build `undef` arrays)
+        v = e.args[1]
+        r = c.roles[v]
+        (r == :fixed || r == :cond) && return Expr(:(=), v, _ppl_fixsym(v))
+        r == :theta && return Expr(:(=), v, Expr(:call, :zeros, e.args[2].args[3:end]...))
+    elseif _ppl_is_addlogprob(e)
+        c.mode == :trace && return :nothing
+        return _ppl_add_lp(e.args[end])
+    elseif h == :return
+        return Expr(:return, c.mode == :trace ? :nothing : _PPL_LP)
+    elseif h == :function || h == Symbol("->") || h == :quote
+        return e
+    end
+    return Expr(h, [_ppl_rw(a, c) for a in e.args]...)
+end
+
+# `filldist(D, n)` and `arraydist(B)` written in the model: (:fill, D, n), (:array, B, nothing),
+# else nothing. Recognised by name so that the code for them is a loop over the elements, which
+# builds no product distribution (and no vector of distributions for a broadcast `B`).
+function _ppl_product(d)
+    (d isa Expr && d.head == :call && length(d.args) >= 2) || return nothing
+    f = d.args[1]
+    f isa Expr && f.head == :. && length(f.args) == 2 && f.args[2] isa QuoteNode && (f = f.args[2].value)
+    f == :filldist && length(d.args) == 3 && return (:fill, d.args[2], d.args[3])
+    f == :arraydist && length(d.args) == 2 && return (:array, d.args[2], nothing)
+    return nothing
+end
+
+# Element `i`'s distribution of a vector-valued right-hand side and the number of elements, with
+# the statements that set them up appended to `pre`: `filldist(D, n)` evaluates `D` once;
+# `arraydist(B)` and `.~ B` take `B` apart element by element (`_ppl_elementwise`). `len`, if
+# given, is the number of elements (`.~`: the length of the left-hand side).
+function _ppl_vecparts(pre, kind, d, n, i, len, c)
+    nt = _ppl_fresh(c)
+    if kind == :fill
+        dt = _ppl_fresh(c)
+        push!(pre.stmts, Expr(:(=), dt, d))
+        push!(pre.stmts, Expr(:(=), nt, n))
+        return dt, nt
+    end
+    before = length(pre.stmts)
+    di = _ppl_elementwise(pre, d, i, c)
+    if len === nothing
+        temps = [s.args[1] for s in pre.stmts[(before + 1):end]]
+        isempty(temps) && error("@model: cannot tell the length of `arraydist(" * string(d) * ")`")
+        len = Expr(:call, :_ppl_blen, temps[1])
+        for t in temps[2:end]
+            len = Expr(:call, :max, len, Expr(:call, :_ppl_blen, t))
+        end
+    end
+    push!(pre.stmts, Expr(:(=), nt, len))
+    return di, nt
+end
+
+_ppl_blen(a::AbstractArray) = length(a)
+_ppl_blen(a) = 1
+
+# A vector of parameters in θ (`a ~ filldist(D, n)`, `a ~ arraydist(B)`, `a .~ B`): one loop
+# reading the elements from θ, with each element's density and change of variables.
+function _ppl_theta_vec(lhs, base, kind, d, n, len, c::_PPLGen)
+    pre = _PPLPre(Any[])
+    i = _ppl_fresh(c)
+    di, nt = _ppl_vecparts(pre, kind, d, n, i, len, c)
+    x = _ppl_fresh(c)
+    dti = _ppl_fresh(c)
+    pos = Expr(:call, :-, Expr(:call, :+, _PPL_K, i), 1)
+    lpf = c.mode == :lp ? :_ppl_lpj : :_ppl_lpn
+    body = Expr(:block, Expr(:(=), dti, di),
+                Expr(:(=), Expr(:ref, x, i), Expr(:call, :_ppl_val, _PPL_TH, pos, dti)),
+                _ppl_add_lp(Expr(:call, lpf, _PPL_TH, pos, dti)))
+    stmts = Any[pre.stmts..., Expr(:(=), x, Expr(:call, :zeros, nt)),
+                Expr(:for, Expr(:(=), i, Expr(:call, :(:), 1, nt)), body),
+                Expr(:(=), _PPL_K, Expr(:call, :+, _PPL_K, nt)),
+                Expr(:(=), lhs, x)]
+    c.mode == :values && push!(stmts, Expr(:call, :_ppl_record, _PPL_REC, QuoteNode(base), Expr(:tuple), x))
+    return Expr(:block, stmts...)
+end
+
+# The log density of the vector `y` (data, or held fixed) under a vector-valued right-hand side,
+# element by element.
+function _ppl_obs_vec(y, kind, d, n, c::_PPLGen)
+    pre = _PPLPre(Any[])
+    yt = _ppl_fresh(c)
+    push!(pre.stmts, Expr(:(=), yt, y))
+    i = _ppl_fresh(c)
+    di, nt = _ppl_vecparts(pre, kind, d, n, i, Expr(:call, :length, yt), c)
+    chk = Expr(:call, :_ppl_checklen, yt, nt)
+    body = _ppl_add_lp(Expr(:call, :logpdf, di, Expr(:ref, yt, i)))
+    return Expr(:block, pre.stmts..., chk, Expr(:for, Expr(:(=), i, Expr(:call, :eachindex, yt)), body))
+end
+
+function _ppl_checklen(y, n)
+    # (a constant message: this runs inside the differentiated code)
+    length(y) == n || error("DimensionMismatch: the value and the distribution on the two sides of `~` have different lengths")
+    return nothing
+end
+
+function _ppl_tilde(lhs, d, c::_PPLGen)
+    base = _ppl_base(lhs)
+    idx = lhs isa Symbol ? Expr(:tuple) : Expr(:tuple, lhs.args[2:end]...)
+    role = c.roles[base]
+    pd = c.mode == :trace ? nothing : _ppl_product(d)
+    if pd !== nothing && role == :theta
+        return _ppl_theta_vec(lhs, base, pd[1], pd[2], pd[3], nothing, c)
+    elseif pd !== nothing
+        y = role == :data ? lhs : lhs isa Symbol ? _ppl_fixsym(base) : Expr(:ref, _ppl_fixsym(base), lhs.args[2:end]...)
+        set = role == :data || !(lhs isa Symbol) ? :nothing : Expr(:(=), lhs, y)
+        return Expr(:block, set, _ppl_obs_vec(y, pd[1], pd[2], pd[3], c))
+    end
+    if role == :data
+        c.mode == :trace && return :nothing
+        return _ppl_add_lp(Expr(:call, :logpdf, d, lhs))
+    elseif role == :cond || (role == :fixed && c.mode != :trace)
+        f = _ppl_fixsym(base)
+        v = lhs isa Symbol ? f : Expr(:ref, f, lhs.args[2:end]...)
+        set = lhs isa Symbol ? Expr(:(=), lhs, v) : :nothing   # (a family's container is its value)
+        c.mode == :trace && return set
+        return Expr(:block, set, _ppl_add_lp(Expr(:call, :logpdf, d, v)))
+    end
+    t = _ppl_fresh(c)
+    if c.mode == :trace
+        draw = Expr(:(=), t, Expr(:call, :_ppl_init, _PPL_REC, QuoteNode(base), idx, d))
+        return Expr(:block, draw, Expr(:(=), lhs, t))
+    end
+    # no tuples here: the AD does not take them apart when they depend on θ
+    dt = _ppl_fresh(c)
+    lpf = c.mode == :lp ? :_ppl_lpj : :_ppl_lpn
+    stmts = Any[Expr(:(=), dt, d),
+                Expr(:(=), t, Expr(:call, :_ppl_val, _PPL_TH, _PPL_K, dt)),
+                _ppl_add_lp(Expr(:call, lpf, _PPL_TH, _PPL_K, dt)),
+                Expr(:(=), _PPL_K, Expr(:call, :+, _PPL_K, Expr(:call, :_ppl_ulen, dt))),
+                Expr(:(=), lhs, t)]
+    c.mode == :values && push!(stmts, Expr(:call, :_ppl_record, _PPL_REC, QuoteNode(base), idx, t))
+    return Expr(:block, stmts...)
+end
+
+# `y .~ Normal.(α .+ β .* x, σ)`: one loop over the elements, no intermediate arrays. The left
+# side is data, or a vector of parameters whose container the model creates first
+# (`β = Vector{Float64}(undef, k)`; `β .~ Normal(0, 1)`).
+function _ppl_dottilde(lhs, d, c::_PPLGen)
+    base = _ppl_base(lhs)
+    role = c.roles[base]
+    if role == :theta || (role == :fixed && c.mode == :trace)
+        c.mode == :trace && return Expr(:(=), lhs, Expr(:call, :_ppl_init, _PPL_REC, QuoteNode(base), Expr(:tuple), Expr(:call, :_ppl_dotdist, d, lhs)))
+        return _ppl_theta_vec(lhs, base, :array, d, nothing, Expr(:call, :length, lhs), c)
+    end
+    y = role == :data ? lhs : _ppl_fixsym(base)
+    set = role == :data || !(lhs isa Symbol) ? :nothing : Expr(:(=), lhs, y)
+    c.mode == :trace && return set
+    return Expr(:block, set, _ppl_obs_vec(y, :array, d, nothing, c))
+end
+
+# What `x .~ d` draws from at the first run: `d` for each element of `x`, or the broadcast's
+# distributions.
+_ppl_dotdist(d::UnivariateDistribution, x) = Filldist(d, length(x))
+_ppl_dotdist(ds::AbstractArray, x) = Arraydist(vec(ds))
+
+mutable struct _PPLPre
+    stmts::Vector{Any}
+end
+
+const _PPL_DOTOPS = [Symbol(".+"), Symbol(".-"), Symbol(".*"), Symbol("./"), Symbol(".^"), Symbol(".\\"), Symbol(".÷"), Symbol(".%"),
+                    Symbol(".=="), Symbol(".!="), Symbol(".<"), Symbol(".<="), Symbol(".>"), Symbol(".>="), Symbol(".&"), Symbol(".|")]
+_ppl_isdotop(s) = s isa Symbol && s in _PPL_DOTOPS
+
+# Element `i` of a broadcast expression: `f.(a, b)` and `a .+ b` become `f(aᵢ, bᵢ)` and `aᵢ + bᵢ`;
+# any other subexpression is computed once, before the loop, and indexed if it is an array.
+function _ppl_elementwise(pre, e, i, c)
+    if e isa Expr && e.head == :. && length(e.args) == 2 && e.args[2] isa Expr && e.args[2].head == :tuple
+        return Expr(:call, e.args[1], [_ppl_elementwise(pre, a, i, c) for a in e.args[2].args]...)
+    elseif e isa Expr && e.head == :call && _ppl_isdotop(e.args[1])
+        op = Symbol(string(e.args[1])[2:end])
+        return Expr(:call, op, [_ppl_elementwise(pre, a, i, c) for a in e.args[2:end]]...)
+    elseif e isa Number || e isa QuoteNode || e isa String
+        return e
+    end
+    t = _ppl_fresh(c)
+    push!(pre.stmts, Expr(:(=), t, e))
+    return Expr(:call, :_ppl_bget, t, i)
+end
+
+_ppl_bget(a::AbstractArray, i) = a[i]
+_ppl_bget(a, i) = a
+
+# The function for `mode` (:lp, :values or :trace) with the parameters `θnames` in θ, and the
+# variables it takes as fixed values, in its argument order.
+function _ppl_compile(m::Model, mode::Symbol, θnames)
+    tildes, roles, indexed = _ppl_roles(m, θnames)
+    fixed = Symbol[]
+    for v in tildes
+        r = roles[v]
+        (r == :cond || (r == :fixed && mode != :trace)) && push!(fixed, v)
+    end
+    key = string(m.mod, " ", mode, " ", θnames, " ", [(v, roles[v]) for v in tildes], "\n", string(m.def))
+    cache = _PPL_CACHE[]
+    haskey(cache, key) && return (cache[key], fixed)
+    c = _PPLGen(mode, roles, indexed, Ref(0))
+    body = _ppl_rw(m.def.args[2], c)
+    _PPL_COUNT[] = _PPL_COUNT[] + 1
+    fname = Symbol("#ppl#", m.name, "#", mode, "#", _PPL_COUNT[])
+    args = Any[_PPL_TH]
+    mode == :lp || push!(args, _PPL_REC)
+    for v in fixed
+        push!(args, _ppl_fixsym(v))
+    end
+    for a in keys(m.args)
+        push!(args, a)
+    end
+    pre = Any[Expr(:(=), _PPL_K, 0), Expr(:(=), _PPL_LP, 0.0), Expr(:(=), :__mode__, :nothing)]
+    ret = mode == :trace ? :nothing : _PPL_LP
+    fdef = Expr(:function, Expr(:call, fname, args...), Expr(:block, pre..., body, Expr(:return, ret)))
+    f = eval(m.mod, fdef)
+    cache[key] = f
+    _PPL_CACHE[] = cache
+    return (f, fixed)
+end
+
+# Values of the fixed variables, in `fixed`'s order: conditioned ones from the model, the others
+# from `vals`.
+_ppl_fixvals(m::Model, fixed, vals) = Tuple([haskey(m.conditioned, v) ? m.conditioned[v] : haskey(vals, v) ? vals[v] : nothing for v in fixed])
+
+# ------------------------------------------------------------------- changes of variables
+
+_ppl_iscont(d::ContinuousUnivariateDistribution) = true
+_ppl_iscont(d) = false
+_ppl_ulen(d::UnivariateDistribution) = 1
+
+# The constrained value of unconstrained `y` (log for one bound, logit for two) ...
+function _ppl_fromx(d, y)
+    lo = minimum(d)
+    hi = maximum(d)
+    if isinf(lo) && isinf(hi)
+        return y
+    elseif isinf(hi)
+        return lo + exp(y)
+    elseif isinf(lo)
+        return hi - exp(y)
+    end
+    return lo + (hi - lo) * logistic(y)
+end
+
+# ... and log |dx/dy|
+function _ppl_logjac(d, y)
+    lo = minimum(d)
+    hi = maximum(d)
+    if isinf(lo) && isinf(hi)
+        return 0.0
+    elseif isinf(lo) || isinf(hi)
+        return y
+    end
+    return log(hi - lo) - log1pexp(-y) - log1pexp(y)
+end
+
+function _ppl_to(d, x)
+    lo = minimum(d)
+    hi = maximum(d)
+    if isinf(lo) && isinf(hi)
+        return Float64(x)
+    elseif isinf(hi)
+        return log(x - lo)
+    elseif isinf(lo)
+        return log(hi - x)
+    end
+    return logit((x - lo) / (hi - lo))
+end
+
+_ppl_invlink(d::UnivariateDistribution, u) = _ppl_fromx(d, u[1])
+_ppl_link(d::UnivariateDistribution, x) = [_ppl_to(d, x)]
+
+# A parameter read from θ after position k: its value, and its log density with the Jacobian
+# (`_ppl_lpj`, sampling) or without it (`_ppl_lpn`, reporting). Plain scalars and arrays, no
+# tuples: what the AD takes apart.
+_ppl_val(θ, k, d::ContinuousUnivariateDistribution) = _ppl_fromx(d, θ[k + 1])
+_ppl_lpj(θ, k, d::ContinuousUnivariateDistribution) = logpdf(d, _ppl_fromx(d, θ[k + 1])) + _ppl_logjac(d, θ[k + 1])
+_ppl_lpn(θ, k, d::ContinuousUnivariateDistribution) = logpdf(d, _ppl_fromx(d, θ[k + 1]))
+
+# --------------------------------------------------------- array-valued distributions
+
+abstract type _PPLProduct <: Distribution end
+
+"""
+    filldist(dist, n)
+
+`n` independent copies of the univariate `dist`, as one vector-valued distribution for one `~`.
+"""
+struct Filldist <: _PPLProduct
+    dist
+    n::Int
+end
+filldist(d::UnivariateDistribution, n::Integer) = Filldist(d, Int(n))
+
+"""
+    arraydist(dists)
+
+Independent, not necessarily identical, univariate distributions as one vector-valued
+distribution: `y ~ arraydist(Normal.(X * β, σ))`.
+"""
+struct Arraydist <: _PPLProduct
+    dists
+end
+arraydist(ds::AbstractVector) = Arraydist(ds)
+
+_ppl_elt(d::Filldist, i) = d.dist
+_ppl_elt(d::Arraydist, i) = d.dists[i]
+Base.length(d::Filldist) = d.n
+Base.length(d::Arraydist) = length(d.dists)
+_ppl_iscont(d::Filldist) = _ppl_iscont(d.dist)
+_ppl_iscont(d::Arraydist) = all(x -> _ppl_iscont(x), d.dists)
+_ppl_ulen(d::_PPLProduct) = length(d)
+
+function logpdf(d::_PPLProduct, x::AbstractVector)
+    length(x) == length(d) || throw(DimensionMismatch("logpdf: the distribution has length " * string(length(d)) * ", the value " * string(length(x))))
+    s = 0.0
+    for i in eachindex(x)
+        s = s + logpdf(_ppl_elt(d, i), x[i])
+    end
+    return s
+end
+rand(rng::AbstractRNG, d::_PPLProduct) = [rand(rng, _ppl_elt(d, i)) for i in 1:length(d)]
+rand(d::_PPLProduct) = rand(Random.default_rng(), d)
+
+_ppl_invlink(d::_PPLProduct, u) = [_ppl_fromx(_ppl_elt(d, i), u[i]) for i in 1:length(d)]
+_ppl_link(d::_PPLProduct, x) = [_ppl_to(_ppl_elt(d, i), x[i]) for i in 1:length(d)]
+
+function _ppl_val(θ, k, d::_PPLProduct)
+    n = length(d)
+    x = zeros(n)
+    for i in 1:n
+        x[i] = _ppl_fromx(_ppl_elt(d, i), θ[k + i])
+    end
+    return x
+end
+function _ppl_lpj(θ, k, d::_PPLProduct)
+    s = 0.0
+    for i in 1:length(d)
+        y = θ[k + i]
+        s = s + logpdf(_ppl_elt(d, i), _ppl_fromx(_ppl_elt(d, i), y)) + _ppl_logjac(_ppl_elt(d, i), y)
+    end
+    return s
+end
+function _ppl_lpn(θ, k, d::_PPLProduct)
+    s = 0.0
+    for i in 1:length(d)
+        s = s + logpdf(_ppl_elt(d, i), _ppl_fromx(_ppl_elt(d, i), θ[k + i]))
+    end
+    return s
+end
+
+# ------------------------------------------------------------ PracticalBayes's distributions
+
+"""
+    Flat()
+
+The improper flat prior over the real line: `logpdf(Flat(), x) == 0`.
+"""
+struct Flat <: ContinuousUnivariateDistribution end
+minimum(d::Flat) = -Inf
+maximum(d::Flat) = Inf
+logpdf(d::Flat, x::Real) = 0.0
+rand(rng::AbstractRNG, d::Flat) = rand(rng)
+
+"""
+    FlatPos(l)
+
+The improper flat prior over `(l, Inf)`.
+"""
+struct FlatPos <: ContinuousUnivariateDistribution
+    l::Float64
+end
+minimum(d::FlatPos) = d.l
+maximum(d::FlatPos) = Inf
+logpdf(d::FlatPos, x::Real) = x <= d.l ? -Inf : 0.0
+rand(rng::AbstractRNG, d::FlatPos) = rand(rng) + d.l
+
+"""
+    LogPoisson(logλ)
+
+`Poisson(exp(logλ))`, parameterised by the log rate.
+"""
+struct LogPoisson <: DiscreteUnivariateDistribution
+    logλ::Float64
+end
+minimum(d::LogPoisson) = 0
+maximum(d::LogPoisson) = Inf
+logpdf(d::LogPoisson, k::Real) = isinteger(k) && k >= 0 ? k * d.logλ - exp(d.logλ) - loggamma(k + 1) : -Inf
+rand(rng::AbstractRNG, d::LogPoisson) = rand(rng, Poisson(exp(d.logλ)))
+
+"""
+    BernoulliCLogLog(η)
+
+`Bernoulli(1 - exp(-exp(η)))`, the complementary log-log link.
+"""
+struct BernoulliCLogLog <: DiscreteUnivariateDistribution
+    η::Float64
+end
+minimum(d::BernoulliCLogLog) = 0
+maximum(d::BernoulliCLogLog) = 1
+logpdf(d::BernoulliCLogLog, x::Real) = x == 1 ? log1mexp(-exp(d.η)) : x == 0 ? -exp(d.η) : -Inf
+logpdf(d::BernoulliCLogLog, x::Bool) = x ? log1mexp(-exp(d.η)) : -exp(d.η)
+rand(rng::AbstractRNG, d::BernoulliCLogLog) = rand(rng) < -expm1(-exp(d.η))
+
+# ------------------------------------------------------------------- recording a run
+
+mutable struct _PPLRec
+    init
+    rng
+    names::Vector{Symbol}
+    idx::Vector{Any}
+    vals::Vector{Any}
+    u::Vector{Any}      # the unconstrained values of a continuous site, else nothing
+end
+_PPLRec(init, rng) = _PPLRec(init, rng, Symbol[], Any[], Any[], Any[])
+
+# A parameter's starting value: from `init` if given there, else (continuous) uniform on (-2, 2)
+# on the unconstrained scale, as Stan, or (discrete) a draw from its prior.
+function _ppl_init(rec, name::Symbol, idx, d)
+    cont = _ppl_iscont(d)
+    u = nothing
+    if haskey(rec.init, name)
+        v = rec.init[name]
+        x = length(idx) == 0 ? v : getindex(v, idx...)
+        cont && (u = _ppl_link(d, x))
+    elseif cont
+        u = [4 * rand(rec.rng) - 2 for _ in 1:_ppl_ulen(d)]
+        x = _ppl_invlink(d, u)
+    else
+        x = rand(rec.rng, d)
+    end
+    push!(rec.names, name)
+    push!(rec.idx, idx)
+    push!(rec.vals, x)
+    push!(rec.u, u)
+    return x
+end
+
+function _ppl_record(rec, name::Symbol, idx, x)
+    push!(rec.names, name)
+    push!(rec.idx, idx)
+    push!(rec.vals, x)
+    return nothing
+end
+
+# The recorded values by name: a scalar site's value, or an indexed family's array.
+function _ppl_collect(rec)
+    order = Symbol[]
+    for n in rec.names
+        n in order || push!(order, n)
+    end
+    out = Any[]
+    for n in order
+        ks = [k for k in eachindex(rec.names) if rec.names[k] == n]
+        if length(rec.idx[ks[1]]) == 0
+            push!(out, rec.vals[ks[end]])
+        else
+            nd = length(rec.idx[ks[1]])
+            dims = [maximum([rec.idx[k][j] for k in ks]) for j in 1:nd]
+            v1 = rec.vals[ks[1]]
+            A = nd == 1 ? Vector{typeof(v1)}(undef, dims[1]) : Array{typeof(v1)}(undef, dims...)
+            for k in ks
+                ix = rec.idx[k]
+                if nd == 1
+                    A[ix[1]] = rec.vals[k]
+                elseif nd == 2
+                    A[ix[1], ix[2]] = rec.vals[k]
+                elseif nd == 3
+                    A[ix[1], ix[2], ix[3]] = rec.vals[k]
+                else
+                    error("@model: indexed families with more than 3 indices are not supported yet")
+                end
+            end
+            push!(out, A)
+        end
+    end
+    return NamedTuple{Tuple(order)}(Tuple(out))
+end
+
+# One run of the model that finds its parameters and their starting values.
+function _ppl_trace(rng, m::Model, init)
+    f, fixed = _ppl_compile(m, :trace, Symbol[])
+    rec = _PPLRec(init, rng)
+    f(Float64[], rec, _ppl_fixvals(m, fixed, NamedTuple{()}(()))..., values(m.args)...)
+    return rec
+end
+
+# The starting unconstrained vector of the parameters `names`, in the order the body visits them.
+function _ppl_theta0(rec, names)
+    θ = Float64[]
+    for k in eachindex(rec.names)
+        rec.names[k] in names || continue
+        u = rec.u[k]
+        u === nothing && error("the parameter `" * string(rec.names[k]) * "` is discrete: NUTS cannot sample it; give it a Gibbs kernel (Gibbs(:" * string(rec.names[k]) * " => kernel, ...))")
+        append!(θ, u)
+    end
+    return θ
+end
+
+# The constrained values of the parameters in θ, and the log joint.
+function _ppl_unpack(valf, θ, fv, args)
+    rec = _PPLRec(NamedTuple{()}(()), nothing)
+    lp = valf(θ, rec, fv..., args...)
+    return _ppl_collect(rec), lp
+end
+
+"""
+    logjoint(model, values::NamedTuple) -> Float64
+
+The log joint density of `model` with its parameters at `values` (on their own scale, no
+Jacobian).
+"""
+function logjoint(m::Model, vals)
+    f, fixed = _ppl_compile(m, :lp, Symbol[])
+    return f(Float64[], _ppl_fixvals(m, fixed, vals)..., values(m.args)...)
+end
+
+# ------------------------------------------------------------------------------ samplers
+
+"""
+    NUTS(δ = 0.65; max_depth = 10, metric = :diagonal)
+
+The No-U-Turn sampler with target acceptance rate `δ`: Stan's algorithm and windowed adaptation
+(the sampler `brm` uses), on gradients from Tuar's AD. `metric = :dense` adapts a dense metric.
+"""
+struct NUTS
+    δ::Float64
+    max_depth::Int
+    dense::Bool
+end
+NUTS(δ::Real = 0.65; max_depth::Int = 10, metric = :diagonal, adtype = nothing) = NUTS(Float64(δ), max_depth, metric == :dense)
+NUTS(n_adapts::Integer, δ::Real; kw...) = NUTS(δ; kw...)
+
+"""
+    AbstractGibbsKernel
+
+Supertype of Gibbs kernels: samplers that draw a block of a [`Gibbs`](@ref) sampler directly
+(discrete latent states, conjugate updates, forward-filtering backward-sampling). A subtype
+implements [`gibbs_step`](@ref).
+"""
+abstract type AbstractGibbsKernel end
+
+"""
+    ModelConditional(model, values)
+
+What a [`gibbs_step`](@ref) call conditions on: `cond.values` (the current value of every
+parameter) and `cond.model` (its `args` hold the data).
+"""
+struct ModelConditional
+    model
+    values
+end
+
+"""
+    gibbs_step(rng, kernel, names, cond::ModelConditional) -> NamedTuple
+
+Draw new values for the block `names` (a tuple of Symbols) given the rest of the state in
+`cond`. Define a method for your [`AbstractGibbsKernel`](@ref) subtype; return a NamedTuple with
+exactly the keys in `names`.
+"""
+function gibbs_step(rng, k, names, cond)
+    error("gibbs_step: no method for the kernel " * string(typeof(k)) * "; define gibbs_step(rng, k::" * string(typeof(k)) * ", names, cond::ModelConditional)")
+end
+
+"""
+    logjoint(cond::ModelConditional; overrides...) -> Float64
+
+The model's log joint density at the current values, with the parameters given as keywords
+replaced: a Metropolis kernel can score a proposal with `logjoint(cond; z = z_new)`.
+"""
+logjoint(c::ModelConditional; kw...) = logjoint(c.model, merge(c.values, NamedTuple(kw)))
+
+"""
+    ConjugateGibbs(name, family, prior, count; n = nothing, collect = identity)
+
+A Gibbs kernel that draws the block `name` from a conjugate Beta full conditional (`family =
+:beta`, `prior = (a, b)`): `count(cond)` returns `(successes, failures)` given the
+[`ModelConditional`](@ref). With `n`, `count(cond, k)` is called for `k in 1:n` and `collect`
+turns the draws into the block's value.
+"""
+struct ConjugateGibbs <: AbstractGibbsKernel
+    name::Symbol
+    family::Symbol
+    prior
+    count
+    n
+    collect
+end
+function ConjugateGibbs(name::Symbol, family::Symbol, prior, count; n = nothing, collect = identity)
+    family == :beta || error("ConjugateGibbs: the family must be :beta (Dirichlet is not available in Tuar yet)")
+    return ConjugateGibbs(name, family, prior, count, n, collect)
+end
+ConjugateGibbs(count::Function, name::Symbol, family::Symbol, prior; kw...) = ConjugateGibbs(name, family, prior, count; kw...)
+
+function gibbs_step(rng, k::ConjugateGibbs, names, c::ModelConditional)
+    draw = s -> rand(rng, Beta(k.prior[1] + s[1], k.prior[2] + s[2]))
+    v = k.n === nothing ? draw(k.count(c)) : k.collect([draw(k.count(c, i)) for i in 1:k.n])
+    return NamedTuple{(k.name,)}((v,))
+end
+
+struct GibbsBlock
+    names::Vector{Symbol}
+    kernel
+end
+
+"""
+    Gibbs(pairs::Pair...)
+
+A Gibbs sampler that updates blocks of variables in turn, once each per sweep. Each pair maps a
+variable name, or a tuple of names, to the sampler for that block: `NUTS()` (one NUTS step on
+the block's continuous parameters, the others held fixed; its warm-up runs over the first
+`n_adapts` sweeps) or a Gibbs kernel ([`AbstractGibbsKernel`](@ref)).
+
+```julia
+spl = Gibbs((:α, :β) => NUTS(), :z => AllocationKernel())
+chn = sample(model, spl, 1000; n_adapts = 500, discard_initial = 500)
+```
+"""
+struct Gibbs
+    blocks::Vector{GibbsBlock}
+end
+function Gibbs(p::Pair, ps::Pair...)
+    blocks = GibbsBlock[]
+    for q in (p, ps...)
+        ns = q.first isa Symbol ? [q.first] : Symbol[s for s in q.first]
+        push!(blocks, GibbsBlock(ns, q.second))
+    end
+    return Gibbs(blocks)
+end
+
+struct MCMCSerial end
+struct MCMCThreads end
+struct MCMCDistributed end
+
+# ------------------------------------------------------------------------------ sampling
+
+"""
+    sample([rng,] model, sampler, N[, MCMCSerial() | MCMCThreads(), nchains]; kwargs...)
+
+Draw `N` samples of `model`'s parameters with `NUTS()` or a [`Gibbs`](@ref) sampler; returns a
+[`SymChain`](@ref). Keywords:
+
+- `n_adapts`: warm-up iterations (NUTS: default `min(1000, N ÷ 2)`, never kept; Gibbs: default
+  0, the sweeps over which each NUTS block adapts).
+- `discard_initial`: Gibbs sweeps run and dropped before the `N` kept ones (default 0).
+- `thinning`: keep every `thinning`-th iteration.
+- `init`: starting values by name, on their own scale. Continuous parameters otherwise start
+  uniform on (-2, 2) on the unconstrained scale (Stan's rule), discrete ones at a draw from their
+  prior.
+
+Several chains run one after the other.
+"""
+sample(m::Model, spl, N::Integer; kw...) = sample(Random.default_rng(), m, spl, N; kw...)
+sample(m::Model, spl, ens, N::Integer, nchains::Integer; kw...) = sample(Random.default_rng(), m, spl, ens, N, nchains; kw...)
+function sample(rng::AbstractRNG, m::Model, spl, N::Integer; kw...)
+    return _ppl_chain(m, [_ppl_run(rng, m, spl, Int(N); kw...)], spl)
+end
+function sample(rng::AbstractRNG, m::Model, spl, ens, N::Integer, nchains::Integer; kw...)
+    (ens isa MCMCSerial || ens isa MCMCThreads || ens isa MCMCDistributed) || error("sample: use MCMCSerial() or MCMCThreads() for several chains")
+    return _ppl_chain(m, [_ppl_run(rng, m, spl, Int(N); kw...) for _ in 1:nchains], spl)
+end
+
+_ppl_seed(rng) = floor(Int, rand(rng) * 4.0e15) + 1
+
+# One chain: (draws as NamedTuples, log joint per draw, NUTS statistics or nothing, seconds)
+function _ppl_run(rng, m::Model, spl::NUTS, N::Int; n_adapts::Int = min(1000, N ÷ 2), discard_initial::Int = n_adapts,
+                  thinning::Int = 1, init = NamedTuple{()}(()), progress = false, kw...)
+    t0 = time()
+    rec = _ppl_trace(rng, m, init)
+    ps = Symbol[]
+    for n in rec.names
+        n in ps || push!(ps, n)
+    end
+    θ0 = _ppl_theta0(rec, ps)
+    vals0 = _ppl_collect(rec)
+    lpf, fixed = _ppl_compile(m, :lp, ps)
+    valf, _ = _ppl_compile(m, :values, ps)
+    fv = _ppl_fixvals(m, fixed, vals0)
+    args = values(m.args)
+    f = θ -> value_and_gradient(lpf, θ, fv..., args...)
+    extra = max(0, discard_initial - n_adapts)
+    r = _nuts(f, θ0; warmup = n_adapts, iter = N + extra, thin = thinning, seed = _ppl_seed(rng), delta = spl.δ,
+              max_depth = spl.max_depth, dense = spl.dense)
+    draws = Any[]
+    lps = Float64[]
+    for k in (extra + 1):(N + extra)
+        v, lp = _ppl_unpack(valf, r.draws[k, :], fv, args)
+        push!(draws, v)
+        push!(lps, lp)
+    end
+    return (draws, lps, r.stats[(extra + 1):(N + extra), :], time() - t0)
+end
+
+function _ppl_run(rng, m::Model, spl::Gibbs, N::Int; n_adapts::Int = 0, discard_initial::Int = 0, thinning::Int = 1,
+                  init = NamedTuple{()}(()), progress = false, kw...)
+    t0 = time()
+    rec = _ppl_trace(rng, m, init)
+    vals = _ppl_collect(rec)
+    ps = [k for k in keys(vals)]
+    owner = Dict{Symbol,Int}()
+    for (j, b) in enumerate(spl.blocks)
+        for n in b.names
+            haskey(owner, n) && error("Gibbs: `" * string(n) * "` is in more than one block")
+            n in ps || error("Gibbs: `" * string(n) * "` is not a parameter of the model (parameters: " * join([string(p) for p in ps], ", ") * ")")
+            owner[n] = j
+        end
+    end
+    left = [string(p) for p in ps if !haskey(owner, p)]
+    isempty(left) || error("Gibbs: every parameter needs a block; not in any: " * join(left, ", "))
+    args = values(m.args)
+    nb = length(spl.blocks)
+    θs = Vector{Any}(undef, nb)
+    sts = Vector{Any}(undef, nb)
+    lpfs = Vector{Any}(undef, nb)
+    valfs = Vector{Any}(undef, nb)
+    fixeds = Vector{Any}(undef, nb)
+    for (j, b) in enumerate(spl.blocks)
+        b.kernel isa NUTS || continue
+        θs[j] = _ppl_theta0(rec, b.names)
+        sts[j] = _nuts_state(length(θs[j]); warmup = n_adapts, delta = b.kernel.δ, max_depth = b.kernel.max_depth, dense = b.kernel.dense)
+        lpfs[j], fixeds[j] = _ppl_compile(m, :lp, b.names)
+        valfs[j], _ = _ppl_compile(m, :values, b.names)
+    end
+    draws = Any[]
+    for it in 1:(discard_initial + N * thinning)
+        for (j, b) in enumerate(spl.blocks)
+            if b.kernel isa NUTS
+                fv = _ppl_fixvals(m, fixeds[j], vals)
+                lpf = lpfs[j]
+                f = θ -> value_and_gradient(lpf, θ, fv..., args...)
+                θn, stn, _ = _nuts_step(f, θs[j], sts[j], _ppl_seed(rng))
+                θs[j] = θn
+                sts[j] = stn
+                bv, _ = _ppl_unpack(valfs[j], θn, fv, args)
+                vals = merge(vals, bv)
+            else
+                nv = gibbs_step(rng, b.kernel, Tuple(b.names), ModelConditional(m, vals))
+                Set([k for k in keys(nv)]) == Set(b.names) ||
+                    error("gibbs_step for the block (" * join([string(n) for n in b.names], ", ") * ") must return a NamedTuple with exactly those keys")
+                vals = merge(vals, nv)
+            end
+        end
+        if it > discard_initial && (it - discard_initial) % thinning == 0
+            push!(draws, vals)
+        end
+    end
+    lps = [logjoint(m, v) for v in draws]
+    return (draws, lps, nothing, time() - t0)
+end
+
+_ppl_run(rng, m::Model, spl, N::Int; kw...) = error("sample: unknown sampler " * string(typeof(spl)) * "; use NUTS() or Gibbs(...)")
+
+# ------------------------------------------------------------------------------ chains
+
+"""
+    SymChain
+
+What [`sample`](@ref) returns. `chn[:μ]` is a (draws × chains) matrix of `μ`'s draws; for a
+vector-valued parameter each entry is a whole vector. `chn[:logjoint]` holds each draw's log joint
+density; NUTS runs also have `:acceptance_rate`, `:step_size`, `:tree_depth`, `:n_steps`,
+`:numerical_error` and `:hamiltonian_energy`.
+"""
+struct SymChain
+    params::Vector{Symbol}
+    extras::Vector{Symbol}
+    data::Dict{Symbol,Any}
+    ndraws::Int
+    nchains::Int
+    sampler::String
+    stats       # NUTS: (all draws) × 7 in Stan's order, else nothing
+    times       # chains × 2 (warm-up, sampling) or nothing
+end
+
+Base.getindex(c::SymChain, name::Symbol) = haskey(c.data, name) ? c.data[name] :
+    error("the chain has no `" * string(name) * "`; it has " * join([string(k) for k in vcat(c.params, c.extras)], ", "))
+Base.keys(c::SymChain) = vcat(c.params, c.extras)
+Base.size(c::SymChain) = (c.ndraws, c.nchains)
+Base.haskey(c::SymChain, name::Symbol) = haskey(c.data, name)
+
+const _PPL_STAT_NAMES = [:logjoint_unconstrained, :acceptance_rate, :step_size, :tree_depth, :n_steps, :numerical_error, :hamiltonian_energy]
+
+function _ppl_chain(m::Model, runs, spl)
+    nc = length(runs)
+    nd = length(runs[1][1])
+    first_draw = runs[1][1][1]
+    params = [k for k in keys(first_draw)]
+    data = Dict{Symbol,Any}()
+    for p in params
+        v1 = first_draw[p]
+        A = Matrix{typeof(v1)}(undef, nd, nc)
+        for c in 1:nc, i in 1:nd
+            A[i, c] = runs[c][1][i][p]
+        end
+        data[p] = A
+    end
+    L = zeros(nd, nc)
+    for c in 1:nc
+        L[:, c] = runs[c][2]
+    end
+    data[:logjoint] = L
+    extras = [:logjoint]
+    stats = nothing
+    times = nothing
+    if runs[1][3] !== nothing
+        stats = vcat([r[3] for r in runs]...)
+        for (j, s) in enumerate(_PPL_STAT_NAMES)
+            j == 1 && continue
+            data[s] = reshape(stats[:, j], nd, nc)
+            push!(extras, s)
+        end
+        times = zeros(nc, 2)
+        for c in 1:nc
+            times[c, 2] = runs[c][4]
+        end
+    end
+    name = spl isa NUTS ? "NUTS" : "Gibbs (" * join([join([string(n) for n in b.names], ", ") * " => " * (b.kernel isa NUTS ? "NUTS" : string(typeof(b.kernel))) for b in spl.blocks], "; ") * ")"
+    return SymChain(params, extras, data, nd, nc, name, stats, times)
+end
+
+# Rows of the summary: one per continuous scalar parameter or element of a vector parameter
+# (the first `_PPL_MAX_ROWS` of a long vector). Discrete parameters (latent indicators,
+# counts) are listed by name instead: their draws are in the chain (`ch[:z]`).
+const _PPL_MAX_ROWS = 20
+
+function _ppl_rows(c::SymChain)
+    labels = String[]
+    st = Any[]
+    notes = String[]
+    discrete = String[]
+    for p in c.params
+        A = c.data[p]
+        v1 = A[1, 1]
+        if v1 isa Integer
+            push!(discrete, string(p))
+        elseif v1 isa Real
+            push!(labels, string(p))
+            push!(st, _ppl_stat(Float64.(A)))
+        elseif v1 isa AbstractVector && length(v1) > 0 && v1[1] isa Integer
+            push!(discrete, string(p, " (", length(v1), ")"))
+        elseif v1 isa AbstractVector && length(v1) > 0 && v1[1] isa Real
+            n = length(v1) > _PPL_MAX_ROWS ? _PPL_MAX_ROWS ÷ 2 : length(v1)
+            for j in 1:n
+                M = zeros(c.ndraws, c.nchains)
+                for k in 1:c.nchains, i in 1:c.ndraws
+                    M[i, k] = A[i, k][j]
+                end
+                push!(labels, string(p, "[", j, "]"))
+                push!(st, _ppl_stat(M))
+            end
+            n < length(v1) && push!(notes, string(p, "[", n + 1, ":", length(v1), "] not shown (ch[:", p, "])"))
+        end
+    end
+    isempty(discrete) || push!(notes, "Discrete, not summarised: " * join(discrete, ", "))
+    return labels, st, notes
+end
+
+function _ppl_stat(M)
+    x = vec(M)
+    mu = sum(x) / length(x)
+    sd = length(x) > 1 ? sqrt(sum(abs2, x .- mu) / (length(x) - 1)) : NaN
+    return (mu, sd, quantile(x, 0.025), quantile(x, 0.25), quantile(x, 0.75), quantile(x, 0.975), _rhat(M), _ess_bulk(M), _ess_tail(M))
+end
+
+function _ppl_chain_text(ui::_UI, c::SymChain)
+    labels, st, notes = _ppl_rows(c)
+    key = s -> _sty(ui, s; color = _UI_KEY)
+    b = IOBuffer()
+    println(b, _ui_key(ui, "Sampler"), _sty(ui, c.sampler; bold = true), key(" · " * string(c.nchains) * (c.nchains == 1 ? " chain × " : " chains × ") * string(c.ndraws) * " draws"))
+    println(b)
+    if isempty(labels)
+        println(b, key("(no continuous parameters to summarise)"))
+        foreach(n -> println(b, key(n)), notes)
+        return String(take!(b))
+    end
+    tab = _brm_table(ui, labels, st, nothing, c.nchains)
+    println(b, tab)
+    foreach(n -> println(b, key(n)), notes)
+    if c.stats !== nothing
+        print(b, _ui_items(ui, _sampler_items(ui, c.stats, c.times, nothing), max(_table_width(tab), 60)))
+    end
+    return String(take!(b))
+end
+Base.show(io::IO, c::SymChain) = print(io, _ppl_chain_text(_ui_plain(), c))
+_show_plain(io, c::SymChain) = print(io, _ppl_chain_text(_ui_display(), c))

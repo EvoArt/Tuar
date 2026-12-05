@@ -159,6 +159,18 @@ pub fn from_value(it: &mut Interp, v: &Value) -> Expr {
 
 /// The macro a macro call names, as (function, module it was defined in).
 pub fn find_macro(it: &mut Interp, name: &Expr) -> Option<(u32, usize)> {
+    // a macro the standard library defines (`@model`), loaded on first use
+    let short = match name {
+        Expr::Sym(s) => Some(s.as_str()),
+        Expr::Node(h, a) if h == "." && a.len() == 2 => match &a[1] {
+            Expr::Node(q, y) if (q == "inert" || q == "quote") && y.len() == 1 => y[0].as_sym(),
+            e => e.as_sym(),
+        },
+        _ => None,
+    };
+    if let Some(s) = short.filter(|s| s.starts_with('@')).map(str::to_string) {
+        let _ = it.load_stdlib_name(&s);
+    }
     if it.macro_modules.is_empty() {
         return None;
     }

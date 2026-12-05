@@ -1208,6 +1208,9 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             Ty::Bottom => Ty::Bottom,
             Ty::K(k) => return bail(format!("loop over {}", k.name())),
         },
+        // `v[g]` with an Int vector `g`, while flattening for AD only: `ad::expand_gathers` turns
+        // it into a loop of scalar reads (compiled code without AD leaves it to the runtime)
+        Op::Index(a, idx) if jit.ad_fusing && idx.len() == 1 && ty(&idx[0]) == Ty::K(Kind::VecI) && matches!(ty(a), Ty::K(Kind::VecF | Kind::VecI | Kind::VecB)) => ty(a),
         Op::Index(a, idx) | Op::Elt(a, idx) => {
             ints(idx)?;
             match (ty(a), idx.len()) {

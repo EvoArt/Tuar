@@ -725,6 +725,9 @@ minimum(d::Bernoulli) = 0
 maximum(d::Bernoulli) = 1
 pdf(d::Bernoulli, x::Real) = x == 0 ? 1 - d.p : (x == 1 ? d.p : 0.0)
 logpdf(d::Bernoulli, x::Real) = log(pdf(d, x))
+# (a Bool outcome without comparing it to integers, which compiled code and the AD need)
+pdf(d::Bernoulli, x::Bool) = x ? d.p : 1 - d.p
+logpdf(d::Bernoulli, x::Bool) = log(x ? d.p : 1 - d.p)
 cdf(d::Bernoulli, x::Real) = x < 0 ? 0.0 : (x < 1 ? 1 - d.p : 1.0)
 ccdf(d::Bernoulli, x::Real) = x < 0 ? 1.0 : (x < 1 ? d.p : 0.0)
 quantile(d::Bernoulli, p::Real) = 0 <= p <= 1 ? (p <= 1 - d.p ? 0.0 : 1.0) : NaN
@@ -1270,6 +1273,8 @@ maximum(d::BernoulliLogit) = true
 insupport(d::BernoulliLogit, x::Real) = x == 0 || x == 1
 pdf(d::BernoulliLogit, x::Real) = x == 0 ? failprob(d) : (x == 1 ? succprob(d) : 0.0)
 logpdf(d::BernoulliLogit, x::Real) = x == 0 ? logfailprob(d) : (x == 1 ? logsuccprob(d) : -Inf)
+pdf(d::BernoulliLogit, x::Bool) = x ? succprob(d) : failprob(d)
+logpdf(d::BernoulliLogit, x::Bool) = x ? logsuccprob(d) : logfailprob(d)
 cdf(d::BernoulliLogit, x::Real) = x < 0 ? 0.0 : (x < 1 ? failprob(d) : 1.0)
 ccdf(d::BernoulliLogit, x::Real) = x < 0 ? 1.0 : (x < 1 ? succprob(d) : 0.0)
 logcdf(d::BernoulliLogit, x::Real) = x < 0 ? -Inf : (x < 1 ? logfailprob(d) : 0.0)

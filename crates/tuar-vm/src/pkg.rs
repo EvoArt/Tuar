@@ -396,6 +396,46 @@ pub fn find_package(name: &str, start: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+/// What a `Project.toml` says Tuar should use in place of Julia package `name`, if anything:
+/// `"stdlib"` (Tuar's standard-library module of the same name), `"stdlib:M"` (module `M`), or
+/// the name of another package. Asked, in order:
+///
+/// 1. the package being loaded (`loader`, a file inside it), then the active environments, in a
+///    table `[tuar.replace]` with `name = "..."`: a user of `name` asks for the replacement;
+/// 2. the package itself, `[tuar]` with `replace = "..."`: its maintainer says Tuar has its own.
+pub fn replacement(name: &str, start: &Path, loader: Option<&Path>) -> Option<String> {
+    let in_table = |dir: &Path| -> Option<String> {
+        let proj = read_toml(dir, &["JuliaProject.toml", "Project.toml"])?;
+        let s = proj.iter().find(|s| !s.array && s.header.len() == 2 && s.header[0] == "tuar" && s.header[1] == "replace")?;
+        s.get(name).and_then(TomlVal::as_str).map(str::to_string)
+    };
+    // the package directory around a file (the nearest folder with a Project.toml)
+    if let Some(mut d) = loader.and_then(Path::parent) {
+        loop {
+            if d.join("Project.toml").is_file() || d.join("JuliaProject.toml").is_file() {
+                if let Some(r) = in_table(d) {
+                    return Some(r);
+                }
+                break;
+            }
+            match d.parent() {
+                Some(p) => d = p,
+                None => break,
+            }
+        }
+    }
+    for env in environments(start) {
+        if let Some(r) = in_table(&env) {
+            return Some(r);
+        }
+    }
+    let entry = find_package(name, start).ok()?;
+    let dir = entry.parent()?.parent()?;
+    let proj = read_toml(dir, &["JuliaProject.toml", "Project.toml"])?;
+    let s = proj.iter().find(|s| !s.array && s.header.len() == 1 && s.header[0] == "tuar")?;
+    s.get("replace").and_then(TomlVal::as_str).map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

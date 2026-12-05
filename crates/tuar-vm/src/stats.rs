@@ -221,8 +221,39 @@ fn b_mean(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     if let Some(x) = f64_slice(&a[0]) {
         return Ok(Value::Float(mean(x)));
     }
+    if let Some(v) = elementwise(it, &a[0].clone(), mean)? {
+        return Ok(v);
+    }
     let x = f64s(it, &a[0])?;
     Ok(Value::Float(mean(&x)))
+}
+
+/// For an array whose elements are numeric arrays of one shape (draws of a vector parameter):
+/// the values at each position across the elements, and that shape. Julia's `mean`, `var` and
+/// `std` work elementwise on these.
+fn nested_columns(it: &mut Interp, v: &Value) -> Result<Option<(Vec<Vec<f64>>, Vec<usize>)>, Ctrl> {
+    let Value::Arr(a) = v else { return Ok(None) };
+    let ArrData::Any(d) = &a.data else { return Ok(None) };
+    let Some(Value::Arr(first)) = d.first() else { return Ok(None) };
+    let dims = first.dims.clone();
+    let n: usize = dims.iter().product();
+    let mut cols = vec![Vec::with_capacity(d.len()); n];
+    for x in d.iter() {
+        match x {
+            Value::Arr(e) if e.dims == dims => {
+                for (c, y) in cols.iter_mut().zip(f64s(it, x)?) {
+                    c.push(y);
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some((cols, dims)))
+}
+
+/// `f` applied to each position of an array of arrays (see `nested_columns`), or None.
+fn elementwise(it: &mut Interp, v: &Value, f: impl Fn(&[f64]) -> f64) -> Result<Option<Value>, Ctrl> {
+    Ok(nested_columns(it, v)?.map(|(cols, dims)| arr(cols.iter().map(|c| f(c)).collect(), dims)))
 }
 
 /// The elements of a Float64 array, borrowed (no copy).
@@ -272,6 +303,10 @@ fn b_var(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     if let Some(x) = f64_slice(&a[0]) {
         return Ok(Value::Float(variance(x, corrected(kw))));
     }
+    let cor = corrected(kw);
+    if let Some(v) = elementwise(it, &a[0].clone(), |c| variance(c, cor))? {
+        return Ok(v);
+    }
     let x = f64s(it, &a[0])?;
     Ok(Value::Float(variance(&x, corrected(kw))))
 }
@@ -284,6 +319,10 @@ fn b_std(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     }
     if let Some(x) = f64_slice(&a[0]) {
         return Ok(Value::Float(variance(x, corrected(kw)).sqrt()));
+    }
+    let cor = corrected(kw);
+    if let Some(v) = elementwise(it, &a[0].clone(), |c| variance(c, cor).sqrt())? {
+        return Ok(v);
     }
     let x = f64s(it, &a[0])?;
     Ok(Value::Float(variance(&x, corrected(kw)).sqrt()))

@@ -390,16 +390,17 @@ impl Interp {
             if path.is_empty() {
                 continue;
             }
+            self.apply_replacement(path[0], line)?;
             // `import Base.show` / `import X.f`: one name, like `import Base: show`
             let (path, single): (Vec<&str>, Option<&str>) = if names.is_empty() && head == "import" && path.len() >= 2 && path[0] != "." {
-                let known = crate::lower::KNOWN_MODULES.contains(&path[0]);
+                let known = crate::lower::is_known_module(path[0]);
                 let is_module = !known && self.locate_module_path(&path, line).is_ok();
                 if is_module { (path, None) } else { (path[..path.len() - 1].to_vec(), Some(path[path.len() - 1])) }
             } else {
                 (path, None)
             };
             let first = path[0];
-            if crate::lower::KNOWN_MODULES.contains(&first) {
+            if crate::lower::is_known_module(first) {
                 // Tuar's standard library (`Base`, `Base.Iterators`, `Statistics`, ...): names are
                 // already visible; `using X: a` / `import X: a` still bind `a` (CSV.read is
                 // `_CSV_read`)
@@ -463,6 +464,33 @@ impl Interp {
             i += 1;
         }
         Ok(m)
+    }
+
+    /// If a `Project.toml` asks for package `name` to be replaced (`crate::pkg::replacement`), make
+    /// the replacement what `name` means from now on: Tuar's standard library, or another package.
+    fn apply_replacement(&mut self, name: &str, line: u32) -> Result<(), TuarError> {
+        if name == "." || crate::lower::is_known_module(name) || self.find_module(name).is_some() {
+            return Ok(());
+        }
+        if self.loading_packages.is_empty() {
+            self.pkg_start = Some(start_dir(&self.file));
+        }
+        let start = self.pkg_start.clone().unwrap_or_else(|| start_dir(&self.file));
+        let loader = (!self.loading_packages.is_empty()).then(|| PathBuf::from(&self.file));
+        let Some(r) = crate::pkg::replacement(name, &start, loader.as_deref()) else { return Ok(()) };
+        if let Some(rest) = r.strip_prefix("stdlib") {
+            let target = rest.strip_prefix(':').unwrap_or(name).trim();
+            let provided = crate::lower::KNOWN_MODULES.contains(&target) || crate::interp::STDLIB.iter().any(|(_, _, ms, _)| ms.contains(&target));
+            if !rest.is_empty() && !rest.starts_with(':') || !provided {
+                return Err(TuarError::new(format!("Project.toml asks for `{name}` to be replaced by \"{r}\", but Tuar's standard library has no module `{target}`"), line));
+            }
+            crate::lower::add_known_module(name);
+            crate::lower::add_known_module(target);
+            return Ok(());
+        }
+        let m = self.load_package(r.trim(), line)?;
+        self.packages.insert(name.to_string(), m);
+        Ok(())
     }
 
     /// Load package `name` from the Julia environment (docs/packages.md): run its `src/<name>.jl`,

@@ -469,6 +469,293 @@ fn chol_upper(c: &[f64], d: usize) -> Option<Vec<f64>> {
     Some(u)
 }
 
+/// Stan's windowed warm-up: dual averaging of the step size and the metric estimated over
+/// windows (init_buffer 75, term_buffer 50, base window 25 doubling). One `update` per warm-up
+/// transition, in order.
+struct Adapt {
+    d: usize,
+    nwarm: usize,
+    delta: f64,
+    dense: bool,
+    it: usize,
+    ib: usize,
+    tb: usize,
+    w0: usize,
+    win_end: usize,
+    win_size: usize,
+    n_w: usize,
+    wmean: Vec<f64>,
+    wm2: Vec<f64>,
+    wcov: Vec<f64>,
+    da: DualAvg,
+}
+
+impl Adapt {
+    fn new(d: usize, s: &Settings, eps: f64) -> Adapt {
+        let nwarm = s.nwarm;
+        let (mut ib, mut tb, mut w0) = (75usize, 50usize, 25usize);
+        if nwarm < 20 {
+            ib = nwarm;
+            tb = 0;
+            w0 = 0;
+        } else if ib + tb + w0 > nwarm {
+            ib = (0.15 * nwarm as f64).round() as usize;
+            tb = (0.1 * nwarm as f64).round() as usize;
+            w0 = nwarm - ib - tb;
+        }
+        Adapt {
+            d,
+            nwarm,
+            delta: s.delta,
+            dense: s.dense,
+            it: 0,
+            ib,
+            tb,
+            w0,
+            win_end: ib + w0,
+            win_size: w0,
+            n_w: 0,
+            wmean: vec![0.0; d],
+            wm2: vec![0.0; d],
+            wcov: vec![0.0; if s.dense { d * d } else { 0 }],
+            da: DualAvg::new(eps, s.delta),
+        }
+    }
+
+    /// After warm-up transition number `self.it + 1`, with its acceptance statistic.
+    fn update<F: FnMut(&[f64], &mut [f64]) -> f64>(&mut self, st: &mut Nuts<F>, acc: f64) {
+        self.it += 1;
+        let (it, d, nwarm, tb) = (self.it, self.d, self.nwarm, self.tb);
+        st.eps = self.da.update(acc);
+        if !(self.w0 > 0 && self.ib < it && it <= nwarm - tb) {
+            return;
+        }
+        self.n_w += 1;
+        let n_w = self.n_w;
+        let x = &st.a[0..d];
+        if self.dense {
+            // Welford covariance: M2 += (x - mean_old)(x - mean_new)'
+            let mut wdel = vec![0.0; d];
+            for i in 0..d {
+                wdel[i] = x[i] - self.wmean[i];
+                self.wmean[i] += wdel[i] / n_w as f64;
+            }
+            for j in 0..d {
+                let xj = x[j] - self.wmean[j];
+                for i in 0..d {
+                    self.wcov[i + j * d] += wdel[i] * xj;
+                }
+            }
+        } else {
+            for i in 0..d {
+                let del = x[i] - self.wmean[i];
+                self.wmean[i] += del / n_w as f64;
+                self.wm2[i] += del * (x[i] - self.wmean[i]);
+            }
+        }
+        if it == self.win_end {
+            // new metric (Stan's regularisation towards 1e-3), restart the step size
+            let nf = n_w as f64;
+            let sh = nf / (nf + 5.0);
+            let reg = 1e-3 * (5.0 / (nf + 5.0));
+            if self.dense {
+                let mut c = vec![0.0; d * d];
+                let den = (n_w.max(2) - 1) as f64;
+                for j in 0..d {
+                    for i in 0..d {
+                        c[i + j * d] = sh * (self.wcov[i + j * d] + self.wcov[j + i * d]) / 2.0 / den;
+                    }
+                    c[j + j * d] += reg;
+                }
+                if let Some(u) = chol_upper(&c, d) {
+                    st.minv_d = c;
+                    st.u = u;
+                }
+                self.wcov.fill(0.0);
+            } else {
+                for i in 0..d {
+                    let v = if n_w > 1 { self.wm2[i] / (nf - 1.0) } else { 1.0 };
+                    st.minv[i] = sh * v + reg;
+                }
+            }
+            self.n_w = 0;
+            self.wmean.fill(0.0);
+            self.wm2.fill(0.0);
+            st.init_stepsize();
+            self.da = DualAvg::new(st.eps, self.delta);
+            self.win_size *= 2;
+            let mut next_end = self.win_end + self.win_size;
+            // stretch the last window to the terminal buffer
+            if next_end + 2 * self.win_size > nwarm - tb {
+                next_end = nwarm - tb;
+            }
+            self.win_end = next_end;
+        }
+    }
+}
+
+/// The state a Gibbs block's NUTS sampler keeps between sweeps, as one `Vector{Float64}` so Tuar
+/// code can carry it as a value: settings, iteration, step size, dual averaging, the warm-up
+/// windows and the metric. Everything else is rebuilt at each step (the other blocks may have
+/// changed the log density since the last one).
+pub struct StepState {
+    pub s: Settings,
+    pub iter: usize,
+    eps: f64,
+    minv: Vec<f64>,
+    minv_d: Vec<f64>,
+    u: Vec<f64>,
+    ad: Option<Adapt>,
+}
+
+const HDR: usize = 20;
+
+impl StepState {
+    pub fn new(d: usize, s: Settings) -> StepState {
+        let (minv_d, u) = if s.dense {
+            let mut eye = vec![0.0; d * d];
+            for i in 0..d {
+                eye[i + i * d] = 1.0;
+            }
+            (eye.clone(), eye)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        StepState { s, iter: 0, eps: 1.0, minv: vec![1.0; d], minv_d, u, ad: None }
+    }
+
+    pub fn to_vec(&self) -> Vec<f64> {
+        let d = self.minv.len();
+        let mut v = vec![0.0; HDR];
+        v[0] = d as f64;
+        v[1] = self.s.nwarm as f64;
+        v[2] = self.s.delta;
+        v[3] = self.s.max_depth as f64;
+        v[4] = self.s.dense as u8 as f64;
+        v[5] = self.iter as f64;
+        v[6] = self.eps;
+        v.extend_from_slice(&self.minv);
+        v.extend_from_slice(&self.minv_d);
+        v.extend_from_slice(&self.u);
+        if let Some(a) = &self.ad {
+            v[7] = 1.0;
+            for (k, x) in [a.da.mu, a.da.lebar, a.da.hbar, a.da.k as f64, a.it as f64, a.ib as f64, a.tb as f64, a.w0 as f64, a.win_end as f64, a.win_size as f64, a.n_w as f64]
+                .into_iter()
+                .enumerate()
+            {
+                v[8 + k] = x;
+            }
+            v.extend_from_slice(&a.wmean);
+            v.extend_from_slice(&a.wm2);
+            v.extend_from_slice(&a.wcov);
+        }
+        v
+    }
+
+    pub fn from_vec(v: &[f64]) -> Option<StepState> {
+        if v.len() < HDR {
+            return None;
+        }
+        let d = v[0] as usize;
+        let dense = v[4] != 0.0;
+        let s = Settings { nwarm: v[1] as usize, nkeep: 0, thin: 1, delta: v[2], max_depth: v[3] as usize, dense };
+        let dd = if dense { d * d } else { 0 };
+        let mut p = HDR;
+        let mut take = |n: usize| -> Option<Vec<f64>> {
+            let x = v.get(p..p + n)?.to_vec();
+            p += n;
+            Some(x)
+        };
+        let minv = take(d)?;
+        let minv_d = take(dd)?;
+        let u = take(dd)?;
+        let ad = if v[7] != 0.0 {
+            let (wmean, wm2, wcov) = (take(d)?, take(d)?, take(dd)?);
+            Some(Adapt {
+                d,
+                nwarm: s.nwarm,
+                delta: s.delta,
+                dense,
+                it: v[12] as usize,
+                ib: v[13] as usize,
+                tb: v[14] as usize,
+                w0: v[15] as usize,
+                win_end: v[16] as usize,
+                win_size: v[17] as usize,
+                n_w: v[18] as usize,
+                wmean,
+                wm2,
+                wcov,
+                da: DualAvg { mu: v[8], lebar: v[9], hbar: v[10], k: v[11] as usize, delta: s.delta },
+            })
+        } else {
+            None
+        };
+        Some(StepState { s, iter: v[5] as usize, eps: v[6], minv, minv_d, u, ad })
+    }
+}
+
+/// One NUTS transition from `x` for a Gibbs block, warm-up included while `iter < nwarm`. The
+/// first call finds the initial step size. Returns the new point and the transition's statistics
+/// (Stan's `STAT_NAMES`).
+pub fn step<F: FnMut(&[f64], &mut [f64]) -> f64>(f: &mut F, x: &[f64], rng: &mut Xoshiro, ss: &mut StepState) -> Result<(Vec<f64>, [f64; 7]), String> {
+    let d = x.len();
+    let nbuf = NTOP + (ss.s.max_depth + 1) * NLEV;
+    let mut st = Nuts {
+        f,
+        rng,
+        d,
+        a: vec![0.0; nbuf * d],
+        lp: 0.0,
+        minv: std::mem::take(&mut ss.minv),
+        dense: ss.s.dense,
+        minv_d: std::mem::take(&mut ss.minv_d),
+        u: std::mem::take(&mut ss.u),
+        eps: ss.eps,
+        max_depth: ss.s.max_depth,
+        prop_lp: 0.0,
+        n_leapfrog: 0,
+        sum_metro: 0.0,
+        divergent: false,
+        h0: 0.0,
+    };
+    st.a[0..d].copy_from_slice(x);
+    st.lp = st.grad();
+    let restore = |ss: &mut StepState, st: Nuts<F>| {
+        ss.minv = st.minv;
+        ss.minv_d = st.minv_d;
+        ss.u = st.u;
+        ss.eps = st.eps;
+    };
+    if !st.lp.is_finite() {
+        let msg = if ss.iter == 0 { "the log density is not finite at the initial values" } else { "the log density is not finite at the current values" };
+        restore(ss, st);
+        return Err(msg.into());
+    }
+    if ss.iter == 0 {
+        st.init_stepsize();
+        if ss.s.nwarm > 0 {
+            ss.ad = Some(Adapt::new(d, &ss.s, st.eps));
+        }
+    }
+    let (dep, nl, acc, div, en) = st.transition();
+    ss.iter += 1;
+    if ss.iter <= ss.s.nwarm {
+        if let Some(ad) = ss.ad.as_mut() {
+            ad.update(&mut st, acc);
+        }
+        if ss.iter == ss.s.nwarm {
+            if let Some(ad) = ss.ad.take() {
+                st.eps = exp(ad.da.lebar);
+            }
+        }
+    }
+    let xn = st.a[0..d].to_vec();
+    let stats = [st.lp, acc, st.eps, dep as f64, nl as f64, div as u8 as f64, en];
+    restore(ss, st);
+    Ok((xn, stats))
+}
+
 /// Run one chain on `f(x, g) -> log density` (gradient written into g) from `x0`.
 pub fn chain<F: FnMut(&[f64], &mut [f64]) -> f64>(f: &mut F, x0: &[f64], rng: &mut Xoshiro, s: &Settings) -> Result<ChainOut, String> {
     let d = x0.len();
@@ -506,93 +793,13 @@ pub fn chain<F: FnMut(&[f64], &mut [f64]) -> f64>(f: &mut F, x0: &[f64], rng: &m
     }
     let t0 = crate::clock::Instant::now();
     st.init_stepsize();
-    let mut da = DualAvg::new(st.eps, s.delta);
-    // Stan's windows: init_buffer 75, term_buffer 50, base window 25 doubling
-    let nwarm = s.nwarm;
-    let (mut ib, mut tb, mut w0) = (75usize, 50usize, 25usize);
-    if nwarm < 20 {
-        ib = nwarm;
-        tb = 0;
-        w0 = 0;
-    } else if ib + tb + w0 > nwarm {
-        ib = (0.15 * nwarm as f64).round() as usize;
-        tb = (0.1 * nwarm as f64).round() as usize;
-        w0 = nwarm - ib - tb;
-    }
-    let mut win_end = ib + w0;
-    let mut win_size = w0;
-    let mut n_w = 0usize;
-    let mut wmean = vec![0.0; d];
-    let mut wm2 = vec![0.0; d];
-    let mut wcov = vec![0.0; if s.dense { d * d } else { 0 }];
-    let mut wdel = vec![0.0; d];
-    for it in 1..=nwarm {
+    let mut ad = Adapt::new(d, s, st.eps);
+    for _ in 1..=s.nwarm {
         let (_, _, acc, _, _) = st.transition();
-        st.eps = da.update(acc);
-        if w0 > 0 && ib < it && it <= nwarm - tb {
-            n_w += 1;
-            let x = &st.a[0..d];
-            if s.dense {
-                // Welford covariance: M2 += (x - mean_old)(x - mean_new)'
-                for i in 0..d {
-                    wdel[i] = x[i] - wmean[i];
-                    wmean[i] += wdel[i] / n_w as f64;
-                }
-                for j in 0..d {
-                    let xj = x[j] - wmean[j];
-                    for i in 0..d {
-                        wcov[i + j * d] += wdel[i] * xj;
-                    }
-                }
-            } else {
-                for i in 0..d {
-                    let del = x[i] - wmean[i];
-                    wmean[i] += del / n_w as f64;
-                    wm2[i] += del * (x[i] - wmean[i]);
-                }
-            }
-            if it == win_end {
-                // new metric (Stan's regularisation towards 1e-3), restart the step size
-                let nf = n_w as f64;
-                let sh = nf / (nf + 5.0);
-                let reg = 1e-3 * (5.0 / (nf + 5.0));
-                if s.dense {
-                    let mut c = vec![0.0; d * d];
-                    let den = (n_w.max(2) - 1) as f64;
-                    for j in 0..d {
-                        for i in 0..d {
-                            c[i + j * d] = sh * (wcov[i + j * d] + wcov[j + i * d]) / 2.0 / den;
-                        }
-                        c[j + j * d] += reg;
-                    }
-                    if let Some(u) = chol_upper(&c, d) {
-                        st.minv_d = c;
-                        st.u = u;
-                    }
-                    wcov.fill(0.0);
-                } else {
-                    for i in 0..d {
-                        let v = if n_w > 1 { wm2[i] / (nf - 1.0) } else { 1.0 };
-                        st.minv[i] = sh * v + reg;
-                    }
-                }
-                n_w = 0;
-                wmean.fill(0.0);
-                wm2.fill(0.0);
-                st.init_stepsize();
-                da = DualAvg::new(st.eps, s.delta);
-                win_size *= 2;
-                let mut next_end = win_end + win_size;
-                // stretch the last window to the terminal buffer
-                if next_end + 2 * win_size > nwarm - tb {
-                    next_end = nwarm - tb;
-                }
-                win_end = next_end;
-            }
-        }
+        ad.update(&mut st, acc);
     }
-    if nwarm > 0 {
-        st.eps = exp(da.lebar);
+    if s.nwarm > 0 {
+        st.eps = exp(ad.da.lebar);
     }
     let warmup_s = t0.elapsed().as_secs_f64();
     let t1 = crate::clock::Instant::now();

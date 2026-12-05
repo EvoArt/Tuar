@@ -438,6 +438,84 @@ fn b_nuts(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     ]))
 }
 
+/// `_nuts_state(d; warmup, delta, max_depth, dense)`: the starting state of a step-by-step NUTS
+/// sampler (a Gibbs block), as a `Vector{Float64}` (`nuts::StepState`).
+fn b_nuts_state(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    let d = a.first().and_then(|v| v.as_f64()).ok_or_else(|| it.err("_nuts_state(d; warmup, delta, max_depth, dense)"))? as usize;
+    let get = |name: &str, def: f64| kwarg(kw, name).and_then(|v| v.as_f64()).unwrap_or(def);
+    let s = nuts::Settings {
+        nwarm: get("warmup", 0.0) as usize,
+        nkeep: 0,
+        thin: 1,
+        delta: get("delta", 0.8),
+        max_depth: get("max_depth", 10.0) as usize,
+        dense: matches!(kwarg(kw, "dense"), Some(Value::Bool(true))),
+    };
+    let v = nuts::StepState::new(d, s).to_vec();
+    Ok(Value::arr(Array { dims: vec![v.len()], data: ArrData::F64(v) }))
+}
+
+/// `_nuts_step(f, x, state, seed) -> (x_new, state_new, stats)`: one NUTS transition of `f(x) ->
+/// (logdensity, gradient)` from `x`, adapting while warm-up lasts. `stats` holds Stan's
+/// lp__, accept_stat__, stepsize__, treedepth__, n_leapfrog__, divergent__, energy__.
+fn b_nuts_step(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.len() != 4 {
+        return Err(it.err("_nuts_step(f, x, state, seed)"));
+    }
+    let f = a[0].clone();
+    let (x, _) = floats(it, &a[1], "x")?;
+    let (sv, _) = floats(it, &a[2], "state")?;
+    let mut ss = nuts::StepState::from_vec(&sv).ok_or_else(|| it.err("_nuts_step: invalid sampler state"))?;
+    if sv[0] as usize != x.len() {
+        return Err(it.err(format!("_nuts_step: the state is for {} parameters, x has {}", sv[0], x.len())));
+    }
+    let seed = a[3].as_f64().ok_or_else(|| it.err("_nuts_step: seed must be an integer"))? as i64;
+    let mut rng = Xoshiro::from_seed(seed);
+    let mut failure: Option<Ctrl> = None;
+    let res = {
+        let mut call = density_caller(it, &f, x.len(), &mut failure);
+        nuts::step(&mut call, &x, &mut rng, &mut ss)
+    };
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    let (xn, stats) = res.map_err(|e| it.err(format!("NUTS: {e}")))?;
+    let fv = |v: Vec<f64>| Value::arr(Array { dims: vec![v.len()], data: ArrData::F64(v) });
+    Ok(Value::tuple(vec![fv(xn), fv(ss.to_vec()), fv(stats.to_vec())]))
+}
+
+/// The Rust view of a Tuar log density `f(x) -> (logdensity, gradient)`. An error inside `f` is
+/// kept in `failure` and the point reads as -Inf.
+fn density_caller<'a>(it: &'a mut Interp, f: &'a Value, d: usize, failure: &'a mut Option<Ctrl>) -> impl FnMut(&[f64], &mut [f64]) -> f64 + 'a {
+    move |x: &[f64], g: &mut [f64]| -> f64 {
+        if failure.is_some() {
+            return f64::NAN;
+        }
+        let xv = Value::arr(Array { dims: vec![d], data: ArrData::F64(x.to_vec()) });
+        match it.call_value(f, &mut vec![xv], &[]) {
+            Ok(Value::Tuple(t)) if t.len() == 2 => {
+                let lp = t[0].as_f64().unwrap_or(f64::NAN);
+                match &t[1] {
+                    Value::Arr(ga) => match &ga.data {
+                        ArrData::F64(gd) if gd.len() == d => g.copy_from_slice(gd),
+                        _ => return f64::NAN,
+                    },
+                    _ => return f64::NAN,
+                }
+                lp
+            }
+            Ok(_) => {
+                *failure = Some(it.err("nuts: the log density function must return (logdensity, gradient::Vector{Float64})"));
+                f64::NAN
+            }
+            Err(e) => {
+                *failure = Some(e);
+                f64::NAN
+            }
+        }
+    }
+}
+
 /// `_brm_grad_ns(spec, reps)`: nanoseconds per log density + gradient at a random point (the
 /// fastest of 5 batches of `reps` evaluations), for benchmarks.
 fn b_brm_grad_ns(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -498,6 +576,8 @@ pub fn register(it: &mut Interp) {
         ("_brm_dims", b_brm_dims),
         ("_brm_eval", b_brm_eval),
         ("_nuts", b_nuts),
+        ("_nuts_state", b_nuts_state),
+        ("_nuts_step", b_nuts_step),
         ("_rhat", b_rhat),
         ("_ess_bulk", b_ess_bulk),
         ("_ess_tail", b_ess_tail),
