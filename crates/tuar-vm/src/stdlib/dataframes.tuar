@@ -72,6 +72,37 @@ function DataFrame(columns::AbstractVector, cnames::AbstractVector)
 end
 
 DataFrame(df::DataFrame) = df
+# a column table (NamedTuple of vectors) or a row table (vector of NamedTuples)
+DataFrame(nt::NamedTuple) = DataFrame(Any[v for v in values(nt)], Any[k for k in keys(nt)])
+DataFrame(rows::AbstractVector{<:NamedTuple}) = DataFrame(_Tables_columntable(rows))
+
+# Tables.jl's common calls (`Tables.columntable` is `_Tables_columntable`, lower.rs), for the
+# tables Tuar has: DataFrames, NamedTuples of vectors (column tables) and vectors of NamedTuples
+# (row tables).
+_Tables_istable(x::DataFrame) = true
+_Tables_istable(x::NamedTuple) = all(v -> v isa AbstractVector, values(x))
+_Tables_istable(x::AbstractVector{<:NamedTuple}) = true
+_Tables_istable(x) = false
+_Tables_columntable(df::DataFrame) = NamedTuple{Tuple(df._names)}(Tuple([_df_col(df, i) for i in 1:ncol(df)]))
+_Tables_columntable(nt::NamedTuple) = nt
+function _Tables_columntable(rows::AbstractVector{<:NamedTuple})
+    ks = keys(rows[1])
+    return NamedTuple{ks}(Tuple([[r[k] for r in rows] for k in ks]))
+end
+_Tables_columntable(x) = throw(ArgumentError("Tables.columntable: not a table: " * string(typeof(x))))
+function _Tables_rowtable(x)
+    ct = _Tables_columntable(x)
+    ks = keys(ct)
+    n = length(ks) == 0 ? 0 : length(ct[ks[1]])
+    return [NamedTuple{ks}(Tuple(Any[ct[k][i] for k in ks])) for i in 1:n]
+end
+_Tables_columnnames(x) = Symbol[k for k in keys(_Tables_columntable(x))]
+_Tables_getcolumn(x, k::Symbol) = _Tables_columntable(x)[k]
+_Tables_getcolumn(x, i::Integer) = _Tables_columntable(x)[i]
+function _Tables_matrix(x)
+    cs = [collect(c) for c in values(_Tables_columntable(x))]
+    return length(cs) == 0 ? zeros(0, 0) : hcat(cs...)
+end
 
 nrow(df::DataFrame) = length(df._cols) == 0 ? 0 : length(df._cols[1])
 ncol(df::DataFrame) = length(df._names)

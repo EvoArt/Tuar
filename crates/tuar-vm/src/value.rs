@@ -366,6 +366,23 @@ impl Array {
         };
         Array { dims, data }
     }
+    /// The values a comprehension produced. Unlike a literal (`[1, 2.5]` is a `Vector{Float64}`),
+    /// Julia widens the element type instead of converting: `Int64` and `Float64` values make a
+    /// `Vector{Real}` holding both.
+    pub fn from_collected(vals: Vec<Value>, dims: Vec<usize>) -> Array {
+        let (mut ints, mut floats) = (false, false);
+        for v in &vals {
+            match v {
+                Value::Int(_) => ints = true,
+                Value::Float(_) => floats = true,
+                _ => return Array::from_values(vals, dims),
+            }
+        }
+        if ints && floats {
+            return Array { dims, data: ArrData::Any(AnyVec::typed(vals, &Type::Real)) };
+        }
+        Array::from_values(vals, dims)
+    }
     fn from_values_typed(vals: Vec<Value>, dims: Vec<usize>, t: &Type) -> Array {
         let data = match t {
             Type::Int64 => ArrData::I64(vals.iter().map(|v| v.as_i64().unwrap_or(0)).collect()),

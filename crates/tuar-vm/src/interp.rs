@@ -3115,7 +3115,7 @@ impl Interp {
             }
         }
         let shape = if filter.is_some() || flatten || dims.len() == 1 { vec![out.len()] } else { dims };
-        Ok(Value::arr(Array::from_values(out, shape)))
+        Ok(Value::arr(Array::from_collected(out, shape)))
     }
 
     /// `x.name` for a struct without that field: `getproperty(x, :name)` if it has a method

@@ -824,11 +824,15 @@ function _ppl_collect(rec)
     return NamedTuple{Tuple(order)}(Tuple(out))
 end
 
+# The model's arguments for its compiled functions: an argument holding `missing` is a parameter,
+# whose `~` assigns it before any use, so it goes in as `nothing` (which compiled code takes).
+_ppl_argvals(m::Model) = Tuple([v === missing ? nothing : v for v in values(m.args)])
+
 # One run of the model that finds its parameters and their starting values.
 function _ppl_trace(rng, m::Model, init)
     f, fixed = _ppl_compile(m, :trace, Symbol[])
     rec = _PPLRec(init, rng)
-    f(Float64[], rec, _ppl_fixvals(m, fixed, NamedTuple{()}(()))..., values(m.args)...)
+    f(Float64[], rec, _ppl_fixvals(m, fixed, NamedTuple{()}(()))..., _ppl_argvals(m)...)
     return rec
 end
 
@@ -859,7 +863,7 @@ Jacobian).
 """
 function logjoint(m::Model, vals)
     f, fixed = _ppl_compile(m, :lp, Symbol[])
-    return f(Float64[], _ppl_fixvals(m, fixed, vals)..., values(m.args)...)
+    return f(Float64[], _ppl_fixvals(m, fixed, vals)..., _ppl_argvals(m)...)
 end
 
 # ------------------------------------------------------------------------------ samplers
@@ -1373,7 +1377,7 @@ function _ppl_run(rng, m::Model, spl::NUTS, N::Int; n_adapts::Int = min(1000, N 
     lpf, fixed = _ppl_compile(m, :lp, ps)
     valf, _ = _ppl_compile(m, :values, ps)
     fv = _ppl_fixvals(m, fixed, vals0)
-    args = values(m.args)
+    args = _ppl_argvals(m)
     f = θ -> value_and_gradient(lpf, θ, fv..., args...)
     extra = max(0, discard_initial - n_adapts)
     r = _nuts(f, θ0; warmup = n_adapts, iter = N + extra, thin = thinning, seed = _ppl_seed(rng), delta = spl.δ,
@@ -1397,7 +1401,7 @@ function _ppl_run(rng, m::Model, spl::Gibbs, N::Int; n_adapts::Int = -1, discard
     anynuts = any(b -> b.kernel isa NUTS, blocks)
     n_adapts < 0 && (n_adapts = anynuts ? min(1000, N ÷ 2) : 0)
     discard_initial < 0 && (discard_initial = n_adapts)
-    args = values(m.args)
+    args = _ppl_argvals(m)
     nb = length(blocks)
     θs = Vector{Any}(undef, nb)
     sts = Vector{Any}(undef, nb)

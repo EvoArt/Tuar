@@ -21,3 +21,4 @@ shape with area 3.14; shape with area 4.0
 43 2.5
  3.14|42|str|1.234568e+04
 0.667
+(a = 1, b = 2.0) NamedTuple() NamedTuple()

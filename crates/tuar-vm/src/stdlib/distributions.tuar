@@ -10,6 +10,9 @@ abstract type Distribution end
 abstract type UnivariateDistribution <: Distribution end
 abstract type ContinuousUnivariateDistribution <: UnivariateDistribution end
 abstract type DiscreteUnivariateDistribution <: UnivariateDistribution end
+abstract type MultivariateDistribution <: Distribution end
+abstract type ContinuousMultivariateDistribution <: MultivariateDistribution end
+abstract type DiscreteMultivariateDistribution <: MultivariateDistribution end
 
 const _log2π = 1.8378770664093456
 const _logπ = 1.1447298858494002

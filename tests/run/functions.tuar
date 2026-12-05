@@ -72,3 +72,6 @@ println(lpad(7, 3, "0"), " ", rpad("ab", 4, "."), " ", strip("  x  "), " ", leng
 println(parse(Int, "42") + 1, " ", parse(Float64, "2.5"))
 @printf("%5.2f|%d|%s|%e\n", pi, 42, "str", 12345.678)
 println(@sprintf("%.3f", 2 / 3))
+# keyword arguments as a NamedTuple
+kwnt(; kw...) = NamedTuple(kw)
+println(kwnt(; a = 1, b = 2.0), " ", kwnt(), " ", NamedTuple())

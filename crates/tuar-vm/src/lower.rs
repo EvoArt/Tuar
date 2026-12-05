@@ -247,7 +247,7 @@ pub struct Lambda {
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
     "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys", "StaticArrays",
-    "Test", "Docs", "PPL", "PracticalBayes", "Turing",
+    "Test", "Docs", "PPL", "PracticalBayes", "Turing", "Tables",
 ];
 
 thread_local! {
@@ -278,6 +278,14 @@ pub fn qualified_name(module: &str, name: &str) -> Option<&'static str> {
         ("CSV", "read") => "_CSV_read",
         ("CSV", "write") => "_CSV_write",
         ("CSV", "File") => "_CSV_File",
+        ("Tables", "istable") => "_Tables_istable",
+        ("Tables", "columntable") => "_Tables_columntable",
+        ("Tables", "columns") => "_Tables_columntable",
+        ("Tables", "rowtable") => "_Tables_rowtable",
+        ("Tables", "rows") => "_Tables_rowtable",
+        ("Tables", "columnnames") => "_Tables_columnnames",
+        ("Tables", "getcolumn") => "_Tables_getcolumn",
+        ("Tables", "matrix") => "_Tables_matrix",
         ("Iterators", "take") => "_iter_take",
         ("Iterators", "drop") => "_iter_drop",
         ("Iterators", "product") => "_iter_product",

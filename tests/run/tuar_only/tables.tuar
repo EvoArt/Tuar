@@ -1,0 +1,11 @@
+# Tables.jl's common calls on DataFrames, column tables and row tables
+using DataFrames, Tables
+d = DataFrame((a = [1, 2], b = [3.0, 4.0]))
+println(d)
+println(Tables.istable(d), " ", Tables.istable((a = [1], b = [2])), " ", Tables.istable(3))
+println(Tables.columntable(d))
+println(Tables.matrix(d))
+r = Tables.rowtable(d)
+println(r)
+println(DataFrame(r) == d, " ", Tables.columnnames(d), " ", Tables.getcolumn(d, :b), " ", Tables.getcolumn(d, 1))
+println(Tables.columntable(r) == Tables.columntable(d))

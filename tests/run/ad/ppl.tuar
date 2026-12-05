@@ -198,3 +198,36 @@ try
 catch e
     println(sprint(showerror, e))
 end
+
+# an argument holding `missing` is a parameter; `:=` and `@addlogprob!`
+@model function scaled(y, s)
+    s ~ Exponential(1)
+    μ ~ Normal(0, 10)
+    t := 2 * s
+    @addlogprob! -0.5 * ((μ - 1) / t)^2
+    for i in eachindex(y)
+        y[i] ~ Normal(μ, s)
+    end
+end
+println(parameters(scaled([1.2, 0.8], 1.0)), " ", parameters(scaled([1.2, 0.8], missing)))
+lj = logpdf(Exponential(1), 0.5) + logpdf(Normal(0, 10), 1.5) - 0.5 * ((1.5 - 1) / 1.0)^2 + sum(logpdf.(Normal(1.5, 0.5), [1.2, 0.8]))
+println("logjoint ", isapprox(logjoint(scaled([1.2, 0.8], missing), (; s = 0.5, μ = 1.5)), lj))
+chm4 = sample(Random.Xoshiro(16), scaled([1.2, 0.8], missing), MCMCThreads(), 300, 2; init = (; μ = 0.5))
+println(size(chm4), " ", all(chm4[:s] .> 0))
+
+# a Metropolis kernel for an unbounded count, scoring proposals with logjoint(cond; n = m);
+# n | y = 3 is 3 + Poisson(2.5)
+@model function thinned(y)
+    n ~ Poisson(5)
+    y ~ Binomial(n, 0.5)
+end
+struct StepKernel <: AbstractGibbsKernel end
+function gibbs_step(rng, ::StepKernel, names, cond::ModelConditional)
+    n = cond.values.n
+    m = n + (rand(rng) < 0.5 ? 1 : -1)
+    m < 0 && return (; n = n)
+    a = logjoint(cond; n = m) - logjoint(cond; n = n)
+    return (; n = log(rand(rng)) < a ? m : n)
+end
+chn = sample(Random.Xoshiro(17), thinned(3), Gibbs(:n => StepKernel()), 20000)
+println("Metropolis E[n] ", abs(mean(chn[:n]) - 5.5) < 0.15)

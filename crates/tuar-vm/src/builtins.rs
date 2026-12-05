@@ -736,6 +736,9 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
             let v = args.pop().unwrap_or(Value::tuple(vec![]));
             Ok(Value::tuple(values_of(it, &v)?))
         }
+        // `NamedTuple(kw)` (keyword arguments are a NamedTuple in Tuar) and `NamedTuple()`
+        Type::NamedTuple if matches!(args.as_slice(), [Value::NamedTuple(_)]) => Ok(args.pop().unwrap()),
+        Type::NamedTuple if args.is_empty() => Ok(Value::NamedTuple(Rc::new((vec![], vec![])))),
         _ => {
             let n = it.types.type_name(t);
             Err(it.err(format!("cannot construct a value of type {n}")))
@@ -2645,7 +2648,18 @@ fn b_typed_array(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if let Type::SArr(..) = t {
         return static_of(it, v);
     }
-    convert_to(it, &Type::Array(Some(Box::new(t)), None), v)
+    let r = convert_to(it, &Type::Array(Some(Box::new(t.clone())), None), v)?;
+    // the element type is `T`, not the source's narrower one (`Any[x for x in xs]` of `Real`s)
+    if let Value::Arr(x) = &r {
+        if let ArrData::Any(d) = &x.data {
+            if d.t.as_deref() != Some(&t) {
+                let mut y = (**x).clone();
+                y.data = ArrData::Any(AnyVec::typed(d.v.clone(), &t));
+                return Ok(Value::arr(y));
+            }
+        }
+    }
+    Ok(r)
 }
 
 fn b_vec(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {

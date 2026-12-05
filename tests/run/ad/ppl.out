@@ -16,7 +16,7 @@ true
 conjugate p true μ true
 Gibbs (p => NUTS; z => AllocationKernel; μ => NUTS)
 Gibbs: `p` is in more than one block
-Dict{Int64, Any}(1 => [:i])
+Dict{Int64, Any}(1 => Any[:i])
 Gibbs (p, μ => NUTS; z => Enumerate)
 auto mixture p true μ true
 P(z) 200 true true
@@ -25,3 +25,7 @@ Gibbs (k => Enumerate) E[k] true
 nothing
 summed E[Σz] true
 Gibbs: the discrete parameter `n` has unbounded support (Poisson), so Enumerate cannot sample it; give it a Gibbs kernel: Gibbs(:n => kernel)
+[:μ] [:s, :μ]
+logjoint true
+(300, 2) true
+Metropolis E[n] true
