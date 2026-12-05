@@ -69,6 +69,7 @@ pub fn d1(name: &str) -> Option<E> {
         "abs2" => mul(c(2.0), X),
         "cbrt" => div(c(1.0 / 3.0), mul(Y, Y)),
         "exp" => Y,
+        "inv" => neg(mul(Y, Y)),
         "exp2" => mul(Y, c(LN_2)),
         "exp10" => mul(Y, c(LN_10)),
         "expm1" => add(Y, c(1.0)),

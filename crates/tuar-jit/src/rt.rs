@@ -30,6 +30,13 @@ pub extern "C" fn jit_raise_step0(c: *mut JitCtx, site: u64) {
     ctx(c).raise(site as u32, "ArgumentError: step cannot be zero".into());
 }
 
+/// A broadcast over vectors whose lengths differ (and are not 1).
+pub const BCAST_LEN_MSG: &str = "DimensionMismatch: arrays could not be broadcast to a common size";
+
+pub extern "C" fn jit_raise_bcast(c: *mut JitCtx, site: u64) {
+    ctx(c).raise(site as u32, BCAST_LEN_MSG.into());
+}
+
 pub extern "C" fn jit_raise_dim(c: *mut JitCtx, site: u64) {
     ctx(c).raise(site as u32, "ArgumentError: dimension out of range".into());
 }
@@ -370,6 +377,7 @@ pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
         ("jit_raise_stack", jit_raise_stack as *const u8, "ii", ""),
         ("jit_raise_div", jit_raise_div as *const u8, "ii", ""),
         ("jit_raise_step0", jit_raise_step0 as *const u8, "ii", ""),
+        ("jit_raise_bcast", jit_raise_bcast as *const u8, "ii", ""),
         ("jit_raise_dim", jit_raise_dim as *const u8, "ii", ""),
         ("jit_raise_domain", jit_raise_domain as *const u8, "iiif", ""),
         ("jit_raise_bounds", jit_raise_bounds as *const u8, "iiiiii", ""),

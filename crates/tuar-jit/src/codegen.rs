@@ -921,6 +921,12 @@ impl<'a, 'b> Gen<'a, 'b> {
                 self.raise_if(z, "jit_raise_step0", &[]);
                 vec![]
             }
+            Op::Check(Check::BroadcastLen, s) => {
+                let s = self.val(*s);
+                let z = self.b.ins().icmp_imm(IntCC::Equal, s, 0);
+                self.raise_if(z, "jit_raise_bcast", &[]);
+                vec![]
+            }
         })
     }
 

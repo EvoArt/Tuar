@@ -48,6 +48,8 @@ impl Lit {
 pub enum Check {
     /// `ArgumentError: step cannot be zero` if the operand (an Int step) is zero.
     StepNonzero,
+    /// `DimensionMismatch` if the operand (a Bool: do a broadcast's lengths agree?) is false.
+    BroadcastLen,
 }
 
 #[derive(Clone)]

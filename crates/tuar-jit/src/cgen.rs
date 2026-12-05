@@ -1062,6 +1062,7 @@ impl<'a> Em<'a> {
             Op::Unique(a) => self.set(dst, &format!("jrt_unique(v{a})")),
             Op::Push(_) | Op::Pop(_) => self.unsupported("derivative code (`gradient` and friends) is not compiled ahead of time yet"),
             Op::Check(Check::StepNonzero, s) => self.raise_msg(&format!("v{s} == 0"), "ArgumentError: step cannot be zero"),
+            Op::Check(Check::BroadcastLen, s) => self.raise_msg(&format!("!v{s}"), crate::rt::BCAST_LEN_MSG),
         }
     }
 

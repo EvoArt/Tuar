@@ -1,0 +1,12 @@
+ifelse.: 4.5 [1.0, 0.0, 1.0]
+user, three vectors: 81.5 [1.0, 2.0, 3.0]
+length 1: 17.0 [2.0, 2.0, 2.0]
+user, distribution inside: -45.381816 [3.5, 1.5, 16.0]
+  by hand: -45.381816
+distribution scalar: -31.00419 [11.544104, 52.894749]
+  d/dm by hand: 11.544104
+constructor over scalars: -31.00419 [11.544104, 52.894749]
+fused: -3.246816 [1.2, 2.9, -2.02]
+  by hand: -3.246816 [1.2, 2.9, -2.02]
+DimensionMismatch: arrays could not be broadcast to a common size
+value_and_gradient: cannot differentiate `twice`: a broadcast giving an array of structs (`Normal.(μ, σ)`): use it once, inside another broadcast such as `logpdf.(Normal.(μ, σ), y)`, or write a loop

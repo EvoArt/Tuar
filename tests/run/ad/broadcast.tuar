@@ -1,0 +1,58 @@
+# Reverse mode through broadcasts: built-ins of several arguments, user functions over several
+# vectors, length-1 vectors, distributions as scalars, and nested dotted calls fused as Julia
+# fuses them (`logpdf.(Normal.(μ, σ), y)` makes no array of distributions).
+# Expected output checked by hand against the analytic derivatives in the comments.
+using Distributions
+
+θ = [0.5, -1.0, 2.0]
+c = [true, false, true]
+a = [1.0, 2.0, 3.0]
+b = [4.0, 5.0, 6.0]
+show_vg(name, (v, g)) = println(name, ": ", round(v; digits = 6), " ", round.(g; digits = 6))
+
+# ifelse.(c, θ, a): picks θ[1], a[2], θ[3]; gradient [1, 0, 1]
+show_vg("ifelse.", value_and_gradient((θ, c, a) -> sum(ifelse.(c, θ, a)), θ, c, a))
+
+# Σ θᵢaᵢ + bᵢ² = 0.5 - 2 + 6 + 16 + 25 + 36 = 81.5; gradient a
+g3(x, y, z) = x * y + z^2
+show_vg("user, three vectors", value_and_gradient((θ, a, b) -> sum(g3.(θ, a, b)), θ, a, b))
+
+# a length-1 vector extends: Σ 2θᵢ + aᵢ² = 3 + 14 = 17; gradient [2, 2, 2]
+show_vg("length 1", value_and_gradient((θ, a) -> sum(g3.(θ, [2.0], a)), θ, a))
+
+# logpdf of Normal(θᵢ, sᵢ) at bᵢ: gradient (bᵢ - θᵢ)/sᵢ² = [3.5, 1.5, 16]
+s = [1.0, 2.0, 0.5]
+h(m, s, y) = logpdf(Normal(m, s), y)
+show_vg("user, distribution inside", value_and_gradient((θ, s, b) -> sum(h.(θ, s, b)), θ, s, b))
+println("  by hand: ", round(sum(logpdf(Normal(θ[i], s[i]), b[i]) for i in 1:3); digits = 6))
+
+# a distribution broadcasts as a scalar: d/dm = Σ(y - m)/σ² with σ = e^0.1
+y = [4.0, 5.0, 6.0]
+show_vg("distribution scalar", value_and_gradient((p, y) -> sum(logpdf.(Normal(p[1], exp(p[2])), y)), [0.3, 0.1], y))
+println("  d/dm by hand: ", round(sum(y .- 0.3) / exp(0.2); digits = 6))
+
+# `Normal.(scalars)` is one Normal
+show_vg("constructor over scalars", value_and_gradient((p, y) -> sum(logpdf.(Normal.(p[1], exp(p[2])), y)), [0.3, 0.1], y))
+
+# fused regression: rᵢ = yᵢ - (θ₁ + θ₂xᵢ), σ = e^θ₃ = 1; gradient [Σr, Σrx, Σr² - n]
+x = [1.0, 2.0, 3.0]
+yr = [1.5, 2.0, 4.0]
+reg(θ, x, y) = sum(logpdf.(Normal.(θ[1] .+ θ[2] .* x, exp(θ[3])), y))
+show_vg("fused", value_and_gradient(reg, [0.1, 1.0, 0.0], x, yr))
+r = yr .- (0.1 .+ x)
+println("  by hand: ", round(sum(logpdf.(Normal.(0.1 .+ x, 1.0), yr)); digits = 6), " ", round.([sum(r), sum(r .* x), sum(r .^ 2) - 3]; digits = 6))
+
+# lengths that differ (and are not 1)
+try
+    value_and_gradient((θ, a, b) -> sum(g3.(θ, a, b)), θ, [1.0, 2.0], b)
+catch e
+    println(sprint(showerror, e))
+end
+
+# an array of distributions used twice is not fused: a clear error
+twice(θ, x, y) = (d = Normal.(θ[1] .+ x, 1.0); sum(logpdf.(d, y)) + sum(logpdf.(d, y)))
+try
+    value_and_gradient(twice, [0.1, 1.0, 0.0], x, yr)
+catch e
+    println(sprint(showerror, e))
+end

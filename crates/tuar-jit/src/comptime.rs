@@ -437,6 +437,10 @@ impl Eval<'_> {
                 Lit::Int(0) => return None,
                 _ => Cv::L(Lit::Nothing),
             },
+            Op::Check(Check::BroadcastLen, a) => match lit(a)? {
+                Lit::Bool(true) => Cv::L(Lit::Nothing),
+                _ => return None,
+            },
             Op::MkTuple(xs) => Cv::Tuple(Rc::new(xs.iter().map(get).collect::<Option<_>>()?)),
             Op::Part(t, i) => match get(t)? {
                 Cv::Tuple(xs) => xs.get(*i as usize)?.clone(),

@@ -601,7 +601,8 @@ fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Ki
             continue;
         }
         let (d, e) = match k {
-            Int | Float | Bool => (0, *k),
+            // a struct (a distribution) broadcasts as a scalar, as Distributions' `broadcastable` makes it
+            Int | Float | Bool | Struct(_) => (0, *k),
             VecF => (1, Float),
             VecI => (1, Int),
             VecB => (1, Bool),
@@ -639,6 +640,8 @@ fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Ki
         (1, Int) => VecI,
         (1, Bool) => VecB,
         (2, Float) => MatF,
+        // `Normal.(μ, σ)` inside `logpdf.(Normal.(μ, σ), y)`: fused by `ad::expand_broadcasts`
+        (1, Struct(_)) if jit.ad_fusing => return Ok(Ty::Bottom),
         (_, k) => return bail(format!("broadcast giving an array of {}", k.name())),
     }))
 }
@@ -1245,7 +1248,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             (Ty::K(k), None) if it.types.subtype(&k.jtype(), want) => Ty::K(k),
             (Ty::K(k), _) => return bail(format!("{} where {want:?} is required", k.name())),
         },
-        Op::Check(Check::StepNonzero, _) => Ty::K(Kind::Nothing),
+        Op::Check(Check::StepNonzero | Check::BroadcastLen, _) => Ty::K(Kind::Nothing),
     })
 }
 

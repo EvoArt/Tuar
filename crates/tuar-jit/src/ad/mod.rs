@@ -27,7 +27,7 @@ use crate::ir::*;
 use tuar_vm::interp::Interp;
 use tuar_vm::lower::{BinOp, Lambda};
 use tuar_vm::tier::{AdMode, Kind};
-use tuar_vm::value::Value;
+use tuar_vm::value::{Type, Value};
 use rules::E;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -134,7 +134,10 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
     let mut inlined = 0;
     let mut rounds = 0;
     loop {
-        let t = infer::infer(it, jit, &f, kinds)?;
+        jit.ad_fusing = true;
+        let t = infer::infer(it, jit, &f, kinds);
+        jit.ad_fusing = false;
+        let t = t?;
         // direct calls of functions and closures, known values, unreachable code
         let pending = f.rpo.iter().filter(|b| t.reach[**b as usize]).any(|b| {
             f.blocks[*b as usize].insts.iter().any(|i| match &i.op {
@@ -175,6 +178,11 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         if calls.is_empty() {
             if remove_trivial_params(&mut f) | scalar_replace(it, &mut f, &t)? {
                 continue;
+            }
+            // a broadcast giving structs that `expand_broadcasts` could not fuse
+            let unfused = f.rpo.iter().filter(|b| t.reach[**b as usize]).flat_map(|b| f.blocks[*b as usize].insts.iter()).any(|i| matches!(i.op, Op::Bcast { .. }) && t.tys[i.dst as usize] == Ty::Bottom);
+            if unfused {
+                return bail("a broadcast giving an array of structs (`Normal.(μ, σ)`): use it once, inside another broadcast such as `logpdf.(Normal.(μ, σ), y)`, or write a loop");
             }
             return Ok(Flat { f, t, kinds: kinds.to_vec() });
         }
@@ -278,35 +286,131 @@ fn inline(f: &mut Func, b: B, k: usize, g: &Func) {
     apply_subst(f, &subst);
 }
 
-/// `g.(args...)` with a user function `g`, one vector argument and scalars otherwise: an
-/// explicit loop calling `g` (inlined in the next round), so its derivative comes from `g`'s
-/// body. Returns whether any was expanded.
+/// One argument of a broadcast being expanded: a value (a vector, or a scalar), or a nested
+/// broadcast used only here (Julia fuses `f.(g.(x), y)` into one loop: `g` is called per element).
+enum Arg {
+    Val(V, bool),
+    Fused(V, Value, Rc<str>, Vec<Arg>),
+}
+
+impl Arg {
+    fn vectors(&self, out: &mut Vec<V>) {
+        match self {
+            Arg::Val(v, true) => out.push(*v),
+            Arg::Val(..) => {}
+            Arg::Fused(_, _, _, xs) => xs.iter().for_each(|x| x.vectors(out)),
+        }
+    }
+    fn fused(&self, out: &mut Vec<V>) {
+        if let Arg::Fused(d, _, _, xs) = self {
+            out.push(*d);
+            xs.iter().for_each(|x| x.fused(out));
+        }
+    }
+}
+
+/// `g.(args...)` of a user function or a struct's constructor, or of a built-in function of
+/// several arguments (a built-in of one argument has a derivative rule of its own), over vectors
+/// and scalars: an explicit loop calling `g` (inlined in the next round), so its derivative
+/// comes from `g`'s body or the built-in's scalar rule. Vectors of length 1 extend as in Julia;
+/// other lengths must agree (`DimensionMismatch`). A struct (a distribution) is a scalar, as
+/// Distributions' `broadcastable` makes it; with no vector at all the broadcast is a call (Julia
+/// gives the scalar). A broadcast giving structs (`Normal.(μ, σ)`) is fused into the one that
+/// uses it (`logpdf.(Normal.(μ, σ), y)`), as Julia fuses dotted calls, so no array of structs is
+/// made. Returns whether any was expanded.
 fn expand_broadcasts(it: &Interp, f: &mut Func, t: &Typed) -> bool {
     let kind = |v: V| match t.tys.get(v as usize) {
         Some(Ty::K(k)) => Some(*k),
         _ => None,
     };
-    let mut todo = Vec::new();
+    let callee = |fv: &Value, nargs: usize| -> Option<Rc<str>> {
+        match fv {
+            Value::Func(fid) if !it.fns[*fid as usize].methods.is_empty() || nargs >= 2 => Some(it.fns[*fid as usize].name.clone()),
+            Value::Type(t) if matches!(**t, Type::Struct(_)) => Some(Rc::from(it.types.type_name(t))),
+            _ => None,
+        }
+    };
+    // uses of each value, and the expandable broadcasts by result
+    let mut uses: HashMap<V, usize> = HashMap::new();
+    let mut bcasts: HashMap<V, (Value, Rc<str>, Vec<V>)> = HashMap::new();
     for &b in &f.rpo {
-        for (k, inst) in f.blocks[b as usize].insts.iter().enumerate() {
-            let Op::Bcast { f: Value::Func(fid), op: None, args } = &inst.op else { continue };
-            if it.fns[*fid as usize].methods.is_empty() {
-                continue;
+        let blk = &f.blocks[b as usize];
+        for inst in &blk.insts {
+            for v in inst.op.operands() {
+                *uses.entry(v).or_default() += 1;
             }
-            let ks: Option<Vec<Kind>> = args.iter().map(|a| kind(*a)).collect();
-            let Some(ks) = ks else { continue };
-            let vecs: Vec<usize> = (0..ks.len()).filter(|i| matches!(ks[*i], Kind::VecF | Kind::VecI | Kind::VecB)).collect();
-            if vecs.len() == 1 && ks.iter().all(|k| matches!(k, Kind::VecF | Kind::VecI | Kind::VecB | Kind::Float | Kind::Int | Kind::Bool)) {
-                todo.push((b, k, *fid, vecs[0]));
+            if let Op::Bcast { f: fv, op: None, args } = &inst.op {
+                if let Some(name) = callee(fv, args.len()) {
+                    bcasts.insert(inst.dst, (fv.clone(), name, args.clone()));
+                }
+            }
+        }
+        if let Some(term) = &blk.term {
+            for v in term.uses().into_iter().chain(term.edges().iter().flat_map(|e| e.args.clone())) {
+                *uses.entry(v).or_default() += 1;
             }
         }
     }
+    fn arg(v: V, kind: &dyn Fn(V) -> Option<Kind>, bcasts: &HashMap<V, (Value, Rc<str>, Vec<V>)>, uses: &HashMap<V, usize>) -> Option<Arg> {
+        match kind(v) {
+            Some(Kind::VecF | Kind::VecI | Kind::VecB) => Some(Arg::Val(v, true)),
+            Some(Kind::Float | Kind::Int | Kind::Bool | Kind::Struct(_)) => Some(Arg::Val(v, false)),
+            // not typed: a broadcast giving structs, fused if this is its only use
+            None if uses.get(&v) == Some(&1) => {
+                let (fv, name, xs) = bcasts.get(&v)?;
+                let xs: Option<Vec<Arg>> = xs.iter().map(|x| arg(*x, kind, bcasts, uses)).collect();
+                Some(Arg::Fused(v, fv.clone(), name.clone(), xs?))
+            }
+            _ => None,
+        }
+    }
+    let mut todo = Vec::new();
+    let mut fused = Vec::new();
+    for &b in &f.rpo {
+        for (k, inst) in f.blocks[b as usize].insts.iter().enumerate() {
+            let Some((fv, name, args)) = bcasts.get(&inst.dst) else { continue };
+            let xs: Option<Vec<Arg>> = args.iter().map(|x| arg(*x, &kind, &bcasts, &uses)).collect();
+            let Some(xs) = xs else { continue };
+            xs.iter().for_each(|x| x.fused(&mut fused));
+            // a constructor over vectors makes an array of structs: only fused into another broadcast
+            let mut vs = Vec::new();
+            xs.iter().for_each(|x| x.vectors(&mut vs));
+            if matches!(fv, Value::Type(_)) && !vs.is_empty() {
+                continue;
+            }
+            todo.push((b, k, inst.dst, fv.clone(), name.clone(), xs));
+        }
+    }
+    // a broadcast fused into another is computed there
+    todo.retain(|x| !fused.contains(&x.2));
     todo.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-    let any = !todo.is_empty();
-    for (b, k, fid, pos) in todo {
-        let inst = f.blocks[b as usize].insts[k].clone();
-        let Op::Bcast { f: fv, args, .. } = &inst.op else { unreachable!() };
-        let line = inst.line;
+    let mut any = false;
+    for (b, k, dst, fv, name, xs) in todo {
+        let line = f.blocks[b as usize].insts[k].line;
+        let mut vecs = Vec::new();
+        xs.iter().for_each(|x| x.vectors(&mut vecs));
+        let leaves: Option<Vec<V>> = xs.iter().map(|x| if let Arg::Val(v, _) = x { Some(*v) } else { None }).collect();
+        if vecs.is_empty() {
+            // over scalars only: a call
+            if let Some(leaves) = leaves {
+                let site = f.ncalls;
+                f.ncalls += 1;
+                f.blocks[b as usize].insts[k].op = Op::Call { f: fv, name, args: leaves, site, inout: false };
+                any = true;
+            }
+            continue;
+        }
+        any = true;
+        // the fused broadcasts are no longer computed on their own
+        let mut inner = Vec::new();
+        xs.iter().for_each(|x| x.fused(&mut inner));
+        for blk in f.blocks.iter_mut() {
+            for i in blk.insts.iter_mut() {
+                if inner.contains(&i.dst) {
+                    i.op = Op::Const(Lit::Nothing);
+                }
+            }
+        }
         let tail = f.blocks[b as usize].insts.split_off(k + 1);
         f.blocks[b as usize].insts.pop();
         let term = f.blocks[b as usize].term.take();
@@ -318,23 +422,64 @@ fn expand_broadcasts(it: &Interp, f: &mut Func, t: &Typed) -> bool {
             f.blocks[blk as usize].insts.push(Inst::new(d, op, line));
             d
         };
-        let arr = args[pos];
-        let n = push(f, b, Op::Len(arr));
         let one = push(f, b, Op::Const(Lit::Int(1)));
+        // the common length: that of the vectors not of length 1 (or 1)
+        let lens: Vec<V> = vecs.iter().map(|&v| push(f, b, Op::Len(v))).collect();
+        let mut n = lens[0];
+        for &l in &lens[1..] {
+            let single = push(f, b, Op::Bin(BinOp::Eq, n, one));
+            n = push(f, b, Op::Select(single, l, n));
+        }
+        // a vector of length 1 is read at 1 throughout
+        let mut single = Vec::new();
+        if lens.len() > 1 {
+            for &l in &lens {
+                let same = push(f, b, Op::Bin(BinOp::Eq, l, n));
+                let s = push(f, b, Op::Bin(BinOp::Eq, l, one));
+                let not_s = push(f, b, Op::Bin(BinOp::Ne, l, one));
+                let ok = push(f, b, Op::Select(not_s, same, s));
+                push(f, b, Op::Check(Check::BroadcastLen, ok));
+                single.push(s);
+            }
+        }
         let y0 = push(f, b, Op::NewVec { len: n, like: n, any: false });
+        let y0_at = f.blocks[b as usize].insts.len() - 1;
         f.blocks[b as usize].term = Some(Term::Jump(Edge { to: h, args: vec![one, y0] }));
         let i = f.new_val(None);
         let y = f.new_val(None);
         f.blocks[h as usize].params = vec![i, y];
         let c = push(f, h, Op::Bin(BinOp::Le, i, n));
         f.blocks[h as usize].term = Some(Term::Br(c, Edge { to: body, args: vec![] }, Edge { to: exit, args: vec![] }));
-        let e = push(f, body, Op::Elt(arr, vec![i]));
-        let cargs: Vec<V> = args.iter().enumerate().map(|(j, a)| if j == pos { e } else { *a }).collect();
+        // each vector's element at i
+        let mut elt: HashMap<V, V> = HashMap::new();
+        for (q, &v) in vecs.iter().enumerate() {
+            if elt.contains_key(&v) {
+                continue;
+            }
+            let ix = if single.is_empty() { i } else { push(f, body, Op::Select(single[q], one, i)) };
+            let e = push(f, body, Op::Elt(v, vec![ix]));
+            elt.insert(v, e);
+        }
+        fn emit(f: &mut Func, body: B, line: u32, x: &Arg, elt: &HashMap<V, V>) -> V {
+            match x {
+                Arg::Val(v, true) => elt[v],
+                Arg::Val(v, false) => *v,
+                Arg::Fused(_, fv, name, xs) => {
+                    let args: Vec<V> = xs.iter().map(|x| emit(f, body, line, x, elt)).collect();
+                    let site = f.ncalls;
+                    f.ncalls += 1;
+                    let d = f.new_val(None);
+                    f.blocks[body as usize].insts.push(Inst::new(d, Op::Call { f: fv.clone(), name: name.clone(), args, site, inout: false }, line));
+                    d
+                }
+            }
+        }
+        let cargs: Vec<V> = xs.iter().map(|x| emit(f, body, line, x, &elt)).collect();
         let site = f.ncalls;
         f.ncalls += 1;
-        let r = push(f, body, Op::Call { f: fv.clone(), name: it.fns[fid as usize].name.clone(), args: cargs, site, inout: false });
+        let r = push(f, body, Op::Call { f: fv, name, args: cargs, site, inout: false });
         // the element type of the result is that of the calls
-        if let Op::NewVec { like, .. } = &mut f.blocks[b as usize].insts.last_mut().unwrap().op {
+        if let Op::NewVec { like, .. } = &mut f.blocks[b as usize].insts[y0_at].op {
             *like = r;
         }
         let y2 = push(f, body, Op::SetElt(y, vec![i], r));
@@ -342,7 +487,7 @@ fn expand_broadcasts(it: &Interp, f: &mut Func, t: &Typed) -> bool {
         let i2 = push(f, body, Op::Bin(BinOp::Add, i, one2));
         f.blocks[body as usize].term = Some(Term::Jump(Edge { to: h, args: vec![i2, y2] }));
         let mut subst = HashMap::new();
-        subst.insert(inst.dst, y);
+        subst.insert(dst, y);
         apply_subst(f, &subst);
     }
     any

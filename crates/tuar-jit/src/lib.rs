@@ -92,6 +92,9 @@ pub struct Jit {
     helpers: HashMap<&'static str, FuncId>,
     fctx: FunctionBuilderContext,
     log: bool,
+    /// Inferring a function being flattened for differentiation (`ad::flatten`), not one of
+    /// its callees: a broadcast giving an array of structs is left untyped for `ad` to fuse.
+    pub(crate) ad_fusing: bool,
     dump: bool,
     /// Cumulative compile time per pass (seconds): build, infer, rc, codegen, cranelift.
     pub times: [f64; 5],
@@ -167,6 +170,7 @@ impl Jit {
             helpers,
             fctx: FunctionBuilderContext::new(),
             log: std::env::var("TUAR_JIT_LOG").is_ok_and(|v| !v.is_empty() && v != "0"),
+            ad_fusing: false,
             dump: std::env::var("TUAR_JIT_LOG").is_ok_and(|v| v == "ir"),
             times: [0.0; 5],
             c_only: false,
@@ -350,7 +354,9 @@ impl Jit {
                     let ir = self.specs[i].ir.clone().expect("pending specialisation without IR");
                     let params = self.specs[i].params.clone();
                     let t0 = std::time::Instant::now();
+                    let fusing = std::mem::replace(&mut self.ad_fusing, false);
                     let r = infer::infer(it, self, &ir, &params);
+                    self.ad_fusing = fusing;
                     self.times[1] += t0.elapsed().as_secs_f64();
                     match r {
                         Ok(t) => {
