@@ -13,7 +13,7 @@ rows = [split(l, ",") for l in eachline(joinpath(out, "results.csv")) if !isempt
 function draws(file)
     ls = collect(eachline(file))
     hdr = split(ls[1], ",")
-    X = [parse(Float64, x) for l in ls[2:end], x in split(l, ",")]
+    X = reduce(vcat, [permutedims(parse.(Float64, split(l, ","))) for l in ls[2:end]])
     return hdr, X
 end
 
