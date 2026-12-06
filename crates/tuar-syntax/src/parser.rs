@@ -70,6 +70,9 @@ struct Ctx {
     index: bool,
     /// Inside a `for` spec / generator: `in`, `∈` and `=` end the iteration variable.
     no_eq: bool,
+    /// Directly inside `[...]` (not in parentheses or call arguments within it): a macro's
+    /// space-separated arguments end at `for`, so `[@m f(x) for x in xs]` is a comprehension.
+    in_bracket: bool,
 }
 
 pub struct Parser {
@@ -80,7 +83,7 @@ pub struct Parser {
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
-        Parser { toks, pos: 0, ctx: vec![Ctx { nl: true, space: false, ternary: false, index: false, no_eq: false }] }
+        Parser { toks, pos: 0, ctx: vec![Ctx { nl: true, space: false, ternary: false, index: false, no_eq: false, in_bracket: false }] }
     }
 
     // ---------------------------------------------------------------- token access
@@ -255,6 +258,7 @@ impl Parser {
         self.push_ctx(|c| {
             c.nl = true;
             c.space = false;
+            c.in_bracket = false;
             c.ternary = false;
             c.index = false;
             c.no_eq = false;
@@ -507,7 +511,7 @@ impl Parser {
             if self.cx().ternary && t.ws {
                 break;
             }
-            if self.cx().space && t.ws && !self.peek2().ws {
+            if self.cx().space && t.ws && !self.peek2().ws && !matches!(self.peek2().tok, Tok::Newline) {
                 break;
             }
             let n2 = self.peek2().tok.clone();
@@ -548,7 +552,8 @@ impl Parser {
             return false;
         }
         let is_unaryish = matches!(&t.tok, Tok::Op(o) if matches!(o.as_str(), "+" | "-" | "~" | "&" | "!" | ".+" | ".-" | "√" | "$"));
-        is_unaryish && !self.peek2().ws
+        // (an operator ending the line is binary: `@test a ≈ b +` continues on the next line)
+        is_unaryish && !self.peek2().ws && !matches!(self.peek2().tok, Tok::Newline)
     }
 
     /// Generic left-associative binary level. `chain` operators (e.g. `+`, `*`) become n-ary
@@ -604,6 +609,7 @@ impl Parser {
                 self.push_ctx(|c| {
                     c.nl = false;
                     c.space = false;
+                    c.in_bracket = false;
                 });
                 while !matches!(self.peek().tok, Tok::RBrace) {
                     args.push(self.parse_comparison()?);
@@ -981,6 +987,7 @@ impl Parser {
         self.push_ctx(|c| {
             c.nl = false;
             c.space = false;
+            c.in_bracket = false;
             c.ternary = false;
             c.no_eq = false;
         });
@@ -1027,6 +1034,7 @@ impl Parser {
         self.next(); // for
         self.push_ctx(|c| {
             c.space = false;
+            c.in_bracket = false;
             c.nl = false;
         });
         let r = self.parse_generator_rest(elt);
@@ -1236,7 +1244,7 @@ impl Parser {
         }
         self.push_ctx(|c| c.space = true);
         loop {
-            if self.at_stmt_end() {
+            if self.at_stmt_end() || (self.cx().in_bracket && self.is_ident("for")) {
                 break;
             }
             // each argument is a full assignment with commas (JuliaSyntax's `parse_eq`):
@@ -1259,6 +1267,7 @@ impl Parser {
         self.push_ctx(|c| {
             c.nl = false;
             c.space = false;
+            c.in_bracket = false;
             c.ternary = false;
             // `index` inherited: a[(end - 1)]
             c.no_eq = false;
@@ -1351,6 +1360,7 @@ impl Parser {
         self.push_ctx(|c| {
             c.nl = true;
             c.space = true;
+            c.in_bracket = true;
             c.ternary = false;
             // `index` inherited: a[[1, end]]
             c.no_eq = false;
@@ -1382,6 +1392,7 @@ impl Parser {
             self.push_ctx(|c| {
                 c.nl = false;
                 c.space = false;
+                c.in_bracket = false;
             });
             while matches!(self.peek().tok, Tok::Comma) {
                 self.next();
@@ -1641,6 +1652,7 @@ impl Parser {
         self.push_ctx(|c| {
             c.nl = true;
             c.space = false;
+            c.in_bracket = false;
             c.ternary = false;
         });
         let e = self.parse_eq();
@@ -1704,6 +1716,7 @@ impl Parser {
         self.push_ctx(|c| {
             c.nl = true;
             c.space = false;
+            c.in_bracket = false;
         });
         let sig = self.parse_where();
         self.pop_ctx();

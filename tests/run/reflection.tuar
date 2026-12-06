@@ -1,0 +1,34 @@
+using Logging
+
+struct P
+    a::Int
+    b::Float64
+end
+
+mutable struct Box
+    n::Int
+    extras::NamedTuple
+end
+# a derived property, as packages define for their containers
+Base.getproperty(b::Box, s::Symbol) = s in fieldnames(Box) ? getfield(b, s) : getfield(b, :extras)[s]
+
+println(fieldtypes(P))
+println(fieldtype(P, :b))
+println(hasfield(P, :a), " ", hasfield(P, :z))
+nt = (x = 1, y = [2, 3])
+println(getproperty(nt, :y))
+println(hasproperty(nt, :x), " ", hasproperty(nt, :q))
+println(propertynames(nt))
+p = P(1, 2.0)
+println(getproperty(p, :a), " ", hasproperty(p, :b), " ", propertynames(p))
+bx = Box(1, (rate = 0.5,))
+println(bx.n, " ", bx.rate)
+setproperty!(bx, :n, 7)
+println(bx.n)
+setfield!(bx, :n, 8)
+println(getfield(bx, :n))
+r = Logging.with_logger(Logging.NullLogger()) do
+    @warn "not shown"
+    41 + 1
+end
+println(r)

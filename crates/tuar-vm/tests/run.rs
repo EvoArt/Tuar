@@ -62,6 +62,18 @@ fn closure_locals() {
     // ... but one defined inside the loop sees the loop's variable
     let s = run_capture("function f()\n for i in 1:2\n a = i\n g = () -> (a = 5)\n g()\n end\nend\nf()\n");
     assert!(s.contains("cannot assign to `a` inside a closure"), "{s}");
+    // optional positional arguments of closures and local functions
+    let s = run_capture("f = (a, b, r=false) -> r ? a - b : a + b\nprintln(f(5, 2), \" \", f(5, 2, true))\n");
+    assert_eq!(s, "7 3\n");
+    let s = run_capture("function g()\n h(x, y=10, z=y+1) = x + y + z\n (h(1), h(1, 2), h(1, 2, 3))\nend\nprintln(g())\n");
+    assert_eq!(s, "(22, 6, 6)\n");
+    let s = run_capture("function f()\n reverse = 3\n g = (a, reverse=false) -> reverse ? -a : a\n (g(2), g(2, true), reverse)\nend\nprintln(f())\n");
+    assert_eq!(s, "(2, -2, 3)\n");
+    let s = run_capture("f = (a, b=1) -> a\nf(1, 2, 3)\n");
+    assert!(s.contains("MethodError"), "{s}");
+    // `local x` in a closure is its own `x`
+    let s = run_capture("function f()\n x = 1\n g = () -> (local x = 5; x)\n (g(), x)\nend\nprintln(f())\n");
+    assert_eq!(s, "(5, 1)\n");
     // an enclosing variable is still captured by value, so assigning it stays an error
     let s = run_capture("function f()\n k = 0\n idx(s) = (k = s; k)\n idx(3)\nend\nf()\n");
     assert!(s.contains("cannot assign to `k` inside a closure"), "{s}");

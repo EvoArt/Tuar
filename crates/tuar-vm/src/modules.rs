@@ -646,7 +646,13 @@ fn prescan_one(s: &Expr, out: &mut Vec<String>) {
             out.extend(n.map(|n| format!("@{n}")));
         }
         Expr::Node(h, a) if h == "macrocall" && a[0].as_sym() == Some("Core.@doc") && a.len() > 2 => prescan_one(&a[2], out),
-        Expr::Node(h, a) if h == "macrocall" && (crate::interp::macro_is(&a[0], "@kwdef") || crate::interp::macro_is(&a[0], "@generated")) => {
+        // (and annotations: `@inline f(x) = ...` defines `f`, also for code above it)
+        Expr::Node(h, a)
+            if h == "macrocall"
+                && ["@kwdef", "@generated", "@inline", "@noinline", "@propagate_inbounds", "@pure", "@inbounds", "@assume_effects", "@ccallable"]
+                    .iter()
+                    .any(|m| crate::interp::macro_is(&a[0], m)) =>
+        {
             for x in &a[1..] {
                 prescan_one(x, out);
             }

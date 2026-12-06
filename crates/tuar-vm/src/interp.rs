@@ -106,6 +106,8 @@ pub struct Interp {
     no_file: Sym,
     /// Loading the standard library: may extend base functions, and new functions are base.
     pub base_mode: bool,
+    /// `Logging.with_logger(f, NullLogger())` depth: log messages are dropped while above 0.
+    pub log_muted: i32,
     /// The running function, when it may lose a write through a field of a parameter
     /// (`Lambda::field_suspects`); otherwise `None`.
     cur_lam: Option<Rc<Lambda>>,
@@ -210,6 +212,7 @@ impl Interp {
             start: Instant::now(),
             file: "none".into(),
             base_mode: false,
+            log_muted: 0,
             cur_lam: None,
             jit: None,
             jit_mode: crate::tier::JitMode::Off,
@@ -3185,7 +3188,11 @@ impl Interp {
             _ => return None,
         };
         let tys = [type_of_simple(o), Type::Symbol];
-        self.dispatch_types(fid, &tys)?;
+        let m = self.dispatch_types(fid, &tys)?;
+        // (the generic `getproperty(x, s) = getfield(x, s)` would only come back here)
+        if self.fns[fid as usize].methods[m as usize].sig.first() == Some(&Type::Any) {
+            return None;
+        }
         Some(self.call_fid(fid, &mut vec![o.clone(), Value::Sym(Rc::from(field))], &[], None))
     }
 
@@ -3229,12 +3236,17 @@ impl Interp {
                 }
             }
             Value::MStruct(s) => {
-                let s = s.borrow();
-                let d = &self.types.structs[s.def as usize];
-                match d.fields.iter().position(|f| &**f == field) {
-                    Some(i) => Ok(s.fields[i].clone()),
-                    None => {
-                        let name = d.name.clone();
+                let r = {
+                    let s = s.borrow();
+                    let d = &self.types.structs[s.def as usize];
+                    d.fields.iter().position(|f| &**f == field).map(|i| s.fields[i].clone()).ok_or_else(|| d.name.clone())
+                };
+                match r {
+                    Ok(v) => Ok(v),
+                    Err(name) => {
+                        if let Some(r) = self.getproperty_fallback(o, field) {
+                            return r;
+                        }
                         Err(self.err(format!("type {name} has no field {field}")))
                     }
                 }

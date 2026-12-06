@@ -2124,6 +2124,156 @@ fn b_fieldnames(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }
 }
 
+/// The struct a value or a type names (with its definition id), for the reflection builtins.
+fn struct_id_of(v: &Value) -> Option<u32> {
+    match v {
+        Value::Type(t) => match **t {
+            Type::Struct(id) | Type::StructP(id, _) => Some(id),
+            _ => None,
+        },
+        Value::Struct(s) => Some(s.def),
+        Value::MStruct(s) => Some(s.borrow().def),
+        _ => None,
+    }
+}
+
+fn sym_arg(it: &mut Interp, name: &str, v: &Value) -> Result<Sym, Ctrl> {
+    match v {
+        Value::Sym(s) => Ok(s.clone()),
+        _ => Err(it.err(format!("{name}: field name must be a Symbol"))),
+    }
+}
+
+fn b_fieldtypes(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "fieldtypes", a, 1, 1)?;
+    match (&a[0], struct_id_of(&a[0])) {
+        (Value::Type(_), Some(id)) => Ok(Value::tuple(it.types.structs[id as usize].types.iter().map(|t| Value::Type(Rc::new(t.clone()))).collect())),
+        (Value::Type(_), None) => Ok(Value::tuple(vec![])),
+        _ => Err(no_method(it, "fieldtypes", a)),
+    }
+}
+
+fn b_fieldtype(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "fieldtype", a, 2, 2)?;
+    let f = sym_arg(it, "fieldtype", &a[1])?;
+    let Some(id) = struct_id_of(&a[0]).filter(|_| matches!(a[0], Value::Type(_))) else { return Err(no_method(it, "fieldtype", a)) };
+    let d = &it.types.structs[id as usize];
+    match d.fields.iter().position(|x| *x == f) {
+        Some(i) => Ok(Value::Type(Rc::new(d.types[i].clone()))),
+        None => Err(it.err(format!("type {} has no field {f}", d.name))),
+    }
+}
+
+fn b_hasfield(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "hasfield", a, 2, 2)?;
+    let f = sym_arg(it, "hasfield", &a[1])?;
+    Ok(Value::Bool(struct_id_of(&a[0]).filter(|_| matches!(a[0], Value::Type(_))).is_some_and(|id| it.types.structs[id as usize].fields.contains(&f))))
+}
+
+/// `getproperty(x, s)`: a field (a NamedTuple's or a struct's); a type's own `getproperty`
+/// method, if it has one, is found by dispatch before this.
+fn b_getproperty(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "getproperty", a, 2, 2)?;
+    let name = sym_arg(it, "getproperty", &a[1])?;
+    let o = a[0].clone();
+    it.getfield(&o, &name)
+}
+
+fn b_hasproperty(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "hasproperty", a, 2, 2)?;
+    let f = sym_arg(it, "hasproperty", &a[1])?;
+    Ok(Value::Bool(match &a[0] {
+        Value::NamedTuple(nt) => nt.0.contains(&f),
+        v => struct_id_of(v).filter(|_| !matches!(v, Value::Type(_))).is_some_and(|id| it.types.structs[id as usize].fields.contains(&f)),
+    }))
+}
+
+fn b_propertynames(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "propertynames", a, 1, 1)?;
+    Ok(Value::tuple(match &a[0] {
+        Value::NamedTuple(nt) => nt.0.iter().map(|f| Value::Sym(f.clone())).collect(),
+        v => match struct_id_of(v).filter(|_| !matches!(v, Value::Type(_))) {
+            Some(id) => it.types.structs[id as usize].fields.iter().map(|f| Value::Sym(f.clone())).collect(),
+            None => vec![],
+        },
+    }))
+}
+
+/// `setfield!(x, s, v)` / `setproperty!(x, s, v)` on a mutable struct (shared, so the change is
+/// seen everywhere); an immutable value cannot be changed in place.
+fn b_setfield(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "setfield!", a, 3, 3)?;
+    let f = sym_arg(it, "setfield!", &a[1])?;
+    let v = a[2].clone();
+    match &a[0] {
+        Value::MStruct(s) => {
+            let s = s.clone();
+            let def = s.borrow().def;
+            let (pos, t, name) = {
+                let d = &it.types.structs[def as usize];
+                (d.fields.iter().position(|x| *x == f), d.types.clone(), d.name.clone())
+            };
+            let Some(i) = pos else { return Err(it.err(format!("type {name} has no field {f}"))) };
+            let v = if t[i] != Type::Any && !it.types.isa(&v, &t[i]) { convert_to(it, &t[i], v)? } else { v };
+            s.borrow_mut().fields[i] = v.clone();
+            Ok(v)
+        }
+        Value::Struct(s) => {
+            let name = it.types.structs[s.def as usize].name.clone();
+            Err(it.err(format!("setfield!: immutable struct of type {name} cannot be changed")))
+        }
+        _ => Err(no_method(it, "setfield!", a)),
+    }
+}
+
+/// `Base.tail(t)` / `Base.front(t)`: a tuple without its first / last element.
+fn b_tail(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "tail", a, 1, 1)?;
+    match &a[0] {
+        Value::Tuple(t) if !t.is_empty() => Ok(Value::tuple(t[1..].to_vec())),
+        Value::Tuple(_) => Err(it.err("ArgumentError: Cannot call tail on an empty tuple.")),
+        _ => Err(no_method(it, "tail", a)),
+    }
+}
+
+fn b_front(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "front", a, 1, 1)?;
+    match &a[0] {
+        Value::Tuple(t) if !t.is_empty() => Ok(Value::tuple(t[..t.len() - 1].to_vec())),
+        Value::Tuple(_) => Err(it.err("ArgumentError: Cannot call front on an empty tuple.")),
+        _ => Err(no_method(it, "front", a)),
+    }
+}
+
+/// `isconcretetype(T)`: whether values can have exactly this type (in Tuar's type system).
+fn b_isconcretetype(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "isconcretetype", a, 1, 1)?;
+    fn concrete(t: &Type) -> bool {
+        match t {
+            Type::Nothing | Type::Missing | Type::Bool | Type::Int64 | Type::Float64 | Type::Fix(_) | Type::BigInt | Type::BigFloat | Type::Char | Type::String | Type::Symbol | Type::Range | Type::FnOf(_) | Type::Struct(_) | Type::DataType => true,
+            Type::Array(Some(e), Some(_)) => concrete(e),
+            Type::Tuple(Some(ts)) => ts.iter().all(concrete),
+            Type::StructP(_, ps) => ps.iter().all(|p| p.as_ref().is_some_and(concrete)),
+            Type::Param(_, ps) => !ps.is_empty() && ps.iter().all(|p| p.as_ref().is_some_and(concrete)),
+            Type::TypeOf(_) => true,
+            _ => false,
+        }
+    }
+    match &a[0] {
+        Value::Type(t) => Ok(Value::Bool(concrete(t))),
+        _ => Ok(Value::Bool(false)),
+    }
+}
+
+/// `Logging.with_logger(f, NullLogger())` mutes log messages while `f` runs (`_log_mute(±1)`).
+fn b_log_mute(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "_log_mute", a, 1, 1)?;
+    if let Value::Int(d) = a[0] {
+        it.log_muted += d as i32;
+    }
+    Ok(Value::Nothing)
+}
+
 fn b_getfield(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "getfield", a, 2, 2)?;
     let name = match &a[1] {
@@ -5228,6 +5378,18 @@ pub fn register(it: &mut Interp) {
         ("eltype", b_eltype),
         ("fieldnames", b_fieldnames),
         ("getfield", b_getfield),
+        ("fieldtypes", b_fieldtypes),
+        ("fieldtype", b_fieldtype),
+        ("hasfield", b_hasfield),
+        ("getproperty", b_getproperty),
+        ("hasproperty", b_hasproperty),
+        ("propertynames", b_propertynames),
+        ("setfield!", b_setfield),
+        ("setproperty!", b_setfield),
+        ("_log_mute", b_log_mute),
+        ("tail", b_tail),
+        ("front", b_front),
+        ("isconcretetype", b_isconcretetype),
         ("error", b_error),
         ("throw", b_throw),
         ("rethrow", b_rethrow),
@@ -5416,6 +5578,9 @@ pub fn register(it: &mut Interp) {
 /// `_log(level, file, line, msg, name, value, ...)`: a log message on stderr, laid out as Julia's
 /// console logger does.
 fn b_log_message(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if it.log_muted > 0 {
+        return Ok(Value::Nothing);
+    }
     let text = |it: &mut Interp, i: usize| print_string(it, &a[i].clone());
     let (level, file) = (text(it, 0)?, text(it, 1)?);
     let line = text(it, 2)?;

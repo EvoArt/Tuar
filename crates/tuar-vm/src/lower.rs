@@ -251,7 +251,7 @@ pub struct Lambda {
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
     "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys", "StaticArrays",
-    "Test", "Docs", "PPL", "PracticalBayes", "Turing", "Tables",
+    "Test", "Docs", "PPL", "PracticalBayes", "Turing", "Tables", "Logging",
 ];
 
 thread_local! {
@@ -578,6 +578,12 @@ impl<'a> Lowerer<'a> {
         let mut outside_blocks = Vec::new();
         scan_unscoped_assigned(body, &mut outside_blocks);
         sc.loop_only = assigned.iter().filter(|a| !outside_blocks.contains(a) && !params.iter().any(|p| p.name.as_deref() == Some(a.as_str()))).cloned().collect();
+        // `local x` makes `x` the function's own, even if an enclosing function has an `x`
+        let mut locals = Vec::new();
+        scan_locals(body, &mut locals);
+        for n in &locals {
+            sc.declare_fn_level(n);
+        }
         // the names a destructured parameter binds are the function's own locals, as in Julia
         // (`map(xs) do (from, to)` does not assign an enclosing `from`)
         for p in params {
@@ -1791,8 +1797,9 @@ impl<'a> Lowerer<'a> {
                 let name = sig.name.clone();
                 let prelude = static_params(&mut sig.params, &sig.where_vars, &sig.kwtypes, rhs);
                 let body = with_prelude(prelude, rhs);
+                let (params, body) = optional_params(&name, std::mem::take(&mut sig.params), body, line)?;
                 self.next_self = Some(name.to_string());
-                let (lam, caps) = self.lower_lambda_ret(&name, &sig.params, &sig.kwparams, &body, sig.ret.as_ref(), line)?;
+                let (lam, caps) = self.lower_lambda_ret(&name, &params, &sig.kwparams, &body, sig.ret.as_ref(), line)?;
                 let lv = self.lvalue(&name)?;
                 let node = Node::MakeClosure { lam: Rc::new(lam), captures: caps };
                 Ok(self.set(lv, node))
@@ -2004,7 +2011,8 @@ impl<'a> Lowerer<'a> {
             }
             specs.push(parse_param(p, line)?);
         }
-        let (lam, caps) = self.lower_lambda(name, &specs, &kws, body, line)?;
+        let (specs, body) = optional_params(name, specs, body.clone(), line)?;
+        let (lam, caps) = self.lower_lambda(name, &specs, &kws, &body, line)?;
         Ok(Node::MakeClosure { lam: Rc::new(lam), captures: caps })
     }
 
@@ -2625,6 +2633,51 @@ fn scan_assigned(e: &Expr, out: &mut Vec<String>, globals: &mut HashSet<Sym>) {
             }
         }
     }
+}
+
+/// The variables a function body declares `local` (outside nested functions).
+fn scan_locals(e: &Expr, out: &mut Vec<String>) {
+    let Expr::Node(h, a) = e else { return };
+    match h.as_str() {
+        "local" => {
+            for x in a {
+                match x {
+                    Expr::Node(h2, b) if h2.ends_with('=') && b.len() == 2 => collect_lhs(&b[0], out),
+                    x => collect_lhs(x, out),
+                }
+            }
+        }
+        "->" | "function" | "quote" | "inert" | "macro" => {}
+        "=" if a[0].is_head("call") || a[0].is_head("where") => {}
+        _ => a.iter().for_each(|x| scan_locals(x, out)),
+    }
+}
+
+/// A closure's optional positional parameters, `(a, b = 1) -> body` (Julia gives it one method
+/// per arity): the optional ones become a vararg tail, unpacked with their defaults at the top
+/// of the body as the closure's own locals. Defaults may use the parameters before them.
+fn optional_params(name: &str, params: Vec<ParamSpec>, body: Expr, line: u32) -> LResult<(Vec<ParamSpec>, Expr)> {
+    let Some(k) = params.iter().position(|p| p.default.is_some() && !p.vararg) else { return Ok((params, body)) };
+    if params[k..].iter().any(|p| p.default.is_none() || p.pattern.is_some() || p.name.is_none()) {
+        return err(line, format!("{name}: optional arguments must come last, and be named"));
+    }
+    let n = params.len() - k;
+    let rest = Expr::Sym("#optional".to_string());
+    let len = Expr::call("length", vec![rest.clone()]);
+    let msg = format!("MethodError: {} takes {} to {} arguments", if name.starts_with('#') { "this function" } else { name }, k, k + n);
+    let mut stmts = vec![Expr::node("||", vec![Expr::call("<=", vec![len.clone(), Expr::Int(n as i64)]), Expr::call("error", vec![Expr::Str(msg)])])];
+    for (j, p) in params[k..].iter().enumerate() {
+        let given = Expr::call("<=", vec![Expr::Int(j as i64 + 1), len.clone()]);
+        let mut v = Expr::node("if", vec![given, Expr::node("ref", vec![rest.clone(), Expr::Int(j as i64 + 1)]), p.default.clone().unwrap()]);
+        if let Some(t) = &p.ty {
+            v = Expr::node("::", vec![v, t.clone()]);
+        }
+        stmts.push(Expr::node("local", vec![Expr::node("=", vec![Expr::Sym(p.name.clone().unwrap()), v])]));
+    }
+    stmts.push(body);
+    let mut out: Vec<ParamSpec> = params.into_iter().take(k).collect();
+    out.push(ParamSpec { name: Some("#optional".to_string()), ty: None, default: None, vararg: true, pattern: None });
+    Ok((out, Expr::node("block", stmts)))
 }
 
 /// The variables assigned outside every `for`/`while`/`let` body (and outside nested

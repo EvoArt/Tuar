@@ -407,3 +407,35 @@ fetch(t::_DoneTask) = t.value
 wait(t::_DoneTask) = nothing
 istaskdone(t::_DoneTask) = true
 show(io::IO, t::_DoneTask) = print(io, "Task (done)")
+
+# Logging (a Julia standard library): the part scripts use to silence messages. A
+# `NullLogger` drops `@info`/`@warn`/`@error` output; other loggers print as usual.
+abstract type AbstractLogger end
+struct NullLogger <: AbstractLogger end
+struct ConsoleLogger <: AbstractLogger
+    args
+end
+ConsoleLogger(args...) = ConsoleLogger(args)
+struct SimpleLogger <: AbstractLogger
+    args
+end
+SimpleLogger(args...) = SimpleLogger(args)
+function with_logger(f, logger::AbstractLogger)
+    logger isa NullLogger || return f()
+    _log_mute(1)
+    try
+        return f()
+    finally
+        _log_mute(-1)
+    end
+end
+const _GLOBAL_LOGGER = Ref{Any}(ConsoleLogger())
+global_logger() = _GLOBAL_LOGGER[]
+function global_logger(logger::AbstractLogger)
+    old = _GLOBAL_LOGGER[]
+    old isa NullLogger && _log_mute(-1)
+    logger isa NullLogger && _log_mute(1)
+    _GLOBAL_LOGGER[] = logger
+    old
+end
+current_logger() = _GLOBAL_LOGGER[]

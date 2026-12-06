@@ -648,3 +648,15 @@ end
 function (a, b)
     a
 end
+#---
+@test a ≈ b +
+    c atol = 1e-10
+#---
+@test a ≈ b +
+    c
+#---
+x = [@m f(t) for t in ts]
+#---
+x = [@m f(t) for t in ts if t > 1]
+#---
+x = [@m(a) b]

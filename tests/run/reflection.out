@@ -1,0 +1,11 @@
+(Int64, Float64)
+Float64
+true false
+[2, 3]
+true false
+(:x, :y)
+1 true (:a, :b)
+1 0.5
+7
+8
+42
