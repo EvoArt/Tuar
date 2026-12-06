@@ -9,12 +9,13 @@
 //!   tuar build ...         compile exported functions to C (`tuar build --help`)
 use tuar_syntax::conformance;
 use tuar_vm::{Interp, Value};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 
 mod banner;
 mod docrun;
 mod install;
 mod notebook;
+mod plotview;
 mod sigint;
 mod term;
 
@@ -42,19 +43,20 @@ fn real_main(mut args: Vec<String>) -> i32 {
     if profile {
         args.remove(0);
     }
-    // --display=tikz|cetz|svg|text: how `tuar -e` shows a plot (default TUAR_DISPLAY, else text)
-    let mut display = docrun::DisplayMode::from_env();
+    let mut display = std::env::var("TUAR_DISPLAY").ok().as_deref().and_then(PlotDisplay::parse);
     if let Some(mode) = args.first().and_then(|a| a.strip_prefix("--display=")) {
-        let Some(d) = docrun::DisplayMode::parse(mode) else {
-            eprintln!("tuar: --display must be tikz, cetz, svg or text");
+        let Some(mode) = PlotDisplay::parse(mode) else {
+            eprintln!("tuar: --display must be browser, tikz, cetz, svg or text");
             return 2;
         };
-        display = d;
+        display = Some(mode);
         args.remove(0);
     }
-    let run = |src: &str, file: &str, show_last: bool, rest: &[String]| run(src, file, show_last, profile, display, rest);
+    let run = |src: &str, file: &str, show_last: bool, rest: &[String]| {
+        run(src, file, show_last, profile, display.unwrap_or(PlotDisplay::TEXT), rest)
+    };
     match args.first().map(|s| s.as_str()) {
-        None => repl(),
+        None => repl(display),
         Some("-v") | Some("--version") => {
             println!("tuar version {}", env!("CARGO_PKG_VERSION"));
             0
@@ -63,7 +65,8 @@ fn real_main(mut args: Vec<String>) -> i32 {
             println!("usage: tuar [--profile] [file.tuar | -e code] | tuar build ... (compile to C; tuar build --help) | tuar parse file | tuar parse-check cases expected [--summary]");
             println!("       tuar notebook|dashboard file.tuar [--wasm tuar_wasm.wasm]");
             println!("       tuar latex job.tuarcode | tuar latex --sty   (LaTeX documents; see tuar.sty)");
-            println!("       tuar --display=tikz|cetz|svg|text -e code   (how the value of -e is shown; also TUAR_DISPLAY)");
+            println!("       tuar --display=browser|tikz|cetz|svg|text [-e code]   (plot output; also TUAR_DISPLAY)");
+            println!("The interactive REPL opens plots in the default browser unless a display mode is set.");
             println!("environment: TUAR_JIT=off|auto|always, TUAR_JIT_LOG=1|ir, TUAR_COLOR=1|0 (NO_COLOR is honoured)");
             0
         }
@@ -114,10 +117,52 @@ fn real_main(mut args: Vec<String>) -> i32 {
     }
 }
 
-fn run(src: &str, file: &str, show_last: bool, profile: bool, display: docrun::DisplayMode, script_args: &[String]) -> i32 {
+#[derive(Clone, Copy)]
+enum PlotDisplay {
+    Browser,
+    Format(docrun::DisplayMode),
+}
+
+impl PlotDisplay {
+    const TEXT: Self = Self::Format(docrun::DisplayMode::Text);
+
+    fn parse(mode: &str) -> Option<Self> {
+        if mode == "browser" {
+            Some(Self::Browser)
+        } else {
+            docrun::DisplayMode::parse(mode).map(Self::Format)
+        }
+    }
+
+    fn setup(self, it: &mut Interp) {
+        if matches!(self, Self::Browser) {
+            it.plot_display = Some(plotview::display);
+        }
+    }
+
+    fn show(self, it: &mut Interp, value: &Value) {
+        if let Self::Format(mode) = self
+            && mode != docrun::DisplayMode::Text
+            && docrun::is_plot(it, value)
+        {
+            if let Ok(output) = docrun::display(it, value, mode) {
+                it.write_out(&output);
+            }
+        } else if let Err(error) = tuar_vm::builtins::display_value(it, value) {
+            it.flush_out();
+            match error {
+                tuar_vm::interp::Ctrl::Err(error) => eprintln!("{}", it.format_error(&error)),
+                _ => eprintln!("tuar: error displaying value"),
+            }
+        }
+    }
+}
+
+fn run(src: &str, file: &str, show_last: bool, profile: bool, display: PlotDisplay, script_args: &[String]) -> i32 {
     let mut it = Interp::new();
     tuar_jit::install(&mut it);
     tuar_interop::install(&mut it);
+    display.setup(&mut it);
     it.file = file.to_string();
     it.entry_file = file.to_string();
     let args: Vec<Value> = script_args.iter().map(|a| Value::str(a)).collect();
@@ -130,14 +175,7 @@ fn run(src: &str, file: &str, show_last: bool, profile: bool, display: docrun::D
     let code = match r {
         Ok(v) => {
             if show_last && !matches!(v, Value::Nothing) && !src.trim_end().ends_with(';') {
-                let s = if display != docrun::DisplayMode::Text && docrun::is_plot(&it, &v) {
-                    docrun::display(&mut it, &v, display).ok()
-                } else {
-                    tuar_vm::builtins::display_string(&mut it, &v).ok().map(|s| s + "\n")
-                };
-                if let Some(s) = s {
-                    it.write_out(&s);
-                }
+                display.show(&mut it, &v);
             }
             0
         }
@@ -157,16 +195,24 @@ fn run(src: &str, file: &str, show_last: bool, profile: bool, display: docrun::D
     code
 }
 
-fn repl() -> i32 {
+fn repl(display: Option<PlotDisplay>) -> i32 {
+    let stdin = std::io::stdin();
+    let display = display.unwrap_or_else(|| {
+        if stdin.is_terminal() && std::io::stdout().is_terminal() {
+            PlotDisplay::Browser
+        } else {
+            PlotDisplay::TEXT
+        }
+    });
     let mut it = Interp::new();
     tuar_jit::install(&mut it);
     tuar_interop::install(&mut it);
+    display.setup(&mut it);
     it.file = "REPL".into();
     tuar_vm::value::DISPLAY_LIMIT.store(true, std::sync::atomic::Ordering::Relaxed);
     banner::print();
     let prompt = banner::prompt();
     sigint::install(&prompt);
-    let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     loop {
         print!("{prompt}");
@@ -203,14 +249,8 @@ fn repl() -> i32 {
         sigint::running();
         match it.run_source(&buf) {
             Ok(v) => {
-                if !matches!(v, Value::Nothing) && !buf.trim_end().ends_with(';') {
-                    match tuar_vm::builtins::display_string(&mut it, &v) {
-                        Ok(s) => {
-                            it.write_out(&s);
-                            it.write_out("\n");
-                        }
-                        Err(_) => it.write_out("<error displaying value>\n"),
-                    }
+                if !matches!(v, Value::Nothing) && !tuar_vm::docshow::ends_with_semicolon(&buf) {
+                    display.show(&mut it, &v);
                 }
                 it.flush_out();
             }

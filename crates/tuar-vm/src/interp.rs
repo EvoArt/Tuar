@@ -133,6 +133,8 @@ pub struct Interp {
     /// `stdout`), and whether to flush at every newline (so output appears as it is printed).
     pub out_sink: Option<Box<dyn FnMut(&[u8])>>,
     pub flush_lines: bool,
+    /// Optional host viewer for plots passed to `display`.
+    pub plot_display: Option<fn(&mut Interp, &str) -> Result<(), Ctrl>>,
     /// Recycled argument vectors for calls from T0.
     argpool: Vec<Vec<Value>>,
     /// Set by `tier_call` when the specialisation stays in T0 for good.
@@ -233,6 +235,7 @@ impl Interp {
             compile_ns: 0,
             out_sink: None,
             flush_lines: false,
+            plot_display: None,
             argpool: Vec::new(),
             tier_failed: false,
             lazy: HashMap::new(),

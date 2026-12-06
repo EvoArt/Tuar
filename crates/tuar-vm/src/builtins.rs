@@ -1833,10 +1833,22 @@ fn b_show(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 fn b_display(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "display", a, 1, 1)?;
-    let s = display_string(it, &a[0])?;
+    display_value(it, &a[0])?;
+    Ok(Value::Nothing)
+}
+
+/// Display to the host's plot viewer when available, or write the text representation.
+pub fn display_value(it: &mut Interp, v: &Value) -> Result<(), Ctrl> {
+    if let Some(viewer) = it.plot_display
+        && crate::docshow::is_plot(it, v)
+        && let Value::Str(svg) = crate::plot::b_svg(it, &mut vec![v.clone()], &[])?
+    {
+        return viewer(it, &svg);
+    }
+    let s = display_string(it, v)?;
     it.write_out(&s);
     it.write_out("\n");
-    Ok(Value::Nothing)
+    Ok(())
 }
 
 pub fn display_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
