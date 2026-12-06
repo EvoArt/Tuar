@@ -53,6 +53,15 @@ fn closure_locals() {
     assert_eq!(s, "(1, [3])\n");
     let s = run_capture("function f(v)\n idx(s) = (k = findfirst(==(s), v); k === nothing && error(\"no\"); k)\n idx(3)\nend\nprintln(f([1, 2, 3]))\n");
     assert_eq!(s, "3\n");
+    // a name the enclosing function assigns only inside a loop body is local to that loop, so a
+    // closure defined outside the loop has its own (Julia's scoping)
+    let s = run_capture("function f(xs)\n w(x) = (a = 2x; a)\n s = 0\n for x in xs\n a = w(x)\n s += a\n end\n s\nend\nprintln(f([1, 2]))\n");
+    assert_eq!(s, "6\n");
+    let s = run_capture("function f()\n g = function (x)\n k = x + 1\n k\n end\n t = 0\n while t < 3\n k = g(t)\n t = k\n end\n t\nend\nprintln(f())\n");
+    assert_eq!(s, "3\n");
+    // ... but one defined inside the loop sees the loop's variable
+    let s = run_capture("function f()\n for i in 1:2\n a = i\n g = () -> (a = 5)\n g()\n end\nend\nf()\n");
+    assert!(s.contains("cannot assign to `a` inside a closure"), "{s}");
     // an enclosing variable is still captured by value, so assigning it stays an error
     let s = run_capture("function f()\n k = 0\n idx(s) = (k = s; k)\n idx(3)\nend\nf()\n");
     assert!(s.contains("cannot assign to `k` inside a closure"), "{s}");

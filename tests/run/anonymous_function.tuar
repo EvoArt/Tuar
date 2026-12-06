@@ -1,0 +1,15 @@
+f = function (x)
+ x + 1
+end
+println(f(1))
+h = function (a, b::Int)
+ a * b
+end
+println(h(2, 3))
+v = function (xs...)
+ length(xs)
+end
+println(v(1, 2, 3))
+println(map(function (t)
+ 2t
+end, [1, 2]))

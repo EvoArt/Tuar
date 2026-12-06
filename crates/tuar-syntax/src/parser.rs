@@ -1698,13 +1698,19 @@ impl Parser {
                 return Ok(Expr::node("function", vec![Expr::Sym(name)]));
             }
         }
+        // `function (x) ... end`: an anonymous function of one argument; its signature is the
+        // tuple `(x,)` (`(x)` alone would read as the name `x`; `(xs...)` stays as it is, as in Julia)
+        let anon = matches!(self.peek_tok(), Tok::LParen);
         self.push_ctx(|c| {
             c.nl = true;
             c.space = false;
         });
         let sig = self.parse_where();
         self.pop_ctx();
-        let sig = sig?;
+        let mut sig = sig?;
+        if anon && (matches!(sig, Expr::Sym(_)) || sig.is_head("::")) {
+            sig = Expr::node("tuple", vec![sig]);
+        }
         let body = self.parse_block(&["end"])?;
         self.expect_end("`function`")?;
         Ok(Expr::node("function", vec![sig, body]))

@@ -632,3 +632,19 @@ f(@m a, b)
 x = 2 * 9223372036854775808
 #---
 0x1ffffffffffffffffffffffffffffffff
+#---
+function (x)
+    x + 1
+end
+#---
+function (x::Int)
+    x
+end
+#---
+function (xs...)
+    xs
+end
+#---
+function (a, b)
+    a
+end

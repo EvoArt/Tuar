@@ -416,11 +416,28 @@ struct FnScope {
     /// A local function's own name, and whether its body uses it (see `Lambda::self_ref`).
     self_name: Option<String>,
     self_used: bool,
+    /// Variables assigned only inside `for`/`while`/`let` bodies: in Julia each is local to
+    /// its block, so a closure defined outside those blocks cannot see it.
+    loop_only: HashSet<String>,
+    /// How many such blocks the code being lowered is inside.
+    hard_depth: u32,
 }
 
 impl FnScope {
     fn new(toplevel: bool) -> Self {
-        FnScope { slot_names: Vec::new(), scopes: vec![HashMap::new()], captures: Vec::new(), globals: HashSet::new(), toplevel, ret: None, kwrest: None, self_name: None, self_used: false }
+        FnScope {
+            slot_names: Vec::new(),
+            scopes: vec![HashMap::new()],
+            captures: Vec::new(),
+            globals: HashSet::new(),
+            toplevel,
+            ret: None,
+            kwrest: None,
+            self_name: None,
+            self_used: false,
+            loop_only: HashSet::new(),
+            hard_depth: 0,
+        }
     }
     fn new_slot(&mut self, name: &str) -> u32 {
         self.slot_names.push(Rc::from(name));
@@ -558,6 +575,9 @@ impl<'a> Lowerer<'a> {
         let mut globals = HashSet::new();
         scan_assigned(body, &mut assigned, &mut globals);
         sc.globals = globals;
+        let mut outside_blocks = Vec::new();
+        scan_unscoped_assigned(body, &mut outside_blocks);
+        sc.loop_only = assigned.iter().filter(|a| !outside_blocks.contains(a) && !params.iter().any(|p| p.name.as_deref() == Some(a.as_str()))).cloned().collect();
         // the names a destructured parameter binds are the function's own locals, as in Julia
         // (`map(xs) do (from, to)` does not assign an enclosing `from`)
         for p in params {
@@ -574,7 +594,7 @@ impl<'a> Lowerer<'a> {
             if sc.lookup(a).is_some() || sc.globals.contains(a.as_str()) {
                 continue;
             }
-            if !toplevel_parent && self.resolve_outer(a).is_some() {
+            if !toplevel_parent && self.resolve_outer_assignable(a) {
                 return err(line, format!("cannot assign to `{a}` inside a closure: Tuar closures capture variables by value (use a `Ref` or return the new value)"));
             }
             sc.declare_fn_level(a);
@@ -644,6 +664,24 @@ impl<'a> Lowerer<'a> {
             }
         }
         None
+    }
+
+    /// Would assigning `name` in a closure being defined here assign a variable of an enclosing
+    /// function? Not if that function assigns it only inside loop (or `let`) bodies and the
+    /// closure is defined outside them: there the name is the closure's own, as in Julia.
+    fn resolve_outer_assignable(&self, name: &str) -> bool {
+        for f in self.fns.iter().rev() {
+            if f.toplevel {
+                return f.lookup(name).is_some();
+            }
+            if f.lookup(name).is_some() {
+                if f.loop_only.contains(name) && f.hard_depth == 0 {
+                    continue;
+                }
+                return true;
+            }
+        }
+        false
     }
 
     /// Node reading variable `name` in the current function, adding captures as needed.
@@ -1075,12 +1113,16 @@ impl<'a> Lowerer<'a> {
             }
             "while" => {
                 let c = self.lower_cond(&a[0])?;
-                let b = self.lower(&a[1])?;
+                self.cur().hard_depth += 1;
+                let b = self.lower(&a[1]);
+                self.cur().hard_depth -= 1;
+                let b = b?;
                 Ok(Node::While(Box::new(c), Box::new(b)))
             }
             "for" => self.lower_for(&a[0], &a[1]),
             "let" => {
                 self.cur().scopes.push(HashMap::new());
+                self.cur().hard_depth += 1;
                 let r = (|| -> LResult<Node> {
                     let mut out = Vec::new();
                     let binds: Vec<&Expr> = if a[0].is_head("block") { a[0].stmts().collect() } else { vec![&a[0]] };
@@ -1122,6 +1164,7 @@ impl<'a> Lowerer<'a> {
                     out.push(self.lower(&a[1])?);
                     Ok(Node::Block(out))
                 })();
+                self.cur().hard_depth -= 1;
                 self.cur().scopes.pop();
                 r
             }
@@ -1205,6 +1248,10 @@ impl<'a> Lowerer<'a> {
                 // local function definition inside a function body (closure)
                 if a.len() == 1 {
                     return Ok(Node::Const(Value::Nothing));
+                }
+                // `function (x, y) ... end`: an anonymous function, as `(x, y) -> ...`
+                if a[0].is_head("tuple") || a[0].is_head("...") {
+                    return self.lower(&Expr::node("->", vec![a[0].clone(), a[1].clone()]));
                 }
                 let assign = Expr::node("=", vec![a[0].clone(), a[1].clone()]);
                 self.lower_assign(&a[0], &assign.args()[1])
@@ -1861,7 +1908,9 @@ impl<'a> Lowerer<'a> {
     fn lower_for(&mut self, spec: &Expr, body: &Expr) -> LResult<Node> {
         let specs: Vec<&Expr> = if spec.is_head("block") { spec.stmts().collect() } else { vec![spec] };
         self.cur().scopes.push(HashMap::new());
+        self.cur().hard_depth += 1;
         let r = self.lower_for_specs(&specs, body);
+        self.cur().hard_depth -= 1;
         self.cur().scopes.pop();
         r
     }
@@ -2575,6 +2624,25 @@ fn scan_assigned(e: &Expr, out: &mut Vec<String>, globals: &mut HashSet<Sym>) {
                 scan_assigned(x, out, globals);
             }
         }
+    }
+}
+
+/// The variables assigned outside every `for`/`while`/`let` body (and outside nested
+/// functions): in Julia, these are the function's own locals, visible to its closures.
+fn scan_unscoped_assigned(e: &Expr, out: &mut Vec<String>) {
+    let Expr::Node(h, a) = e else { return };
+    match h.as_str() {
+        "=" | "+=" | "-=" | "*=" | "/=" | "^=" | "÷=" | "%=" | "|=" | "&=" | "//=" | "<<=" | ">>=" => {
+            collect_lhs(&a[0], out);
+            let lhs = if a[0].is_head("::") { &a[0].args()[0] } else { &a[0] };
+            if !(h == "=" && (lhs.is_head("call") || lhs.is_head("where"))) {
+                scan_unscoped_assigned(&a[1], out);
+            }
+        }
+        // (`try` bodies count as unscoped here: a closure inside one is not tracked)
+        "for" | "while" | "let" | "->" | "function" | "quote" | "inert" | "macro" | "comprehension" | "generator" | "global" => {}
+        "do" => scan_unscoped_assigned(&a[0], out),
+        _ => a.iter().for_each(|x| scan_unscoped_assigned(x, out)),
     }
 }
 
