@@ -439,3 +439,21 @@ function global_logger(logger::AbstractLogger)
     old
 end
 current_logger() = _GLOBAL_LOGGER[]
+
+# copyto!(dest, src): the elements of `src` into the first `length(src)` places of `dest`
+function copyto!(dest::AbstractArray, src)
+    n = length(src)
+    n <= length(dest) || throw(ArgumentError("destination has fewer elements than required"))
+    k = 0
+    for x in src
+        k += 1
+        dest[k] = x
+    end
+    dest
+end
+function copyto!(dest::AbstractArray, doffs::Integer, src, soffs::Integer, n::Integer)
+    for k in 0:(n - 1)
+        dest[doffs + k] = src[soffs + k]
+    end
+    dest
+end

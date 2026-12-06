@@ -282,6 +282,8 @@ pub fn egal(a: &Value, b: &Value) -> bool {
         (Value::Struct(x), Value::Struct(y)) => x.def == y.def && x.fields.iter().zip(&y.fields).all(|(p, q)| egal(p, q)),
         (Value::MStruct(x), Value::MStruct(y)) => Rc::ptr_eq(x, y),
         (Value::Func(x), Value::Func(y)) => x == y,
+        // (a closure is an immutable object of its captured values, as in Julia)
+        (Value::Closure(x), Value::Closure(y)) => Rc::ptr_eq(x, y) || (Rc::ptr_eq(&x.lambda, &y.lambda) && x.captures.len() == y.captures.len() && x.captures.iter().zip(&y.captures).all(|(p, q)| egal(p, q))),
         (Value::Type(x), Value::Type(y)) => x == y,
         (Value::Val(x), Value::Val(y)) => x == y,
         // (immutable, compared by contents as Julia's bits types are)
@@ -761,6 +763,22 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
         // `NamedTuple(kw)` (keyword arguments are a NamedTuple in Tuar) and `NamedTuple()`
         Type::NamedTuple if matches!(args.as_slice(), [Value::NamedTuple(_)]) => Ok(args.pop().unwrap()),
         Type::NamedTuple if args.is_empty() => Ok(Value::NamedTuple(Rc::new((vec![], vec![])))),
+        // `NamedTuple(d)`: from a Dict, or any collection of `Symbol => value` pairs
+        Type::NamedTuple if args.len() == 1 => {
+            let v = args.pop().unwrap();
+            let (mut names, mut vals) = (Vec::new(), Vec::new());
+            for p in values_of(it, &v)? {
+                match p {
+                    Value::Pair(kv) if matches!(kv.0, Value::Sym(_)) => {
+                        let Value::Sym(k) = &kv.0 else { unreachable!() };
+                        names.push(k.clone());
+                        vals.push(kv.1.clone());
+                    }
+                    _ => return Err(it.err("NamedTuple(x): `x` must hold `Symbol => value` pairs")),
+                }
+            }
+            Ok(Value::NamedTuple(Rc::new((names, vals))))
+        }
         _ => {
             let n = it.types.type_name(t);
             Err(it.err(format!("cannot construct a value of type {n}")))

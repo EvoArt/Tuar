@@ -809,6 +809,8 @@ impl<'a> Lowerer<'a> {
                 steps.push(if self.views { PathStep::View(idx) } else { PathStep::Index(idx) });
                 Ok((root, steps))
             }
+            // `getproperty(x, :f)` is what `x.f` means (macros write it), so it names the same place
+            Expr::Node(..) if member_call(e).is_some() => self.lower_path(&member_call(e).unwrap()),
             // `@view x[i]`, `view(x, i)`
             Expr::Node(..) if view_of(e).is_some() => {
                 let a = view_of(e).unwrap();
@@ -865,6 +867,7 @@ impl<'a> Lowerer<'a> {
         }
         let base = match &a[0] {
             Expr::Sym(_) => a[0].clone(),
+            x if member_call(x).is_some() => self.bind_indices(&member_call(x).unwrap(), pre, tmps)?,
             x if x.is_head("ref") || member(x) => self.bind_indices(x, pre, tmps)?,
             x if view_of(x).is_some() => x.clone(),
             x => self.bind(x, pre, tmps)?,
@@ -1111,6 +1114,14 @@ impl<'a> Lowerer<'a> {
                     parts.push(Expr::call(&op, vec![a[i].clone(), a[i + 2].clone()]));
                     i += 2;
                 }
+                // `0 .<= v .<= 1` is `(0 .<= v) .& (v .<= 1)`
+                if parts.iter().any(|p| p.args()[0].as_sym().is_some_and(|op| op.starts_with('.'))) {
+                    let mut e = parts.remove(0);
+                    for p in parts {
+                        e = Expr::call(".&", vec![e, p]);
+                    }
+                    return self.lower(&e);
+                }
                 let mut node = self.lower(&parts.pop().unwrap())?;
                 while let Some(p) = parts.pop() {
                     node = Node::And(Box::new(self.lower(&p)?), Box::new(node));
@@ -1301,6 +1312,15 @@ impl<'a> Lowerer<'a> {
                             Node::SetLocal(slot, Box::new(Node::Const(Value::Nothing)))
                         }
                         Expr::Sym(_) => Node::Const(Value::Nothing),
+                        // `local x::T` declares `x` (its later assignments are not converted to `T`)
+                        Expr::Node(h2, b) if h2 == "::" && b.len() == 2 && h != "const" => match &b[0] {
+                            Expr::Sym(s) if h == "local" => {
+                                let slot = self.cur().declare_fn_level(s);
+                                Node::SetLocal(slot, Box::new(Node::Const(Value::Nothing)))
+                            }
+                            Expr::Sym(_) => Node::Const(Value::Nothing),
+                            _ => self.lower(x)?,
+                        },
                         _ => self.lower(x)?,
                     });
                 }
@@ -1746,7 +1766,16 @@ impl<'a> Lowerer<'a> {
         let line = self.line;
         match lhs {
             Expr::Sym(name) => {
-                let v = self.lower(rhs)?;
+                // `f! = (x, ...) -> ...`: named `f!`, so it writes its first argument back
+                let arrow = match rhs {
+                    Expr::Node(h, a) if h == "->" => Some((&a[0], &a[1])),
+                    Expr::Node(h, a) if h == "function" && a.len() == 2 && (a[0].is_head("tuple") || a[0].is_head("...")) => Some((&a[0], &a[1])),
+                    _ => None,
+                };
+                let v = match arrow {
+                    Some((p, b)) if is_inout(name) => self.lower_arrow(p, b, name)?,
+                    _ => self.lower(rhs)?,
+                };
                 let lv = self.lvalue(name)?;
                 Ok(self.set(lv, v))
             }
@@ -2002,6 +2031,17 @@ impl<'a> Lowerer<'a> {
         let plist: Vec<&Expr> = if params.is_head("tuple") { params.args().iter().collect() } else { vec![params] };
         let mut specs = Vec::new();
         let mut kws = Vec::new();
+        // `(x; k = 1) -> ...` parses as a block: positional `x`, then keywords
+        if params.is_head("block") {
+            let mut items = params.args().iter().filter(|p| !p.is_head("line") && !matches!(p, Expr::Line(..)));
+            if let Some(first) = items.next() {
+                specs.push(parse_param(first, line)?);
+            }
+            for k in items {
+                kws.push(parse_kwparam(k, line)?);
+            }
+        }
+        let plist = if params.is_head("block") { Vec::new() } else { plist };
         for p in plist {
             if p.is_head("parameters") {
                 for k in p.args() {
@@ -2572,6 +2612,19 @@ pub fn parse_signature(sig: &Expr, line: u32) -> LResult<Signature> {
 }
 
 // ------------------------------------------------------------------------------------- helpers
+
+/// `getproperty(x, :f)` (or `getfield`) as the `x.f` it means, for assignment targets.
+fn member_call(e: &Expr) -> Option<Expr> {
+    let Expr::Node(h, a) = e else { return None };
+    if h != "call" || a.len() != 3 || !matches!(a[0].as_sym(), Some("getproperty" | "getfield" | "Base.getproperty" | "Base.getfield")) {
+        return None;
+    }
+    if !(a[2].is_head("quote") || a[2].is_head("inert")) || a[2].args().len() != 1 {
+        return None;
+    }
+    let f = a[2].args()[0].as_sym()?;
+    Some(Expr::node(".", vec![a[1].clone(), Expr::node("inert", vec![Expr::Sym(f.to_string())])]))
+}
 
 fn scan_assigned(e: &Expr, out: &mut Vec<String>, globals: &mut HashSet<Sym>) {
     let Expr::Node(h, a) = e else { return };

@@ -108,6 +108,9 @@ pub struct Interp {
     pub base_mode: bool,
     /// `Logging.with_logger(f, NullLogger())` depth: log messages are dropped while above 0.
     pub log_muted: i32,
+    /// The next `invoke` writes argument `force_inout - 1` back, when above 0 (`call_inout` on an
+    /// anonymous closure, or on a callable object, whose method takes the object first).
+    force_inout: u8,
     /// The running function, when it may lose a write through a field of a parameter
     /// (`Lambda::field_suspects`); otherwise `None`.
     cur_lam: Option<Rc<Lambda>>,
@@ -213,6 +216,7 @@ impl Interp {
             file: "none".into(),
             base_mode: false,
             log_muted: 0,
+            force_inout: 0,
             cur_lam: None,
             jit: None,
             jit_mode: crate::tier::JitMode::Off,
@@ -610,6 +614,15 @@ impl Interp {
             }
             Expr::Node(h, _) if h == "public" => Ok(Value::Nothing),
             _ => {
+                // `import X` inside a block (a `@testset`, a `let`) still loads `X` for the
+                // block's code, which is lowered before it runs
+                let mut imports = Vec::new();
+                nested_imports(s, &mut imports);
+                for imp in imports {
+                    if let Expr::Node(h, a) = imp {
+                        self.run_using(h, a, line)?;
+                    }
+                }
                 let lam = {
                     let mut lw = Lowerer::new(self);
                     lw.lower_thunk(s, line)?
@@ -835,9 +848,13 @@ impl Interp {
                 let prelude = crate::lower::static_params(&mut params, &sig.where_vars, &sig.kwtypes, body);
                 (params, crate::lower::with_prelude(prelude, body))
             } else {
-                // f(a, b=2) with 1 arg → f(a, 2)
+                // f(a, b=2) with 1 arg → f(a, 2); a default may use a `where` parameter
+                // bound by the arguments given (`f(x::T, e=T(1)) where {T}`)
+                let mut params = clone_params(&sig.params[..k]);
                 let mut call = vec![Expr::Sym(sig.name.clone())];
-                for p in &sig.params[..k] {
+                let probe = Expr::node("block", sig.params[k..].iter().map(|p| p.default.clone().unwrap()).collect());
+                let prelude = crate::lower::static_params(&mut params, &sig.where_vars, &sig.kwtypes, &probe);
+                for p in &params {
                     call.push(Expr::Sym(p.name.clone().unwrap_or_default()));
                 }
                 for p in &sig.params[k..] {
@@ -854,7 +871,7 @@ impl Interp {
                         .collect();
                     call.insert(1, Expr::node("parameters", kws));
                 }
-                (clone_params(&sig.params[..k]), Expr::node("call", call))
+                (params, crate::lower::with_prelude(prelude, &Expr::node("call", call)))
             };
             for types in &combos {
                 let (lam, _caps) = {
@@ -1388,6 +1405,33 @@ impl Interp {
         self.call_value_cached(f, args, kw, None)
     }
 
+    /// `f!(x, ...)`: on return `args[0]` holds the new `x`. The call decides, not the callee's
+    /// name: an anonymous closure called as `latent!(X, ...)` writes `X` back too.
+    fn call_inout(&mut self, f: &Value, args: &mut Vec<Value>, kw: &[(Sym, Value)]) -> R {
+        match f {
+            Value::Closure(c) if !c.lambda.inout => {
+                let c = c.clone();
+                self.force_inout = 1;
+                self.invoke(&c.lambda, args, kw, &c.captures)
+            }
+            Value::Struct(_) | Value::MStruct(_) => {
+                // `(s::S)(x, ...)`: the method gets the object first, so `x` is its second argument
+                if let Some(Value::Func(fid)) = self.global_value("#functor").cloned() {
+                    args.insert(0, f.clone());
+                    let m = self.dispatch(fid, args);
+                    if m != NO_METHOD {
+                        let lam = self.fns[fid as usize].methods[m as usize].lambda.clone();
+                        self.force_inout = 2;
+                        return self.invoke(&lam, args, kw, &[]);
+                    }
+                    args.remove(0);
+                }
+                self.call_value(f, args, kw)
+            }
+            _ => self.call_value(f, args, kw),
+        }
+    }
+
     /// `f(x)` from a builtin (map, sum, sort by, ...) without allocating an argument vector.
     pub fn call1(&mut self, f: &Value, x: Value) -> R {
         let mut a = self.argpool.pop().unwrap_or_default();
@@ -1709,6 +1753,13 @@ impl Interp {
     }
 
     pub fn invoke(&mut self, lam: &Rc<Lambda>, args: &mut Vec<Value>, kw: &[(Sym, Value)], caps: &[Value]) -> R {
+        let inout_slot = match std::mem::take(&mut self.force_inout) {
+            0 if lam.inout => Some(0),
+            0 => None,
+            // (not into a vararg tuple)
+            k if lam.vararg && k as usize >= lam.nparams => None,
+            k => Some(k as usize - 1),
+        };
         if self.depth > MAX_DEPTH {
             return Err(self.err("StackOverflowError: recursion too deep"));
         }
@@ -1787,9 +1838,9 @@ impl Interp {
             }
             Err(_) => Err(self.err("syntax: break or continue outside a loop")),
         };
-        if lam.inout {
+        if let Some(k) = inout_slot {
             args.clear();
-            args.push(std::mem::replace(&mut self.stack[base], Value::Nothing));
+            args.push(std::mem::replace(&mut self.stack[base + k], Value::Nothing));
         }
         self.stack.truncate(base);
         self.base = saved_base;
@@ -2520,6 +2571,22 @@ impl Interp {
                             }
                         }
                     }
+                    // `nt[:a][i] = v` is `nt.a[i] = v`
+                    Value::NamedTuple(nt) => {
+                        let pos = match &idx[..] {
+                            [Value::Sym(k)] => nt.0.iter().position(|x| x == k),
+                            [Value::Int(i)] if *i >= 1 && (*i as usize) <= nt.1.len() => Some(*i as usize - 1),
+                            _ => None,
+                        };
+                        if let Some(i) = pos {
+                            let mut child = std::mem::replace(&mut Rc::make_mut(nt).1[i], Value::Nothing);
+                            let r = self.modify(&mut child, rest, act);
+                            if let Value::NamedTuple(nt) = cur {
+                                Rc::make_mut(nt).1[i] = child;
+                            }
+                            return r;
+                        }
+                    }
                     Value::Dict(d) => {
                         if let [k] = &idx[..] {
                             let Some(p) = d.find(k) else { return Err(crate::dict::key_error(self, k)) };
@@ -2579,7 +2646,7 @@ impl Interp {
             }
             Act::Call(f, args, kw, _) => {
                 args[0] = std::mem::replace(cur, Value::Nothing);
-                let r = self.call_value(f, args, kw);
+                let r = self.call_inout(f, args, kw);
                 if !args.is_empty() {
                     *cur = std::mem::replace(&mut args[0], Value::Nothing);
                 }
@@ -2706,7 +2773,7 @@ impl Interp {
                     return Err(self.err(format!("UndefVarError: {name} not defined")));
                 }
                 argv[0] = cur;
-                let r = self.call_value(&fv, &mut argv, &kwv);
+                let r = self.call_inout(&fv, &mut argv, &kwv);
                 if !argv.is_empty() {
                     let v = std::mem::replace(&mut argv[0], Value::Nothing);
                     *self.lv_slot(*target) = v;
@@ -3515,6 +3582,17 @@ fn float_fast(op: BinOp, a: f64, b: f64) -> Option<Value> {
 /// Julia's `x^n` for integer n (compensated power by squaring).
 pub fn pow_int(x: f64, n: i64) -> f64 {
     crate::jmath::pow_int(x, n)
+}
+
+/// The `using`/`import` statements inside `e`, outside function bodies.
+fn nested_imports<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    let Expr::Node(h, a) = e else { return };
+    match h.as_str() {
+        "using" | "import" => out.push(e),
+        "function" | "->" | "macro" | "module" | "quote" | "struct" | "inert" => {}
+        "=" if is_method_def(&a[0]) => {}
+        _ => a.iter().for_each(|x| nested_imports(x, out)),
+    }
 }
 
 /// Does a top-level branch define something (so that it must run as top-level statements)?
