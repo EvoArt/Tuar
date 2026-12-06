@@ -43,10 +43,16 @@
 # (evaluation modes, a layout per block, prepared AD) is done here by writing the code for the
 # case at hand.
 #
+# Multivariate distributions (MvNormal, Dirichlet, LKJ; Categorical is univariate) are read from
+# θ through their own changes of variables (stick-breaking for Dirichlet, canonical partial
+# correlations for LKJ, so a correlation matrix is exact by construction) and `filldist(D, n)` of
+# one is a matrix with a column per copy, `D` built once. Their structs hold arrays; the AD takes
+# them apart where their fields are read.
+#
 # Not yet: GradMode (closed-form GLM gradients; brm has them), MAP / Laplace, `predict` and
-# `returned`, multivariate distributions other than `filldist` / `arraydist` (no MvNormal,
-# Dirichlet, Categorical), `:=` values in the chain, chains on threads (`MCMCThreads()` runs them
-# one after the other).
+# `returned`, `:=` values in the chain, a multivariate parameter indexed in a loop
+# (`ab[:, j] ~ MvNormal(...)`; use `filldist`), LKJCholesky, chains on threads
+# (`MCMCThreads()` runs them one after the other).
 
 # ------------------------------------------------------------------------------------ model
 
@@ -364,6 +370,16 @@ function _ppl_vecparts(pre, kind, d, n, i, len, c)
         push!(pre.stmts, Expr(:(=), nt, n))
         return dt, nt
     end
+    if d isa Expr && d.head == :vect && !isempty(d.args) && !any(a -> a isa Expr && a.head == :..., d.args)
+        # `arraydist([Normal(-3, 1), Normal(0, 1)])`: element i is the i-th entry, computed in
+        # place (no vector of structs)
+        di = d.args[end]
+        for k in (length(d.args) - 1):-1:1
+            di = Expr(:if, Expr(:call, :(==), i, k), d.args[k], di)
+        end
+        push!(pre.stmts, Expr(:(=), nt, len === nothing ? length(d.args) : len))
+        return di, nt
+    end
     before = length(pre.stmts)
     di = _ppl_elementwise(pre, d, i, c)
     if len === nothing
@@ -381,6 +397,86 @@ end
 _ppl_blen(a::AbstractArray) = length(a)
 _ppl_blen(a) = 1
 
+# `x ~ filldist(D, n)` with `D` computed once: the value (a vector, or for a multivariate `D` a
+# matrix with one column per copy) and its log density, with (`_ppl_flpj`) or without the
+# Jacobian. Loops over scalars: `D`'s own work (an MvNormal's Cholesky factor) is done once.
+function _ppl_fval(θ, k, d::UnivariateDistribution, n)
+    x = zeros(n)
+    for i in 1:n
+        x[i] = _ppl_val(θ, k + i - 1, d)
+    end
+    return copy(x)
+end
+function _ppl_fval(θ, k, d::MvNormal, n)
+    m = length(d.μ)
+    X = zeros(m, n)
+    for j in 1:n, i in 1:m
+        X[i, j] = θ[k + (j - 1) * m + i]
+    end
+    return copy(X)
+end
+function _ppl_fval(θ, k, d::Dirichlet, n)
+    K = length(d.alpha)
+    X = zeros(K, n)
+    for j in 1:n
+        rem = 1.0
+        for i in 1:(K - 1)
+            x = rem * logistic(θ[k + (j - 1) * (K - 1) + i] - log(K - i))
+            X[i, j] = x
+            rem = rem - x
+        end
+        X[K, j] = rem
+    end
+    return copy(X)
+end
+function _ppl_flpj(θ, k, d, n)
+    m = _ppl_ulen(d)
+    s = 0.0
+    for j in 1:n
+        s = s + _ppl_lpj(θ, k + (j - 1) * m, d)
+    end
+    return s
+end
+function _ppl_flpn(θ, k, d, n)
+    m = _ppl_ulen(d)
+    s = 0.0
+    for j in 1:n
+        s = s + _ppl_lpn(θ, k + (j - 1) * m, d)
+    end
+    return s
+end
+# data (or a fixed value) under `filldist(D, n)`
+function _ppl_fobs(d::UnivariateDistribution, n, y)
+    _ppl_checklen(y, n)
+    s = 0.0
+    for i in eachindex(y)
+        s = s + logpdf(d, y[i])
+    end
+    return s
+end
+function _ppl_fobs(d::MultivariateDistribution, n, Y)
+    _ppl_checklen(Y, length(d) * n)
+    s = 0.0
+    for j in 1:n
+        s = s + _ppl_lpcol(d, Y, j)
+    end
+    return s
+end
+_ppl_lpcol(d, Y, j) = logpdf(d, Y[:, j])
+function _ppl_lpcol(d::MvNormal, Y, j)
+    _mvn_checklen(d, size(Y, 1))
+    return _mvn_lp(d, Y, j)
+end
+function _ppl_lpcol(d::Dirichlet, Y, j)
+    s = -d.lmnB
+    t = 0.0
+    for i in eachindex(d.alpha)
+        s = s + xlogy(d.alpha[i] - 1, Y[i, j])
+        t = t + Y[i, j]
+    end
+    return abs(t - 1) <= 1.0e-8 ? s : -Inf
+end
+
 # A vector of parameters in θ (`a ~ filldist(D, n)`, `a ~ arraydist(B)`, `a .~ B`): one loop
 # reading the elements from θ, with each element's density and change of variables.
 function _ppl_theta_vec(lhs, base, kind, d, n, len, c::_PPLGen)
@@ -388,6 +484,15 @@ function _ppl_theta_vec(lhs, base, kind, d, n, len, c::_PPLGen)
     i = _ppl_fresh(c)
     di, nt = _ppl_vecparts(pre, kind, d, n, i, len, c)
     x = _ppl_fresh(c)
+    if kind == :fill
+        lpf = c.mode == :lp ? :_ppl_flpj : :_ppl_flpn
+        stmts = Any[pre.stmts..., Expr(:(=), x, Expr(:call, :_ppl_fval, _PPL_TH, _PPL_K, di, nt)),
+                    _ppl_addc(c, Expr(:call, lpf, _PPL_TH, _PPL_K, di, nt)),
+                    Expr(:(=), _PPL_K, Expr(:call, :+, _PPL_K, Expr(:call, :*, Expr(:call, :_ppl_ulen, di), nt))),
+                    Expr(:(=), lhs, x)]
+        c.mode == :values && push!(stmts, Expr(:call, :_ppl_record, _PPL_REC, QuoteNode(base), Expr(:tuple), x))
+        return Expr(:block, stmts...)
+    end
     dti = _ppl_fresh(c)
     pos = Expr(:call, :-, Expr(:call, :+, _PPL_K, i), 1)
     lpf = c.mode == :lp ? :_ppl_lpj : :_ppl_lpn
@@ -415,6 +520,11 @@ function _ppl_obs_vec(y, kind, d, n, c::_PPLGen, base = nothing)
     stmts = Any[pre.stmts..., Expr(:call, :_ppl_checklen, yt, nt)]
     term = Expr(:call, :logpdf, di, Expr(:ref, yt, i))
     own = c.mode == :pointwise && (base == c.fam || _ppl_leafuse(d, c.fam))
+    if kind == :fill && !own
+        t = _ppl_addc(c, Expr(:call, :_ppl_fobs, di, nt, yt))
+        t == :nothing && return :nothing
+        return Expr(:block, pre.stmts..., t)
+    end
     own && push!(stmts, Expr(:call, :_ppl_checklen, _ppl_fixsym(c.fam), Expr(:call, :length, yt)))
     body = own ? _ppl_addc(c, term, (i,)) : _ppl_addc(c, term)
     body == :nothing && return :nothing
@@ -452,6 +562,10 @@ function _ppl_tilde(lhs, d, c::_PPLGen)
     end
     if role == :data
         c.mode == :trace && return :nothing
+        # `Y[:, i] ~ MvNormal(...)`: column i, without building the slice
+        if lhs isa Expr && length(lhs.args) == 3 && lhs.args[2] == :(:) && !(lhs.args[3] isa Expr && lhs.args[3].head == :call && lhs.args[3].args[1] == :(:))
+            return _ppl_addc(c, Expr(:call, :_ppl_lpcol, d, lhs.args[1], lhs.args[3]))
+        end
         return _ppl_addc(c, Expr(:call, :logpdf, d, lhs))
     elseif role == :cond || (role == :fixed && c.mode != :trace)
         f = _ppl_fixsym(base)
@@ -622,6 +736,150 @@ _ppl_val(θ, k, d::ContinuousUnivariateDistribution) = _ppl_fromx(d, θ[k + 1])
 _ppl_lpj(θ, k, d::ContinuousUnivariateDistribution) = logpdf(d, _ppl_fromx(d, θ[k + 1])) + _ppl_logjac(d, θ[k + 1])
 _ppl_lpn(θ, k, d::ContinuousUnivariateDistribution) = logpdf(d, _ppl_fromx(d, θ[k + 1]))
 
+# ------------------------------------------------- multivariate changes of variables
+#
+# MvNormal: none. Dirichlet: Stan's stick-breaking, K - 1 values. LKJ: Stan's canonical partial
+# correlations, z = tanh(y), d(d - 1)/2 values in row order of the strict lower triangle; the
+# value is R = L L' with L the Cholesky factor they define, so R is a correlation matrix (exactly
+# symmetric, unit diagonal, positive definite) whatever θ is, and nothing downstream can fail a
+# positive-definiteness check. Each log density is written over θ directly, as loops over
+# scalars, so the AD sees no arrays beyond the value itself. A value built in a loop is returned
+# as a `copy`, which the reverse sweep can read (it cannot read an array from inside a loop).
+
+_ppl_iscont(d::ContinuousMultivariateDistribution) = true
+_ppl_iscont(d::ContinuousMatrixDistribution) = true
+
+_ppl_ulen(d::MvNormal) = length(d.μ)
+function _ppl_val(θ, k, d::MvNormal)
+    n = length(d.μ)
+    x = zeros(n)
+    for i in 1:n
+        x[i] = θ[k + i]
+    end
+    return copy(x)
+end
+# the log density of θ[k + 1 : k + n]
+function _ppl_mvnθ(d::MvNormal, θ, k)
+    n = length(d.μ)
+    q = 0.0
+    for i in 1:n
+        z = 0.0
+        for l in 1:i
+            z = z + d.W[i, l] * (θ[k + l] - d.μ[l])
+        end
+        q = q + z * z
+    end
+    return d.posdef ? -(q + n * _log2π) / 2 - d.hlogdet : -Inf
+end
+_ppl_lpj(θ, k, d::MvNormal) = _ppl_mvnθ(d, θ, k)
+_ppl_lpn(θ, k, d::MvNormal) = _ppl_mvnθ(d, θ, k)
+_ppl_invlink(d::MvNormal, u) = Float64[u[i] for i in eachindex(u)]
+_ppl_link(d::MvNormal, x) = Float64[x[i] for i in eachindex(x)]
+
+_ppl_ulen(d::Dirichlet) = length(d.alpha) - 1
+function _ppl_val(θ, k, d::Dirichlet)
+    K = length(d.alpha)
+    x = zeros(K)
+    rem = 1.0
+    for i in 1:(K - 1)
+        x[i] = rem * logistic(θ[k + i] - log(K - i))
+        rem = rem - x[i]
+    end
+    x[K] = rem
+    return copy(x)
+end
+# Σ (αᵢ - 1) log xᵢ - log B(α), plus log |dx/dy| if `jac`
+function _ppl_dirθ(d::Dirichlet, θ, k, jac)
+    K = length(d.alpha)
+    s = -d.lmnB
+    lrem = 0.0
+    for i in 1:(K - 1)
+        t = θ[k + i] - log(K - i)
+        lz = -log1pexp(-t)
+        l1z = -log1pexp(t)
+        s = s + (d.alpha[i] - 1) * (lrem + lz)
+        jac && (s = s + lrem + lz + l1z)
+        lrem = lrem + l1z
+    end
+    return s + (d.alpha[K] - 1) * lrem
+end
+_ppl_lpj(θ, k, d::Dirichlet) = _ppl_dirθ(d, θ, k, true)
+_ppl_lpn(θ, k, d::Dirichlet) = _ppl_dirθ(d, θ, k, false)
+_ppl_invlink(d::Dirichlet, u) = _ppl_val(u, 0, d)
+function _ppl_link(d::Dirichlet, x)
+    K = length(d.alpha)
+    u = zeros(K - 1)
+    rem = 1.0
+    for i in 1:(K - 1)
+        u[i] = logit(x[i] / rem) + log(K - i)
+        rem = rem - x[i]
+    end
+    return u
+end
+
+_ppl_ulen(d::LKJ) = (d.d * (d.d - 1)) ÷ 2
+function _ppl_val(θ, k, d::LKJ)
+    n = d.d
+    L = zeros(n, n)
+    for i in 1:n
+        acc = 0.0
+        for j in 1:(i - 1)
+            l = tanh(θ[k + ((i - 1) * (i - 2)) ÷ 2 + j]) * sqrt(1 - acc)
+            L[i, j] = l
+            acc = acc + l * l
+        end
+        L[i, i] = sqrt(1 - acc)
+    end
+    R = zeros(n, n)
+    for i in 1:n
+        R[i, i] = 1.0
+        for j in 1:(i - 1)
+            s = 0.0
+            for l in 1:j
+                s = s + L[i, l] * L[j, l]
+            end
+            R[i, j] = s
+            R[j, i] = s
+        end
+    end
+    return copy(R)
+end
+# log(1 - tanh(y)^2), without cancellation
+_ppl_log1mtanh2(y) = 2 * (_logtwo - abs(y) - log1p(exp(-2 * abs(y))))
+function _ppl_lkjθ(d::LKJ, θ, k, jac)
+    n = d.d
+    s = d.logc0
+    for i in 2:n
+        acc = 0.0
+        for j in 1:(i - 1)
+            y = θ[k + ((i - 1) * (i - 2)) ÷ 2 + j]
+            l = tanh(y) * sqrt(1 - acc)
+            acc = acc + l * l
+            # tanh, then the partial correlations' Jacobian (Lewandowski et al. 2009)
+            jac && (s = s + _ppl_log1mtanh2(y) * (1 + (n - j - 1) / 2))
+        end
+        s = s + (d.η - 1) * log(1 - acc)
+    end
+    return s
+end
+_ppl_lpj(θ, k, d::LKJ) = _ppl_lkjθ(d, θ, k, true)
+_ppl_lpn(θ, k, d::LKJ) = _ppl_lkjθ(d, θ, k, false)
+_ppl_invlink(d::LKJ, u) = _ppl_val(u, 0, d)
+function _ppl_link(d::LKJ, R)
+    n = d.d
+    L, ok = _chol_lower(R)
+    ok || throw(ArgumentError("init: the value given for an LKJ parameter is not positive definite"))
+    u = zeros(_ppl_ulen(d))
+    for i in 2:n
+        acc = 0.0
+        for j in 1:(i - 1)
+            u[((i - 1) * (i - 2)) ÷ 2 + j] = atanh(L[i, j] / sqrt(1 - acc))
+            acc = acc + L[i, j]^2
+        end
+    end
+    return u
+end
+
 # --------------------------------------------------------- array-valued distributions
 
 abstract type _PPLProduct <: Distribution end
@@ -636,6 +894,7 @@ struct Filldist <: _PPLProduct
     n::Int
 end
 filldist(d::UnivariateDistribution, n::Integer) = Filldist(d, Int(n))
+filldist(d::MultivariateDistribution, n::Integer) = Filldist(d, Int(n))
 
 """
     arraydist(dists)
@@ -655,6 +914,7 @@ Base.length(d::Arraydist) = length(d.dists)
 _ppl_iscont(d::Filldist) = _ppl_iscont(d.dist)
 _ppl_iscont(d::Arraydist) = all(x -> _ppl_iscont(x), d.dists)
 _ppl_ulen(d::_PPLProduct) = length(d)
+_ppl_ulen(d::Filldist) = d.n * _ppl_ulen(d.dist)
 
 function logpdf(d::_PPLProduct, x::AbstractVector)
     length(x) == length(d) || throw(DimensionMismatch("logpdf: the distribution has length " * string(length(d)) * ", the value " * string(length(x))))
@@ -666,6 +926,26 @@ function logpdf(d::_PPLProduct, x::AbstractVector)
 end
 rand(rng::AbstractRNG, d::_PPLProduct) = [rand(rng, _ppl_elt(d, i)) for i in 1:length(d)]
 rand(d::_PPLProduct) = rand(Random.default_rng(), d)
+
+# `filldist(D, n)` of a multivariate `D`: a matrix whose n columns are independent draws of `D`
+_ppl_mvfill(d::Filldist) = d.dist isa MultivariateDistribution
+function logpdf(d::Filldist, X::AbstractMatrix)
+    _ppl_mvfill(d) || throw(MethodError(logpdf, (d, X)))
+    return _ppl_fobs(d.dist, d.n, X)
+end
+function rand(rng::AbstractRNG, d::Filldist)
+    _ppl_mvfill(d) || return [rand(rng, d.dist) for i in 1:d.n]
+    return reduce(hcat, [rand(rng, d.dist) for j in 1:d.n])
+end
+function _ppl_invlink(d::Filldist, u)
+    _ppl_mvfill(d) || return [_ppl_fromx(d.dist, u[i]) for i in 1:d.n]
+    m = _ppl_ulen(d.dist)
+    return reduce(hcat, [_ppl_invlink(d.dist, u[((j - 1) * m + 1):(j * m)]) for j in 1:d.n])
+end
+function _ppl_link(d::Filldist, x)
+    _ppl_mvfill(d) || return [_ppl_to(d.dist, x[i]) for i in 1:d.n]
+    return vcat([_ppl_link(d.dist, x[:, j]) for j in 1:d.n]...)
+end
 
 _ppl_invlink(d::_PPLProduct, u) = [_ppl_fromx(_ppl_elt(d, i), u[i]) for i in 1:length(d)]
 _ppl_link(d::_PPLProduct, x) = [_ppl_to(_ppl_elt(d, i), x[i]) for i in 1:length(d)]
@@ -1548,6 +1828,21 @@ function _ppl_rows(c::SymChain)
                 push!(st, _ppl_stat(M))
             end
             n < length(v1) && push!(notes, string(p, "[", n + 1, ":", length(v1), "] not shown (ch[:", p, "])"))
+        elseif v1 isa AbstractMatrix && length(v1) > 0 && v1[1] isa Real
+            # a correlation matrix: its strict lower triangle; any other matrix: every element
+            r, q = size(v1)
+            iscor = r == q && all(i -> v1[i, i] == 1, 1:r) && v1 == permutedims(v1)
+            idx = iscor ? [(i, j) for j in 1:q for i in (j + 1):r] : [(i, j) for j in 1:q for i in 1:r]
+            n = length(idx) > _PPL_MAX_ROWS ? _PPL_MAX_ROWS ÷ 2 : length(idx)
+            for (i, j) in idx[1:n]
+                M = zeros(c.ndraws, c.nchains)
+                for k in 1:c.nchains, l in 1:c.ndraws
+                    M[l, k] = A[l, k][i, j]
+                end
+                push!(labels, string(p, "[", i, ",", j, "]"))
+                push!(st, _ppl_stat(M))
+            end
+            n < length(idx) && push!(notes, string(length(idx) - n, " more elements of ", p, " not shown (ch[:", p, "])"))
         end
     end
     isempty(discrete) || push!(notes, "Discrete, not summarised: " * join(discrete, ", "))

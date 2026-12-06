@@ -78,6 +78,7 @@ pub fn sarr_parts(id: u32) -> (Rc<[usize]>, Rc<[Kind]>) {
 
 thread_local! {
     static LAYOUTS: std::cell::RefCell<Vec<Option<Rc<[Kind]>>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static AD_LAYOUTS: std::cell::RefCell<Vec<Option<Rc<[Kind]>>>> = const { std::cell::RefCell::new(Vec::new()) };
     static TUPLES: std::cell::RefCell<(Vec<Rc<[Kind]>>, std::collections::HashMap<Vec<Kind>, u32>)> = std::cell::RefCell::new((Vec::new(), std::collections::HashMap::new()));
 }
 
@@ -214,9 +215,29 @@ pub fn set_struct_layout(def: u32, fields: Option<Vec<Kind>>) {
     })
 }
 
+/// Field kinds of struct `def` for automatic differentiation, which scalar-replaces structs
+/// before code is generated and so also allows `Vector{Float64}`, `Vector{Int64}`,
+/// `Vector{Bool}` and `Matrix{Float64}` fields (`MvNormal(μ, Σ)`). Such a struct must not
+/// survive flattening.
+pub fn struct_ad_layout(def: u32) -> Option<Rc<[Kind]>> {
+    struct_layout(def).or_else(|| AD_LAYOUTS.with(|l| l.borrow().get(def as usize).cloned().flatten()))
+}
+
+/// Record the AD layout of a newly defined struct whose fields are not all scalars.
+pub fn set_struct_ad_layout(def: u32, fields: Option<Vec<Kind>>) {
+    AD_LAYOUTS.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.len() <= def as usize {
+            l.resize(def as usize + 1, None);
+        }
+        l[def as usize] = fields.map(Rc::from);
+    })
+}
+
 /// Forget all layouts (a new interpreter numbers its structs from 0).
 pub fn clear_struct_layouts() {
-    LAYOUTS.with(|l| l.borrow_mut().clear())
+    LAYOUTS.with(|l| l.borrow_mut().clear());
+    AD_LAYOUTS.with(|l| l.borrow_mut().clear())
 }
 
 /// One word per field of an unboxable struct.

@@ -204,9 +204,21 @@ fn call(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value], 
 }
 
 fn derive(it: &mut Interp, name: &str, mode: AdMode, lam: &Rc<Lambda>, closure: bool, all: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), Ctrl> {
-    let Some(mut jit) = it.jit.take() else { return Err(it.err(format!("{name}: automatic differentiation needs the JIT"))) };
-    let r = jit.derivative(it, lam, closure, mode, all);
-    it.jit = Some(jit);
+    let mut r;
+    let mut loads = 0;
+    loop {
+        let Some(mut jit) = it.jit.take() else { return Err(it.err(format!("{name}: automatic differentiation needs the JIT"))) };
+        r = jit.derivative(it, lam, closure, mode, all);
+        it.jit = Some(jit);
+        // a standard-library function the code calls that T0 has not loaded yet (definitions load
+        // on first use): load it and try again
+        let Err(why) = &r else { break };
+        let Some(g) = why.rsplit_once("global `").and_then(|(_, rest)| rest.split_once('`')).map(|(g, _)| g.to_string()) else { break };
+        loads += 1;
+        if loads > 200 || !it.load_stdlib_name(&g).map_err(|e| it.err(e.msg))? {
+            break;
+        }
+    }
     r.map_err(|why| {
         let what = if lam.name.starts_with('#') { "the anonymous function".to_string() } else { format!("`{}`", lam.name) };
         it.err(format!("{name}: cannot differentiate {what}: {why}"))

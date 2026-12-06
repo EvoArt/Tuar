@@ -29,7 +29,7 @@ use tuar_vm::lower::{BinOp, Lambda};
 use tuar_vm::tier::{AdMode, Kind};
 use tuar_vm::value::{Type, Value};
 use rules::E;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Rounds of inlining before giving up (a recursive function never runs out of calls).
@@ -183,6 +183,32 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             let unfused = f.rpo.iter().filter(|b| t.reach[**b as usize]).flat_map(|b| f.blocks[*b as usize].insts.iter()).any(|i| matches!(i.op, Op::Bcast { .. }) && t.tys[i.dst as usize] == Ty::Bottom);
             if unfused {
                 return bail("a broadcast giving an array of structs (`Normal.(μ, σ)`): use it once, inside another broadcast such as `logpdf.(Normal.(μ, σ), y)`, or write a loop");
+            }
+            // a struct with array fields exists only until its fields are read in place
+            let mut used = HashSet::new();
+            for b in &f.blocks {
+                for i in &b.insts {
+                    used.extend(i.op.operands());
+                }
+                if let Some(term) = &b.term {
+                    used.extend(term.uses());
+                    for e in term.edges() {
+                        used.extend(e.args.iter().copied());
+                    }
+                }
+            }
+            for b in f.rpo.iter().filter(|b| t.reach[**b as usize]) {
+                for i in &f.blocks[*b as usize].insts {
+                    if let Op::NewStruct(def, _) = &i.op {
+                        if tuar_vm::tier::struct_layout(*def).is_none() && used.contains(&i.dst) {
+                            let name = &it.types.structs[*def as usize].name;
+                            return bail(format!("a `{name}` (a struct with array fields) that is passed through a loop, a branch or the result: build it where its fields are used"));
+                        }
+                    }
+                }
+            }
+            for b in &mut f.blocks {
+                b.insts.retain(|i| !matches!(&i.op, Op::NewStruct(def, _) if tuar_vm::tier::struct_layout(*def).is_none()));
             }
             return Ok(Flat { f, t, kinds: kinds.to_vec() });
         }
@@ -506,7 +532,14 @@ fn expand_gathers(it: &Interp, f: &mut Func, t: &Typed) -> bool {
         for (k, inst) in f.blocks[b as usize].insts.iter().enumerate() {
             if let Op::Index(a, idx) = &inst.op {
                 if idx.len() == 1 && is(idx[0], Kind::VecI) && (is(*a, Kind::VecF) || is(*a, Kind::VecI) || is(*a, Kind::VecB)) {
-                    todo.push((b, k, inst.dst, *a, idx[0]));
+                    todo.push((b, k, inst.dst, *a, idx.clone(), 0));
+                } else if idx.len() == 2 && is(*a, Kind::MatF) {
+                    // `A[1, g]`, `A[g, 2]`: one row or column, gathered
+                    match (is(idx[0], Kind::VecI), is(idx[1], Kind::VecI), is(idx[0], Kind::Int), is(idx[1], Kind::Int)) {
+                        (true, _, _, true) => todo.push((b, k, inst.dst, *a, idx.clone(), 0)),
+                        (_, true, true, _) => todo.push((b, k, inst.dst, *a, idx.clone(), 1)),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -514,7 +547,8 @@ fn expand_gathers(it: &Interp, f: &mut Func, t: &Typed) -> bool {
     // last first, so the positions of the others stay valid
     todo.sort_by(|x, y| (y.0, y.1).cmp(&(x.0, x.1)));
     let any = !todo.is_empty();
-    for (b, k, dst, a, g) in todo {
+    for (b, k, dst, a, idx, vp) in todo {
+        let g = idx[vp];
         let line = f.blocks[b as usize].insts[k].line;
         let tail = f.blocks[b as usize].insts.split_off(k + 1);
         f.blocks[b as usize].insts.pop();
@@ -538,7 +572,9 @@ fn expand_gathers(it: &Interp, f: &mut Func, t: &Typed) -> bool {
         let c = push(f, h, Op::Bin(BinOp::Le, i, n));
         f.blocks[h as usize].term = Some(Term::Br(c, Edge { to: body, args: vec![] }, Edge { to: exit, args: vec![] }));
         let gi = push(f, body, Op::Elt(g, vec![i]));
-        let r = push(f, body, Op::Index(a, vec![gi]));
+        let mut ix = idx.clone();
+        ix[vp] = gi;
+        let r = push(f, body, Op::Index(a, ix));
         if let Op::NewVec { like, .. } = &mut f.blocks[b as usize].insts[y0_at].op {
             *like = r;
         }
@@ -550,7 +586,7 @@ fn expand_gathers(it: &Interp, f: &mut Func, t: &Typed) -> bool {
         // inside another loop or a branch), the reverse sweep can read it there (it cannot read
         // the loop's parameter)
         let mut out = y;
-        if let (true, Some(cf)) = (is(a, Kind::VecF), it.builtin_id("copy")) {
+        if let (true, Some(cf)) = (is(a, Kind::VecF) || is(a, Kind::MatF), it.builtin_id("copy")) {
             out = f.new_val(None);
             let site = f.ncalls;
             f.ncalls += 1;
@@ -772,7 +808,7 @@ fn scalar_replace(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                     Some(Op::NewStruct(def, xs)) => {
                         let d = &it.types.structs[*def as usize];
                         let i = d.fields.iter().position(|f| f == field);
-                        let layout = tuar_vm::tier::struct_layout(*def);
+                        let layout = tuar_vm::tier::struct_ad_layout(*def);
                         match (i, layout) {
                             (Some(i), Some(l)) => {
                                 if l[i] == Kind::Float && ty(xs[i]) == Some(Kind::Int) {
@@ -828,7 +864,7 @@ fn scalar_replace(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
 pub fn diff_kind(k: Kind) -> bool {
     match k {
         Kind::Float | Kind::VecF | Kind::MatF => true,
-        Kind::Struct(def) => tuar_vm::tier::struct_layout(def).is_some_and(|l| l.contains(&Kind::Float)),
+        Kind::Struct(def) => tuar_vm::tier::struct_ad_layout(def).is_some_and(|l| l.iter().any(|k| matches!(k, Kind::Float | Kind::VecF | Kind::MatF))),
         Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) => k.elts().unwrap().iter().any(|k| diff_kind(*k)),
         _ => false,
     }

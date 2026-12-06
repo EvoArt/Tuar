@@ -723,6 +723,28 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
                 let x = args[0].clone();
                 return Ok(Value::arr(Array { dims, data: ArrData::Any(AnyVec::typed(vec![x; n], &e)) }));
             }
+            // `Matrix(I, m, n)`, `Matrix{Float64}(I, m, n)`
+            if args.len() == 3 && matches!(&args[0], Value::Struct(st) if &*it.types.structs[st.def as usize].name == "UniformScaling") && matches!(nd, None | Some(2)) {
+                let Value::Struct(st) = &args[0] else { unreachable!() };
+                let lam = st.fields[0].clone();
+                let zero = match &lam {
+                    Value::Bool(_) => Value::Bool(false),
+                    Value::Int(_) => Value::Int(0),
+                    Value::Float(_) => Value::Float(0.0),
+                    _ => return Err(no_method(it, "Array", args)),
+                };
+                let dims = dims_from(it, &args[1..])?;
+                let (m, n) = (dims[0], dims[1]);
+                let mut data = vec![zero; m * n];
+                for i in 0..m.min(n) {
+                    data[i + i * m] = lam.clone();
+                }
+                let a = Value::arr(Array::from_values(data, vec![m, n]));
+                return match e {
+                    Some(e) => convert_to(it, &Type::Array(Some(e.clone()), Some(2)), a),
+                    None => Ok(a),
+                };
+            }
             if args.len() == 1 {
                 let v = args.pop().unwrap();
                 return match e {
@@ -4419,6 +4441,22 @@ pub fn static_fast(name: &str, a: &[Value]) -> Option<Value> {
 }
 
 /// `#getindex(x, i...)`: `x[i...]` (compiled code's bounds-checked indexing of fixed-size arrays).
+/// `#matlit(m, n, x11, x21, ..., xmn)`: the matrix literal `[x11 ... x1n; ...; xm1 ... xmn]`,
+/// elements in column order (compiled code's matrix literals; T0 evaluates the literal itself).
+fn b_matlit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "#matlit", a, 2, usize::MAX)?;
+    let (m, n) = (to_i64(it, &a[0])? as usize, to_i64(it, &a[1])? as usize);
+    if a.len() != 2 + m * n {
+        return Err(it.err("#matlit: wrong number of elements"));
+    }
+    let mut rows = Vec::with_capacity(m);
+    for i in 0..m {
+        let r: Vec<Value> = (0..n).map(|j| a[2 + i + j * m].clone()).collect();
+        rows.push(hcat_values(it, r)?);
+    }
+    vcat_values(it, rows)
+}
+
 fn b_getindex_rt(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "#getindex", a, 1, usize::MAX)?;
     let idx = a.split_off(1);
@@ -4819,7 +4857,32 @@ fn b_rpad(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     pad(it, a, false)
 }
 
-fn b_repeat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_repeat(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    // `repeat(v; inner = k, outer = m)` for a vector: each element k times, the whole m times
+    if a.len() == 1 && !kw.is_empty() && matches!(&a[0], Value::Arr(x) if x.dims.len() == 1) || a.len() == 1 && matches!(&a[0], Value::Range(_)) {
+        let mut inner = 1usize;
+        let mut outer = 1usize;
+        for (k, v) in kw.iter() {
+            match &**k {
+                "inner" => inner = to_i64(it, v)?.max(0) as usize,
+                "outer" => outer = to_i64(it, v)?.max(0) as usize,
+                _ => return Err(it.err(format!("MethodError: repeat got an unsupported keyword argument \"{k}\""))),
+            }
+        }
+        let vals = values_of(it, &a[0])?;
+        let et = match &a[0] {
+            Value::Arr(x) => x.eltype(),
+            Value::Range(r) => match **r {
+                Range::Int { .. } => Type::Int64,
+                Range::Float { .. } => Type::Float64,
+            },
+            _ => Type::Any,
+        };
+        let once: Vec<Value> = vals.iter().flat_map(|v| std::iter::repeat_n(v.clone(), inner)).collect();
+        let out: Vec<Value> = (0..outer).flat_map(|_| once.clone()).collect();
+        let m = out.len();
+        return Ok(Value::arr(typed_array(it, &et, out, vec![m])?));
+    }
     nargs(it, "repeat", a, 2, 2)?;
     let n = to_i64(it, &a[1])?.max(0) as usize;
     match &a[0] {
@@ -5306,6 +5369,7 @@ pub fn register(it: &mut Interp) {
         ("ntuple", b_ntuple),
         ("#static", b_static),
         ("#getindex", b_getindex_rt),
+        ("#matlit", b_matlit),
         ("setindex", b_setindex_copy),
         ("push", b_push_copy),
         ("uppercase", b_uppercase),

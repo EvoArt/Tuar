@@ -1364,3 +1364,370 @@ function cdf(d::DiscreteUniform, x::Real)
 end
 quantile(d::DiscreteUniform, p::Real) = iszero(p) ? d.a : d.a - 1 + ceil(Int, p * span(d))
 rand(rng::AbstractRNG, d::DiscreteUniform) = rand(rng, d.a:d.b)
+
+# ============================================================================== multivariate
+#
+# MvNormal, Dirichlet, LKJ and Categorical. Their parameters are vectors and matrices, and the
+# work is written as loops over scalars, so that Tuar's AD differentiates them (a struct with
+# array fields is taken apart when a model's log density is flattened) and models can use them
+# inside `@model`. MvNormal never throws for a covariance matrix that is not positive definite:
+# its log density is -Inf, which a sampler rejects (Distributions.jl throws PosDefException,
+# which stops Turing's sampler), and only the lower triangle of Σ is read, so rounding that
+# makes Σ slightly asymmetric does not matter.
+
+abstract type MatrixDistribution <: Distribution end
+abstract type ContinuousMatrixDistribution <: MatrixDistribution end
+
+# The lower Cholesky factor of the symmetric matrix A (its lower triangle is read) and whether A
+# is positive definite. A pivot that is not positive is replaced by 1, so L stays finite.
+function _chol_lower(A)
+    n = size(A, 1)
+    L = zeros(n, n)
+    ok = true
+    for j in 1:n
+        s = A[j, j]
+        for k in 1:(j - 1)
+            s = s - L[j, k] * L[j, k]
+        end
+        ok = ifelse(s > 0, ok, false)
+        ljj = sqrt(ifelse(s > 0, s, 1.0))
+        L[j, j] = ljj
+        for i in (j + 1):n
+            t = A[i, j]
+            for k in 1:(j - 1)
+                t = t - L[i, k] * L[j, k]
+            end
+            L[i, j] = t / ljj
+        end
+    end
+    return L, ok
+end
+
+# The inverse of the lower-triangular L.
+function _tril_inv(L)
+    n = size(L, 1)
+    W = zeros(n, n)
+    for j in 1:n
+        W[j, j] = 1 / L[j, j]
+        for i in (j + 1):n
+            s = 0.0
+            for k in j:(i - 1)
+                s = s + L[i, k] * W[k, j]
+            end
+            W[i, j] = -s / L[i, i]
+        end
+    end
+    return W
+end
+
+_mv_fvec(x::Vector{Float64}) = x
+_mv_fvec(x::AbstractVector) = Float64[x[i] for i in eachindex(x)]
+_mv_fmat(A::Matrix{Float64}) = A
+function _mv_fmat(A::AbstractMatrix)
+    S = zeros(size(A, 1), size(A, 2))
+    for j in 1:size(A, 2), i in 1:size(A, 1)
+        S[i, j] = A[i, j]
+    end
+    return S
+end
+
+# ------------------------------------------------------------------------------------ MvNormal
+
+struct MvNormal <: ContinuousMultivariateDistribution
+    μ::Vector{Float64}
+    Σ::Matrix{Float64}
+    L::Matrix{Float64}      # lower Cholesky factor of Σ
+    W::Matrix{Float64}      # its inverse
+    hlogdet::Float64        # logdet(Σ) / 2
+    posdef::Bool
+end
+function MvNormal(μ::AbstractVector, Σ::AbstractMatrix)
+    n = length(μ)
+    _check_arg(size(Σ, 1) == n, "MvNormal", "size(Σ) == (length(μ), length(μ))")
+    _check_arg(size(Σ, 2) == n, "MvNormal", "size(Σ) == (length(μ), length(μ))")
+    m = _mv_fvec(μ)
+    S = _mv_fmat(Σ)
+    L, ok = _chol_lower(S)
+    h = 0.0
+    for i in 1:n
+        h = h + log(L[i, i])
+    end
+    return MvNormal(m, S, L, _tril_inv(L), h, ok)
+end
+MvNormal(Σ::AbstractMatrix) = MvNormal(zeros(size(Σ, 1)), Σ)
+MvNormal(μ::AbstractVector, σ::Real) = MvNormal(μ, diagm(fill(float(σ)^2, length(μ))))
+MvNormal(μ::AbstractVector, J::UniformScaling) = MvNormal(μ, diagm(fill(float(J.λ), length(μ))))
+function Base.show(io::IO, d::MvNormal)
+    print(io, "FullNormal(\ndim: ", length(d.μ), "\nμ: ")
+    show(io, d.μ)
+    print(io, "\nΣ: ")
+    show(io, d.Σ)
+    print(io, "\n)\n")
+end
+_show_plain(io, d::MvNormal) = show(io, d)
+Base.length(d::MvNormal) = length(d.μ)
+Base.size(d::MvNormal) = (length(d.μ),)
+params(d::MvNormal) = (d.μ, d.Σ)
+mean(d::MvNormal) = d.μ
+mode(d::MvNormal) = d.μ
+cov(d::MvNormal) = d.Σ
+var(d::MvNormal) = diag(d.Σ)
+entropy(d::MvNormal) = length(d.μ) * (_log2π + 1) / 2 + d.hlogdet
+insupport(d::MvNormal, x::AbstractVector) = length(x) == length(d.μ) && all(isfinite, x)
+
+# the log density at column j of X (j = 1 for a vector)
+function _mvn_lp(d::MvNormal, X, j)
+    n = length(d.μ)
+    q = 0.0
+    for i in 1:n
+        z = 0.0
+        for k in 1:i
+            z = z + d.W[i, k] * (X[k, j] - d.μ[k])
+        end
+        q = q + z * z
+    end
+    return d.posdef ? -(q + n * _log2π) / 2 - d.hlogdet : -Inf
+end
+function _mvn_checklen(d::MvNormal, n)
+    # (a constant message: this runs inside differentiated code)
+    n == length(d.μ) || error("DimensionMismatch: the value's length differs from the MvNormal's dimension")
+    return nothing
+end
+function logpdf(d::MvNormal, x::AbstractVector)
+    _mvn_checklen(d, length(x))
+    n = length(d.μ)
+    q = 0.0
+    for i in 1:n
+        z = 0.0
+        for k in 1:i
+            z = z + d.W[i, k] * (x[k] - d.μ[k])
+        end
+        q = q + z * z
+    end
+    return d.posdef ? -(q + n * _log2π) / 2 - d.hlogdet : -Inf
+end
+function logpdf(d::MvNormal, X::AbstractMatrix)
+    _mvn_checklen(d, size(X, 1))
+    return [_mvn_lp(d, X, j) for j in 1:size(X, 2)]
+end
+function loglikelihood(d::MvNormal, X::AbstractMatrix)
+    _mvn_checklen(d, size(X, 1))
+    s = 0.0
+    for j in 1:size(X, 2)
+        s = s + _mvn_lp(d, X, j)
+    end
+    return s
+end
+loglikelihood(d::MvNormal, x::AbstractVector) = logpdf(d, x)
+pdf(d::MvNormal, x::AbstractVector) = exp(logpdf(d, x))
+pdf(d::MvNormal, X::AbstractMatrix) = exp.(logpdf(d, X))
+function _mvn_posdef(d::MvNormal)
+    d.posdef || throw(ArgumentError("MvNormal: the covariance matrix is not positive definite"))
+    return nothing
+end
+function rand(rng::AbstractRNG, d::MvNormal)
+    _mvn_posdef(d)
+    return d.μ + d.L * randn(rng, length(d.μ))
+end
+function rand(rng::AbstractRNG, d::MvNormal, m::Integer)
+    _mvn_posdef(d)
+    return d.μ .+ d.L * randn(rng, length(d.μ), m)
+end
+rand(d::MvNormal) = rand(default_rng(), d)
+rand(d::MvNormal, m::Integer) = rand(default_rng(), d, m)
+
+# ----------------------------------------------------------------------------------- Dirichlet
+
+struct Dirichlet <: ContinuousMultivariateDistribution
+    alpha::Vector{Float64}
+    alpha0::Float64
+    lmnB::Float64
+end
+function Dirichlet(alpha::AbstractVector)
+    a = _mv_fvec(alpha)
+    a0 = 0.0
+    lmnB = 0.0
+    for i in eachindex(a)
+        _check_dom(a[i] > 0, "Dirichlet", a[i], "alpha > 0")
+        a0 = a0 + a[i]
+        lmnB = lmnB + loggamma(a[i])
+    end
+    return Dirichlet(a, a0, lmnB - loggamma(a0))
+end
+Dirichlet(k::Integer, a::Real) = Dirichlet(fill(float(a), k))
+Base.show(io::IO, d::Dirichlet) = (print(io, "Dirichlet{Float64, Vector{Float64}, Float64}(alpha="); show(io, d.alpha); print(io, ")"))
+Base.length(d::Dirichlet) = length(d.alpha)
+Base.size(d::Dirichlet) = (length(d.alpha),)
+params(d::Dirichlet) = (d.alpha,)
+mean(d::Dirichlet) = d.alpha ./ d.alpha0
+var(d::Dirichlet) = [d.alpha[i] * (d.alpha0 - d.alpha[i]) / (d.alpha0^2 * (d.alpha0 + 1)) for i in eachindex(d.alpha)]
+function cov(d::Dirichlet)
+    a, a0 = d.alpha, d.alpha0
+    c = a0^2 * (a0 + 1)
+    return [i == j ? a[i] * (a0 - a[i]) / c : -a[i] * a[j] / c for i in eachindex(a), j in eachindex(a)]
+end
+function insupport(d::Dirichlet, x::AbstractVector)
+    length(x) == length(d.alpha) || return false
+    s = 0.0
+    for v in x
+        (v >= 0 && v <= 1) || return false
+        s = s + v
+    end
+    return abs(s - 1) <= length(x) * 1.0e-12 + 1.0e-12
+end
+function logpdf(d::Dirichlet, x::AbstractVector)
+    length(x) == length(d.alpha) || error("DimensionMismatch: the value's length differs from the Dirichlet's")
+    s = 0.0
+    t = 0.0
+    for i in eachindex(d.alpha)
+        s = s + xlogy(d.alpha[i] - 1, x[i])
+        t = t + x[i]
+    end
+    return abs(t - 1) <= 1.0e-8 ? s - d.lmnB : -Inf
+end
+pdf(d::Dirichlet, x::AbstractVector) = exp(logpdf(d, x))
+function rand(rng::AbstractRNG, d::Dirichlet)
+    x = [rand(rng, Gamma(a)) for a in d.alpha]
+    return x ./ sum(x)
+end
+rand(d::Dirichlet) = rand(default_rng(), d)
+rand(rng::AbstractRNG, d::Dirichlet, m::Integer) = reduce(hcat, [rand(rng, d) for _ in 1:m])
+rand(d::Dirichlet, m::Integer) = rand(default_rng(), d, m)
+
+# ----------------------------------------------------------------------------------------- LKJ
+
+"""
+    LKJ(d, η)
+
+The Lewandowski-Kurowicka-Joe distribution on `d`×`d` correlation matrices, density proportional
+to det(R)^(η - 1): uniform for η = 1, concentrated near the identity for η > 1.
+"""
+struct LKJ <: ContinuousMatrixDistribution
+    d::Int
+    η::Float64
+    logc0::Float64
+end
+# The normalising constant from the canonical partial correlations: the one of column j
+# (j = 1, ..., d - 1) is 2 Beta(b, b) - 1 with b = η + (d - 1 - j) / 2, independently.
+function LKJ(d::Integer, η::Real)
+    _check_arg(d >= 1, "LKJ", "d >= 1")
+    _check_dom(η > 0, "LKJ", float(η), "η > 0")
+    c = 0.0
+    for j in 1:(d - 1)
+        b = η + (d - 1 - j) / 2
+        c = c - (d - j) * ((2 * b - 1) * _logtwo + logbeta(b, b))
+    end
+    return LKJ(Int(d), float(η), c)
+end
+Base.show(io::IO, d::LKJ) = print(io, "LKJ{Float64, Int64}(\nd: ", d.d, "\nη: ", d.η, "\n)\n")
+_show_plain(io, d::LKJ) = show(io, d)
+Base.size(d::LKJ) = (d.d, d.d)
+params(d::LKJ) = (d.d, d.η)
+mean(d::LKJ) = diagm(ones(d.d))
+mode(d::LKJ) = diagm(ones(d.d))
+function insupport(d::LKJ, R::AbstractMatrix)
+    size(R) == (d.d, d.d) || return false
+    for i in 1:d.d, j in 1:d.d
+        R[i, j] == R[j, i] || return false
+        i == j && R[i, j] != 1 && return false
+    end
+    return _chol_lower(R)[2]
+end
+function logpdf(d::LKJ, R::AbstractMatrix)
+    (size(R, 1) == d.d && size(R, 2) == d.d) || error("DimensionMismatch: the matrix's size differs from the LKJ's")
+    L, ok = _chol_lower(R)
+    s = 0.0
+    for i in 1:d.d
+        s = s + log(L[i, i])
+    end
+    return ok ? d.logc0 + 2 * (d.η - 1) * s : -Inf
+end
+pdf(d::LKJ, R::AbstractMatrix) = exp(logpdf(d, R))
+# The Cholesky factor from canonical partial correlations z (z[i, j], i > j): row i is z[i, j]
+# times what is left of the row's unit length.
+function _lkj_chol(z)
+    n = size(z, 1)
+    L = zeros(n, n)
+    for i in 1:n
+        acc = 0.0
+        for j in 1:(i - 1)
+            L[i, j] = z[i, j] * sqrt(1 - acc)
+            acc = acc + L[i, j] * L[i, j]
+        end
+        L[i, i] = sqrt(1 - acc)
+    end
+    return L
+end
+function rand(rng::AbstractRNG, d::LKJ)
+    n = d.d
+    z = zeros(n, n)
+    for j in 1:(n - 1)
+        b = d.η + (n - 1 - j) / 2
+        for i in (j + 1):n
+            z[i, j] = 2 * rand(rng, Beta(b, b)) - 1
+        end
+    end
+    L = _lkj_chol(z)
+    R = L * permutedims(L)
+    for i in 1:n
+        R[i, i] = 1.0
+        for j in 1:(i - 1)
+            R[j, i] = R[i, j]
+        end
+    end
+    return R
+end
+rand(d::LKJ) = rand(default_rng(), d)
+
+# --------------------------------------------------------------------------------- Categorical
+
+struct Categorical <: DiscreteUnivariateDistribution
+    p::Vector{Float64}
+    function Categorical(p::AbstractVector)
+        new(_mv_fvec(p))
+    end
+end
+Categorical(k::Integer) = Categorical(fill(1 / k, k))
+Base.show(io::IO, d::Categorical) = (print(io, "Categorical{Float64, Vector{Float64}}(support=Base.OneTo(", length(d.p), "), p="); show(io, d.p); print(io, ")"))
+params(d::Categorical) = (d.p,)
+probs(d::Categorical) = d.p
+ncategories(d::Categorical) = length(d.p)
+minimum(d::Categorical) = 1
+maximum(d::Categorical) = length(d.p)
+support(d::Categorical) = 1:length(d.p)
+insupport(d::Categorical, x::Real) = isinteger(x) && 1 <= x <= length(d.p)
+function mean(d::Categorical)
+    s = 0.0
+    for k in eachindex(d.p)
+        s = s + k * d.p[k]
+    end
+    return s
+end
+function var(d::Categorical)
+    m = mean(d)
+    s = 0.0
+    for k in eachindex(d.p)
+        s = s + (k - m)^2 * d.p[k]
+    end
+    return s
+end
+mode(d::Categorical) = argmax(d.p)
+pdf(d::Categorical, x::Real) = insupport(d, x) ? d.p[Int(x)] : 0.0
+logpdf(d::Categorical, x::Integer) = 1 <= x <= length(d.p) ? log(d.p[x]) : -Inf
+logpdf(d::Categorical, x::Real) = insupport(d, x) ? log(d.p[Int(x)]) : -Inf
+function cdf(d::Categorical, x::Real)
+    s = 0.0
+    for k in 1:min(floor(Int, x), length(d.p))
+        s = s + d.p[k]
+    end
+    return s
+end
+function quantile(d::Categorical, q::Real)
+    s = 0.0
+    for k in eachindex(d.p)
+        s = s + d.p[k]
+        q <= s && return k
+    end
+    return length(d.p)
+end
+rand(rng::AbstractRNG, d::Categorical) = quantile(d, rand(rng))

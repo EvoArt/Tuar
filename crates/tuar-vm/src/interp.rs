@@ -491,7 +491,8 @@ impl Interp {
                 }
                 Ok(last)
             }
-            Expr::Node(h, a) if h == "function" => {
+            // (`function (x) ... end` is an anonymous function: lowered below)
+            Expr::Node(h, a) if h == "function" && !(a.len() == 2 && (a[0].is_head("tuple") || a[0].is_head("..."))) => {
                 if a.len() == 1 {
                     let name = a[0].as_sym().unwrap_or("?").to_string();
                     let key = self.def_key(&name);
@@ -1033,7 +1034,25 @@ impl Interp {
                 })
                 .collect()
         };
+        let ad_layout: Option<Vec<crate::tier::Kind>> = if mutable || layout.is_some() {
+            None
+        } else {
+            ftypes
+                .iter()
+                .map(|t| match t {
+                    Type::Float64 => Some(crate::tier::Kind::Float),
+                    Type::Int64 => Some(crate::tier::Kind::Int),
+                    Type::Bool => Some(crate::tier::Kind::Bool),
+                    Type::Array(Some(e), Some(1)) if **e == Type::Float64 => Some(crate::tier::Kind::VecF),
+                    Type::Array(Some(e), Some(1)) if **e == Type::Int64 => Some(crate::tier::Kind::VecI),
+                    Type::Array(Some(e), Some(1)) if **e == Type::Bool => Some(crate::tier::Kind::VecB),
+                    Type::Array(Some(e), Some(2)) if **e == Type::Float64 => Some(crate::tier::Kind::MatF),
+                    _ => None,
+                })
+                .collect()
+        };
         crate::tier::set_struct_layout(sid, layout);
+        crate::tier::set_struct_ad_layout(sid, ad_layout);
         self.types.structs.push(StructDef { name: Rc::from(name.as_str()), fields, types: ftypes, mutable, supertype, ctor, newf });
         self.set_global(&key, Value::Type(Rc::new(Type::Struct(sid))));
         self.epoch += 1;

@@ -1,0 +1,144 @@
+# Multivariate distributions in the AD and the PPL: structs with array fields, matrix literals,
+# matrix products, gathers from a matrix row; MvNormal, Dirichlet, LKJ and Categorical in
+# models, checked against exact moments and conjugate posteriors.
+using Turing, Random, Statistics, LinearAlgebra
+
+# ---- AD
+struct Iso
+    μ::Vector{Float64}
+    s::Float64
+end
+lp(d::Iso, x) = -0.5 * sum(((x .- d.μ) ./ d.s) .^ 2)
+println(value_and_gradient(θ -> lp(Iso([θ[1], θ[2]], θ[3]), [1.0, 2.0]), [0.5, 0.5, 2.0]))
+println(try value_and_gradient(θ -> Iso([θ[1], θ[2]], θ[3]), [0.5, 0.5, 2.0]) catch e; e.msg end)
+
+const R0 = [1.0 0.3; 0.3 1.0]
+f2(θ) = sum((Diagonal(θ) * R0 * Diagonal(θ)) .^ 2)
+println(value_and_gradient(f2, [1.0, 2.0]), " ", hessian(f2, [1.0, 2.0]))
+f3(θ) = sum([θ[1] 1.0; 2.0 θ[2]] * [θ[1] 1; 2 θ[2]])
+println(value_and_gradient(f3, [1.0, 2.0]), " ", hessian(f3, [1.0, 2.0]))
+const g = [2, 1, 2]
+f4(θ) = sum([θ[1] θ[2]; θ[3] θ[4]][2, g] .^ 2)
+println(value_and_gradient(f4, [1.0, 2.0, 3.0, 4.0]))
+
+# MvNormal's log density, differentiated in μ and Σ, against central differences
+function fmv(θ)
+    S = [θ[3]^2 0.5 * θ[3] * θ[4]; 0.5 * θ[3] * θ[4] θ[4]^2]
+    logpdf(MvNormal([θ[1], θ[2]], S), [1.0, 2.0])
+end
+θ = [0.3, -0.2, 1.5, 0.7]
+v, gr = value_and_gradient(fmv, θ)
+fd = [(fmv(θ .+ 1e-6 .* (1:4 .== k)) - fmv(θ .- 1e-6 .* (1:4 .== k))) / 2e-6 for k in 1:4]
+println(round(v; digits = 10), " ", maximum(abs.(gr .- fd)) < 1e-7)
+
+# the changes of variables: log density + log |det J| against a numerical Jacobian
+function numjac(f, u)
+    J = zeros(length(f(u)), length(u))
+    for k in eachindex(u)
+        e = zeros(length(u)); e[k] = 1e-6
+        J[:, k] = (f(u + e) - f(u - e)) / 2e-6
+    end
+    J
+end
+dd = Dirichlet([1.5, 2.0, 3.0, 0.7])
+u = [0.3, -0.4, 1.1]
+x = Turing._ppl_val(u, 0, dd)
+println(abs(Turing._ppl_lpj(u, 0, dd) - (logpdf(dd, x) + log(abs(det(numjac(v -> Turing._ppl_val(v, 0, dd)[1:3], u)))))) < 1e-7)
+L = LKJ(3, 1.7)
+u = [0.3, -0.8, 0.5]
+lower(R) = [R[2, 1], R[3, 1], R[3, 2]]
+R = Turing._ppl_val(u, 0, L)
+println(abs(Turing._ppl_lpj(u, 0, L) - (logpdf(L, R) + log(abs(det(numjac(v -> lower(Turing._ppl_val(v, 0, L)), u)))))) < 1e-7)
+println(maximum(abs.(Turing._ppl_link(L, R) - u)) < 1e-12, " ", maximum(abs.(Turing._ppl_link(dd, x) - [0.3, -0.4, 1.1])) < 1e-12)
+
+# ---- priors alone: NUTS reproduces the known moments
+@model function priors()
+    R ~ LKJ(3, 2.0)
+    p ~ Dirichlet([1.0, 2.0, 3.0])
+    x ~ MvNormal([1.0, -1.0], [1.0 0.5; 0.5 2.0])
+end
+ch = sample(Xoshiro(1), priors(), 8000)
+r21 = vec([R[2, 1] for R in ch[:R]])
+println("LKJ(3, 2): var R[2,1] ", round(var(r21); digits = 2), " (exact 1/6), mean ", round(mean(r21); digits = 1))
+println("Dirichlet: mean ", round.(mean(ch[:p])[:]; digits = 2), " (exact 1/6, 1/3, 1/2)")
+X = reduce(hcat, vec(ch[:x]))
+println("MvNormal: mean ", round.(vec(mean(X; dims = 2)); digits = 1), " cov ", round.(cov(X; dims = 2); digits = 1))
+println(keys(ch)[1:3], " ", size(ch[:R][1]))
+
+# ---- conjugate posteriors
+@model function dircat(y)
+    p ~ Dirichlet(3, 1.0)
+    y .~ Categorical(p)
+end
+y = [1, 2, 2, 3, 3, 3, 3, 1, 3, 2]
+ch = sample(Xoshiro(2), dircat(y), 4000)
+println("Dirichlet-Categorical ", round.(mean(ch[:p])[:]; digits = 2), " exact ", round.([3, 4, 6] ./ 13; digits = 2))
+
+@model function mvmean(Y, Σ)
+    μ ~ MvNormal(zeros(2), [4.0 0.0; 0.0 4.0])
+    Y ~ filldist(MvNormal(μ, Σ), size(Y, 2))
+end
+Σ = [1.0 0.6; 0.6 2.0]
+Y = [0.5 1.2 -0.3 0.8 1.1; 2.0 1.5 2.4 1.0 3.1]
+Sn = inv(inv([4.0 0.0; 0.0 4.0]) + 5 * inv(Σ))
+mn = Sn * (inv(Σ) * vec(sum(Y; dims = 2)))
+ch = sample(Xoshiro(3), mvmean(Y, Σ), 8000)
+M = reduce(hcat, vec(ch[:μ]))
+println("MvNormal mean ", round.(vec(mean(M; dims = 2)); digits = 2), " exact ", round.(mn; digits = 2))
+println("  cov ", round.(cov(M; dims = 2); digits = 1), " exact ", round.(Sn; digits = 1))
+println(logjoint(mvmean(Y, Σ), (; μ = [0.5, 2.0])) ≈ logpdf(MvNormal(zeros(2), 2.0), [0.5, 2.0]) + sum(logpdf(MvNormal([0.5, 2.0], Σ), Y)))
+
+# ---- Statistical Rethinking 14.1: cafés with correlated varying intercepts and slopes
+rng = Xoshiro(5)
+a, b, σ_a, σ_b, ρ = 3.5, -1.0, 1.0, 0.5, -0.7
+Σ0 = [σ_a^2 ρ*σ_a*σ_b; ρ*σ_a*σ_b σ_b^2]
+ab0 = rand(rng, MvNormal([a, b], Σ0), 20)
+cafe = repeat(1:20, inner = 10)
+afternoon = repeat([0, 1], 100)
+wait = [rand(rng, Normal(ab0[1, c] + ab0[2, c] * t, 0.5)) for (c, t) in zip(cafe, afternoon)]
+@model function cafes(cafe, afternoon, wait)
+    a ~ Normal(5, 2)
+    b ~ Normal(-1, 0.5)
+    σ_cafe ~ filldist(Exponential(1), 2)
+    σ ~ Exponential(1)
+    R ~ LKJ(2, 2)
+    ab ~ filldist(MvNormal([a, b], Diagonal(σ_cafe) * R * Diagonal(σ_cafe)), length(unique(cafe)))
+    wait .~ Normal.(ab[1, cafe] .+ ab[2, cafe] .* afternoon, σ)
+end
+ch = sample(Xoshiro(6), cafes(cafe, afternoon, wait), 1000)
+println("cafés: ρ ", round(mean(R[2, 1] for R in ch[:R]); digits = 1), " σ_cafe ", round.(mean(ch[:σ_cafe]); digits = 1),
+        " a ", round(mean(ch[:a]); digits = 1), " b ", round(mean(ch[:b]); digits = 1), " σ ", round(mean(ch[:σ]); digits = 1))
+println(occursin("R[2,1]", string(ch)), " ", occursin("ab[1,1]", string(ch)))
+
+# ---- a mixture: Dirichlet weights, Categorical allocations drawn exactly
+rng = Xoshiro(7)
+ztrue = rand(rng, Categorical([0.5, 0.3, 0.2]), 150)
+y = [rand(rng, Normal([-3.0, 0.0, 4.0][k], 1.0)) for k in ztrue]
+@model function mix(y)
+    w ~ Dirichlet(3, 1.0)
+    μ ~ arraydist([Normal(-3, 1), Normal(0, 1), Normal(4, 1)])
+    z = Vector{Int}(undef, length(y))
+    for i in eachindex(y)
+        z[i] ~ Categorical(w)
+        y[i] ~ Normal(μ[z[i]], 1.0)
+    end
+end
+ch = sample(Xoshiro(8), mix(y), 1000)
+println(ch.sampler)
+println("mixture: w ", round.(mean(ch[:w])[:]; digits = 1), " μ ", round.(mean(ch[:μ])[:]; digits = 1))
+zm = ch[:z]
+println("allocations right ", round(mean([mean(zz[i] == ztrue[i] for zz in zm) for i in eachindex(ztrue)]); digits = 1))
+
+# ---- MvNormal observations in a loop (the distribution built once)
+@model function mvobs(Y)
+    μ ~ MvNormal(zeros(2), 10.0)
+    σ ~ filldist(Exponential(1), 2)
+    R ~ LKJ(2, 1.0)
+    D = MvNormal(μ, Diagonal(σ) * R * Diagonal(σ))
+    for i in 1:size(Y, 2)
+        Y[:, i] ~ D
+    end
+end
+Y = rand(Xoshiro(9), MvNormal([1.0, 2.0], [1.0 0.8; 0.8 1.0]), 200)
+ch = sample(Xoshiro(10), mvobs(Y), 500)
+println("ρ ", round(mean(R[2, 1] for R in ch[:R]); digits = 1), " μ ", round.(mean(ch[:μ]); digits = 1))

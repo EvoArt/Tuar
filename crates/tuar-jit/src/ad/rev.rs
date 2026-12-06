@@ -1426,11 +1426,14 @@ impl<'a> Rev<'a> {
                             self.add_arr(b, t)?;
                         }
                         if self.act(a) {
-                            if kb != Some(Kind::VecF) {
-                                return bail("derivative of a matrix product with respect to the left matrix: not supported yet");
-                            }
                             let pb = self.prim(b)?;
-                            let t = self.g.call("_outer", vec![s, pb], Kind::MatF)?;
+                            let t = if kb == Some(Kind::VecF) {
+                                self.g.call("_outer", vec![s, pb], Kind::MatF)?
+                            } else {
+                                // Ā += s B'
+                                let bt = self.g.call("permutedims", vec![pb], Kind::MatF)?;
+                                self.g.bin(BinOp::Mul, s, bt)?
+                            };
                             self.add_arr(a, t)?;
                         }
                         Ok(())
@@ -1511,6 +1514,24 @@ impl<'a> Rev<'a> {
                 let Some((name, _)) = builtin_name(self.g.it, self.t, &inst.op) else { return bail("internal: unresolved call") };
                 match (name.as_str(), args.len()) {
                     ("copy", 1) => self.add_arr(args[0], s),
+                    ("#matlit", _) => {
+                        // element k (column order) gets s[k]
+                        for (k, x) in args[2..].iter().enumerate() {
+                            if self.act(*x) {
+                                let ix = self.g.ic(k as i64 + 1);
+                                let e = self.g.emit(Op::Elt(s, vec![ix]), Some(Kind::Float));
+                                self.add(*x, e)?;
+                            }
+                        }
+                        Ok(())
+                    }
+                    ("diagm", 1) if self.pk(args[0]) == Some(Kind::VecF) => {
+                        if self.act(args[0]) {
+                            let t = self.g.call("diag", vec![s], Kind::VecF)?;
+                            self.add_arr(args[0], t)?;
+                        }
+                        Ok(())
+                    }
                     ("_tmul", 2) if self.pk(args[0]) == Some(Kind::MatF) && self.pk(args[1]) == Some(Kind::VecF) => {
                         // y = X'r: r̄ += X s, X̄ += r s'
                         let (xm, r) = (args[0], args[1]);

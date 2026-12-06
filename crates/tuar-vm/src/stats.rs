@@ -390,9 +390,35 @@ fn b_quantile(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }
 }
 
-fn b_cov(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+/// `dims = 2` for `cov`/`cor` of a matrix: the rows are the variables, so work on the transpose.
+fn rows_as_columns(it: &mut Interp, name: &str, a: &mut [Value], kw: Kw) -> Result<(), Ctrl> {
+    let Some(d) = kwarg(kw, "dims") else { return Ok(()) };
+    match to_i64(it, d)? {
+        1 => Ok(()),
+        2 => {
+            let Value::Arr(m) = &a[0] else { return Err(no_method(it, name, a)) };
+            if m.dims.len() != 2 {
+                return Ok(());
+            }
+            let (r, c) = (m.dims[0], m.dims[1]);
+            let x = f64s(it, &a[0])?;
+            let mut t = vec![0.0; r * c];
+            for i in 0..r {
+                for j in 0..c {
+                    t[j + i * c] = x[i + j * r];
+                }
+            }
+            a[0] = arr(t, vec![c, r]);
+            Ok(())
+        }
+        k => Err(it.err(format!("ArgumentError: {name}: dims must be 1 or 2, got {k}"))),
+    }
+}
+
+fn b_cov(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "cov", a, 1, 2)?;
     if a.len() == 1 {
+        rows_as_columns(it, "cov", a, kw)?;
         // covariance matrix of the columns of a matrix
         let Value::Arr(m) = &a[0] else { return Err(no_method(it, "cov", a)) };
         if m.dims.len() == 1 {
@@ -421,9 +447,10 @@ fn b_cov(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::Float(x.iter().zip(&y).map(|(p, q)| (p - mx) * (q - my)).sum::<f64>() / (n - 1.0)))
 }
 
-fn b_cor(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_cor(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "cor", a, 1, 2)?;
     if a.len() == 1 {
+        rows_as_columns(it, "cor", a, kw)?;
         let c = b_cov(it, a, &[])?;
         let Value::Arr(m) = &c else { return Ok(Value::Float(1.0)) };
         let k = m.dims[0];

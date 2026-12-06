@@ -1,0 +1,47 @@
+# Multivariate distributions. Densities checked against Distributions.jl 0.25.123 (Julia 1.10);
+# draws checked against known moments.
+using Distributions, LinearAlgebra, Random, Statistics
+
+Σ = [2.0 0.6 0.2; 0.6 1.5 -0.3; 0.2 -0.3 1.0]
+μ = [0.5, -1.0, 2.0]
+d = MvNormal(μ, Σ)
+x = [1.0, 0.0, 1.5]
+println(round(logpdf(d, x); digits = 10))
+X = [1.0 0.0; 0.0 1.0; 1.5 2.5]
+println(round.(logpdf(d, X); digits = 10), " ", round(loglikelihood(d, X); digits = 10))
+println(round(entropy(d); digits = 10), " ", length(d), " ", mean(d) == μ, " ", cov(d) == Σ)
+# not positive definite: -Inf, no exception
+println(logpdf(MvNormal([0.0, 0.0], [1.0 2.0; 2.0 1.0]), [0.0, 0.0]))
+println(round(logpdf(MvNormal([1, 2], 0.5), [1.5, 1.0]); digits = 10))
+println(round(logpdf(MvNormal(μ, 2.0 * I), x); digits = 10))
+# only the lower triangle is read: rounding in the upper one does not matter
+println(logpdf(MvNormal(μ, Σ + [0 1e-12 0; 0 0 0; 0 0 0]), x) == logpdf(d, x))
+
+dd = Dirichlet([1.5, 2.0, 3.0])
+println(round(logpdf(dd, [0.2, 0.3, 0.5]); digits = 10), " ", mean(dd))
+println(round(logpdf(Dirichlet(3, 2.0), [0.2, 0.3, 0.5]); digits = 10), " ", logpdf(dd, [0.2, 0.3, 0.6]))
+
+for (k, η) in ((2, 2.0), (3, 1.0), (3, 2.5), (4, 0.7))
+    R = Matrix(1.0I, k, k)
+    R[1, 2] = R[2, 1] = 0.3
+    k >= 3 && (R[1, 3] = R[3, 1] = -0.2; R[2, 3] = R[3, 2] = 0.1)
+    println(k, " ", η, " ", round(logpdf(LKJ(k, η), R); digits = 10))
+end
+
+c = Categorical([0.2, 0.3, 0.5])
+println(round(logpdf(c, 2); digits = 12), " ", pdf(c, 4), " ", round(mean(c); digits = 12), " ", cdf(c, 2), " ", ncategories(c))
+println(minimum(c), " ", maximum(c), " ", quantile(c, 0.45), " ", logpdf(Categorical(4), 3) ≈ log(0.25))
+
+rng = Xoshiro(1)
+draws = [rand(rng, c) for _ in 1:20000]
+println(round.([count(==(k), draws) / 20000 for k in 1:3]; digits = 1))
+R = rand(rng, LKJ(3, 2.0))
+println(size(R), " ", R == R', " ", all(diag(R) .== 1.0), " ", isposdef(R))
+# a correlation of LKJ(2, η) is 2 Beta(η, η) - 1: variance 1 / (2η + 1)
+println(round(var([rand(rng, LKJ(2, 2.0))[1, 2] for _ in 1:20000]); digits = 2))
+xs = rand(rng, d, 20000)
+println(round.(vec(mean(xs; dims = 2)); digits = 1), " ", round.(cov(xs; dims = 2); digits = 1))
+println(round.(mean([rand(rng, dd) for _ in 1:20000]); digits = 2))
+println(d)
+println(dd)
+println(c)

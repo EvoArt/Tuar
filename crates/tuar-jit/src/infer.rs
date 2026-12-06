@@ -212,6 +212,11 @@ const RT_NAMES: &[&str] = &[
     "ones",
     "error",
     "_tmul",
+    "diagm",
+    "diag",
+    "permutedims",
+    "#matlit",
+    "unique",
 ];
 
 /// Function or type a callee node refers to, if it is a compile-time constant.
@@ -235,7 +240,16 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
             return match (&**t, args) {
                 (Type::Float64, [Kind::Int | Kind::Float]) => Ok(Target::Intr(Intr::ToFloat)),
                 (Type::Int64, [Kind::Int]) | (Type::Bool, [Kind::Bool]) => Ok(Target::Intr(Intr::Id)),
-                (Type::Struct(id), _) if tuar_vm::tier::struct_layout(*id).is_some() => Ok(Target::User { fid: it.types.structs[*id as usize].ctor, m: 0 }),
+                // structs with array fields are built only while flattening for AD (`NewStruct` bails otherwise)
+                (Type::Struct(id), _) if tuar_vm::tier::struct_ad_layout(*id).is_some() => {
+                    // the method for these arguments (outer constructors such as `Normal(μ)`)
+                    let ctor = it.types.structs[*id as usize].ctor;
+                    let tys: Vec<Type> = args.iter().map(|k| k.jtype()).collect();
+                    match it.dispatch_types(ctor, &tys) {
+                        Some(m) => Ok(Target::User { fid: ctor, m }),
+                        None => bail(format!("no constructor method {}({})", it.types.type_name(t), args.iter().map(|k| k.name()).collect::<Vec<_>>().join(", "))),
+                    }
+                }
                 _ => bail(format!("constructor call {}", it.types.type_name(t))),
             };
         }
@@ -465,6 +479,10 @@ fn elt_call(it: &Interp, jit: &mut Jit, f: &Value, elts: &[Kind]) -> IResult<Ty>
             let sid = jit.spec(it, fid, m, elts.to_vec())?;
             let sp = &jit.specs[sid];
             if let SpecState::Failed(why) = &sp.state {
+                // while flattening for AD the call is inlined, and its body judged there
+                if jit.ad_fusing {
+                    return Ok(Ty::Bottom);
+                }
                 return bail(format!("callee {}: {why}", sp.name));
             }
             Ok(sp.t.ret)
@@ -566,6 +584,12 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("_tmul", [VecF, VecF]) | ("_tmul", [VecF, MatF, VecF]) => Float,
         ("_tmul", [MatF, VecF]) => VecF,
         ("_tmul", [MatF | VecF, MatF]) => MatF,
+        ("diagm", [VecF]) => MatF,
+        // a matrix literal of numbers, at least one a Float64 (there is no Matrix{Int} kind)
+        ("#matlit", [Int, Int, xs @ ..]) if !xs.is_empty() && xs.iter().all(|k| matches!(k, Int | Float)) && xs.contains(&Float) => MatF,
+        ("diag", [MatF]) => VecF,
+        ("unique", [a @ (VecF | VecI)]) => *a,
+        ("permutedims", [MatF]) => MatF,
         ("factorial", [Int]) => Int,
         ("falses" | "trues", [Int]) => VecB,
         // (with the element type first; others are `Op::Fill`, build.rs)
@@ -868,6 +892,10 @@ fn call_ty(it: &Interp, jit: &mut Jit, fv: &Value, ks: Vec<Kind>, lits: &[Option
             let sid = jit.spec(it, fid, m, ks)?;
             let sp = &jit.specs[sid];
             if let SpecState::Failed(why) = &sp.state {
+                // while flattening for AD the call is inlined, and its body judged there
+                if jit.ad_fusing {
+                    return Ok((Ty::Bottom, Cst::Unk));
+                }
                 return bail(format!("callee {}: {why}", sp.name));
             }
             (sp.t.ret, if sp.t.ret == Ty::Bottom { Cst::Unk } else if sp.t.cst.is_empty() { Cst::Var } else { sp.t.ret_cst })
@@ -1148,13 +1176,15 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             Ty::K(if all_int { Kind::VecI } else { Kind::VecF })
         }
         Op::NewStruct(def, xs) => {
-            let Some(layout) = tuar_vm::tier::struct_layout(*def) else {
+            let layout = if jit.ad_fusing { tuar_vm::tier::struct_ad_layout(*def) } else { tuar_vm::tier::struct_layout(*def) };
+            let Some(layout) = layout else {
                 return bail(format!("struct {} (fields must be declared Float64, Int64 or Bool, and immutable)", it.types.structs[*def as usize].name));
             };
             for (x, fk) in xs.iter().zip(layout.iter()) {
                 match (ty(x), fk) {
                     (Ty::Bottom, _) => return Ok(Ty::Bottom),
                     (Ty::K(Kind::Int | Kind::Float), Kind::Float) | (Ty::K(Kind::Int), Kind::Int) | (Ty::K(Kind::Bool), Kind::Bool) => {}
+                    (Ty::K(k), fk) if k == *fk && matches!(k, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF) => {}
                     (Ty::K(k), _) => return bail(format!("struct field of type {} from {}", fk.name(), k.name())),
                 }
             }
@@ -1167,7 +1197,10 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 let Some(i) = d.fields.iter().position(|f| f == field) else {
                     return bail(format!("type {} has no field {field}", d.name));
                 };
-                Ty::K(tuar_vm::tier::struct_layout(def).expect("layout")[i])
+                match tuar_vm::tier::struct_ad_layout(def) {
+                    Some(l) if jit.ad_fusing || tuar_vm::tier::struct_layout(def).is_some() => Ty::K(l[i]),
+                    _ => return bail(format!("struct {} with array fields", d.name)),
+                }
             }
             Ty::K(k) => return bail(format!("field access on {}", k.name())),
         },
@@ -1211,6 +1244,16 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
         // `v[g]` with an Int vector `g`, while flattening for AD only: `ad::expand_gathers` turns
         // it into a loop of scalar reads (compiled code without AD leaves it to the runtime)
         Op::Index(a, idx) if jit.ad_fusing && idx.len() == 1 && ty(&idx[0]) == Ty::K(Kind::VecI) && matches!(ty(a), Ty::K(Kind::VecF | Kind::VecI | Kind::VecB)) => ty(a),
+        Op::Index(a, idx)
+            if jit.ad_fusing
+                && idx.len() == 2
+                && ty(a) == Ty::K(Kind::MatF)
+                && matches!((ty(&idx[0]), ty(&idx[1])), (Ty::K(Kind::VecI), Ty::K(Kind::Int)) | (Ty::K(Kind::Int), Ty::K(Kind::VecI))) =>
+        {
+            Ty::K(Kind::VecF)
+        }
+        // (while flattening, an array not yet typed may still turn out to be gathered from)
+        Op::Index(a, _) if jit.ad_fusing && ty(a) == Ty::Bottom => Ty::Bottom,
         Op::Index(a, idx) | Op::Elt(a, idx) => {
             ints(idx)?;
             match (ty(a), idx.len()) {

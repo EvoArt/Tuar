@@ -393,6 +393,27 @@ impl<'a> Fwd<'a> {
                     None => Ok(None),
                 },
                 ("copy", 1) => Ok(t0),
+                ("#matlit", _) => {
+                    let mut ts = vec![args[0], args[1]];
+                    let mut any = false;
+                    for x in &args[2..] {
+                        match self.tn(*x) {
+                            Some(t) => {
+                                any = true;
+                                ts.push(t)
+                            }
+                            None => ts.push(self.g.fc(0.0)),
+                        }
+                    }
+                    if !any {
+                        return Ok(None);
+                    }
+                    Ok(Some(self.g.call("#matlit", ts, Kind::MatF)?))
+                }
+                ("diagm", 1) => match t0 {
+                    Some(t) => Ok(Some(self.g.call("diagm", vec![t], Kind::MatF)?)),
+                    None => Ok(None),
+                },
                 ("dot", 2) | ("_tmul", 2) => {
                     let k = self.pk(d).unwrap_or(Kind::Float);
                     let t1 = match self.tn(args[0]) {

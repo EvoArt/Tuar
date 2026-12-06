@@ -495,6 +495,24 @@ impl<'a> Builder<'a> {
                 }
                 self.push(Op::VecLit(xs))
             }
+            // `[a b; c d]` and `[a b]`: a matrix of numbers (inference checks the elements)
+            VCat(rows) if rows.len() >= 1 && rows[0].len() >= 2 && rows.iter().all(|r| r.len() == rows[0].len()) => {
+                let (m, n) = (rows.len(), rows[0].len());
+                let cols: Vec<&Node> = (0..m * n).map(|k| &rows[k % m][k / m]).collect();
+                let Some(mut xs) = self.emit_all(&cols)? else { return Ok(None) };
+                let Some(fid) = self.it.builtin_id("#matlit") else { return bail("array literal") };
+                let (mv, nv) = (self.lit(Lit::Int(m as i64)), self.lit(Lit::Int(n as i64)));
+                xs.splice(0..0, [mv, nv]);
+                self.call(Value::Func(fid), xs, false)?
+            }
+            HCat(elts) if elts.len() >= 2 => {
+                let cols: Vec<&Node> = elts.iter().collect();
+                let Some(mut xs) = self.emit_all(&cols)? else { return Ok(None) };
+                let Some(fid) = self.it.builtin_id("#matlit") else { return bail("array literal") };
+                let (mv, nv) = (self.lit(Lit::Int(1)), self.lit(Lit::Int(elts.len() as i64)));
+                xs.splice(0..0, [mv, nv]);
+                self.call(Value::Func(fid), xs, false)?
+            }
             Index(base, idx) => {
                 let Some(a) = self.emit(base, true)? else { return Ok(None) };
                 let Some(iv) = self.emit_all(&idx.iter().collect::<Vec<_>>())? else { return Ok(None) };
