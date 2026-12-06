@@ -1,0 +1,9 @@
+4.0
+3.0
+[-3.666666666666666, 3.0]
+[-1.666666666666666, 6.0]
+[-45.666666666666664, 3.0]
+[2.0 0.0; 0.0 0.0]
+[-45.666666666666664, 3.0]
+gradient: cannot differentiate the anonymous function: the field `r` of the `Data` given as data holds a value of a type compiled code does not support
+gradient: cannot differentiate the anonymous function: the field `name` of the `Data` given as data holds a value of a type compiled code does not support

@@ -95,6 +95,11 @@ pub struct Jit {
     /// Inferring a function being flattened for differentiation (`ad::flatten`), not one of
     /// its callees: a broadcast giving an array of structs is left untyped for `ad` to fuse.
     pub(crate) ad_fusing: bool,
+    /// The arguments of the derivative being built, structs given field by field
+    /// (`tuar_vm::tier::AdArgs`; `ad::flatten` rebuilds the structs).
+    pub(crate) ad_args: Vec<tuar_vm::tier::AdArg>,
+    /// Per derivative's spec: the `AdArgs` key of the globals it reads.
+    ad_gkeys: HashMap<usize, Vec<Kind>>,
     dump: bool,
     /// Cumulative compile time per pass (seconds): build, infer, rc, codegen, cranelift.
     pub times: [f64; 5],
@@ -171,6 +176,8 @@ impl Jit {
             fctx: FunctionBuilderContext::new(),
             log: std::env::var("TUAR_JIT_LOG").is_ok_and(|v| !v.is_empty() && v != "0"),
             ad_fusing: false,
+            ad_args: Vec::new(),
+            ad_gkeys: HashMap::new(),
             dump: std::env::var("TUAR_JIT_LOG").is_ok_and(|v| v == "ir"),
             times: [0.0; 5],
             c_only: false,
@@ -580,6 +587,7 @@ impl Jit {
             self.specs.clear();
             self.map.clear();
             self.ad_map.clear();
+            self.ad_gkeys.clear();
             self.irs.clear();
             self.folded.clear();
             self.epoch = it.epoch;
@@ -589,22 +597,28 @@ impl Jit {
     /// Derivative code (`ad`) of `lam` for `args`, compiled and cached like a specialisation.
     fn derive(&mut self, it: &mut Interp, lam: &Rc<Lambda>, closure: bool, mode: AdMode, args: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), String> {
         self.check_epoch(it);
-        let Some(kinds) = args.iter().map(Kind::of).collect::<Option<Vec<_>>>() else {
-            let bad: Vec<String> = args.iter().filter(|a| Kind::of(a).is_none()).map(|a| it.type_name_of(a)).collect();
-            return Err(format!("argument type {} is not supported by the JIT", bad.join(", ")));
+        let a = match tuar_vm::tier::AdArgs::of(args) {
+            Ok(a) => a,
+            Err(why) if !why.is_empty() => return Err(why),
+            Err(_) => {
+                let bad: Vec<String> = args.iter().filter(|a| Kind::of(a).is_none()).map(|a| it.type_name_of(a)).collect();
+                return Err(format!("argument type {} is not supported by the JIT", bad.join(", ")));
+            }
         };
+        let kinds = a.kinds.clone();
         if self.aot.is_none() && it.jit_ctx.aot_sites.is_empty() {
             if let Some(img) = aot::loaded() {
                 it.jit_ctx.aot_sites = img.sites.clone();
             }
         }
-        let key = (Rc::as_ptr(lam) as usize, kinds.clone(), mode);
+        let key = (Rc::as_ptr(lam) as usize, a.key.clone(), mode);
         if let Some(&sid) = self.ad_map.get(&key) {
             let s = &self.specs[sid];
             let globals = s.ir.as_ref().map(|f| f.globals.clone()).unwrap_or_default();
             // the globals it reads must still have the kinds it was compiled for
-            let now: Option<Vec<Kind>> = globals.iter().map(|g| Kind::of(&it.globals[*g as usize])).collect();
-            if now.as_deref() == Some(&s.params[s.params.len() - globals.len()..]) {
+            let gvals: Vec<Value> = globals.iter().map(|g| it.globals[*g as usize].clone()).collect();
+            let now = tuar_vm::tier::AdArgs::data(&gvals).ok().filter(|g| g.kinds.len() <= s.params.len() && self.ad_gkeys.get(&sid) == Some(&g.key));
+            if now.is_some_and(|g| g.kinds[..] == s.params[s.params.len() - g.kinds.len()..]) {
                 return match &s.state {
                     SpecState::Compiled => s.entry.clone().map(|e| (e, globals)).ok_or_else(|| "not compiled".to_string()),
                     SpecState::Failed(why) => Err(why.clone()),
@@ -616,7 +630,12 @@ impl Jit {
         // load the standard-library code it may call, so it is inlined
         it.preload_lambda(lam);
         let t0 = std::time::Instant::now();
-        let (f, params) = ad::derive(self, it, lam, closure, &kinds, mode).map_err(|Bail(why)| why)?;
+        self.ad_args = a.args.clone();
+        tuar_vm::tier::set_ad_arg_layouts(&a);
+        let r = ad::derive(self, it, lam, closure, &kinds, mode);
+        tuar_vm::tier::clear_ad_arg_layouts();
+        self.ad_args.clear();
+        let (f, params) = r.map_err(|Bail(why)| why)?;
         self.times[0] += t0.elapsed().as_secs_f64();
         let what = match mode {
             AdMode::Gradient => "gradient",
@@ -628,6 +647,10 @@ impl Jit {
         let owned = params.iter().zip(&f.updated).map(|(k, u)| k.is_array() && *u).collect();
         let globals = f.globals.clone();
         let sid = self.specs.len();
+        let gvals: Vec<Value> = globals.iter().map(|g| it.globals[*g as usize].clone()).collect();
+        if let Ok(g) = tuar_vm::tier::AdArgs::data(&gvals) {
+            self.ad_gkeys.insert(sid, g.key);
+        }
         self.specs.push(Spec {
             fid: u32::MAX,
             m: 0,

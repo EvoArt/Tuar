@@ -327,7 +327,8 @@ impl<'a> Builder<'a> {
                     (Value::Func(fid), _) => self.lit(Lit::Func(*fid)),
                     // a type passed as a value (`floor(Int, x)`); type bindings are constants
                     (v @ Value::Type(_), _) => self.lit(Lit::Const(tuar_vm::tier::const_id(v))),
-                    (v, _) if self.globals.is_some() && tuar_vm::tier::Kind::of(v).is_some() => {
+                    // (derivative code takes a struct field by field, `tuar_vm::tier::AdArgs`)
+                    (v, _) if self.globals.is_some() && (tuar_vm::tier::Kind::of(v).is_some() || matches!(v, Value::Struct(_) | Value::MStruct(_))) => {
                         let gs = self.globals.as_ref().unwrap();
                         match gs.iter().find(|(x, _)| *x == g as u32) {
                             Some((_, p)) => *p,

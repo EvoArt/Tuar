@@ -1,0 +1,47 @@
+# Structs given as data to derivative code (captured, global or argument): field by field,
+# nested, mutable (read on each call); a field of an unsupported type is an error only if read.
+struct W1
+    v::Vector{Float64}
+end
+g1(w, x) = x * w.v[1]
+w = W1([4.0])
+f = x -> g1(w, x)
+println(derivative(f, 2.0))
+let w2 = W1([3.0])
+    println(derivative(x -> g1(w2, x), 2.0))
+end
+mutable struct Data
+    y::Vector{Float64}
+    n
+    name::String
+    r::Base.RefValue{Int}
+end
+struct Inner
+    a::Float64
+    m::Matrix{Float64}
+end
+struct Outer
+    d::Data
+    inner::Inner
+    nt
+end
+ll(θ, D) = sum((D.y .- θ[1]) .^ 2) / D.n + θ[2] * D.n
+ll2(θ, o::Outer) = ll(θ, o.d) + o.inner.a * sum(o.inner.m * θ)
+d = Data([1.0, 2.0, 4.0], 3, "x", Ref(1))
+o = Outer(d, Inner(0.5, [1.0 2.0; 3.0 4.0]), (a = 1, b = 2.0))
+println(gradient(θ -> ll(θ, d), [0.5, 1.5]))
+println(gradient(θ -> ll2(θ, o), [0.5, 1.5]))
+d.y = [10.0, 20.0, 40.0]
+println(gradient(θ -> ll(θ, d), [0.5, 1.5]))
+println(hessian(θ -> ll2(θ, o), [0.5, 1.5]))
+println(gradient(ll, [0.5, 1.5], d))
+try
+    gradient(θ -> θ[1] * o.d.r[], [0.5, 1.5])
+catch e
+    println(sprint(showerror, e))
+end
+try
+    gradient(θ -> θ[1] * length(o.d.name), [0.5, 1.5])
+catch e
+    println(sprint(showerror, e))
+end

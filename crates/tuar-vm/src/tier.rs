@@ -220,7 +220,156 @@ pub fn set_struct_layout(def: u32, fields: Option<Vec<Kind>>) {
 /// `Vector{Bool}` and `Matrix{Float64}` fields (`MvNormal(μ, Σ)`). Such a struct must not
 /// survive flattening.
 pub fn struct_ad_layout(def: u32) -> Option<Rc<[Kind]>> {
-    struct_layout(def).or_else(|| AD_LAYOUTS.with(|l| l.borrow().get(def as usize).cloned().flatten()))
+    struct_layout(def)
+        .or_else(|| AD_LAYOUTS.with(|l| l.borrow().get(def as usize).cloned().flatten()))
+        .or_else(|| ARG_LAYOUTS.with(|l| l.borrow().get(&def).map(|(k, _)| k.clone())))
+}
+
+thread_local! {
+    /// Layouts of the structs passed as data to the derivative being built (`AdArgs`), from their
+    /// field values; and which fields were left out.
+    static ARG_LAYOUTS: std::cell::RefCell<std::collections::HashMap<u32, (Rc<[Kind]>, Rc<[bool]>)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Is field `i` of struct `def` one that derivative code was not given (`AdArgs`)?
+pub fn ad_arg_dropped(def: u32, i: usize) -> bool {
+    ARG_LAYOUTS.with(|l| l.borrow().get(&def).is_some_and(|(_, d)| d.get(i).copied().unwrap_or(false)))
+}
+
+/// Make the layouts of `a`'s structs those `struct_ad_layout` gives, until `clear_ad_arg_layouts`.
+pub fn set_ad_arg_layouts(a: &AdArgs) {
+    ARG_LAYOUTS.with(|l| {
+        let mut l = l.borrow_mut();
+        l.clear();
+        for (def, (ks, dropped)) in &a.layouts {
+            l.insert(*def, (Rc::from(&ks[..]), Rc::from(&dropped[..])));
+        }
+    })
+}
+
+/// Add the layouts of `a`'s structs (those of globals the derivative reads) to those set.
+pub fn add_ad_arg_layouts(a: &AdArgs) -> Result<(), String> {
+    ARG_LAYOUTS.with(|l| {
+        let mut l = l.borrow_mut();
+        for (def, (ks, dropped)) in &a.layouts {
+            match l.get(def) {
+                Some((k0, d0)) if **k0 != ks[..] || **d0 != dropped[..] => return Err("two values of one struct type with fields of different types".to_string()),
+                _ => {
+                    l.insert(*def, (Rc::from(&ks[..]), Rc::from(&dropped[..])));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+pub fn clear_ad_arg_layouts() {
+    ARG_LAYOUTS.with(|l| l.borrow_mut().clear())
+}
+
+/// A struct passed as data to derivative code (a captured value of the closure differentiated,
+/// or an argument after `x`), given to it field by field.
+#[derive(Clone, Debug)]
+pub enum AdArg {
+    /// A value of this kind, passed as it is.
+    Leaf(Kind),
+    /// A struct: its fields in order.
+    Struct(u32, Vec<AdField>),
+}
+
+#[derive(Clone, Debug)]
+pub enum AdField {
+    Leaf(Kind),
+    Struct(u32, Vec<AdField>),
+    /// A value of a type compiled code does not support: reading it is an error.
+    Dropped,
+}
+
+/// The arguments of derivative code: structs that compiled code cannot take whole are replaced
+/// by their fields (depth first), which the derivative code builds the struct from again; the
+/// AD's scalar replacement then turns the field reads into those parameters. A mutable struct's
+/// fields are read on each call.
+pub struct AdArgs {
+    pub args: Vec<AdArg>,
+    /// The values passed, and their kinds.
+    pub values: Vec<Value>,
+    pub kinds: Vec<Kind>,
+    /// Identifies `args`, for caching derivative code.
+    pub key: Vec<Kind>,
+    /// Field kinds of each struct (a dropped field: `Nothing`) and which were dropped.
+    pub layouts: std::collections::HashMap<u32, (Vec<Kind>, Vec<bool>)>,
+}
+
+impl AdArgs {
+    /// `x` first, as it is; then the data. An empty error: a value compiled code cannot take.
+    pub fn of(args: &[Value]) -> Result<AdArgs, String> {
+        Self::build(args, 1)
+    }
+
+    /// Data only (the globals derivative code reads).
+    pub fn data(args: &[Value]) -> Result<AdArgs, String> {
+        Self::build(args, 0)
+    }
+
+    fn build(args: &[Value], first_data: usize) -> Result<AdArgs, String> {
+        let mut a = AdArgs { args: Vec::new(), values: Vec::new(), kinds: Vec::new(), key: Vec::new(), layouts: std::collections::HashMap::new() };
+        for (i, v) in args.iter().enumerate() {
+            if let Some(k) = Kind::of(v) {
+                a.args.push(AdArg::Leaf(k));
+                a.values.push(v.clone());
+                a.kinds.push(k);
+                a.key.push(k);
+                continue;
+            }
+            match (i >= first_data, a.field(v, 0)?) {
+                (true, AdField::Struct(def, fs)) => a.args.push(AdArg::Struct(def, fs)),
+                _ => return Err(String::new()),
+            }
+        }
+        Ok(a)
+    }
+
+    // (the key marks a struct by `Const(u32::MAX - def)`, a dropped field by `Func(u32::MAX)`)
+    fn field(&mut self, v: &Value, depth: usize) -> Result<AdField, String> {
+        if let Some(k) = Kind::of(v) {
+            self.values.push(v.clone());
+            self.kinds.push(k);
+            self.key.push(k);
+            return Ok(AdField::Leaf(k));
+        }
+        let st = match v {
+            Value::Struct(s) => s.clone(),
+            Value::MStruct(s) => Rc::new(StructVal { def: s.borrow().def, fields: s.borrow().fields.clone() }),
+            _ => {
+                self.key.push(Kind::Func(u32::MAX));
+                return Ok(AdField::Dropped);
+            }
+        };
+        if depth > 8 {
+            return Err("data nested too deeply".into());
+        }
+        self.key.push(Kind::Const(u32::MAX - st.def));
+        let mut fs = Vec::new();
+        for f in &st.fields {
+            fs.push(self.field(f, depth + 1)?);
+        }
+        let ks: Vec<Kind> = fs
+            .iter()
+            .map(|f| match f {
+                AdField::Leaf(k) => *k,
+                AdField::Struct(d, _) => Kind::Struct(*d),
+                AdField::Dropped => Kind::Nothing,
+            })
+            .collect();
+        let dropped: Vec<bool> = fs.iter().map(|f| matches!(f, AdField::Dropped)).collect();
+        match self.layouts.get(&st.def) {
+            Some((k0, d0)) if *k0 != ks || *d0 != dropped => return Err("two values of one struct type with fields of different types".into()),
+            _ => {
+                self.layouts.insert(st.def, (ks, dropped));
+            }
+        }
+        Ok(AdField::Struct(st.def, fs))
+    }
 }
 
 /// Record the AD layout of a newly defined struct whose fields are not all scalars.

@@ -210,9 +210,16 @@ fn call(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value], 
     let mut args = Vec::with_capacity(primal.len() + 1 + caps.len() + globals.len());
     args.push(primal[0].clone());
     args.extend(seed);
-    args.extend(primal[1..].iter().cloned());
-    args.extend(caps.iter().cloned());
-    args.extend(globals.iter().map(|g| it.globals[*g as usize].clone()));
+    if primal.iter().chain(caps.iter()).all(|v| Kind::of(v).is_some()) {
+        args.extend(primal[1..].iter().cloned());
+        args.extend(caps.iter().cloned());
+    } else {
+        // structs given as data go field by field (`AdArgs`)
+        let all: Vec<Value> = primal.iter().chain(caps.iter()).cloned().collect();
+        let flat = crate::tier::AdArgs::of(&all).map_err(|why| it.err(format!("{name}: {why}")))?;
+        args.extend(flat.values.into_iter().skip(1));
+    }
+    args.extend(globals_data(it, name, &globals)?);
     run_args(it, &ne, &mut args)
 }
 
@@ -243,9 +250,22 @@ fn compile(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value
     check_x(it, name, &primal[0])?;
     let (lam, closure, mut all) = target(it, name, f, primal)?;
     let (ne, globals) = derive(it, name, mode, &lam, closure, &all)?;
+    // structs given as data go field by field (`AdArgs`)
+    if !all.iter().all(|v| Kind::of(v).is_some()) {
+        all = crate::tier::AdArgs::of(&all).map_err(|why| it.err(format!("{name}: {why}")))?.values;
+    }
     // non-constant globals the function reads: data, read now
-    all.extend(globals.iter().map(|g| it.globals[*g as usize].clone()));
+    all.extend(globals_data(it, name, &globals)?);
     Ok((ne, all))
+}
+
+/// The values of the globals derivative code reads, structs field by field (`AdArgs`).
+fn globals_data(it: &Interp, name: &str, globals: &[u32]) -> Result<Vec<Value>, Ctrl> {
+    let vs: Vec<Value> = globals.iter().map(|g| it.globals[*g as usize].clone()).collect();
+    if vs.iter().all(|v| Kind::of(v).is_some()) {
+        return Ok(vs);
+    }
+    Ok(crate::tier::AdArgs::data(&vs).map_err(|why| it.err(format!("{name}: {why}")))?.values)
 }
 
 /// Call derivative code; `seed` (if any) goes after `x`.

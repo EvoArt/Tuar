@@ -1262,6 +1262,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                     (Ty::Bottom, _) => return Ok(Ty::Bottom),
                     (Ty::K(Kind::Int | Kind::Float), Kind::Float) | (Ty::K(Kind::Int), Kind::Int) | (Ty::K(Kind::Bool), Kind::Bool) => {}
                     (Ty::K(k), fk) if k == *fk && matches!(k, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF) => {}
+                    // (a struct given as data field by field, `ad::expand_struct_params`)
+                    (Ty::K(k), fk) if jit.ad_fusing && k == *fk => {}
                     (Ty::K(k), _) => return bail(format!("struct field of type {} from {}", fk.name(), k.name())),
                 }
             }
@@ -1278,6 +1280,9 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 let Some(i) = d.fields.iter().position(|f| f == field) else {
                     return bail(format!("type {} has no field {field}", d.name));
                 };
+                if jit.ad_fusing && tuar_vm::tier::ad_arg_dropped(def, i) {
+                    return bail(format!("the field `{field}` of the `{}` given as data holds a value of a type compiled code does not support", d.name));
+                }
                 match tuar_vm::tier::struct_ad_layout(def) {
                     Some(l) if jit.ad_fusing || tuar_vm::tier::struct_layout(def).is_some() => Ty::K(l[i]),
                     _ => return bail(format!("struct {} with array fields", d.name)),

@@ -118,13 +118,24 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
     if f.inout {
         return bail("cannot differentiate a `!` function");
     }
+    let mut args = std::mem::take(&mut jit.ad_args);
     let mut kinds = kinds.to_vec();
-    for &g in &f.globals {
-        match Kind::of(&it.globals[g as usize]) {
-            Some(k) => kinds.push(k),
-            None => return bail(format!("the global `{}` has a type the JIT does not support", it.global_names[g as usize])),
+    // the globals it reads are parameters after the arguments (structs field by field)
+    let gvals: Vec<Value> = f.globals.iter().map(|g| it.globals[*g as usize].clone()).collect();
+    let ga = match tuar_vm::tier::AdArgs::data(&gvals) {
+        Ok(ga) => ga,
+        Err(why) => {
+            let bad = f.globals.iter().find(|g| Kind::of(&it.globals[**g as usize]).is_none()).map_or(String::new(), |g| format!(" `{}`", it.global_names[*g as usize]));
+            return bail(if why.is_empty() { format!("the global{bad} has a type the JIT does not support") } else { why });
         }
+    };
+    tuar_vm::tier::add_ad_arg_layouts(&ga).map_err(infer::Bail)?;
+    kinds.extend_from_slice(&ga.kinds);
+    if args.is_empty() {
+        args = kinds[..kinds.len() - ga.kinds.len()].iter().map(|k| tuar_vm::tier::AdArg::Leaf(*k)).collect();
     }
+    args.extend(ga.args);
+    expand_struct_params(&mut f, &args);
     let kinds = &kinds[..];
     if f.blocks[0].params.len() != kinds.len() {
         return bail("wrong number of arguments");
@@ -190,18 +201,33 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             if unfused {
                 return bail("a broadcast giving an array of structs (`Normal.(μ, σ)`): use it once, inside another broadcast such as `logpdf.(Normal.(μ, σ), y)`, or write a loop");
             }
-            // a struct with array fields exists only until its fields are read in place
-            let mut used = HashSet::new();
-            for b in &f.blocks {
-                for i in &b.insts {
-                    used.extend(i.op.operands());
-                }
-                if let Some(term) = &b.term {
-                    used.extend(term.uses());
-                    for e in term.edges() {
-                        used.extend(e.args.iter().copied());
+            // a struct with array fields exists only until its fields are read in place (those
+            // no longer used go first, the outer of nested ones before the inner)
+            let used_of = |f: &Func| {
+                let mut used = HashSet::new();
+                for b in &f.blocks {
+                    for i in &b.insts {
+                        used.extend(i.op.operands());
+                    }
+                    if let Some(term) = &b.term {
+                        used.extend(term.uses());
+                        for e in term.edges() {
+                            used.extend(e.args.iter().copied());
+                        }
                     }
                 }
+                used
+            };
+            let mut used = used_of(&f);
+            loop {
+                let before: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+                for b in &mut f.blocks {
+                    b.insts.retain(|i| !matches!(&i.op, Op::NewStruct(def, _) if tuar_vm::tier::struct_layout(*def).is_none() && !used.contains(&i.dst)));
+                }
+                if f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() == before {
+                    break;
+                }
+                used = used_of(&f);
             }
             for b in f.rpo.iter().filter(|b| t.reach[**b as usize]) {
                 for i in &f.blocks[*b as usize].insts {
@@ -243,6 +269,52 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         }
         f.compute_rpo();
     }
+}
+
+/// Structs passed as data (`tuar_vm::tier::AdArgs`) arrive field by field: each such parameter
+/// becomes parameters for its fields, from which the entry block builds the struct again (a
+/// field compiled code cannot take is `nothing`, and reading it fails in inference). Scalar
+/// replacement then reads the fields from the parameters.
+fn expand_struct_params(f: &mut Func, args: &[tuar_vm::tier::AdArg]) {
+    use tuar_vm::tier::{AdArg, AdField};
+    if args.iter().all(|a| matches!(a, AdArg::Leaf(_))) {
+        return;
+    }
+    fn build(f: &mut Func, def: u32, fs: &[AdField], dst: Option<V>, params: &mut Vec<V>, pre: &mut Vec<Inst>, line: u32) -> V {
+        let mut xs = Vec::new();
+        for fl in fs {
+            xs.push(match fl {
+                AdField::Leaf(_) => {
+                    let v = f.new_val(None);
+                    params.push(v);
+                    v
+                }
+                AdField::Struct(d, g) => build(f, *d, g, None, params, pre, line),
+                AdField::Dropped => {
+                    let v = f.new_val(None);
+                    pre.push(Inst::new(v, Op::Const(Lit::Nothing), line));
+                    v
+                }
+            });
+        }
+        let d = dst.unwrap_or_else(|| f.new_val(None));
+        pre.push(Inst::new(d, Op::NewStruct(def, xs), line));
+        d
+    }
+    let line = f.blocks[0].insts.first().map_or(0, |i| i.line);
+    let old = f.blocks[0].params.clone();
+    let (mut params, mut pre) = (Vec::new(), Vec::new());
+    for (i, p) in old.iter().enumerate() {
+        match args.get(i) {
+            Some(AdArg::Struct(def, fs)) => {
+                build(f, *def, fs, Some(*p), &mut params, &mut pre, line);
+            }
+            _ => params.push(*p),
+        }
+    }
+    f.blocks[0].params = params;
+    pre.append(&mut f.blocks[0].insts);
+    f.blocks[0].insts = pre;
 }
 
 /// Built-ins the AD differentiates through a Tuar definition (stdlib/autodiff.tuar) instead of a
