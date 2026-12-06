@@ -631,19 +631,21 @@ impl<'a> Lexer<'a> {
         // dotted operator: `.+`, `.==`, `.=` ...
         if let Some(after) = rest.strip_prefix('.') {
             if !after.starts_with('.') {
-                if let Some((op, _, dottable)) = longest_op(after) {
+                if let Some((op, prec, dottable)) = longest_op(after) {
                     if dottable && op != "." {
                         let n = 1 + op.chars().count();
                         self.i += n;
-                        return Ok(Tok::Op(format!(".{op}")));
+                        let suffix = self.op_suffix(op, prec);
+                        return Ok(Tok::Op(format!(".{op}{suffix}")));
                     }
                 }
             }
         }
         match longest_op(rest) {
-            Some((op, _, _)) => {
+            Some((op, prec, _)) => {
                 self.i += op.chars().count();
-                Ok(Tok::Op(op.to_string()))
+                let suffix = self.op_suffix(op, prec);
+                Ok(Tok::Op(format!("{op}{suffix}")))
             }
             None => {
                 let c = self.peekc(0).unwrap();
@@ -651,6 +653,35 @@ impl<'a> Lexer<'a> {
             }
         }
     }
+}
+
+impl Lexer<'_> {
+    /// Subscripts, superscripts and primes right after an operator belong to it: `+₁`, `∗ₚ`,
+    /// `==′` (Julia's operator suffixes; not on syntactic operators such as `=` or `&&`).
+    fn op_suffix(&mut self, op: &str, prec: crate::ops_table::Prec) -> String {
+        use crate::ops_table::Prec;
+        let takes = matches!(prec, Prec::Arrow | Prec::Comparison | Prec::Plus | Prec::Bitshift | Prec::Times | Prec::Rational | Prec::Power)
+            && !matches!(op, "->" | "-->" | "<:" | ">:");
+        let mut s = String::new();
+        while takes {
+            match self.peekc(0) {
+                Some(c) if is_op_suffix(c) => {
+                    s.push(c);
+                    self.i += 1;
+                }
+                _ => break,
+            }
+        }
+        s
+    }
+}
+
+/// A character that may follow an operator as part of it (Julia's operator suffixes).
+pub fn is_op_suffix(c: char) -> bool {
+    matches!(c, '\u{B2}' | '\u{B3}' | '\u{B9}' | '\u{2057}')
+        || ('\u{2032}'..='\u{2037}').contains(&c)
+        || ('\u{2070}'..='\u{209C}').contains(&c)
+        || ('\u{1D62}'..='\u{1D6A}').contains(&c)
 }
 
 fn longest_op(s: &str) -> Option<(&'static str, crate::ops_table::Prec, bool)> {

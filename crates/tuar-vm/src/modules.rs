@@ -495,7 +495,8 @@ impl Interp {
         }
         let m = self.load_package(r.trim(), line)?;
         self.packages.insert(name.to_string(), m);
-        Ok(())
+        // `name` is a trigger only now that it is bound
+        self.load_extensions(line)
     }
 
     /// Load package `name` from the Julia environment (docs/packages.md): run its `src/<name>.jl`,
@@ -513,7 +514,7 @@ impl Interp {
             self.pkg_start = Some(start_dir(self.project_file()));
         }
         let start = self.pkg_start.clone().unwrap_or_else(|| start_dir(self.project_file()));
-        let entry = crate::pkg::find_package(name, &start).map_err(|msg| TuarError::new(msg, line))?;
+        let entry = self.package_entry(name, &start).map_err(|msg| TuarError::new(msg, line))?;
         let src = std::fs::read_to_string(&entry).map_err(|e| TuarError::new(format!("SystemError: opening file \"{}\": {e}", entry.display()), line))?;
         let ast = tuar_syntax::parse_toplevel(&src).map_err(|e| TuarError::new(format!("syntax: {}\n  in {}:{}", e.msg, entry.display(), e.line), line))?;
         self.loading_packages.push(name.to_string());
@@ -550,8 +551,47 @@ impl Interp {
             return Err(TuarError::new(format!("package `{name}`: {} does not define `module {name}`", entry.display()), line));
         };
         self.packages.insert(name.to_string(), m);
+        if Path::new(&entry).is_file() {
+            if let Some(root) = Path::new(&entry).parent().and_then(Path::parent) {
+                self.pkg_roots.push((name.to_string(), root.to_path_buf()));
+            }
+        }
+        self.load_extensions(line)?;
         Ok(m)
     }
+
+    /// The file that defines package `name`: a loaded package's extension, else the package's
+    /// `src/<name>.jl` in the environment.
+    fn package_entry(&self, name: &str, start: &Path) -> Result<PathBuf, String> {
+        for (_, root) in &self.pkg_roots {
+            if crate::pkg::extensions(root).iter().any(|(e, _)| e == name) {
+                if let Some(f) = ext_file(root, name) {
+                    return Ok(f);
+                }
+            }
+        }
+        crate::pkg::find_package(name, start)
+    }
+
+    /// Load every package extension (`[extensions]` in a loaded package's Project.toml) whose
+    /// trigger packages are all loaded, as Julia does.
+    fn load_extensions(&mut self, line: u32) -> Result<(), TuarError> {
+        if !self.loading_packages.is_empty() {
+            return Ok(());
+        }
+        loop {
+            let next = self.pkg_roots.iter().flat_map(|(_, root)| crate::pkg::extensions(root).into_iter().map(move |e| (root, e))).find(|(root, (ext, triggers))| {
+                !self.packages.contains_key(ext) && !triggers.is_empty() && triggers.iter().all(|t| self.packages.contains_key(t)) && ext_file(root, ext).is_some()
+            });
+            let Some((_, (ext, _))) = next else { return Ok(()) };
+            self.load_package(&ext, line)?;
+        }
+    }
+}
+
+/// An extension's file in its package: `ext/<name>.jl` or `ext/<name>/<name>.jl`.
+fn ext_file(root: &Path, name: &str) -> Option<PathBuf> {
+    [root.join("ext").join(format!("{name}.jl")), root.join("ext").join(name).join(format!("{name}.jl"))].into_iter().find(|f| f.is_file())
 }
 
 /// Directory to start searching for a project from: the script's, else the working directory.

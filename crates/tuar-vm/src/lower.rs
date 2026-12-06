@@ -350,6 +350,10 @@ pub fn static_params(params: &mut [ParamSpec], where_vars: &[(String, Option<Exp
                 Expr::Node(h, a) if h == "curly" => match a[0].as_sym() {
                     Some("Type") if a.len() == 2 && is_v(&a[1]) => Some("identity"),
                     Some("Vector" | "Matrix" | "Array" | "AbstractVector" | "AbstractMatrix" | "AbstractArray" | "Set" | "AbstractSet") if a.len() > 1 && is_v(&a[1]) => Some("eltype"),
+                    // `NTuple{K,T}`: K is the length; `Array{T,N}`: N is the rank
+                    Some("NTuple") if a.len() > 1 && is_v(&a[1]) => Some("length"),
+                    Some("NTuple") if a.len() > 2 && is_v(&a[2]) => Some("eltype"),
+                    Some("Array" | "AbstractArray") if a.len() > 2 && is_v(&a[2]) => Some("ndims"),
                     Some("Dict" | "AbstractDict") if a.len() > 1 && is_v(&a[1]) => Some("keytype"),
                     Some("Dict" | "AbstractDict") if a.len() > 2 && is_v(&a[2]) => Some("valtype"),
                     // a parametric struct's own parameter

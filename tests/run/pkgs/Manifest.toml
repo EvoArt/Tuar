@@ -2,11 +2,20 @@
 
 julia_version = "1.11.3"
 manifest_format = "2.0"
-project_hash = "b76a40ad8df9c903cb2dd6f687a21d20116a554a"
+project_hash = "392a17843a3a2a15b4f7818c870e3623bce5986d"
 
 [[deps.Greet]]
 path = "dev/Greet"
 uuid = "57b474d6-ab82-4be7-8345-fad01c2f5201"
+version = "0.1.0"
+weakdeps = ["Shapes"]
+
+    [deps.Greet.extensions]
+    GreetShapesExt = "Shapes"
+
+[[deps.Shapes]]
+path = "dev/Shapes"
+uuid = "3f6c1b2e-5d4a-4c8e-9b7f-2a1d0e9c8b7a"
 version = "0.1.0"
 
 [[deps.Tally]]

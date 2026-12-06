@@ -3,7 +3,7 @@
 # what is built on them). Field names, properties, destructuring and printing follow Julia.
 #
 # Deviations (Tuar has no wrapper matrix types yet): Symmetric/Hermitian, UpperTriangular,
-# LowerTriangular and Diagonal return plain matrices; qr(A).Q is the thin Q as a plain matrix.
+# LowerTriangular, Diagonal, Tridiagonal and SymTridiagonal return plain matrices; qr(A).Q is the thin Q as a plain matrix.
 
 abstract type Factorization end
 
@@ -328,6 +328,21 @@ Hermitian(A::AbstractMatrix) = _symmetric(A, true)
 Hermitian(A::AbstractMatrix, uplo::Symbol) = _symmetric(A, uplo === :U)
 UpperTriangular(A::AbstractMatrix) = triu(A)
 LowerTriangular(A::AbstractMatrix) = tril(A)
+function Tridiagonal(dl::AbstractVector, d::AbstractVector, du::AbstractVector)
+    n = length(d)
+    (length(dl) == n - 1 && length(du) == n - 1) ||
+        throw(DimensionMismatch("subdiagonal and superdiagonal must have length $(n - 1)"))
+    A = zeros(typeof(zero(eltype(dl)) + zero(eltype(d)) + zero(eltype(du))), n, n)
+    for i in 1:n
+        A[i, i] = d[i]
+    end
+    for i in 1:(n - 1)
+        A[i + 1, i] = dl[i]
+        A[i, i + 1] = du[i]
+    end
+    A
+end
+SymTridiagonal(dv::AbstractVector, ev::AbstractVector) = Tridiagonal(ev, dv, ev)
 Diagonal(v::AbstractVector) = diagm(v)
 
 # `mul!(C, A, B[, α, β])`: in-out, so the caller's `C` becomes `A * B` (or `α A B + β C`)

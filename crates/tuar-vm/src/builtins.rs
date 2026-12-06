@@ -3401,40 +3401,41 @@ fn b_findmin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     arg_extreme(it, a, "findmin", false, true)
 }
 
-fn b_cumsum(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    nargs(it, "cumsum", a, 1, 1)?;
-    let fid = it.builtin_fid("+");
-    let vals = values_of(it, &a[0])?;
-    let mut out = Vec::with_capacity(vals.len());
-    let mut acc: Option<Value> = None;
-    for v in vals {
-        let next = match acc {
-            None => v,
-            Some(s) => it.binop(BinOp::Add, fid, s, v)?,
-        };
-        out.push(next.clone());
-        acc = Some(next);
-    }
-    let n = out.len();
-    Ok(Value::arr(Array::from_values(out, vec![n])))
+fn b_cumsum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    cumulate(it, a, kw, "cumsum", "+", BinOp::Add)
 }
 
-fn b_cumprod(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    nargs(it, "cumprod", a, 1, 1)?;
-    let fid = it.builtin_fid("*");
+fn b_cumprod(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    cumulate(it, a, kw, "cumprod", "*", BinOp::Mul)
+}
+
+/// `cumsum`/`cumprod`: running `op` over the elements, or along dimension `dims`
+/// (keeping the array's shape).
+fn cumulate(it: &mut Interp, a: &mut Vec<Value>, kw: Kw, name: &str, f: &str, op: BinOp) -> R {
+    nargs(it, name, a, 1, 1)?;
+    let fid = it.builtin_fid(f);
+    let dim = dims_kw(it, kw)?;
+    let shape = dims_of(&a[0]);
     let vals = values_of(it, &a[0])?;
-    let mut out = Vec::with_capacity(vals.len());
-    let mut acc: Option<Value> = None;
-    for v in vals {
-        let next = match acc {
-            None => v,
-            Some(s) => it.binop(BinOp::Mul, fid, s, v)?,
+    let (stride, len, dims) = match dim {
+        Some(d) if d >= 1 && !shape.is_empty() => {
+            let stride: usize = shape.iter().take(d - 1).product();
+            (stride, shape.get(d - 1).copied().unwrap_or(1), shape)
+        }
+        Some(d) => return Err(it.err(&format!("{name}: dims = {d} is not a dimension of the array"))),
+        None => (1, vals.len(), vec![vals.len()]),
+    };
+    let mut out: Vec<Value> = Vec::with_capacity(vals.len());
+    for (k, v) in vals.into_iter().enumerate() {
+        let next = if len > 0 && (k / stride) % len != 0 {
+            let prev = out[k - stride].clone();
+            it.binop(op, fid, prev, v)?
+        } else {
+            v
         };
-        out.push(next.clone());
-        acc = Some(next);
+        out.push(next);
     }
-    let n = out.len();
-    Ok(Value::arr(Array::from_values(out, vec![n])))
+    Ok(Value::arr(Array::from_values(out, dims)))
 }
 
 fn b_map(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -3452,6 +3453,12 @@ fn b_map(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }
     if let Value::Tuple(_) = a[1] {
         return Ok(Value::tuple(out));
+    }
+    // `map(f, nt)` keeps the names, as in Julia
+    if let Value::NamedTuple(nt) = &a[1] {
+        if out.len() == nt.0.len() {
+            return Ok(Value::NamedTuple(Rc::new((nt.0.clone(), out))));
+        }
     }
     let dims = if shape.iter().product::<usize>() == n && !shape.is_empty() { shape } else { vec![n] };
     Ok(Value::arr(Array::from_values(out, dims)))

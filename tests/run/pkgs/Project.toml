@@ -1,3 +1,4 @@
 [deps]
 Greet = "57b474d6-ab82-4be7-8345-fad01c2f5201"
+Shapes = "3f6c1b2e-5d4a-4c8e-9b7f-2a1d0e9c8b7a"
 Tally = "9ff578a7-39ac-480e-abc4-bfeee8e95961"

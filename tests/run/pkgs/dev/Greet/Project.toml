@@ -1,3 +1,9 @@
 name = "Greet"
 uuid = "57b474d6-ab82-4be7-8345-fad01c2f5201"
 version = "0.1.0"
+
+[weakdeps]
+Shapes = "3f6c1b2e-5d4a-4c8e-9b7f-2a1d0e9c8b7a"
+
+[extensions]
+GreetShapesExt = "Shapes"

@@ -51,6 +51,8 @@ pub fn op_prec(op: &str) -> Option<Prec> {
         m
     });
     let base = if op.len() > 1 && op.starts_with('.') && op != ".." && op != "..." { &op[1..] } else { op };
+    // `+₁` has the precedence of `+`
+    let base = base.trim_end_matches(crate::lexer::is_op_suffix);
     table.get(base).copied()
 }
 
@@ -653,8 +655,9 @@ impl Parser {
                 terms.push(self.parse_unary()?);
             }
         }
-        // `X'X` is `X' * X`, `a'b'c` is `a' * b' * c` (an identifier right after a postfix `'`)
-        while self.pos > 0 && matches!(self.toks[self.pos - 1].tok, Tok::Prime) {
+        // An identifier right after `)`, `]` or a postfix `'` multiplies: `(a - b)x` is
+        // `(a - b) * x`, `f(x)y` is `f(x) * y`, `X'X` is `X' * X`, `2(a)x` is `2 * a * x`
+        while self.pos > 0 && matches!(self.toks[self.pos - 1].tok, Tok::Prime | Tok::RParen | Tok::RBracket) {
             let t = self.peek().clone();
             let juxt = !t.ws && matches!(&t.tok, Tok::Ident(s) if !is_reserved(s) && !is_word_op(s));
             if !juxt {
@@ -1168,6 +1171,17 @@ impl Parser {
                             self.next();
                             return Ok(Expr::node("inert", vec![Expr::Sym(op.clone())]));
                         }
+                        // `:1`, `:1.5`: a quoted number is the number (Julia's QuoteNode(1))
+                        Tok::Int(i) => {
+                            let i = *i;
+                            self.next();
+                            return Ok(Expr::node("inert", vec![Expr::Int(i)]));
+                        }
+                        Tok::Float(x) => {
+                            let x = *x;
+                            self.next();
+                            return Ok(Expr::node("inert", vec![Expr::Float(x)]));
+                        }
                         _ => {}
                     }
                 }
@@ -1184,9 +1198,12 @@ impl Parser {
                 Ok(Expr::node("macrocall", vec![Expr::sym("Core.@cmd"), Expr::Str(c.clone())]))
             }
             Tok::Op(o) => {
-                // operator as a value / function name: `+(a, b)`, `(+)`
+                // operator as a value / function name: `+(a, b)`, `(+)`, `x = ∗`, `const ∗ₚ = 1`,
+                // `export f, ∗`
                 let n = self.toks[self.pos + 1].clone();
-                if (matches!(n.tok, Tok::LParen) && !n.ws) || matches!(n.tok, Tok::RParen | Tok::Comma) {
+                let ends = matches!(n.tok, Tok::RParen | Tok::Comma | Tok::RBracket | Tok::Semi | Tok::Newline | Tok::Eof)
+                    || matches!(&n.tok, Tok::Op(e) if e == "=");
+                if (matches!(n.tok, Tok::LParen) && !n.ws) || ends {
                     self.next();
                     return Ok(Expr::Sym(o.clone()));
                 }

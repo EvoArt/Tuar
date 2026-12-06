@@ -308,6 +308,22 @@ pub fn environments(start: &Path) -> Vec<PathBuf> {
     envs
 }
 
+/// A package's `[extensions]`: each extension's name and the packages that trigger it.
+pub fn extensions(root: &Path) -> Vec<(String, Vec<String>)> {
+    let Some(proj) = read_toml(root, &["JuliaProject.toml", "Project.toml"]) else { return vec![] };
+    let Some(s) = proj.iter().find(|s| !s.array && s.header.len() == 1 && s.header[0] == "extensions") else { return vec![] };
+    s.kv.iter()
+        .map(|(k, v)| {
+            let triggers = match v {
+                TomlVal::Str(t) => vec![t.clone()],
+                TomlVal::Array(a) => a.iter().filter_map(TomlVal::as_str).map(str::to_string).collect(),
+                TomlVal::Other(_) => vec![],
+            };
+            (k.clone(), triggers)
+        })
+        .collect()
+}
+
 fn read_toml(dir: &Path, names: &[&str]) -> Option<Vec<Section>> {
     for n in names {
         if let Ok(s) = std::fs::read_to_string(dir.join(n)) {

@@ -962,7 +962,17 @@ impl TypeRegistry {
             }
             (Type::SArr(na, ..), Type::Array(None, nb)) => nb.is_none_or(|n| Some(n) == *na),
             (Type::StructP(i, _), Type::Struct(j)) => i == j,
-            (Type::StructP(i, xs), Type::StructP(j, ys)) => i == j && ys.iter().zip(xs).all(|(y, x)| y.is_none() || x == y),
+            // parameters not recorded: a bound cannot be checked, so it does not exclude
+            (Type::Struct(i), Type::StructP(j, ys)) if i == j => ys.iter().all(|y| matches!(y, None | Some(Type::TypeSub(_)))),
+            (Type::StructP(i, xs), Type::StructP(j, ys)) => {
+                i == j
+                    && ys.iter().zip(xs).all(|(y, x)| match (x, y) {
+                        (_, None) => true,
+                        // `S{<:B}`
+                        (Some(x), Some(Type::TypeSub(u))) => x == &**u || self.subtype(x, u),
+                        _ => x == y,
+                    })
+            }
             (Type::Struct(i) | Type::StructP(i, _), Type::Abstract(_)) => {
                 let mut s = self.structs[*i as usize].supertype;
                 while let Some(id) = s {

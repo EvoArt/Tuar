@@ -1,0 +1,50 @@
+# More constructs from the EpidemicTrajectories port (latent HMM, residuals, their dependencies)
+
+# `where` parameters bound from NTuple and Array arguments
+nlen(a::NTuple{K}) where {K} = K
+nlen_eltype(a::NTuple{K,T}) where {K,T} = (K, T)
+rank(a::Array{T,N}) where {T,N} = N
+println(nlen((1.0, 2.0, 3.0)), " ", nlen_eltype((1, 2)), " ", rank(zeros(2, 3)))
+addat(acc::NTuple{K}, ::Val{b}, x) where {K,b} = ntuple(j -> j == b ? acc[j] + x : acc[j], Val(K))
+println(addat((1.0, 2.0, 3.0), Val(2), 10.0))
+
+# map over a NamedTuple keeps the names
+nt = (a = 1, b = 2.0)
+println(map(x -> x + 1, nt), " ", map(+, nt, nt))
+
+# rand of an integer type; promote with three or more arguments
+println(typeof(rand(UInt)), " ", typeof(rand(Int8)))
+println(promote(1, 2.0, 3), " ", promote(1, 2, 3))
+
+# cumsum and cumprod along a dimension
+A = [1.0 2.0; 3.0 4.0; 5.0 6.0]
+println(cumsum(A; dims = 1), " ", cumsum(A; dims = 2), " ", cumprod([1 2; 3 4]; dims = 1), " ", cumsum([1, 2]; dims = 2))
+
+# a struct parameter bounded above in a signature
+struct Holder{P,W}
+    p::P
+    w::W
+end
+struct Box{F}
+    f::F
+end
+kind(z) = 1
+kind(z::Holder{P,<:Box}) where {P} = 2
+kind2(z::Holder{Int,<:Box}) = 2
+kind2(z) = 1
+println(kind(Holder(1, x -> x)), " ", kind(Holder(1, Box(sin))), " ", kind2(Holder(1, Box(sin))), " ", kind2(Holder(1.0, Box(sin))))
+
+# tridiagonal matrices
+println(SymTridiagonal([2.0, 2.0, 2.0], [-1.0, -1.0]) == [2.0 -1.0 0.0; -1.0 2.0 -1.0; 0.0 -1.0 2.0])
+println(Matrix(Tridiagonal([1, 2], [3, 4, 5], [6, 7])))
+
+# juxtaposition after a closing bracket, quoted numbers, operator suffixes
+y = 2.0
+g2(x) = -0.5 + (6.5 - (14.5 - 1.5x)x)x
+println((y + 1)y, " ", g2(y), " ", sqrt(y)y)
+d = Dict(:1 => "one", :2 => "two")
+println(d[1], " ", :2 + 1)
+⊕₁(a, b) = a + 2b
+println(3 ⊕₁ 4)
+const ∗ₚ = 5
+println(∗ₚ)

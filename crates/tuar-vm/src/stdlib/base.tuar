@@ -109,6 +109,14 @@ show(io::IO, v::VersionNumber) = print(io, "v\"", string(v), "\"")
 promote(a, b) = (a, b)
 promote(a::Int, b::Float64) = (float(a), b)
 promote(a::Float64, b::Int) = (a, float(b))
+promote() = ()
+promote(a) = (a,)
+# three or more: integers become floats when a float is among them
+function promote(a, b, c, rest...)
+    xs = (a, b, c, rest...)
+    any(x -> x isa AbstractFloat, xs) || return xs
+    map(x -> x isa Integer ? float(x) : x, xs)
+end
 
 function foldr(op, xs; init = nothing)
     v = collect(xs)

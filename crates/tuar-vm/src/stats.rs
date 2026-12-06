@@ -615,6 +615,11 @@ fn rand_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
                         ArrData::I64(w.into_iter().map(|x| x as i64).collect())
                     }
                 },
+                // `rand(UInt)`, `rand(Int8)`: uniform over the type's bits
+                Type::Fix(w) if dims.is_none() => {
+                    let x = ((it.rng.next_u64() as u128) << 64) | it.rng.next_u64() as u128;
+                    return Ok(crate::ints::fix(x, w));
+                }
                 _ => return Err(no_method(it, "rand", a)),
             };
             Ok(Value::arr(Array { dims: dims.unwrap(), data }))

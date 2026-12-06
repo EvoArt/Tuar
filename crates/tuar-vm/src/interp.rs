@@ -151,6 +151,8 @@ pub struct Interp {
     /// Packages loaded by `using`/`import`, by name.
     pub packages: HashMap<String, usize>,
     pub(crate) loading_packages: Vec<String>,
+    /// Packages loaded from files, with their root folders: where `[extensions]` are looked up
+    pub(crate) pkg_roots: Vec<(String, std::path::PathBuf)>,
     pub(crate) pkg_start: Option<std::path::PathBuf>,
     /// Warnings given so far (`warn.rs`): message and line.
     pub warnings: Vec<(String, u32)>,
@@ -240,6 +242,7 @@ impl Interp {
             cur_module: crate::modules::MAIN,
             packages: HashMap::new(),
             loading_packages: Vec::new(),
+            pkg_roots: Vec::new(),
             pkg_start: None,
             warnings: Vec::new(),
             base_globals: 0,
@@ -1327,13 +1330,28 @@ impl Interp {
                         if k == base || self.global_value(&k).is_none() {
                             self.load_stdlib_name(base)?;
                         }
-                        match self.global_value_in(base) {
-                            Some(Value::Type(t)) => match **t {
-                                Type::Struct(id) if struct_params(id).is_some() && ps.iter().any(|p| p.is_some()) => {
-                                    PARAM_DISPATCH.store(true, std::sync::atomic::Ordering::Relaxed);
-                                    Type::StructP(id, ps)
+                        match self.global_value_in(base).cloned() {
+                            Some(Value::Type(t)) => match *t {
+                                Type::Struct(id) if struct_params(id).is_some() => {
+                                    // `S{<:B}`: a parameter bounded above (`Type{<:B}` in the slot)
+                                    let mut ps = ps;
+                                    for (i, e) in a[1..].iter().enumerate() {
+                                        if let Expr::Node(h, b) = e {
+                                            if h == "<:" && b.len() == 1 {
+                                                if let Some(u) = self.resolve_type_inner(&b[0], vars, line, false)?.filter(|u| *u != Type::Any) {
+                                                    ps[i] = Some(Type::TypeSub(Box::new(u)));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if ps.iter().any(|p| p.is_some()) {
+                                        PARAM_DISPATCH.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        Type::StructP(id, ps)
+                                    } else {
+                                        (*t).clone()
+                                    }
                                 }
-                                _ => (**t).clone(),
+                                _ => (*t).clone(),
                             },
                             _ => return Err(TuarError::new(format!("UndefVarError: type `{base}` not defined"), line)),
                         }

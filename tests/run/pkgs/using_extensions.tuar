@@ -1,0 +1,9 @@
+# A package extension: dev/Greet/ext/GreetShapesExt.jl loads once Greet and its trigger, Shapes, are
+# both loaded, and adds a method to Greet.greet.
+# Julia: julia --project=tests/run/pkgs tests/run/pkgs/using_extensions.tuar
+
+import Greet
+println(Greet.greet(Greet.Person("Ada")))
+using Shapes
+println(Greet.greet(Shapes.Square(3.0)))
+println(Shapes.area(Shapes.Square(1.5)))
