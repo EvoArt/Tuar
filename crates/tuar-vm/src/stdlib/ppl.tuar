@@ -30,6 +30,8 @@
 #   :values     the same walk, recording the constrained values of the parameters in θ, and
 #               returning the log joint without the Jacobian.
 #   :trace      a first run that finds the parameters, their sizes, supports and starting values.
+#   :gen        every parameter fixed: records the `:=` values and returns what the model's code
+#               returns (`returned`; the `:=` values in a chain).
 #   :pointwise  for a discrete family z whose elements the code shows to be independent given
 #               the rest (`_ppl_decomp`): every parameter fixed; returns, for each element of z,
 #               the sum of the terms that depend on it. One run per value of z's support gives
@@ -49,8 +51,11 @@
 # one is a matrix with a column per copy, `D` built once. Their structs hold arrays; the AD takes
 # them apart where their fields are read.
 #
-# Not yet: GradMode (closed-form GLM gradients; brm has them), MAP / Laplace, `predict` and
-# `returned`, `:=` values in the chain, a multivariate parameter indexed in a loop
+# `predict` reruns the :trace version with the chain's values given and everything else (data
+# passed as `missing`) drawn from its distribution.
+#
+# Not yet: GradMode (closed-form GLM gradients; brm has them), MAP / Laplace, imputing missing
+# data while sampling (`predict` draws it afterwards), a multivariate parameter indexed in a loop
 # (`ab[:, j] ~ MvNormal(...)`; use `filldist`), LKJCholesky, chains on threads
 # (`MCMCThreads()` runs them one after the other).
 
@@ -215,6 +220,9 @@ function _ppl_scan!(s::_PPLScan, e)
     return nothing
 end
 
+# `missing`, or an array of nothing but `missing`: not data (`predict` draws it)
+_ppl_ismissing(x) = x === missing || (x isa AbstractArray && !isempty(x) && all(ismissing, x))
+
 # What each `~` variable is, given the parameters held in θ: :data (an argument holding data, or
 # assigned with `:=`), :cond (bound with `condition`), :theta (in θ) or :fixed (a parameter held
 # at a given value).
@@ -228,7 +236,7 @@ function _ppl_roles(m::Model, θnames)
         r = :fixed
         if haskey(m.conditioned, v)
             r = :cond
-        elseif v in walrus || (haskey(m.args, v) && !(m.args[v] === missing))
+        elseif v in walrus || (haskey(m.args, v) && !_ppl_ismissing(m.args[v]))
             r = :data
         elseif v in θnames
             r = :theta
@@ -327,6 +335,9 @@ function _ppl_rw(e, c::_PPLGen)
         lhs, rhs = _ppl_dottilde_parts(e)
         return _ppl_dottilde(lhs, rhs, c)
     elseif h == :(:=)
+        c.mode == :gen && e.args[1] isa Symbol &&
+            return Expr(:block, Expr(:(=), e.args[1], _ppl_rw(e.args[2], c)),
+                        Expr(:call, :_ppl_record, _PPL_REC, QuoteNode(e.args[1]), Expr(:tuple), e.args[1]), e.args[1])
         return Expr(:(=), e.args[1], _ppl_rw(e.args[2], c))
     elseif h == :(=) && c.mode != :trace && _ppl_is_container(e, c)
         # `z = Vector{Bool}(undef, n)` before `z[i] ~ ...`: a fixed family is its value; a sampled
@@ -336,9 +347,10 @@ function _ppl_rw(e, c::_PPLGen)
         (r == :fixed || r == :cond) && return Expr(:(=), v, _ppl_fixsym(v))
         r == :theta && return Expr(:(=), v, Expr(:call, :zeros, e.args[2].args[3:end]...))
     elseif _ppl_is_addlogprob(e)
-        c.mode == :trace && return :nothing
+        (c.mode == :trace || c.mode == :gen) && return :nothing
         return _ppl_addc(c, e.args[end])
     elseif h == :return
+        c.mode == :gen && return Expr(:return, [_ppl_rw(a, c) for a in e.args]...)
         return Expr(:return, c.mode == :trace ? :nothing : c.mode == :pointwise ? _PPL_ACC : _PPL_LP)
     elseif h == :function || h == Symbol("->") || h == :quote
         return e
@@ -552,6 +564,11 @@ function _ppl_tilde(lhs, d, c::_PPLGen)
     base = _ppl_base(lhs)
     idx = lhs isa Symbol ? Expr(:tuple) : Expr(:tuple, lhs.args[2:end]...)
     role = c.roles[base]
+    if c.mode == :gen
+        # every parameter at its given value; `x ~ d` is x (a family's container holds its values)
+        (role == :data || !(lhs isa Symbol)) && return lhs
+        return Expr(:block, Expr(:(=), lhs, _ppl_fixsym(base)), lhs)
+    end
     pd = c.mode == :trace ? nothing : _ppl_product(d)
     if pd !== nothing && role == :theta
         return _ppl_theta_vec(lhs, base, pd[1], pd[2], pd[3], nothing, c)
@@ -597,6 +614,10 @@ end
 function _ppl_dottilde(lhs, d, c::_PPLGen)
     base = _ppl_base(lhs)
     role = c.roles[base]
+    if c.mode == :gen
+        (role == :data || !(lhs isa Symbol)) && return lhs
+        return Expr(:block, Expr(:(=), lhs, _ppl_fixsym(base)), lhs)
+    end
     if role == :theta || (role == :fixed && c.mode == :trace)
         c.mode == :trace && return Expr(:(=), lhs, Expr(:call, :_ppl_init, _PPL_REC, QuoteNode(base), Expr(:tuple), Expr(:call, :_ppl_dotdist, d, lhs)))
         return _ppl_theta_vec(lhs, base, :array, d, nothing, Expr(:call, :length, lhs), c)
@@ -639,8 +660,11 @@ end
 _ppl_bget(a::AbstractArray, i) = a[i]
 _ppl_bget(a, i) = a
 
-# The function for `mode` (:lp, :values or :trace) with the parameters `θnames` in θ, and the
-# variables it takes as fixed values, in its argument order.
+# The function for `mode` (:lp, :values, :trace or :gen) with the parameters `θnames` in θ, and
+# the variables it takes as fixed values, in its argument order.
+#
+# :gen: every parameter fixed; records the `:=` values and returns what the model's code returns
+# (`returned`, and the `:=` values in a chain).
 #
 # :pointwise (with the discrete family `fam` and its unit loops, `_ppl_decomp`): every parameter
 # fixed; returns a vector with one entry per element of `fam`, the sum of the terms that depend
@@ -668,9 +692,14 @@ function _ppl_compile(m::Model, mode::Symbol, θnames, fam = nothing, units = no
         push!(args, a)
     end
     pre = Any[Expr(:(=), _PPL_K, 0), Expr(:(=), _PPL_LP, 0.0), Expr(:(=), :__mode__, :nothing)]
+    # an argument whose elements `~` assigns (to predict) is the function's own copy
+    for a in keys(m.args)
+        a in indexed && push!(pre, Expr(:(=), a, a))
+    end
     mode == :pointwise && push!(pre, Expr(:(=), _PPL_ACC, Expr(:call, :zeros, Expr(:call, :length, _ppl_fixsym(fam)))))
     ret = mode == :trace ? :nothing : mode == :pointwise ? _PPL_ACC : _PPL_LP
-    fdef = Expr(:function, Expr(:call, fname, args...), Expr(:block, pre..., body, Expr(:return, ret)))
+    # (:gen returns what the model's code returns)
+    fdef = Expr(:function, Expr(:call, fname, args...), mode == :gen ? Expr(:block, pre..., body) : Expr(:block, pre..., body, Expr(:return, ret)))
     f = eval(m.mod, fdef)
     cache[key] = f
     _PPL_CACHE[] = cache
@@ -1037,8 +1066,10 @@ mutable struct _PPLRec
     vals::Vector{Any}
     u::Vector{Any}      # the unconstrained values of a continuous site, else nothing
     dists::Vector{Any}  # each site's distribution (the first run only)
+    draw::Bool          # a parameter not in `init` is drawn from its distribution (`predict`)
 end
-_PPLRec(init, rng) = _PPLRec(init, rng, Symbol[], Any[], Any[], Any[], Any[])
+_PPLRec(init, rng) = _PPLRec(init, rng, Symbol[], Any[], Any[], Any[], Any[], false)
+_PPLRec(init, rng, draw::Bool) = _PPLRec(init, rng, Symbol[], Any[], Any[], Any[], Any[], draw)
 
 # A parameter's starting value: from `init` if given there, else (continuous) uniform on (-2, 2)
 # on the unconstrained scale, as Stan, or (discrete) a draw from its prior.
@@ -1048,7 +1079,9 @@ function _ppl_init(rec, name::Symbol, idx, d)
     if haskey(rec.init, name)
         v = rec.init[name]
         x = length(idx) == 0 ? v : getindex(v, idx...)
-        cont && (u = _ppl_link(d, x))
+        cont && !rec.draw && (u = _ppl_link(d, x))
+    elseif rec.draw
+        x = rand(rec.rng, d)
     elseif cont
         u = [4 * rand(rec.rng) - 2 for _ in 1:_ppl_ulen(d)]
         x = _ppl_invlink(d, u)
@@ -1106,7 +1139,8 @@ end
 
 # The model's arguments for its compiled functions: an argument holding `missing` is a parameter,
 # whose `~` assigns it before any use, so it goes in as `nothing` (which compiled code takes).
-_ppl_argvals(m::Model) = Tuple([v === missing ? nothing : v for v in values(m.args)])
+_ppl_argvals(m::Model) = Tuple([_ppl_argval(v) for v in values(m.args)])
+_ppl_argval(v) = v === missing ? nothing : _ppl_ismissing(v) ? Array{Any}(nothing, size(v)...) : v
 
 # One run of the model that finds its parameters and their starting values.
 function _ppl_trace(rng, m::Model, init)
@@ -1759,9 +1793,99 @@ Base.keys(c::SymChain) = vcat(c.params, c.extras)
 Base.size(c::SymChain) = (c.ndraws, c.nchains)
 Base.haskey(c::SymChain, name::Symbol) = haskey(c.data, name)
 
+# ------------------------------------------------------- generated quantities, prediction
+
+# The model's `:=` names.
+function _ppl_walrus(m::Model)
+    s = _PPLScan(Symbol[], Symbol[], Symbol[])
+    _ppl_scan!(s, m.def.args[2])
+    return s.walrus
+end
+
+# Run the model's :gen version at the parameter values `vals`: (the `:=` values, the return value).
+function _ppl_gen(f, fixed, m::Model, vals, args)
+    rec = _PPLRec(NamedTuple{()}(()), nothing)
+    r = f(Float64[], rec, _ppl_fixvals(m, fixed, vals)..., args...)
+    return _ppl_collect(rec), r
+end
+
+# Each draw with the model's `:=` values added (they go in the chain as Turing's do).
+function _ppl_addgen(m::Model, runs)
+    isempty(_ppl_walrus(m)) && return runs
+    f, fixed = _ppl_compile(m, :gen, Symbol[])
+    args = _ppl_argvals(m)
+    out = Any[]
+    for r in runs
+        draws = Any[merge(v, _ppl_gen(f, fixed, m, v, args)[1]) for v in r[1]]
+        push!(out, (draws, r[2], r[3], r[4], r[5]))
+    end
+    return out
+end
+
+# The parameter values of draw i of chain k.
+_ppl_drawvals(c::SymChain, i, k) = NamedTuple{Tuple(c.params)}(Tuple([c.data[p][i, k] for p in c.params]))
+
+"""
+    returned(model, chain) -> Matrix
+
+What the model's code returns (`return (; a, b)`, or the value of its last line) at each draw of
+`chain`, as a draws × chains matrix. `generated_quantities` is the same function (Turing's old
+name).
+"""
+function returned(m::Model, c::SymChain)
+    f, fixed = _ppl_compile(m, :gen, Symbol[])
+    args = _ppl_argvals(m)
+    out = [_ppl_gen(f, fixed, m, _ppl_drawvals(c, i, k), args)[2] for i in 1:c.ndraws, k in 1:c.nchains]
+    return out
+end
+generated_quantities(m::Model, c::SymChain) = returned(m, c)
+
+"""
+    predict([rng,] model, chain; include_all = false) -> chain
+
+Posterior predictions: for each draw of `chain`, the model's variables that `chain` does not
+hold (arguments given as `missing`, or as arrays of `missing`) drawn from their distributions
+given that draw's parameters. Returns a chain of the predicted variables (with `include_all`, of
+the parameters too).
+
+    m = linreg(x, y)
+    chn = sample(m, 1000)
+    pred = predict(linreg(xnew, fill(missing, length(xnew))), chn)
+    mean(pred[:y])            # the posterior predictive mean of each new y
+"""
+predict(m::Model, c::SymChain; kw...) = predict(Random.default_rng(), m, c; kw...)
+function predict(rng::AbstractRNG, m::Model, c::SymChain; include_all::Bool = false)
+    f, fixed = _ppl_compile(m, :trace, Symbol[])
+    args = _ppl_argvals(m)
+    names = Symbol[]
+    data = Dict{Symbol,Any}()
+    for k in 1:c.nchains, i in 1:c.ndraws
+        vals = _ppl_drawvals(c, i, k)
+        rec = _PPLRec(vals, rng, true)
+        f(Float64[], rec, _ppl_fixvals(m, fixed, vals)..., args...)
+        v = _ppl_collect(rec)
+        if isempty(data)
+            names = [n for n in keys(v) if include_all || !(n in c.params)]
+            isempty(names) && error("predict: the model has nothing to predict that the chain does not hold; pass the data to predict as `missing` (or an array of `missing`)")
+            for n in names
+                data[n] = Matrix{Any}(undef, c.ndraws, c.nchains)
+            end
+        end
+        for n in names
+            data[n][i, k] = v[n]
+        end
+    end
+    for n in names
+        A = data[n]
+        data[n] = [A[i, k] for i in 1:c.ndraws, k in 1:c.nchains]
+    end
+    return SymChain(names, Symbol[], data, c.ndraws, c.nchains, "predict", nothing, nothing)
+end
+
 const _PPL_STAT_NAMES = [:logjoint_unconstrained, :acceptance_rate, :step_size, :tree_depth, :n_steps, :numerical_error, :hamiltonian_energy]
 
 function _ppl_chain(m::Model, runs)
+    runs = _ppl_addgen(m, runs)
     nc = length(runs)
     nd = length(runs[1][1])
     first_draw = runs[1][1][1]

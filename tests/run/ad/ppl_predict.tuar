@@ -1,0 +1,64 @@
+# predict, returned (generated_quantities) and `:=` values in chains.
+using Turing, Random, Statistics
+
+@model function linreg(x, y)
+    α ~ Normal(0, 10)
+    β ~ Normal(0, 10)
+    σ ~ Exponential(1)
+    μ := α .+ β .* x
+    s2 := σ^2
+    for i in eachindex(x)
+        y[i] ~ Normal(μ[i], σ)
+    end
+    return (; slope = β, mean_y = sum(μ) / length(μ))
+end
+rng = Xoshiro(1)
+x = collect(range(0, 1; length = 30))
+y = 1.0 .+ 2.0 .* x .+ 0.3 .* randn(rng, 30)
+ch = sample(Xoshiro(2), linreg(x, y), 1000)
+println(keys(ch)[1:5])
+println(round(mean(ch[:s2]) - mean(ch[:σ] .^ 2); digits = 12), " ", size(ch[:μ]), " ", length(ch[:μ][1]))
+r = returned(linreg(x, y), ch)
+println(size(r), " ", typeof(r[1]), " ", r[1].slope == ch[:β][1], " ", round(mean(x -> x.mean_y, r); digits = 2))
+xnew = [0.0, 0.5, 2.0]
+pred = predict(Xoshiro(3), linreg(xnew, fill(missing, 3)), ch)
+println(keys(pred), " ", size(pred[:y]))
+# predictive mean = E[α + β xnew]; predictive var = E[σ²] + Var(α + β xnew)
+yp = reduce(hcat, vec(pred[:y]))
+m = [mean(ch[:α] .+ ch[:β] .* xx) for xx in xnew]
+v = [mean(ch[:σ] .^ 2) + var(ch[:α] .+ ch[:β] .* xx) for xx in xnew]
+println(round.(vec(mean(yp; dims = 2)) .- m; digits = 1), " ", round.(vec(var(yp; dims = 2)) ./ v; digits = 1))
+
+pa = predict(Xoshiro(3), linreg(xnew, fill(missing, 3)), ch; include_all = true)
+println(keys(pa), " ", pa[:α] == ch[:α])
+
+# .~ on a vector of missing, a multivariate prediction, a discrete one
+@model function bcast(x, y)
+    α ~ Normal(0, 10)
+    σ ~ Exponential(1)
+    y .~ Normal.(α .+ x, σ)
+end
+cb = sample(Xoshiro(5), bcast(x, y .- 2 .* x), 500)
+pb = predict(Xoshiro(6), bcast([0.0, 10.0], [missing, missing]), cb)
+println(round(mean(p[2] - p[1] for p in pb[:y]); digits = 0))
+@model function mvp(Y, z)
+    μ ~ MvNormal([0.0, 0.0], 10.0)
+    Y ~ filldist(MvNormal(μ, [1.0 0.9; 0.9 1.0]), 2)
+    z ~ Bernoulli(0.25)
+end
+cm = sample(Xoshiro(7), mvp([1.0 1.2; 2.0 1.9], true), 500)
+pm = predict(Xoshiro(8), mvp(missing, missing), cm)
+println(keys(pm), " ", size(pm[:Y][1]), " ", eltype(pm[:z]), " ", round(cor([y[1, 1] for y in pm[:Y]], [y[2, 1] for y in pm[:Y]]); digits = 1))
+println(round(mean(pm[:z]); digits = 1))
+
+# a Gibbs run keeps := values too
+@model function mix(y)
+    p ~ Beta(1, 1)
+    z = Vector{Bool}(undef, length(y))
+    z .~ Bernoulli(p)
+    n1 := sum(z)
+    y .~ Normal.(ifelse.(z, 3.0, 0.0), 1.0)
+end
+ch = sample(Xoshiro(4), mix([0.1, 3.2, 2.9, -0.4]), 300)
+println(ch.sampler, " ", haskey(ch, :n1), " ", all(ch[:n1][i] == sum(ch[:z][i]) for i in 1:300))
+println(try predict(mix([0.1, 3.2]), ch) catch e; e.msg end)

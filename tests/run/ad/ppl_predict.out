@@ -1,0 +1,11 @@
+[:α, :β, :σ, :μ, :s2]
+0.0 (1000, 1) 30
+(1000, 1) NamedTuple true 1.91
+[:y] (1000, 1)
+[0.0, 0.0, -0.0] [1.0, 1.1, 0.9]
+[:α, :β, :σ, :y] true
+10.0
+[:Y, :z] (2, 2) Bool 0.9
+0.2
+Gibbs (p => NUTS; z => Enumerate) true true
+predict: the model has nothing to predict that the chain does not hold; pass the data to predict as `missing` (or an array of `missing`)
