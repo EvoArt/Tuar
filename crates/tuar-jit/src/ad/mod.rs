@@ -134,10 +134,16 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
     let mut inlined = 0;
     let mut rounds = 0;
     loop {
+        if ad_defs(it, &mut f, None)? {
+            continue;
+        }
         jit.ad_fusing = true;
         let t = infer::infer(it, jit, &f, kinds);
         jit.ad_fusing = false;
         let t = t?;
+        if ad_defs(it, &mut f, Some(&t))? {
+            continue;
+        }
         // direct calls of functions and closures, known values, unreachable code
         let pending = f.rpo.iter().filter(|b| t.reach[**b as usize]).any(|b| {
             f.blocks[*b as usize].insts.iter().any(|i| match &i.op {
@@ -237,6 +243,60 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         }
         f.compute_rpo();
     }
+}
+
+/// Built-ins the AD differentiates through a Tuar definition (stdlib/autodiff.tuar) instead of a
+/// rule: (name, its definition, whether the call is rewritten before inference, by name, because
+/// compiled code cannot call the built-in itself).
+const AD_DEFS: &[(&str, &str, bool)] = &[
+    ("prod", "_ad_prod", false),
+    ("maximum", "_ad_maximum", false),
+    ("minimum", "_ad_minimum", false),
+    ("var", "_ad_var", false),
+    ("std", "_ad_std", false),
+    ("cumsum", "_ad_cumsum", false),
+    ("cumprod", "_ad_cumprod", false),
+    ("logsumexp", "_ad_logsumexp", true),
+    ("softmax", "_ad_softmax", true),
+];
+
+/// Rewrite one-argument calls of the built-ins in `AD_DEFS` on `Float64` arrays (`t`: typed, so
+/// argument kinds are known; `None`: those rewritten by name). Returns whether any changed; asks
+/// for the definition to be loaded (the caller retries) if it is not yet.
+fn ad_defs(it: &Interp, f: &mut Func, t: Option<&Typed>) -> IResult<bool> {
+    let mut any = false;
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].insts.len() {
+            let Op::Call { f: Value::Func(fid), args, site, inout: false, .. } = &f.blocks[b].insts[k].op else { continue };
+            if args.len() != 1 || !it.fns[*fid as usize].methods.is_empty() {
+                continue;
+            }
+            let name = &*it.fns[*fid as usize].name;
+            let Some(&(_, def, early)) = AD_DEFS.iter().find(|d| d.0 == name) else { continue };
+            let ok = match t {
+                None => early,
+                Some(t) => {
+                    let builtin = matches!(t.targets.get(*site as usize), Some(Some(Target::Rt(_))));
+                    let vec_only = matches!(name, "cumsum" | "cumprod");
+                    let k = t.tys.get(args[0] as usize);
+                    builtin && !early && (k == Some(&Ty::K(Kind::VecF)) || (!vec_only && k == Some(&Ty::K(Kind::MatF))))
+                }
+            };
+            if !ok {
+                continue;
+            }
+            let g = match it.global_value(def) {
+                Some(g @ Value::Func(_)) => g.clone(),
+                _ => return bail(format!("derivative code needs the global `{def}`")),
+            };
+            if let Op::Call { f: callee, name, .. } = &mut f.blocks[b].insts[k].op {
+                *callee = g;
+                *name = Rc::from(def);
+            }
+            any = true;
+        }
+    }
+    Ok(any)
 }
 
 /// Did `comptime::specialise` change anything (it always runs for functions that make closures)?
@@ -512,8 +572,18 @@ fn expand_broadcasts(it: &Interp, f: &mut Func, t: &Typed) -> bool {
         let one2 = push(f, body, Op::Const(Lit::Int(1)));
         let i2 = push(f, body, Op::Bin(BinOp::Add, i, one2));
         f.blocks[body as usize].term = Some(Term::Jump(Edge { to: h, args: vec![i2, y2] }));
+        // a Float64 result is copied in the exit block (as a gather's, `expand_gathers`), so the
+        // reverse sweep can read it there when the loop runs once
+        let mut out = y;
+        if let (true, Some(cf)) = (t.tys.get(dst as usize) == Some(&Ty::K(Kind::VecF)), it.builtin_id("copy")) {
+            out = f.new_val(None);
+            let site = f.ncalls;
+            f.ncalls += 1;
+            let call = Op::Call { f: Value::Func(cf), name: Rc::from("copy"), args: vec![y], site, inout: false };
+            f.blocks[exit as usize].insts.insert(0, Inst::new(out, call, line));
+        }
         let mut subst = HashMap::new();
-        subst.insert(dst, y);
+        subst.insert(dst, out);
         apply_subst(f, &subst);
     }
     any

@@ -1403,23 +1403,6 @@ function _chol_lower(A)
     return L, ok
 end
 
-# The inverse of the lower-triangular L.
-function _tril_inv(L)
-    n = size(L, 1)
-    W = zeros(n, n)
-    for j in 1:n
-        W[j, j] = 1 / L[j, j]
-        for i in (j + 1):n
-            s = 0.0
-            for k in j:(i - 1)
-                s = s + L[i, k] * W[k, j]
-            end
-            W[i, j] = -s / L[i, i]
-        end
-    end
-    return W
-end
-
 _mv_fvec(x::Vector{Float64}) = x
 _mv_fvec(x::AbstractVector) = Float64[x[i] for i in eachindex(x)]
 _mv_fmat(A::Matrix{Float64}) = A
@@ -1433,13 +1416,26 @@ end
 
 # ------------------------------------------------------------------------------------ MvNormal
 
+# The density works on the Cholesky factor with matrix kernels (`_cholL`, the triangular solve
+# `_lsolve`) whose derivatives are matrix rules too, so a large covariance (a Gaussian process)
+# costs one factorisation and one solve, also under the AD.
 struct MvNormal <: ContinuousMultivariateDistribution
     μ::Vector{Float64}
     Σ::Matrix{Float64}
     L::Matrix{Float64}      # lower Cholesky factor of Σ
-    W::Matrix{Float64}      # its inverse
     hlogdet::Float64        # logdet(Σ) / 2
     posdef::Bool
+end
+# logdet(Σ) / 2 and whether Σ is positive definite, from `_cholL`'s factor (a pivot that was not
+# positive is stored as -1)
+function _mv_hlogdet(L)
+    h = 0.0
+    ok = true
+    for i in 1:size(L, 1)
+        ok = ifelse(L[i, i] > 0, ok, false)
+        h = h + log(abs(L[i, i]))
+    end
+    return h, ok
 end
 function MvNormal(μ::AbstractVector, Σ::AbstractMatrix)
     n = length(μ)
@@ -1447,12 +1443,9 @@ function MvNormal(μ::AbstractVector, Σ::AbstractMatrix)
     _check_arg(size(Σ, 2) == n, "MvNormal", "size(Σ) == (length(μ), length(μ))")
     m = _mv_fvec(μ)
     S = _mv_fmat(Σ)
-    L, ok = _chol_lower(S)
-    h = 0.0
-    for i in 1:n
-        h = h + log(L[i, i])
-    end
-    return MvNormal(m, S, L, _tril_inv(L), h, ok)
+    L = _cholL(S)
+    h, ok = _mv_hlogdet(L)
+    return MvNormal(m, S, L, h, ok)
 end
 MvNormal(Σ::AbstractMatrix) = MvNormal(zeros(size(Σ, 1)), Σ)
 # From the Cholesky factorisation of Σ (Turing's `MvNormal(μ, PDMat(F))`), without factorising:
@@ -1476,7 +1469,7 @@ function MvNormal(μ::AbstractVector, F::Cholesky)
             S[j, i] = s
         end
     end
-    return MvNormal(_mv_fvec(μ), copy(S), L, _tril_inv(L), h, ok)
+    return MvNormal(_mv_fvec(μ), copy(S), L, h, ok)
 end
 MvNormal(F::Cholesky) = MvNormal(zeros(size(F.factors, 1)), F)
 # PDMats' positive-definite matrix, as Turing models write it (`MvNormal(μ, PDMat(F))`): MvNormal
@@ -1506,15 +1499,12 @@ insupport(d::MvNormal, x::AbstractVector) = length(x) == length(d.μ) && all(isf
 # the log density at column j of X (j = 1 for a vector)
 function _mvn_lp(d::MvNormal, X, j)
     n = length(d.μ)
-    q = 0.0
+    r = zeros(n)
     for i in 1:n
-        z = 0.0
-        for k in 1:i
-            z = z + d.W[i, k] * (X[k, j] - d.μ[k])
-        end
-        q = q + z * z
+        r[i] = X[i, j] - d.μ[i]
     end
-    return d.posdef ? -(q + n * _log2π) / 2 - d.hlogdet : -Inf
+    z = _lsolve(d.L, r)
+    return d.posdef ? -(dot(z, z) + n * _log2π) / 2 - d.hlogdet : -Inf
 end
 function _mvn_checklen(d::MvNormal, n)
     # (a constant message: this runs inside differentiated code)
@@ -1524,15 +1514,8 @@ end
 function logpdf(d::MvNormal, x::AbstractVector)
     _mvn_checklen(d, length(x))
     n = length(d.μ)
-    q = 0.0
-    for i in 1:n
-        z = 0.0
-        for k in 1:i
-            z = z + d.W[i, k] * (x[k] - d.μ[k])
-        end
-        q = q + z * z
-    end
-    return d.posdef ? -(q + n * _log2π) / 2 - d.hlogdet : -Inf
+    z = _lsolve(d.L, _mv_fvec(x) .- d.μ)
+    return d.posdef ? -(dot(z, z) + n * _log2π) / 2 - d.hlogdet : -Inf
 end
 function logpdf(d::MvNormal, X::AbstractMatrix)
     _mvn_checklen(d, size(X, 1))
@@ -1540,11 +1523,9 @@ function logpdf(d::MvNormal, X::AbstractMatrix)
 end
 function loglikelihood(d::MvNormal, X::AbstractMatrix)
     _mvn_checklen(d, size(X, 1))
-    s = 0.0
-    for j in 1:size(X, 2)
-        s = s + _mvn_lp(d, X, j)
-    end
-    return s
+    n, m = size(X, 1), size(X, 2)
+    Z = _lsolve(d.L, _mv_fmat(X) .- d.μ)
+    return d.posdef ? -(sum(Z .^ 2) + m * n * _log2π) / 2 - m * d.hlogdet : -Inf
 end
 loglikelihood(d::MvNormal, x::AbstractVector) = logpdf(d, x)
 pdf(d::MvNormal, x::AbstractVector) = exp(logpdf(d, x))

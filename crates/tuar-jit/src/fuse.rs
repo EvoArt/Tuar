@@ -59,6 +59,10 @@ fn rank(k: Kind) -> u8 {
 enum El {
     Bin(BinOp),
     Call(Value, Sym, Target),
+    /// The first operand's element: `_unbcast(c, v)` and `_bcastto(t, d)` of derivative code,
+    /// whose result is shaped like the second operand. Inside a loop the shapes agree (the
+    /// shape check covers both operands), so they are the identity there.
+    First,
 }
 
 /// An elementwise array operation that can run inside a loop.
@@ -239,6 +243,19 @@ impl<'a> Fz<'a> {
                         (op, args.clone(), pure)
                     }
                 }
+            }
+            Op::Call { args, site, inout: false, .. } if args.len() == 2 => {
+                let Some(Target::Rt(fid)) = self.targets.get(*site as usize).copied().flatten() else { return None };
+                let (k0, k1) = (self.kind(args[0])?, self.kind(args[1])?);
+                let ok = match &*self.it.fns[fid as usize].name {
+                    "_unbcast" => rank(k0) == r && k1 == kd,
+                    "_bcastto" => (rank(k0) == r || k0 == Kind::Float) && k1 == kd,
+                    _ => false,
+                };
+                if !ok || elt != Kind::Float || (k0 != Kind::Float && elt_of(k0) != Some(Kind::Float)) {
+                    return None;
+                }
+                (El::First, args.clone(), true)
             }
             Op::Bin(o, a, c) => {
                 let (ka, kc) = (self.kind(*a)?, self.kind(*c)?);
@@ -431,6 +448,20 @@ impl<'a> Fz<'a> {
         }
     }
 
+    /// The arrays whose lengths give the length of a tree (`length` of a fused temporary): as
+    /// `arrays`, except that `_unbcast` / `_bcastto` have their second operand's shape.
+    fn len_arrays(&self, t: Tree, out: &mut Vec<V>) {
+        match t {
+            Tree::Node(v) if matches!(self.cands[&v].op, El::First) => self.len_arrays(self.child(self.cands[&v].args[1]), out),
+            Tree::Node(v) => {
+                for a in self.cands[&v].args.clone() {
+                    self.len_arrays(self.child(a), out);
+                }
+            }
+            t => self.arrays(t, out),
+        }
+    }
+
     /// Nodes of a tree (keys into `cands`).
     fn nodes(&self, t: Tree, out: &mut Vec<V>) {
         if let Tree::Node(v) = t {
@@ -506,8 +537,14 @@ impl<'a> Fz<'a> {
                     return *e;
                 }
                 let c = self.cands[&v].clone();
+                if matches!(c.op, El::First) {
+                    let e = self.elem(b, self.child(c.args[0]), i, memo);
+                    memo.insert(v, e);
+                    return e;
+                }
                 let es: Vec<V> = c.args.iter().map(|a| self.elem(b, self.child(*a), i, memo)).collect();
                 let op = match &c.op {
+                    El::First => unreachable!(),
                     El::Bin(o) => Op::Bin(*o, es[0], es[1]),
                     El::Call(f, name, t) => {
                         let site = self.site(*t);
@@ -581,7 +618,7 @@ impl<'a> Fz<'a> {
                 }
                 let (line, x0) = (inst.line, inst.x0);
                 let mut arrs = Vec::new();
-                self.arrays(Tree::Node(v), &mut arrs);
+                self.len_arrays(Tree::Node(v), &mut arrs);
                 // build the lines in a scratch block, then splice them in before the `length`
                 let tmp = self.block(vec![]);
                 self.x0 = x0;

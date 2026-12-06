@@ -803,15 +803,12 @@ end
 # the log density of θ[k + 1 : k + n]
 function _ppl_mvnθ(d::MvNormal, θ, k)
     n = length(d.μ)
-    q = 0.0
+    r = zeros(n)
     for i in 1:n
-        z = 0.0
-        for l in 1:i
-            z = z + d.W[i, l] * (θ[k + l] - d.μ[l])
-        end
-        q = q + z * z
+        r[i] = θ[k + i] - d.μ[i]
     end
-    return d.posdef ? -(q + n * _log2π) / 2 - d.hlogdet : -Inf
+    z = _lsolve(d.L, r)
+    return d.posdef ? -(dot(z, z) + n * _log2π) / 2 - d.hlogdet : -Inf
 end
 _ppl_lpj(θ, k, d::MvNormal) = _ppl_mvnθ(d, θ, k)
 _ppl_lpn(θ, k, d::MvNormal) = _ppl_mvnθ(d, θ, k)

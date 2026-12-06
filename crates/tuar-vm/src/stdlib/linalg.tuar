@@ -74,9 +74,11 @@ function _chol_fmat(A::AbstractMatrix)
     return S
 end
 function cholesky(A::AbstractMatrix)
-    U, L = _chol(A)
+    F = _chol_fmat(A)
+    L = _cholL(F)
+    _cholcheck(F, L)
     # stored as Julia stores it: U in the upper triangle, A's strict lower triangle below
-    Cholesky(triu(U) + tril(float(A), -1), false, 0)
+    Cholesky(permutedims(L) + tril(F, -1), false, 0)
 end
 cholesky(C::Cholesky) = C
 # The lower (`lower`) or upper factor, from factors stored in the lower (`stored_lower`) or the

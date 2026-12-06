@@ -1,0 +1,82 @@
+# Built-in functions as the automatic differentiation sees them. While flattening a function for
+# its derivative (crates/tuar-jit/src/ad/mod.rs, `AD_DEFS`), a call of one of these built-ins with
+# one argument becomes a call of the Tuar definition here, which the AD inlines and differentiates
+# like any other code. Each gives the same result as the built-in (up to rounding).
+
+function _ad_prod(v)
+    p = 1.0
+    for i in 1:length(v)
+        p *= v[i]
+    end
+    p
+end
+
+function _ad_maximum(v)
+    m = v[1]
+    for i in 2:length(v)
+        m = max(m, v[i])
+    end
+    m
+end
+
+function _ad_minimum(v)
+    m = v[1]
+    for i in 2:length(v)
+        m = min(m, v[i])
+    end
+    m
+end
+
+function _ad_var(v)
+    n = length(v)
+    m = sum(v) / n
+    s = 0.0
+    for i in 1:n
+        s += (v[i] - m)^2
+    end
+    s / (n - 1)
+end
+
+_ad_std(v) = sqrt(_ad_var(v))
+
+function _ad_cumsum(v)
+    y = zeros(length(v))
+    s = 0.0
+    for i in 1:length(v)
+        s += v[i]
+        y[i] = s
+    end
+    y
+end
+
+function _ad_cumprod(v)
+    y = zeros(length(v))
+    s = 1.0
+    for i in 1:length(v)
+        s *= v[i]
+        y[i] = s
+    end
+    y
+end
+
+# the largest element is subtracted for range only: the derivative is the same for any shift
+function _ad_logsumexp(v)
+    m = v[1]
+    for i in 2:length(v)
+        m = max(m, v[i])
+    end
+    s = 0.0
+    for i in 1:length(v)
+        s += exp(v[i] - m)
+    end
+    m + log(s)
+end
+
+function _ad_softmax(v)
+    m = v[1]
+    for i in 2:length(v)
+        m = max(m, v[i])
+    end
+    e = exp.(v .- m)
+    e ./ sum(e)
+end

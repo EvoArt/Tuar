@@ -107,8 +107,35 @@ pub fn matmul(it: &mut Interp, x: &Value, y: &Value) -> R {
         }
         return Ok(Value::arr(Array { dims, data: ArrData::I64(c) }));
     }
+    // a diagonal factor (`Diagonal(σ) * A`, `A * Diagonal(σ)`; `Diagonal` makes a dense matrix)
+    // scales rows or columns instead: O(n²), not O(n³). The check stops at the first non-zero
+    // off the diagonal, so it costs nothing on a dense matrix.
+    if a.m == a.n && a.m > 1 && is_diagonal(&a) {
+        let mut c = b.d.into_owned();
+        for j in 0..b.n {
+            for i in 0..b.m {
+                c[i + j * b.m] *= a.at(i, i);
+            }
+        }
+        return Ok(Value::arr(Array { dims, data: ArrData::F64(c) }));
+    }
+    if !yv && b.m == b.n && b.m > 1 && is_diagonal(&b) {
+        let mut c = a.d.into_owned();
+        for j in 0..a.n {
+            let s = b.at(j, j);
+            for i in 0..a.m {
+                c[i + j * a.m] *= s;
+            }
+        }
+        return Ok(Value::arr(Array { dims, data: ArrData::F64(c) }));
+    }
     let c = M::from_faer(matmul_into(a.view(), b.view()).as_ref());
     Ok(Value::arr(Array { dims, data: ArrData::F64(c.d.into_owned()) }))
+}
+
+/// Is the square matrix diagonal (every entry off the diagonal zero)?
+fn is_diagonal(a: &M) -> bool {
+    (0..a.n).all(|j| (0..a.m).all(|i| i == j || a.at(i, j) == 0.0))
 }
 
 /// x' * y (both vectors) computed as a 1-element array: the scalar, as Julia.

@@ -1,5 +1,6 @@
 //! Tuar runtime: lowering, values, dispatch and the T0 interpreter.
 pub mod ad;
+pub mod adlinalg;
 pub mod bayes;
 pub mod alloc;
 pub mod broadcast;

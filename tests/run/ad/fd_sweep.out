@@ -1,0 +1,393 @@
+== vector parameter, binary broadcasts
+θ .+ w: rev ok, fwd ok, hess ok
+w .+ θ: rev ok, fwd ok, hess ok
+θ .+ θ: rev ok, fwd ok, hess ok
+θ .+ 2.5: rev ok, fwd ok, hess ok
+2.5 .+ θ: rev ok, fwd ok, hess ok
+θ .+ θ[1]: rev ok, fwd ok, hess ok
+θ[2] .+ w: rev ok, fwd ok, hess ok
+θ .+ M: rev ok, fwd ok, hess ok
+M .+ θ: rev ok, fwd ok, hess ok
+θ' .+ B: rev ok, fwd ok, hess ok
+B .+ θ': rev ok, fwd ok, hess ok
+θ' .+ θ: rev ok, fwd ok, hess ok
+[θ[1]] .+ θ: rev ok, fwd ok, hess ok
+θ .+ c1: rev ok, fwd ok, hess ok
+c1 .+ θ: rev ok, fwd ok, hess ok
+θ .- w: rev ok, fwd ok, hess ok
+w .- θ: rev ok, fwd ok, hess ok
+θ .- θ: rev ok, fwd ok, hess ok
+θ .- 2.5: rev ok, fwd ok, hess ok
+2.5 .- θ: rev ok, fwd ok, hess ok
+θ .- θ[1]: rev ok, fwd ok, hess ok
+θ[2] .- w: rev ok, fwd ok, hess ok
+θ .- M: rev ok, fwd ok, hess ok
+M .- θ: rev ok, fwd ok, hess ok
+θ' .- B: rev ok, fwd ok, hess ok
+B .- θ': rev ok, fwd ok, hess ok
+θ' .- θ: rev ok, fwd ok, hess ok
+[θ[1]] .- θ: rev ok, fwd ok, hess ok
+θ .- c1: rev ok, fwd ok, hess ok
+c1 .- θ: rev ok, fwd ok, hess ok
+θ .* w: rev ok, fwd ok, hess ok
+w .* θ: rev ok, fwd ok, hess ok
+θ .* θ: rev ok, fwd ok, hess ok
+θ .* 2.5: rev ok, fwd ok, hess ok
+2.5 .* θ: rev ok, fwd ok, hess ok
+θ .* θ[1]: rev ok, fwd ok, hess ok
+θ[2] .* w: rev ok, fwd ok, hess ok
+θ .* M: rev ok, fwd ok, hess ok
+M .* θ: rev ok, fwd ok, hess ok
+θ' .* B: rev ok, fwd ok, hess ok
+B .* θ': rev ok, fwd ok, hess ok
+θ' .* θ: rev ok, fwd ok, hess ok
+[θ[1]] .* θ: rev ok, fwd ok, hess ok
+θ .* c1: rev ok, fwd ok, hess ok
+c1 .* θ: rev ok, fwd ok, hess ok
+θ ./ w: rev ok, fwd ok, hess ok
+w ./ θ: rev ok, fwd ok, hess ok
+θ ./ θ: rev ok, fwd ok, hess ok
+θ ./ 2.5: rev ok, fwd ok, hess ok
+2.5 ./ θ: rev ok, fwd ok, hess ok
+θ ./ θ[1]: rev ok, fwd ok, hess ok
+θ[2] ./ w: rev ok, fwd ok, hess ok
+θ ./ M: rev ok, fwd ok, hess ok
+M ./ θ: rev ok, fwd ok, hess ok
+θ' ./ B: rev ok, fwd ok, hess ok
+B ./ θ': rev ok, fwd ok, hess ok
+θ' ./ θ: rev ok, fwd ok, hess ok
+[θ[1]] ./ θ: rev ok, fwd ok, hess ok
+θ ./ c1: rev ok, fwd ok, hess ok
+c1 ./ θ: rev ok, fwd ok, hess ok
+== powers
+θ .^ 2: rev ok, fwd ok, hess ok
+θ .^ 2.5: rev ok, fwd ok, hess ok
+θ .^ 3 (Int): rev ok, fwd ok, hess ok
+θ .^ wp: rev ok, fwd ok, hess ok
+wp .^ θ: rev ok, fwd ok, hess ok
+θ .^ θ: rev ok, fwd ok, hess ok
+θ .^ θ[1]: rev ok, fwd ok, hess ok
+2.0 .^ θ: rev ok, fwd ok, hess ok
+θ .^ M (positive): rev ok, fwd ok, hess ok
+θ' .^ abs.(B): rev ok, fwd ok, hess ok
+== matrix parameter, binary broadcasts
+X .+ M: rev ok, fwd ok, hess ok
+M .+ X: rev ok, fwd ok, hess ok
+X .+ X: rev ok, fwd ok, hess ok
+X .+ 2.5: rev ok, fwd ok, hess ok
+2.5 .+ X: rev ok, fwd ok, hess ok
+X .+ X[1,2]: rev ok, fwd ok, hess ok
+X .+ w: rev ok, fwd ok, hess ok
+w .+ X: rev ok, fwd ok, hess ok
+X .+ r2': rev ok, fwd ok, hess ok
+r2' .+ X: rev ok, fwd ok, hess ok
+X .+ X[:, 1]: rev error: value_and_gradient: cannot differentiate the anonymous function: non-integer index, fwd error: jvp: cannot differentiate the anonymous function: non-integer index, hess error: hessian: cannot differentiate the anonymous function: non-integer index
+X .- M: rev ok, fwd ok, hess ok
+M .- X: rev ok, fwd ok, hess ok
+X .- X: rev ok, fwd ok, hess ok
+X .- 2.5: rev ok, fwd ok, hess ok
+2.5 .- X: rev ok, fwd ok, hess ok
+X .- X[1,2]: rev ok, fwd ok, hess ok
+X .- w: rev ok, fwd ok, hess ok
+w .- X: rev ok, fwd ok, hess ok
+X .- r2': rev ok, fwd ok, hess ok
+r2' .- X: rev ok, fwd ok, hess ok
+X .- X[:, 1]: rev error: value_and_gradient: cannot differentiate the anonymous function: non-integer index, fwd error: jvp: cannot differentiate the anonymous function: non-integer index, hess error: hessian: cannot differentiate the anonymous function: non-integer index
+X .* M: rev ok, fwd ok, hess ok
+M .* X: rev ok, fwd ok, hess ok
+X .* X: rev ok, fwd ok, hess ok
+X .* 2.5: rev ok, fwd ok, hess ok
+2.5 .* X: rev ok, fwd ok, hess ok
+X .* X[1,2]: rev ok, fwd ok, hess ok
+X .* w: rev ok, fwd ok, hess ok
+w .* X: rev ok, fwd ok, hess ok
+X .* r2': rev ok, fwd ok, hess ok
+r2' .* X: rev ok, fwd ok, hess ok
+X .* X[:, 1]: rev error: value_and_gradient: cannot differentiate the anonymous function: non-integer index, fwd error: jvp: cannot differentiate the anonymous function: non-integer index, hess error: hessian: cannot differentiate the anonymous function: non-integer index
+X ./ M: rev ok, fwd ok, hess ok
+M ./ X: rev ok, fwd ok, hess ok
+X ./ X: rev ok, fwd ok, hess ok
+X ./ 2.5: rev ok, fwd ok, hess ok
+2.5 ./ X: rev ok, fwd ok, hess ok
+X ./ X[1,2]: rev ok, fwd ok, hess ok
+X ./ w: rev ok, fwd ok, hess ok
+w ./ X: rev ok, fwd ok, hess ok
+X ./ r2': rev ok, fwd ok, hess ok
+r2' ./ X: rev ok, fwd ok, hess ok
+X ./ X[:, 1]: rev error: value_and_gradient: cannot differentiate the anonymous function: non-integer index, fwd error: jvp: cannot differentiate the anonymous function: non-integer index, hess error: hessian: cannot differentiate the anonymous function: non-integer index
+== unary built-ins: scalar, broadcast over a vector and over a matrix
+sqrt: rev ok, fwd ok, hess ok
+sqrt.(θ): rev ok, fwd ok, hess ok
+sqrt.(X): rev ok, fwd ok, hess ok
+abs: rev ok, fwd ok, hess ok
+abs.(θ): rev ok, fwd ok, hess ok
+abs.(X): rev ok, fwd ok, hess ok
+abs2: rev ok, fwd ok, hess ok
+abs2.(θ): rev ok, fwd ok, hess ok
+abs2.(X): rev ok, fwd ok, hess ok
+cbrt: rev ok, fwd ok, hess ok
+cbrt.(θ): rev ok, fwd ok, hess ok
+cbrt.(X): rev ok, fwd ok, hess ok
+exp: rev ok, fwd ok, hess ok
+exp.(θ): rev ok, fwd ok, hess ok
+exp.(X): rev ok, fwd ok, hess ok
+inv: rev ok, fwd ok, hess ok
+inv.(θ): rev ok, fwd ok, hess ok
+inv.(X): rev ok, fwd ok, hess ok
+exp2: rev ok, fwd ok, hess ok
+exp2.(θ): rev ok, fwd ok, hess ok
+exp2.(X): rev ok, fwd ok, hess ok
+exp10: rev ok, fwd ok, hess ok
+exp10.(θ): rev ok, fwd ok, hess ok
+exp10.(X): rev ok, fwd ok, hess ok
+expm1: rev ok, fwd ok, hess ok
+expm1.(θ): rev ok, fwd ok, hess ok
+expm1.(X): rev ok, fwd ok, hess ok
+log: rev ok, fwd ok, hess ok
+log.(θ): rev ok, fwd ok, hess ok
+log.(X): rev ok, fwd ok, hess ok
+log2: rev ok, fwd ok, hess ok
+log2.(θ): rev ok, fwd ok, hess ok
+log2.(X): rev ok, fwd ok, hess ok
+log10: rev ok, fwd ok, hess ok
+log10.(θ): rev ok, fwd ok, hess ok
+log10.(X): rev ok, fwd ok, hess ok
+log1p: rev ok, fwd ok, hess ok
+log1p.(θ): rev ok, fwd ok, hess ok
+log1p.(X): rev ok, fwd ok, hess ok
+sin: rev ok, fwd ok, hess ok
+sin.(θ): rev ok, fwd ok, hess ok
+sin.(X): rev ok, fwd ok, hess ok
+cos: rev ok, fwd ok, hess ok
+cos.(θ): rev ok, fwd ok, hess ok
+cos.(X): rev ok, fwd ok, hess ok
+tan: rev ok, fwd ok, hess ok
+tan.(θ): rev ok, fwd ok, hess ok
+tan.(X): rev ok, fwd ok, hess ok
+asin: rev ok, fwd ok, hess ok
+asin.(θ): rev ok, fwd ok, hess ok
+asin.(X): rev ok, fwd ok, hess ok
+acos: rev ok, fwd ok, hess ok
+acos.(θ): rev ok, fwd ok, hess ok
+acos.(X): rev ok, fwd ok, hess ok
+atan: rev ok, fwd ok, hess ok
+atan.(θ): rev ok, fwd ok, hess ok
+atan.(X): rev ok, fwd ok, hess ok
+sinh: rev ok, fwd ok, hess ok
+sinh.(θ): rev ok, fwd ok, hess ok
+sinh.(X): rev ok, fwd ok, hess ok
+cosh: rev ok, fwd ok, hess ok
+cosh.(θ): rev ok, fwd ok, hess ok
+cosh.(X): rev ok, fwd ok, hess ok
+tanh: rev ok, fwd ok, hess ok
+tanh.(θ): rev ok, fwd ok, hess ok
+tanh.(X): rev ok, fwd ok, hess ok
+asinh: rev ok, fwd ok, hess ok
+asinh.(θ): rev ok, fwd ok, hess ok
+asinh.(X): rev ok, fwd ok, hess ok
+acosh: rev ok, fwd ok, hess ok
+acosh.(θ): rev ok, fwd ok, hess ok
+acosh.(X): rev ok, fwd ok, hess ok
+atanh: rev ok, fwd ok, hess ok
+atanh.(θ): rev ok, fwd ok, hess ok
+atanh.(X): rev ok, fwd ok, hess ok
+sinpi: rev ok, fwd ok, hess ok
+sinpi.(θ): rev ok, fwd ok, hess ok
+sinpi.(X): rev ok, fwd ok, hess ok
+cospi: rev ok, fwd ok, hess ok
+cospi.(θ): rev ok, fwd ok, hess ok
+cospi.(X): rev ok, fwd ok, hess ok
+deg2rad: rev ok, fwd ok, hess ok
+deg2rad.(θ): rev ok, fwd ok, hess ok
+deg2rad.(X): rev ok, fwd ok, hess ok
+rad2deg: rev ok, fwd ok, hess ok
+rad2deg.(θ): rev ok, fwd ok, hess ok
+rad2deg.(X): rev ok, fwd ok, hess ok
+loggamma: rev ok, fwd ok, hess ok
+loggamma.(θ): rev ok, fwd ok, hess ok
+loggamma.(X): rev ok, fwd ok, hess ok
+gamma: rev ok, fwd ok, hess ok
+gamma.(θ): rev ok, fwd ok, hess ok
+gamma.(X): rev ok, fwd ok, hess ok
+digamma: rev ok, fwd ok, hess error: hessian: cannot differentiate the anonymous function: no derivative rule for `trigamma`
+digamma.(θ): rev ok, fwd ok, hess error: hessian: cannot differentiate the anonymous function: no derivative rule for `trigamma.`
+digamma.(X): rev ok, fwd ok, hess error: hessian: cannot differentiate the anonymous function: no derivative rule for `trigamma.`
+erf: rev ok, fwd ok, hess ok
+erf.(θ): rev ok, fwd ok, hess ok
+erf.(X): rev ok, fwd ok, hess ok
+erfc: rev ok, fwd ok, hess ok
+erfc.(θ): rev ok, fwd ok, hess ok
+erfc.(X): rev ok, fwd ok, hess ok
+erfcx: rev ok, fwd ok, hess ok
+erfcx.(θ): rev ok, fwd ok, hess ok
+erfcx.(X): rev ok, fwd ok, hess ok
+erfinv: rev ok, fwd ok, hess ok
+erfinv.(θ): rev ok, fwd ok, hess ok
+erfinv.(X): rev ok, fwd ok, hess ok
+erfcinv: rev ok, fwd ok, hess ok
+erfcinv.(θ): rev ok, fwd ok, hess ok
+erfcinv.(X): rev ok, fwd ok, hess ok
+log1pmx: rev ok, fwd ok, hess ok
+log1pmx.(θ): rev ok, fwd ok, hess ok
+log1pmx.(X): rev ok, fwd ok, hess ok
+logmxp1: rev ok, fwd ok, hess ok
+logmxp1.(θ): rev ok, fwd ok, hess ok
+logmxp1.(X): rev ok, fwd ok, hess ok
+log1mexp: rev ok, fwd ok, hess ok
+log1mexp.(θ): rev ok, fwd ok, hess ok
+log1mexp.(X): rev ok, fwd ok, hess ok
+log1pexp: rev ok, fwd ok, hess ok
+log1pexp.(θ): rev ok, fwd ok, hess ok
+log1pexp.(X): rev ok, fwd ok, hess ok
+logistic: rev ok, fwd ok, hess ok
+logistic.(θ): rev ok, fwd ok, hess ok
+logistic.(X): rev ok, fwd ok, hess ok
+logit: rev ok, fwd ok, hess ok
+logit.(θ): rev ok, fwd ok, hess ok
+logit.(X): rev ok, fwd ok, hess ok
+float: rev ok, fwd ok, hess ok
+float.(θ): rev ok, fwd ok, hess ok
+float.(X): rev ok, fwd ok, hess ok
+trigamma: rev error: value_and_gradient: cannot differentiate the anonymous function: no derivative rule for `trigamma`, fwd error: jvp: cannot differentiate the anonymous function: no derivative rule for `trigamma`, hess error: hessian: cannot differentiate the anonymous function: no derivative rule for `trigamma`
+trigamma.(θ): rev error: value_and_gradient: cannot differentiate the anonymous function: no derivative rule for `trigamma.`, fwd error: jvp: cannot differentiate the anonymous function: no derivative rule for `trigamma.`, hess error: hessian: cannot differentiate the anonymous function: no derivative rule for `trigamma.`
+trigamma.(X): rev error: value_and_gradient: cannot differentiate the anonymous function: no derivative rule for `trigamma.`, fwd error: jvp: cannot differentiate the anonymous function: no derivative rule for `trigamma.`, hess error: hessian: cannot differentiate the anonymous function: no derivative rule for `trigamma.`
+== built-ins of several arguments, scalar and broadcast
+xlogy: rev ok, fwd ok, hess ok
+xlogy.(θ, wp): rev ok, fwd ok, hess ok
+xlogy.(wp, θ): rev ok, fwd ok, hess ok
+xlog1py.(θ, θ): rev ok, fwd ok, hess ok
+logbeta: rev ok, fwd ok, hess ok
+logbeta.(θ, wp): rev ok, fwd ok, hess ok
+min/max: rev ok, fwd ok, hess ok
+min.(θ, 0.5): rev ok, fwd ok, hess ok
+max.(θ, wp): rev ok, fwd ok, hess ok
+max.(θ, θ[2]): rev ok, fwd ok, hess ok
+clamp: rev ok, fwd ok, hess ok
+clamp.(θ, 0.5, 0.9): rev ok, fwd ok, hess ok
+ifelse.(c, θ, w): rev ok, fwd ok, hess ok
+hypot: rev ok, fwd ok, hess ok
+hypot.(θ, w): rev ok, fwd ok, hess ok
+atan(y, x): rev ok, fwd ok, hess ok
+atan.(θ, w): rev ok, fwd ok, hess ok
+muladd: rev ok, fwd ok, hess ok
+muladd.(θ, w, θ): rev ok, fwd ok, hess ok
+^ scalar: rev ok, fwd ok, hess ok
+/ scalar: rev ok, fwd ok, hess ok
+== reductions and products
+sum: rev ok, fwd ok, hess ok
+sum(X): rev ok, fwd ok, hess ok
+mean: rev ok, fwd ok, hess ok
+mean(X): rev ok, fwd ok, hess ok
+dot(θ, w): rev ok, fwd ok, hess ok
+dot(θ, θ): rev ok, fwd ok, hess ok
+dot(X, M): rev ok, fwd ok, hess ok
+norm: rev ok, fwd ok, hess ok
+norm(X): rev ok, fwd ok, hess ok
+A * θ: rev ok, fwd ok, hess ok
+A' * θ: rev ok, fwd ok, hess ok
+θ' * A * θ: rev ok, fwd ok, hess ok
+M' * θ: rev ok, fwd ok, hess ok
+X * r2: rev ok, fwd ok, hess ok
+X' * w: rev ok, fwd ok, hess ok
+X * B: rev ok, fwd ok, hess ok
+B * X: rev ok, fwd ok, hess ok
+X * X': rev ok, fwd ok, hess ok
+X' * X: rev ok, fwd ok, hess ok
+X' * M: rev ok, fwd ok, hess ok
+transpose(X): rev ok, fwd ok, hess ok
+permutedims(X): rev ok, fwd ok, hess ok
+θ * θ': rev ok, fwd ok, hess ok
+θ' * θ: rev ok, fwd ok, hess ok
+2.5 * θ, θ / 2.5, θ[1] * θ: rev ok, fwd ok, hess ok
+θ + w - θ: rev ok, fwd ok, hess ok
+X + M - X: rev ok, fwd ok, hess ok
+diagm: rev ok, fwd ok, hess ok
+diag(X): rev ok, fwd ok, hess ok
+[θ...; literal]: rev ok, fwd ok, hess ok
+matrix literal: rev ok, fwd ok, hess ok
+comprehension: rev ok, fwd ok, hess ok
+zeros + setindex: rev ok, fwd ok, hess ok
+fill: rev ok, fwd ok, hess ok
+copy: rev ok, fwd ok, hess ok
+gather θ[g]: rev ok, fwd ok, hess ok
+X[:, 1]: rev error: value_and_gradient: cannot differentiate the anonymous function: non-integer index, fwd error: jvp: cannot differentiate the anonymous function: non-integer index, hess error: hessian: cannot differentiate the anonymous function: non-integer index
+X[2, :]: rev error: value_and_gradient: cannot differentiate the anonymous function: non-integer index, fwd error: jvp: cannot differentiate the anonymous function: non-integer index, hess error: hessian: cannot differentiate the anonymous function: non-integer index
+θ[2:3]: rev error: value_and_gradient: cannot differentiate the anonymous function: builtin :, fwd error: jvp: cannot differentiate the anonymous function: builtin :, hess error: hessian: cannot differentiate the anonymous function: builtin :
+vec(X): rev ok, fwd ok, hess ok
+reshape(θ): rev error: value_and_gradient: cannot differentiate the anonymous function: unsupported construct array literal, fwd error: jvp: cannot differentiate the anonymous function: unsupported construct array literal, hess error: hessian: cannot differentiate the anonymous function: unsupported construct array literal
+cumsum: rev ok, fwd ok, hess ok
+prod: rev ok, fwd ok, hess ok
+maximum: rev ok, fwd ok, hess ok
+minimum: rev ok, fwd ok, hess ok
+var: rev ok, fwd ok, hess ok
+std: rev ok, fwd ok, hess ok
+sort: rev error: value_and_gradient: cannot differentiate the anonymous function: no derivative rule for `sort` returning an array, fwd error: jvp: cannot differentiate the anonymous function: no derivative rule for `sort` (with 1 argument(s)), hess error: hessian: cannot differentiate the anonymous function: no derivative rule for `sort` (with 1 argument(s))
+sum(abs2, θ): rev ok, fwd ok, hess ok
+sum(X; dims = 1): rev error: value_and_gradient: cannot differentiate the anonymous function: keyword arguments, fwd error: jvp: cannot differentiate the anonymous function: keyword arguments, hess error: hessian: cannot differentiate the anonymous function: keyword arguments
+sum(X; dims = 2): rev error: value_and_gradient: cannot differentiate the anonymous function: keyword arguments, fwd error: jvp: cannot differentiate the anonymous function: keyword arguments, hess error: hessian: cannot differentiate the anonymous function: keyword arguments
+logsumexp: rev ok, fwd ok, hess ok
+softmax: rev ok, fwd ok, hess ok
+== linear algebra
+A ldiv θ: rev ok, fwd ok, hess ok
+(A + diagm(θ)) ldiv w: rev ok, fwd ok, hess ok
+inv: rev ok, fwd ok, hess ok
+det: rev ok, fwd ok, hess ok
+logdet: rev ok, fwd ok, hess ok
+cholesky: rev ok, fwd ok, hess ok
+logdet(cholesky): rev ok, fwd ok, hess ok
+cholesky ldiv: rev ok, fwd ok, hess ok
+tr: rev ok, fwd ok, hess ok
+LowerTriangular ldiv: rev ok, fwd ok, hess ok
+UpperTriangular ldiv: rev ok, fwd ok, hess ok
+Diagonal * : rev ok, fwd ok, hess ok
+Symmetric: rev ok, fwd ok, hess ok
+kron: rev error: value_and_gradient: cannot differentiate the anonymous function: builtin kron, fwd error: jvp: cannot differentiate the anonymous function: builtin kron, hess error: hessian: cannot differentiate the anonymous function: builtin kron
+== distributions
+Normal: rev ok, fwd ok, hess ok
+Normal.(θ, σ): rev ok, fwd ok, hess ok
+Uniform: rev ok, fwd ok, hess ok
+Exponential: rev ok, fwd ok, hess ok
+Gamma: rev ok, fwd ok, hess ok
+Beta: rev ok, fwd ok, hess ok
+LogNormal: rev ok, fwd ok, hess ok
+Cauchy: rev ok, fwd ok, hess ok
+Chisq: rev ok, fwd ok, hess ok
+TDist: rev ok, fwd ok, hess ok
+Laplace: rev ok, fwd ok, hess ok
+Logistic: rev ok, fwd ok, hess ok
+Weibull: rev ok, fwd ok, hess ok
+InverseGaussian: rev ok, fwd ok, hess ok
+InverseGamma: rev ok, fwd ok, hess ok
+FDist: rev ok, fwd ok, hess ok
+Bernoulli: rev ok, fwd ok, hess ok
+BernoulliLogit: rev ok, fwd ok, hess ok
+Binomial: rev ok, fwd ok, hess ok
+Poisson: rev ok, fwd ok, hess ok
+NegativeBinomial: rev ok, fwd ok, hess ok
+Geometric: rev ok, fwd ok, hess ok
+MvNormal: rev ok, fwd ok, hess ok
+MvNormal(μ, σ²I): rev ok, fwd ok, hess ok
+Dirichlet: rev ok, fwd ok, hess ok
+LKJ: rev ok, fwd ok, hess ok
+Categorical: rev ok, fwd ok, hess ok
+== control flow and arrays in loops
+branch: rev ok, fwd ok, hess ok
+loop of scalars: rev ok, fwd ok, hess ok
+array built in a loop: rev ok, fwd ok, hess ok
+array updated in a loop: rev ok, fwd ok, hess ok
+array carried by a loop: rev ok, fwd ok, hess ok
+array in a branch: rev ok, fwd ok, hess ok
+array value read after loop: rev ok, fwd ok, hess ok
+MvNormal in a loop: rev ok, fwd ok, hess ok
+array carried, old value read: rev ok, fwd ok, hess ok
+zeros filled in a loop body: rev ok, fwd ok, hess ok
+elements read in an inner loop: rev ok, fwd ok, hess ok
+copy updated in a loop: rev ok, fwd ok, hess ok
+matrix created in a loop: rev ok, fwd ok, hess ok
+array in a branch, read after: rev ok, fwd ok, hess ok
+array updated in a while loop: rev ok, fwd ok, hess ok
+vector of means in a loop: rev ok, fwd ok, hess ok
+Normal.() in a loop: rev ok, fwd ok, hess ok
+while loop: rev ok, fwd ok, hess ok
+user broadcast: rev ok, fwd ok, hess ok
+user function, array arg: rev ok, fwd ok, hess ok

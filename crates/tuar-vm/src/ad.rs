@@ -25,10 +25,22 @@ pub fn register(it: &mut Interp) {
         ("hvp", b_hvp),
         ("_outer", b_outer),
         ("_rowsum", b_rowsum),
+        ("_unbcast", b_unbcast),
+        ("_bcastto", b_bcastto),
+        ("_reshapeas", b_reshapeas),
+        ("_diagadj", b_diagadj),
+        ("_tpush", b_tpush),
+        ("_tpopv", b_tpop),
+        ("_tpopm", b_tpop),
+        ("_aemptyv", b_aemptyv),
+        ("_aemptym", b_aemptym),
+        ("_accum", b_accum),
+        ("_ensure", b_ensure),
     ];
     for (name, f) in table {
         it.def_builtin(name, *f);
     }
+    crate::adlinalg::register(it);
 }
 
 /// The method `f(args...)` runs, and the arguments its derivative code takes after `x` and the
@@ -248,10 +260,94 @@ fn run(it: &mut Interp, ne: &NativeEntry, all: &[Value], seed: Option<Value>) ->
 /// Call derivative code with its full argument list. The tapes are reset even if it raises.
 fn run_args(it: &mut Interp, ne: &NativeEntry, args: &mut Vec<Value>) -> R {
     let (nf, ni) = (it.jit_ctx.tape_f.len(), it.jit_ctx.tape_i.len());
+    let no = TAPE_O.with(|t| t.borrow().len());
     let r = it.call_native(ne, args);
     it.jit_ctx.tape_f.truncate(nf);
     it.jit_ctx.tape_i.truncate(ni);
+    TAPE_O.with(|t| t.borrow_mut().truncate(no));
     r
+}
+
+thread_local! {
+    /// The array tape of derivative code: arrays the reverse sweep needs that the forward sweep
+    /// computed in a loop or a branch (`_tpush`, `_tpopv`, `_tpopm`; ad/rev.rs `prim`).
+    static TAPE_O: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A fresh copy of a Float64 array (the tape must not share a buffer that later code updates in
+/// place).
+fn copy_f64(it: &mut Interp, v: &Value) -> R {
+    let Value::Arr(x) = v else {
+        return Err(it.err("internal error: derivative code: expected an array"));
+    };
+    let dims = x.dims.clone();
+    let d = crate::builtins::f64s(it, v)?;
+    Ok(Value::arr(Array { dims, data: ArrData::F64(d) }))
+}
+
+fn b_tpush(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let c = copy_f64(it, &a[0])?;
+    TAPE_O.with(|t| t.borrow_mut().push(c));
+    Ok(Value::Nothing)
+}
+
+fn b_tpop(it: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    match TAPE_O.with(|t| t.borrow_mut().pop()) {
+        Some(v) => Ok(v),
+        None => Err(it.err("internal error: derivative code: the array tape is empty")),
+    }
+}
+
+fn b_aemptyv(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::arr(Array { dims: vec![0], data: ArrData::F64(Vec::new()) }))
+}
+
+fn b_aemptym(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
+    Ok(Value::arr(Array { dims: vec![0, 0], data: ArrData::F64(Vec::new()) }))
+}
+
+fn is_empty_arr(v: &Value) -> bool {
+    matches!(v, Value::Arr(x) if x.dims.iter().any(|d| *d == 0))
+}
+
+/// `_accum(s, c)`: the shadow `s` of an array created in a loop or a branch plus the
+/// contribution `c`; `s` is empty while it is zero (a copy of `c` then), and so may be `c`.
+fn b_accum(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if is_empty_arr(&a[1]) {
+        return Ok(a[0].clone());
+    }
+    if is_empty_arr(&a[0]) {
+        return copy_f64(it, &a[1]);
+    }
+    let (Value::Arr(s), Value::Arr(c)) = (&a[0], &a[1]) else {
+        return Err(it.err("internal error: _accum takes two arrays"));
+    };
+    if s.dims != c.dims {
+        return Err(it.err("internal error: _accum of different shapes"));
+    }
+    let dims = s.dims.clone();
+    let mut x = crate::builtins::f64s(it, &a[0])?;
+    let y = crate::builtins::f64s(it, &a[1])?;
+    for (p, q) in x.iter_mut().zip(&y) {
+        *p += q;
+    }
+    Ok(Value::arr(Array { dims, data: ArrData::F64(x) }))
+}
+
+/// `_ensure(s, dims...)`: the shadow `s`, or zeros of dimensions `dims` when `s` is empty (zero).
+fn b_ensure(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if !is_empty_arr(&a[0]) {
+        return Ok(a[0].clone());
+    }
+    let mut dims = Vec::new();
+    for d in &a[1..] {
+        match d {
+            Value::Int(n) if *n >= 0 => dims.push(*n as usize),
+            _ => return Err(it.err("internal error: _ensure takes dimensions")),
+        }
+    }
+    let n = dims.iter().product();
+    Ok(Value::arr(Array { dims, data: ArrData::F64(vec![0.0; n]) }))
 }
 
 fn pair(it: &Interp, v: Value) -> Result<(Value, Value), Ctrl> {
@@ -441,6 +537,105 @@ fn b_rowsum(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         }
     }
     Ok(Value::arr(Array { dims: vec![m], data: ArrData::F64(r) }))
+}
+
+/// The dimensions of a numeric array as (rows, columns); a vector is a column.
+fn dims2(x: &Array) -> (usize, usize) {
+    (x.dims[0], x.dims.get(1).copied().unwrap_or(1))
+}
+
+/// `_unbcast(c, v)`: the adjoint `c` of a broadcast's result summed down to the shape of its
+/// argument `v` (dimensions where `v` has size 1 are summed over), as ChainRules' `unbroadcast`.
+/// Returns `c` itself when the shapes agree. The fuser compiles the agreeing case inline.
+fn b_unbcast(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (Some(Value::Arr(c)), Some(Value::Arr(v))) = (a.first(), a.get(1)) else {
+        return Err(it.err("MethodError: _unbcast takes two arrays"));
+    };
+    if c.dims == v.dims {
+        return Ok(a[0].clone());
+    }
+    let ((cm, cn), (vm, vn)) = (dims2(c), dims2(v));
+    if (vm != 1 && vm != cm) || (vn != 1 && vn != cn) {
+        return Err(it.err("internal error: _unbcast of incompatible shapes"));
+    }
+    let vdims = v.dims.clone();
+    let cv = crate::builtins::f64s(it, &a[0])?;
+    let mut r = vec![0.0; vm * vn];
+    for j in 0..cn {
+        for i in 0..cm {
+            let (ri, rj) = (if vm == 1 { 0 } else { i }, if vn == 1 { 0 } else { j });
+            r[ri + rj * vm] += cv[i + j * cm];
+        }
+    }
+    Ok(Value::arr(Array { dims: vdims, data: ArrData::F64(r) }))
+}
+
+/// `_bcastto(t, d)`: `t` (a number or an array) broadcast to the shape of the array `d`. Returns
+/// `t` itself when the shapes agree. The fuser compiles the agreeing case inline.
+fn b_bcastto(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let Some(Value::Arr(d)) = a.get(1) else {
+        return Err(it.err("MethodError: _bcastto takes an array as its second argument"));
+    };
+    let ddims = d.dims.clone();
+    let (dm, dn) = dims2(d);
+    let r = match a.first() {
+        Some(Value::Arr(t)) => {
+            if t.dims == ddims {
+                return Ok(a[0].clone());
+            }
+            let (tm, tn) = dims2(t);
+            if (tm != 1 && tm != dm) || (tn != 1 && tn != dn) {
+                return Err(it.err("internal error: _bcastto of incompatible shapes"));
+            }
+            let tv = crate::builtins::f64s(it, &a[0])?;
+            let mut r = Vec::with_capacity(dm * dn);
+            for j in 0..dn {
+                for i in 0..dm {
+                    r.push(tv[if tm == 1 { 0 } else { i } + if tn == 1 { 0 } else { j } * tm]);
+                }
+            }
+            r
+        }
+        Some(x) => {
+            let x = crate::builtins::to_f64(it, x)?;
+            vec![x; dm * dn]
+        }
+        None => return Err(it.err("MethodError: _bcastto takes 2 arguments")),
+    };
+    Ok(Value::arr(Array { dims: ddims, data: ArrData::F64(r) }))
+}
+
+/// `_reshapeas(a, like)`: the elements of `a` with the dimensions of `like` (pullback of `v'` for
+/// a vector `v`, and of `vec(A)`).
+fn b_reshapeas(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (Some(Value::Arr(x)), Some(Value::Arr(l))) = (a.first(), a.get(1)) else {
+        return Err(it.err("MethodError: _reshapeas takes two arrays"));
+    };
+    let dims = l.dims.clone();
+    if x.dims.iter().product::<usize>() != dims.iter().product::<usize>() {
+        return Err(it.err("internal error: _reshapeas of different lengths"));
+    }
+    let v = crate::builtins::f64s(it, &a[0])?;
+    Ok(Value::arr(Array { dims, data: ArrData::F64(v) }))
+}
+
+/// `_diagadj(s, A)`: a zero matrix shaped like `A` with `s` on its diagonal (pullback of `diag`;
+/// of `tr` for a number `s`).
+fn b_diagadj(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let Some(Value::Arr(l)) = a.get(1) else {
+        return Err(it.err("MethodError: _diagadj takes a vector and a matrix"));
+    };
+    let (m, n) = dims2(l);
+    // (a number: that times the identity, the pullback of `tr`)
+    let s = match &a[0] {
+        Value::Arr(_) => crate::builtins::f64s(it, &a[0])?,
+        x => vec![crate::builtins::to_f64(it, x)?; m.min(n)],
+    };
+    let mut r = vec![0.0; m * n];
+    for (i, x) in s.iter().enumerate().take(m.min(n)) {
+        r[i + i * m] = *x;
+    }
+    Ok(Value::arr(Array { dims: vec![m, n], data: ArrData::F64(r) }))
 }
 
 /// `_outer(u, v)` = u * v' (pullback of a matrix-vector product with respect to the matrix).

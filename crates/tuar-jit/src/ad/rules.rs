@@ -66,6 +66,10 @@ pub fn d1(name: &str) -> Option<E> {
     let two_over_sqrtpi = 2.0 / PI.sqrt();
     Some(match name {
         "sqrt" | "√" => div(c(0.5), Y),
+        // (scalar `abs` is handled separately; this is `abs.`: zero at zero, as `sign`)
+        "abs" => call("sign", X),
+        "float" => c(1.0),
+        "sign" => c(0.0),
         "abs2" => mul(c(2.0), X),
         "cbrt" => div(c(1.0 / 3.0), mul(Y, Y)),
         "exp" => Y,

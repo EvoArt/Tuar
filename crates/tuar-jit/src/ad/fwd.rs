@@ -241,7 +241,7 @@ impl<'a> Fwd<'a> {
                 self.sum(vec![ta, nb])
             }
             BinOp::Mul => {
-                let mat = matches!(self.pk(a), Some(Kind::MatF)) && is_arr(self.pk(b));
+                let mat = (matches!(self.pk(a), Some(Kind::MatF)) && is_arr(self.pk(b))) || (self.pk(a) == Some(Kind::VecF) && self.pk(b) == Some(Kind::MatF));
                 let t1 = match ta {
                     Some(t) if mat => Some(self.g.bin(BinOp::Mul, t, b)?),
                     Some(t) => Some(self.mul(t, b)?),
@@ -393,6 +393,77 @@ impl<'a> Fwd<'a> {
                     None => Ok(None),
                 },
                 ("copy", 1) => Ok(t0),
+                ("sign", 1) => Ok(None),
+                ("logdet" | "det", 1) => match t0 {
+                    Some(t) => {
+                        let ai = self.g.call("inv", vec![args[0]], Kind::MatF)?;
+                        let ait = self.g.call("permutedims", vec![ai], Kind::MatF)?;
+                        let r = self.g.call("dot", vec![ait, t], Kind::Float)?;
+                        if name == "det" {
+                            Ok(Some(self.g.bin(BinOp::Mul, d, r)?))
+                        } else {
+                            Ok(Some(r))
+                        }
+                    }
+                    None => Ok(None),
+                },
+                ("tr" | "tril" | "triu" | "_phi" | "_sym" | "_symmetric", _) => match t0 {
+                    Some(t) => {
+                        let mut xs = vec![t];
+                        xs.extend_from_slice(&args[1..]);
+                        let k = self.pk(d).unwrap_or(Kind::MatF);
+                        Ok(Some(self.g.call(&name, xs, k)?))
+                    }
+                    None => Ok(None),
+                },
+                ("inv", 1) => match t0 {
+                    Some(t) => {
+                        let a1 = self.g.bin(BinOp::Mul, d, t)?;
+                        let a2 = self.g.bin(BinOp::Mul, a1, d)?;
+                        Ok(Some(self.g.neg(a2)?))
+                    }
+                    None => Ok(None),
+                },
+                ("\\" | "_lsolve" | "_lsolvet", 2) => {
+                    // Ż = A \ (Ḃ - Ȧ Z) (Lᵀ for `_lsolvet`)
+                    let (ta, tb) = (self.tn(args[0]), self.tn(args[1]));
+                    if ta.is_none() && tb.is_none() {
+                        return Ok(None);
+                    }
+                    let kb = self.pk(args[1]).unwrap_or(Kind::VecF);
+                    let az = match ta {
+                        Some(t) if name == "_lsolvet" => Some(self.g.call("_tmul", vec![t, d], kb)?),
+                        Some(t) => Some(self.g.bin(BinOp::Mul, t, d)?),
+                        None => None,
+                    };
+                    let r = match (tb, az) {
+                        (Some(b), Some(z)) => self.g.ew(BinOp::Sub, b, z)?,
+                        (Some(b), None) => b,
+                        (None, Some(z)) => self.g.neg(z)?,
+                        (None, None) => unreachable!(),
+                    };
+                    Ok(Some(self.g.call(&name, vec![args[0], r], kb)?))
+                }
+                ("_cholL", 1) => match t0 {
+                    Some(t) => {
+                        // L̇ = L Φ(L⁻¹ sym(Ȧ) L⁻ᵀ)
+                        let s = self.g.call("_sym", vec![t], Kind::MatF)?;
+                        let x = self.g.call("_lsolve", vec![d, s], Kind::MatF)?;
+                        let xt = self.g.call("permutedims", vec![x], Kind::MatF)?;
+                        let y = self.g.call("_lsolve", vec![d, xt], Kind::MatF)?;
+                        let p = self.g.call("_phi", vec![y], Kind::MatF)?;
+                        Ok(Some(self.g.bin(BinOp::Mul, d, p)?))
+                    }
+                    None => Ok(None),
+                },
+                ("adjoint" | "transpose" | "permutedims" | "vec", 1) => match t0 {
+                    Some(t) => {
+                        let k = self.pk(d).unwrap_or(Kind::MatF);
+                        let name = if name == "permutedims" || self.pk(args[0]) == Some(Kind::MatF) && name != "vec" { "permutedims" } else { name.as_str() };
+                        Ok(Some(self.g.call(name, vec![t], k)?))
+                    }
+                    None => Ok(None),
+                },
                 ("#matlit", _) => {
                     let mut ts = vec![args[0], args[1]];
                     let mut any = false;
@@ -414,6 +485,21 @@ impl<'a> Fwd<'a> {
                     Some(t) => Ok(Some(self.g.call("diagm", vec![t], Kind::MatF)?)),
                     None => Ok(None),
                 },
+                ("diag", 1) => match t0 {
+                    Some(t) => Ok(Some(self.g.call("diag", vec![t], Kind::VecF)?)),
+                    None => Ok(None),
+                },
+                ("_tmul", 3) => {
+                    let mut ts = Vec::new();
+                    for q in 0..3 {
+                        if let Some(t) = self.tn(args[q]) {
+                            let mut xs = args.to_vec();
+                            xs[q] = t;
+                            ts.push(Some(self.g.call("_tmul", xs, Kind::Float)?));
+                        }
+                    }
+                    self.sum(ts)
+                }
                 ("dot", 2) | ("_tmul", 2) => {
                     let k = self.pk(d).unwrap_or(Kind::Float);
                     let t1 = match self.tn(args[0]) {
@@ -483,6 +569,22 @@ impl<'a> Fwd<'a> {
     }
 
     fn rule_bcast(&mut self, d: V, f: &Value, op: Option<BinOp>, args: &[V]) -> IResult<Option<V>> {
+        let t = self.rule_bcast1(d, f, op, args)?;
+        // a tangent passed through from one operand has that operand's shape, which may be
+        // smaller than the result's (`v .+ M`, `[a] .+ v`): extend it (`_bcastto`, the identity
+        // when the shapes agree)
+        let arrays = args.iter().filter(|a| is_arr(self.pk(**a))).count();
+        let passed = matches!(op, Some(BinOp::Add | BinOp::Sub)) && args.iter().filter(|a| self.tn(**a).is_some()).count() == 1;
+        match t {
+            Some(t) if passed && is_arr(self.pk(d)) && (arrays > 1 || self.g.kind(t) != self.pk(d)) => {
+                let k = self.pk(d).unwrap();
+                Ok(Some(self.g.call("_bcastto", vec![t, d], k)?))
+            }
+            t => Ok(t),
+        }
+    }
+
+    fn rule_bcast1(&mut self, d: V, f: &Value, op: Option<BinOp>, args: &[V]) -> IResult<Option<V>> {
         let ts: Vec<Option<V>> = args.iter().map(|a| self.tn(*a)).collect();
         match (op, args.len()) {
             (Some(BinOp::Add), 2) => self.sum(ts),
