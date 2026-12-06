@@ -66,3 +66,21 @@ let
     import Statistics
     println(Statistics.mean([1, 2, 4]))
 end
+
+# a parametric struct built from a type variable inside a module; GlobalRef in a macro
+module Work
+mutable struct Buf{T}
+    a::Vector{T}
+end
+make(::Type{T}, n) where {T} = Buf{T}(zeros(T, n))
+twice(x) = 2x
+macro twice(x)
+    :($(GlobalRef(@__MODULE__, :twice))($(esc(x))))
+end
+end
+println(Work.make(Float64, 2).a, " ", Work.@twice(21))
+
+# Base.Generator and products of more than three iterators
+println(collect(Base.Generator(x -> x^2, 1:3)))
+println(length(Iterators.product(1:2, 1:3, 1:2, 1:2)), " ", first(Iterators.product(1:2, 1:2, 1:2, 1:2, 1:2)))
+println(sum(prod, Iterators.product(1:2, 1:2, 1:2, 1:3)))

@@ -119,6 +119,7 @@ fn run(src: &str, file: &str, show_last: bool, profile: bool, display: docrun::D
     tuar_jit::install(&mut it);
     tuar_interop::install(&mut it);
     it.file = file.to_string();
+    it.entry_file = file.to_string();
     let args: Vec<Value> = script_args.iter().map(|a| Value::str(a)).collect();
     let n = args.len();
     it.set_global("ARGS", Value::arr(tuar_vm::value::Array::from_values(args, vec![n])));

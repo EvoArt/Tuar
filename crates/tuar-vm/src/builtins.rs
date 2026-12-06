@@ -3989,6 +3989,21 @@ fn b_iterate(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn b_apply_type(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let name = match &a[0] {
         Value::Str(s) => s.to_string(),
+        // a struct resolved where the code is (`S{T}` in a module)
+        Value::Type(t) if matches!(**t, Type::Struct(_)) => {
+            let Type::Struct(id) = **t else { unreachable!() };
+            let mut ps = Vec::new();
+            for x in &a[1..] {
+                match x {
+                    Value::Type(t) => ps.push(Some((**t).clone())),
+                    other => {
+                        let t = it.type_name_of(other);
+                        return Err(it.err(format!("TypeError: in Type, in parameter, expected Type, got a value of type {t}")));
+                    }
+                }
+            }
+            return Ok(Value::Type(Rc::new(if struct_params(id).is_some() { Type::StructP(id, ps) } else { Type::Struct(id) })));
+        }
         _ => return Err(no_method(it, "#apply_type", a)),
     };
     if name == "Val" && a.len() == 2 {

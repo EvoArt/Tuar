@@ -1359,7 +1359,12 @@ impl<'a> Lowerer<'a> {
                 if a[1..].iter().any(|x| self.mentions_local(x)) {
                     // `Vector{T}` where `T` is a variable
                     let name = a[0].as_sym().ok_or_else(|| TuarError::new("invalid type expression", line))?.to_string();
-                    let mut args = vec![Node::Const(Value::str(&name))];
+                    // (a struct is found now, in the module this code is in)
+                    let head = match self.it.resolve_type(&a[0], &[], line) {
+                        Ok(t @ Type::Struct(_)) => Value::Type(Rc::new(t)),
+                        _ => Value::str(&name),
+                    };
+                    let mut args = vec![Node::Const(head)];
                     for x in &a[1..] {
                         args.push(self.lower(x)?);
                     }

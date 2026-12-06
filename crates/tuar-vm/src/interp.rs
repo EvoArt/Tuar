@@ -101,6 +101,9 @@ pub struct Interp {
     pub capture: bool,
     pub start: Instant,
     pub file: String,
+    /// The script the run started from (empty if none): packages resolve from its project, as
+    /// Julia's do from the active project, also in code it `include`s from elsewhere.
+    pub entry_file: String,
     /// `file` as frames share it, and the standard library's empty name (`file_sym`).
     file_cached: Sym,
     no_file: Sym,
@@ -214,6 +217,7 @@ impl Interp {
             capture: false,
             start: Instant::now(),
             file: "none".into(),
+            entry_file: String::new(),
             base_mode: false,
             log_muted: 0,
             force_inout: 0,

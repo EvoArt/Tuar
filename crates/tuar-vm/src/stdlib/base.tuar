@@ -183,6 +183,8 @@ end
 _iter_drop(xs, n) = [x for (i, x) in enumerate(xs) if i > n]
 _iter_product(a, b) = [(x, y) for x in a, y in b]
 _iter_product(a, b, c) = [(x, y, z) for x in a, y in b, z in c]
+# (more: the same order, the first iterator fastest)
+_iter_product(a, b, c, d, rest...) = [(x, t...) for x in a, t in vec(_iter_product(b, c, d, rest...))]
 _iter_flatten(xss) = [x for xs in xss for x in xs]
 function _iter_partition(xs, n)
     v = xs isa AbstractRange ? xs : collect(xs)
@@ -457,3 +459,9 @@ function copyto!(dest::AbstractArray, doffs::Integer, src, soffs::Integer, n::In
     end
     dest
 end
+
+# Base.Generator(f, iter): the generator `(f(x) for x in iter)`
+Generator(f, iter) = (f(x) for x in iter)
+
+# GlobalRef(M, :f) in generated code: the qualified name `M.f` (modules are named by symbols in Tuar)
+GlobalRef(m::Symbol, s::Symbol) = Expr(:., m, QuoteNode(s))

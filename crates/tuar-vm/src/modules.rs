@@ -466,6 +466,11 @@ impl Interp {
         Ok(m)
     }
 
+    /// The file whose project resolves packages: the entry script, else the current file.
+    fn project_file(&self) -> &str {
+        if self.entry_file.is_empty() { &self.file } else { &self.entry_file }
+    }
+
     /// If a `Project.toml` asks for package `name` to be replaced (`crate::pkg::replacement`), make
     /// the replacement what `name` means from now on: Tuar's standard library, or another package.
     fn apply_replacement(&mut self, name: &str, line: u32) -> Result<(), TuarError> {
@@ -473,9 +478,9 @@ impl Interp {
             return Ok(());
         }
         if self.loading_packages.is_empty() {
-            self.pkg_start = Some(start_dir(&self.file));
+            self.pkg_start = Some(start_dir(self.project_file()));
         }
-        let start = self.pkg_start.clone().unwrap_or_else(|| start_dir(&self.file));
+        let start = self.pkg_start.clone().unwrap_or_else(|| start_dir(self.project_file()));
         let loader = (!self.loading_packages.is_empty()).then(|| PathBuf::from(&self.file));
         let Some(r) = crate::pkg::replacement(name, &start, loader.as_deref()) else { return Ok(()) };
         if let Some(rest) = r.strip_prefix("stdlib") {
@@ -505,9 +510,9 @@ impl Interp {
         // every package, dependencies included, resolves through the environment found from the
         // script that started loading (Julia's active environment)
         if self.loading_packages.is_empty() {
-            self.pkg_start = Some(start_dir(&self.file));
+            self.pkg_start = Some(start_dir(self.project_file()));
         }
-        let start = self.pkg_start.clone().unwrap_or_else(|| start_dir(&self.file));
+        let start = self.pkg_start.clone().unwrap_or_else(|| start_dir(self.project_file()));
         let entry = crate::pkg::find_package(name, &start).map_err(|msg| TuarError::new(msg, line))?;
         let src = std::fs::read_to_string(&entry).map_err(|e| TuarError::new(format!("SystemError: opening file \"{}\": {e}", entry.display()), line))?;
         let ast = tuar_syntax::parse_toplevel(&src).map_err(|e| TuarError::new(format!("syntax: {}\n  in {}:{}", e.msg, entry.display(), e.line), line))?;

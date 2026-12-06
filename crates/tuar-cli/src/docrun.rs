@@ -17,6 +17,7 @@ fn run_chunks(file: &str, chunks: &[Chunk], mode: DisplayMode) -> Vec<Outcome> {
     tuar_jit::install(&mut it);
     tuar_interop::install(&mut it);
     it.file = file.to_string();
+    it.entry_file = file.to_string();
     let out = tuar_vm::docshow::run_chunks(&mut it, chunks, mode);
     drop(it);
     tuar_interop::shutdown();
