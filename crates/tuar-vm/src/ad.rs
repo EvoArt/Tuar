@@ -89,6 +89,7 @@ fn builtin_lambda(it: &Interp, fid: u32, n: usize) -> Rc<Lambda> {
                     line: 0,
                     file: Rc::from(""),
                     self_ref: false,
+                    field_suspects: Vec::new(),
                     tier: Default::default(),
                 })
             })

@@ -1,0 +1,20 @@
+# Julia constructs that Tuar accepts with its own meaning: Base.RefValue, BitMatrix (a Bool
+# matrix), Tuple{Vararg{T}}, @assume_effects (ignored), Threads.@spawn (runs at once, one thread).
+struct A
+    r::Base.RefValue{Int}
+    m::BitMatrix
+    moves::Tuple{Vararg{Symbol}}
+    pair::Tuple{Vararg{Int, 2}}
+end
+a = A(Ref(1), falses(2, 2), (:a, :b, :c), (1, 2))
+a.r[] = 5
+println(a.r[], " ", size(a.m), " ", a.moves, " ", a.pair)
+Base.@assume_effects :foldable function sq(x)
+    x * x
+end
+println(sq(3))
+tasks = [Threads.@spawn(i^2) for i in 1:3]
+println(sum(fetch.(tasks)))
+t = Threads.@spawn sq(4)
+wait(t)
+println(fetch(t))

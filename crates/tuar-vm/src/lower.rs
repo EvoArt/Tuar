@@ -240,6 +240,10 @@ pub struct Lambda {
     /// A local function that calls itself by name: its name in its body is the running closure
     /// (`Node::SelfClosure`), not a capture (which would be undefined when the closure is made).
     pub self_ref: bool,
+    /// Parameters (slots) the body writes into through a field (`p.a[i] = v`) and does not
+    /// return: if one holds an immutable struct or NamedTuple, the caller will not see the write,
+    /// which is warned about when it happens (`warn::lost_field_write`).
+    pub field_suspects: Vec<u32>,
     /// Tier state per argument-type key (see `tier.rs`).
     pub tier: std::cell::RefCell<Vec<crate::tier::TierSlot>>,
 }
@@ -499,6 +503,7 @@ impl<'a> Lowerer<'a> {
             line,
             file: self.it.file_sym(),
             self_ref: false,
+            field_suspects: Vec::new(),
             tier: Default::default(),
         })
     }
@@ -547,14 +552,23 @@ impl<'a> Lowerer<'a> {
         } else {
             body
         };
-        if !self.it.base_mode {
-            crate::warn::check_function(self.it, name, params, body, line);
-        }
+        let field_suspects = if self.it.base_mode { Vec::new() } else { crate::warn::check_function(self.it, name, params, body, line) };
         // pre-scan assignments → function-level locals
         let mut assigned = Vec::new();
         let mut globals = HashSet::new();
         scan_assigned(body, &mut assigned, &mut globals);
         sc.globals = globals;
+        // the names a destructured parameter binds are the function's own locals, as in Julia
+        // (`map(xs) do (from, to)` does not assign an enclosing `from`)
+        for p in params {
+            if let Some(pat) = &p.pattern {
+                let mut names = Vec::new();
+                collect_lhs(pat, &mut names);
+                for n in names {
+                    sc.declare_fn_level(&n);
+                }
+            }
+        }
         // reject assignment to captured variables (closures capture by value)
         for a in &assigned {
             if sc.lookup(a).is_some() || sc.globals.contains(a.as_str()) {
@@ -609,6 +623,7 @@ impl<'a> Lowerer<'a> {
             line,
             file: self.it.file_sym(),
             self_ref: sc.self_used,
+            field_suspects,
             tier: Default::default(),
         };
         Ok((lam, cap_nodes))
@@ -2233,6 +2248,21 @@ impl<'a> Lowerer<'a> {
                 // performance annotations are not needed in Tuar (the compiler decides)
                 self.lower_block(args)
             }
+            // `Base.@assume_effects :foldable f(x) = ...`: a promise to Julia's optimiser
+            "@assume_effects" => match args.iter().rfind(|e| !matches!(e, Expr::Line(_))) {
+                Some(e) => self.lower(e),
+                None => err(line, "@assume_effects needs an expression"),
+            },
+            // `Threads.@spawn expr` / `@async expr`: Tuar runs one thread, so the task runs now and
+            // `fetch`/`wait` return at once (`_DoneTask`, base.tuar)
+            "@spawn" | "@async" => match args.iter().rfind(|e| !matches!(e, Expr::Line(_))) {
+                Some(e) => {
+                    let v = self.lower(e)?;
+                    let f = self.it.global_id("_DoneTask");
+                    Ok(Node::Call { f: Box::new(Node::Global(f)), args: vec![Arg { node: v, splat: false }], kw: vec![], cache: CallCache::default() })
+                }
+                None => err(line, format!("{name} needs an expression")),
+            },
             // `big"123..."` (a `BigInt`; with a point or an exponent, a `BigFloat`), and the
             // integer literals too large for `Int64`/`UInt64` (`Core.@int128_str` ...)
             "@big_str" | "Core.@big_str" | "Core.@int128_str" | "Core.@uint128_str" => match args.iter().find(|e| !matches!(e, Expr::Line(_) | Expr::Nothing)) {
@@ -2491,7 +2521,14 @@ fn scan_assigned(e: &Expr, out: &mut Vec<String>, globals: &mut HashSet<Sym>) {
     match h.as_str() {
         "=" | "+=" | "-=" | "*=" | "/=" | "^=" | "÷=" | "%=" | "|=" | "&=" | "//=" | "<<=" | ">>=" => {
             collect_lhs(&a[0], out);
-            scan_assigned(&a[1], out, globals);
+            // a short-form local function `f(x) = body`: its body's assignments are its own
+            let short_fn = h == "=" && {
+                let lhs = if a[0].is_head("::") { &a[0].args()[0] } else { &a[0] };
+                lhs.is_head("call") || lhs.is_head("where")
+            };
+            if !short_fn {
+                scan_assigned(&a[1], out, globals);
+            }
         }
         "->" | "function" | "quote" | "inert" | "macro" => {}
         "do" => scan_assigned(&a[0], out, globals),

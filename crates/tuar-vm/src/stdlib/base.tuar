@@ -397,3 +397,13 @@ iterate(m::RegexMatch, i::Int) = i > length(m.captures) ? nothing : (m.captures[
 struct SubstitutionString
     string::String
 end
+
+# `Threads.@spawn expr` and `@async expr`: Tuar runs one thread, so the expression has already
+# run when the task is made (lowered in lower.rs); `fetch` and `wait` return at once.
+struct _DoneTask
+    value
+end
+fetch(t::_DoneTask) = t.value
+wait(t::_DoneTask) = nothing
+istaskdone(t::_DoneTask) = true
+show(io::IO, t::_DoneTask) = print(io, "Task (done)")

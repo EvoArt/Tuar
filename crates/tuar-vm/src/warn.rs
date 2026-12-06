@@ -13,20 +13,33 @@ use crate::lower::{ParamSpec, collect_lhs, view_of};
 use std::collections::HashSet;
 use tuar_syntax::Expr;
 
-pub fn check_function(it: &mut Interp, name: &str, params: &[ParamSpec], body: &Expr, line: u32) {
+///
+/// Returns the parameters (by position, which is also their slot) written into through a field
+/// (`p.a[i] = v`) and not returned: whether such a write reaches the caller depends on the value
+/// (a mutable struct is shared; an immutable struct or a NamedTuple is not), so it is checked
+/// when it happens, by [`lost_field_write`].
+pub fn check_function(it: &mut Interp, name: &str, params: &[ParamSpec], body: &Expr, line: u32) -> Vec<u32> {
     if name.starts_with('@') {
-        return;
+        return Vec::new();
     }
-    let mut ck = Check { it, writes: Vec::new(), views: HashSet::new(), view_writes: Vec::new() };
+    let mut ck = Check { it, writes: Vec::new(), field_writes: Vec::new(), views: HashSet::new(), view_writes: Vec::new() };
     ck.walk(body, false);
     let (writes, view_writes) = (std::mem::take(&mut ck.writes), std::mem::take(&mut ck.view_writes));
+    let field_writes = std::mem::take(&mut ck.field_writes);
     let mut assigned = Vec::new();
     plain_assignments(body, &mut assigned);
     let anonymous = name.starts_with('#');
     let inout = crate::lower::is_inout(name);
+    let mut suspects = Vec::new();
     for (k, p) in params.iter().enumerate() {
         let Some(pname) = &p.name else { continue };
-        if !writes.contains(pname) || (inout && k == 0) || p.vararg || assigned.contains(pname) || !may_be_array(p.ty.as_ref()) || is_returned(body, pname) {
+        if (inout && k == 0) || p.vararg || assigned.contains(pname) || is_returned(body, pname) {
+            continue;
+        }
+        if field_writes.contains(pname) {
+            suspects.push(k as u32);
+        }
+        if !writes.contains(pname) || !may_be_array(p.ty.as_ref()) {
             continue;
         }
         let what = if anonymous { "this function".to_string() } else { format!("`{name}`") };
@@ -42,6 +55,48 @@ pub fn check_function(it: &mut Interp, name: &str, params: &[ParamSpec], body: &
     for v in view_writes {
         warn(it, line, format!("`{v}` is a view in Julia but a copy in Tuar: writing to `{v}` does not change the array it was taken from. Index that array directly."));
     }
+    suspects
+}
+
+/// A nested assignment `p.a.b[i] = v` (or `.=`, or `push!(p.a, x)`) whose root `p` is the
+/// parameter in `slot` of the running function `lam`, which holds `root` and follows `fields`
+/// (the leading field steps; `more` if an index step follows them). If the path reaches no shared
+/// object (a mutable struct or `Ref`), the write changes only the function's copy of `p`: say so.
+pub fn lost_field_write(it: &mut Interp, lam: &crate::lower::Lambda, slot: u32, root: &crate::value::Value, fields: &[&str], more: bool) {
+    use crate::value::Value;
+    if fields.is_empty() || more {
+        return;
+    }
+    let shared = |v: &Value| matches!(v, Value::MStruct(_) | Value::Cell(_) | Value::Foreign(_));
+    let what = match root {
+        Value::Struct(s) => format!("an immutable `{}`", it.types.structs[s.def as usize].name),
+        Value::NamedTuple(_) => "a NamedTuple".to_string(),
+        _ => return,
+    };
+    let mut cur = root.clone();
+    for f in fields {
+        let next = match &cur {
+            Value::Struct(s) => it.types.structs[s.def as usize].fields.iter().position(|x| &**x == *f).map(|i| s.fields[i].clone()),
+            Value::NamedTuple(nt) => nt.0.iter().position(|x| &**x == *f).map(|i| nt.1[i].clone()),
+            _ => None,
+        };
+        match next {
+            Some(v) if shared(&v) => return,
+            Some(v) => cur = v,
+            None => return,
+        }
+    }
+    let Some(p) = lam.slot_names.get(slot as usize) else { return };
+    let path = format!("{p}.{}", fields.join("."));
+    let who = if lam.name.starts_with('#') { "this function".to_string() } else { format!("`{}`", lam.name) };
+    let fix = match root {
+        Value::Struct(s) => format!("Make `{}` a `mutable struct` (shared, as in Julia), or return `{p}`.", it.types.structs[s.def as usize].name),
+        _ => format!("Return `{p}`, or hold the array in a `mutable struct` or a `Ref`."),
+    };
+    let (file, line) = (lam.file.to_string(), lam.line);
+    let saved = std::mem::replace(&mut it.file, file);
+    warn(it, line, format!("{who} changes `{path}` in place, but `{p}` is {what}, which Tuar passes by value, so the caller's `{p}` is unchanged. {fix}"));
+    it.file = saved;
 }
 
 /// Record a warning (and print it, unless `TUAR_WARN=0` or the embedder collects output).
@@ -62,6 +117,8 @@ struct Check<'a> {
     it: &'a mut Interp,
     /// variables changed in place
     writes: Vec<String>,
+    /// variables changed in place through a field (`p.a[i] = v`)
+    field_writes: Vec<String>,
     /// variables bound to views
     views: HashSet<String>,
     view_writes: Vec<String>,
@@ -88,6 +145,12 @@ impl Check<'_> {
             "call" => {
                 if let Some(Expr::Sym(f)) = a.first() {
                     if crate::lower::is_inout(f) {
+                        // `push!(p.a, x)`
+                        if let Some(x) = a[1..].iter().find(|x| !x.is_head("parameters")) {
+                            if let (Some(root), true, false) = field_root(x) {
+                                self.field_writes.push(root.to_string());
+                            }
+                        }
                         if let Some(Expr::Sym(x)) = a[1..].iter().find(|x| !x.is_head("parameters")) {
                             // a standard-library function that changes arrays (a user's may be
                             // given a mutable struct)
@@ -118,18 +181,35 @@ impl Check<'_> {
     fn target(&mut self, lhs: &Expr, broadcast: bool) {
         match lhs {
             Expr::Sym(s) if broadcast => self.write(s),
-            Expr::Node(h, a) if h == "ref" => {
-                let mut root = &a[0];
-                while root.is_head("ref") {
-                    root = &root.args()[0];
-                }
-                // (`r[] = v` is a `Ref`, shared as in Julia)
-                if let (Expr::Sym(s), true) = (root, a.len() > 1) {
-                    self.write(s);
-                }
-            }
+            Expr::Node(h, _) if h == "ref" || (h == "." && broadcast) => match field_root(lhs) {
+                // (`r[] = v` and `r[][i] = v` change a `Ref`, shared as in Julia)
+                (_, _, true) => {}
+                (Some(s), false, _) => self.write(s),
+                (Some(s), true, _) => self.field_writes.push(s.to_string()),
+                (None, ..) => {}
+            },
             Expr::Node(h, a) if h == "tuple" => a.iter().for_each(|x| self.target(x, false)),
             _ => {}
+        }
+    }
+}
+
+/// The variable at the root of a place such as `p.a[i][j]`, whether the path goes through a field,
+/// and whether it goes through a `Ref` (`r[]`).
+fn field_root(e: &Expr) -> (Option<&str>, bool, bool) {
+    let (mut cur, mut field, mut via_ref) = (e, false, false);
+    loop {
+        match cur {
+            Expr::Node(h, a) if h == "ref" => {
+                via_ref |= a.len() == 1;
+                cur = &a[0];
+            }
+            Expr::Node(h, a) if h == "." && a.len() == 2 && (a[1].is_head("inert") || a[1].is_head("quote")) => {
+                field = true;
+                cur = &a[0];
+            }
+            Expr::Sym(s) => return (Some(s.as_str()), field, via_ref),
+            _ => return (None, field, via_ref),
         }
     }
 }

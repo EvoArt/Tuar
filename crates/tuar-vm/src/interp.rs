@@ -106,6 +106,9 @@ pub struct Interp {
     no_file: Sym,
     /// Loading the standard library: may extend base functions, and new functions are base.
     pub base_mode: bool,
+    /// The running function, when it may lose a write through a field of a parameter
+    /// (`Lambda::field_suspects`); otherwise `None`.
+    cur_lam: Option<Rc<Lambda>>,
     /// T1 backend (installed by the embedder, e.g. the CLI) and when to use it.
     pub jit: Option<Box<dyn crate::tier::JitBackend>>,
     pub jit_mode: crate::tier::JitMode,
@@ -207,6 +210,7 @@ impl Interp {
             start: Instant::now(),
             file: "none".into(),
             base_mode: false,
+            cur_lam: None,
             jit: None,
             jit_mode: crate::tier::JitMode::Off,
             jit_ctx: Box::new(crate::tier::JitCtx::new()),
@@ -507,7 +511,7 @@ impl Interp {
             },
             // `Base.@ccallable function f(...)::R`: an export of a library compiled ahead of time
             // (`tuar build`); here, the plain definition
-            Expr::Node(h, a) if h == "macrocall" && is_ccallable(&a[0]) => match a[1..].iter().find(|x| !matches!(x, Expr::Line(_))) {
+            Expr::Node(h, a) if h == "macrocall" && is_ccallable(&a[0]) => match a[1..].iter().rfind(|x| !matches!(x, Expr::Line(_))) {
                 Some(def) => self.run_stmt(def, line),
                 None => Ok(Value::Nothing),
             },
@@ -998,6 +1002,7 @@ impl Interp {
             line,
             file: self.file_sym(),
             self_ref: false,
+            field_suspects: Vec::new(),
             tier: Default::default(),
         };
         // With inner constructors there is no default constructor: `new(...)` in their bodies
@@ -1126,6 +1131,10 @@ impl Interp {
                     "Dict" | "AbstractDict" => Type::Param(Gen::Dict, vec![]),
                     "Set" | "AbstractSet" => Type::Param(Gen::Set, vec![]),
                     "Ref" | "RefValue" => Type::Param(Gen::Ref, vec![]),
+                    // Tuar has no packed bit arrays: `falses`/`trues` make Bool arrays
+                    "BitVector" => Type::Array(Some(Box::new(Type::Bool)), Some(1)),
+                    "BitMatrix" => Type::Array(Some(Box::new(Type::Bool)), Some(2)),
+                    "BitArray" => Type::Array(Some(Box::new(Type::Bool)), None),
                     "Bool" => Type::Bool,
                     "Int" | "Int64" => Type::Int64,
                     "Float64" => Type::Float64,
@@ -1171,7 +1180,16 @@ impl Interp {
                 Ok(Some(t))
             }
             Expr::Node(h, a) if h == "curly" => {
-                let base = a[0].as_sym().unwrap_or("");
+                // `Base.RefValue{Int}`: a standard-library type by its qualified name
+                let base = match &a[0] {
+                    Expr::Node(d, q) if d == "." && q.len() == 2 && q[0].as_sym().is_some_and(crate::lower::is_known_module) && q[1].is_head("inert") => {
+                        q[1].args()[0].as_sym().unwrap_or("")
+                    }
+                    e => e.as_sym().unwrap_or(""),
+                };
+                if base.is_empty() {
+                    return Err(TuarError::new(format!("unsupported type expression `{}`", tuar_syntax::sexpr::sexpr(e)), line));
+                }
                 if base == "Val" && a.len() == 2 && self.global_value_in("Val").is_some_and(|v| matches!(v, Value::Type(t) if **t == Type::Val(None))) {
                     return Ok(Some(Type::Val(self.val_param(&a[1], vars, line)?)));
                 }
@@ -1191,6 +1209,17 @@ impl Interp {
                 // `Tuple{Int, Vararg{Int}}`: Tuar's tuple types have a fixed length (taking it as any
                 // tuple would make `f(::Tuple{Int, Vararg{Int}})` replace `f(::Tuple)`)
                 let is_vararg = |p: &Expr| p.as_sym() == Some("Vararg") || (p.is_head("curly") && p.args()[0].as_sym() == Some("Vararg"));
+                // ... but `Tuple{Vararg{T}}` alone is any tuple, and `Tuple{Vararg{T, N}}` is `NTuple{N, T}`
+                if base == "Tuple" && a.len() == 2 && is_vararg(&a[1]) {
+                    let v = a[1].args();
+                    return Ok(Some(match (v.get(1), v.get(2)) {
+                        (Some(t), Some(Expr::Int(n))) => match self.resolve_type_inner(t, vars, line, true)? {
+                            Some(t) => Type::Tuple(Some(vec![t; (*n).max(0) as usize])),
+                            None => Type::Tuple(None),
+                        },
+                        _ => Type::Tuple(None),
+                    }));
+                }
                 if base == "Tuple" && a[1..].iter().any(is_vararg) {
                     return Err(TuarError::new("`Vararg` in tuple types is not supported yet", line));
                 }
@@ -1242,6 +1271,7 @@ impl Interp {
                     "Dict" | "AbstractDict" => Type::Param(Gen::Dict, ps),
                     "Set" | "AbstractSet" => Type::Param(Gen::Set, ps),
                     "Ref" | "RefValue" => Type::Param(Gen::Ref, ps),
+                    "BitArray" => Type::Array(Some(Box::new(Type::Bool)), int_param(1)),
                     "Union" => {
                         let mut ts = Vec::with_capacity(a.len() - 1);
                         for m in &a[1..] {
@@ -1686,6 +1716,7 @@ impl Interp {
         }
         let saved_base = self.base;
         let saved_line = self.line;
+        let saved_lam = std::mem::replace(&mut self.cur_lam, if lam.field_suspects.is_empty() { None } else { Some(lam.clone()) });
         self.base = base;
         self.line = lam.line;
         self.depth += 1;
@@ -1741,6 +1772,7 @@ impl Interp {
         self.stack.truncate(base);
         self.base = saved_base;
         self.line = saved_line;
+        self.cur_lam = saved_lam;
         self.depth -= 1;
         if let Some(v) = saved_self {
             self.self_closure = v;
@@ -2329,6 +2361,14 @@ impl Interp {
                     return self.modify(&mut cur, &sv, &mut act);
                 }
                 let mut cur = std::mem::replace(slot, Value::Nothing);
+                if let (LValue::Local(s), Some(lam)) = (lv, &self.cur_lam) {
+                    if lam.field_suspects.contains(s) {
+                        let lam = lam.clone();
+                        let fields: Vec<&str> = sv.iter().map_while(|st| if let Step::Field(f) = st { Some(&**f) } else { None }).collect();
+                        let more = fields.len() < sv.len();
+                        crate::warn::lost_field_write(self, &lam, *s, &cur, &fields, more);
+                    }
+                }
                 let r = self.modify(&mut cur, &sv, &mut act);
                 *self.lv_slot(*lv) = cur;
                 r
@@ -3463,7 +3503,7 @@ fn has_definition(e: &Expr) -> bool {
 /// `@ccallable` or `Base.@ccallable` (parsed as `(. Base (inert @ccallable))`).
 fn is_ccallable(m: &Expr) -> bool {
     // (and annotations that change nothing in Tuar: `@inline f(x) = ...` is a definition)
-    ["@ccallable", "@inline", "@noinline", "@propagate_inbounds", "@pure", "@inbounds"].iter().any(|n| macro_is(m, n))
+    ["@ccallable", "@inline", "@noinline", "@propagate_inbounds", "@pure", "@inbounds", "@assume_effects"].iter().any(|n| macro_is(m, n))
 }
 
 /// Is `m` the macro `name`, plain or qualified (`Base.@kwdef`)?

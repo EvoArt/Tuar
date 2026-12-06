@@ -45,6 +45,19 @@ fn indexed_assignment_targets() {
     assert_eq!(local, "[0.0, 1.0]\n[1.0, 0.0]\n[0.0, 2.0]\n");
 }
 
+/// A closure's own variables are its locals even when an enclosing function has the same names:
+/// destructured parameters, and assignments in a short-form local function.
+#[test]
+fn closure_locals() {
+    let s = run_capture("function f()\n from = 1\n ys = map([(1, 2)]) do (from, to)\n from + to\n end\n (from, ys)\nend\nprintln(f())\n");
+    assert_eq!(s, "(1, [3])\n");
+    let s = run_capture("function f(v)\n idx(s) = (k = findfirst(==(s), v); k === nothing && error(\"no\"); k)\n idx(3)\nend\nprintln(f([1, 2, 3]))\n");
+    assert_eq!(s, "3\n");
+    // an enclosing variable is still captured by value, so assigning it stays an error
+    let s = run_capture("function f()\n k = 0\n idx(s) = (k = s; k)\n idx(3)\nend\nf()\n");
+    assert!(s.contains("cannot assign to `k` inside a closure"), "{s}");
+}
+
 /// Definition-time warnings about mutation the caller does not see (`warn.rs`).
 #[test]
 fn mutation_warnings() {
@@ -65,6 +78,11 @@ fn mutation_warnings() {
     one("g(x) = foreach(v -> v[1] = 0, x)\n", "this function changes its argument `v`");
     one("function f(x)\n y = @view x[1:2]\n y[1] = 0\n x\nend\n", "`y` is a view");
     one("f(d::Dict) = (d[1] = 2; length(d))\n", "argument `d`");
+    // writes through a field of a value that is not shared, seen when they happen
+    one("struct D\n agg::NamedTuple\nend\nbump(rng, d) = (d.agg.n[1] += 1; nothing)\nbump(1, D((; n = [0, 0])))\n", "`d.agg.n` in place, but `d` is an immutable `D`");
+    one("f(x, nt) = (nt.v[1] = 5; nothing)\nf(1, (; v = [1, 2]))\n", "`nt` is a NamedTuple");
+    one("struct S\n v::Vector{Int}\nend\ng(x, s) = (push!(s.v, x); nothing)\ng(1, S([1]))\n", "`g` changes `s.v`");
+    one("struct S\n v::Vector{Int}\nend\ng(x, s) = (s.v .= x; nothing)\ng(1, S([1]))\n", "Make `S` a `mutable struct`");
     for quiet in [
         "function f(a)\n a[1] = 99\n a\nend\n",
         "function f(a)\n a[1] = 99\n return (a, 1)\nend\n",
@@ -79,6 +97,16 @@ fn mutation_warnings() {
         "f(s1, s2) = s1 && !s2\n",
         "function h(x)\n y = !x\n y\nend\n",
         "update!(m, x) = (m.a = x)\nf(m) = (update!(m, 1); nothing)\n",
+        // a `Ref` is shared
+        "f(x, r) = (r[][1] = 9; nothing)\nf(1, Ref([1, 1]))\n",
+        // shared through a mutable struct, at the root or further down
+        "mutable struct M\n n::Vector{Int}\nend\nbump(r, m) = (m.n[1] += 1; nothing)\nbump(1, M([0]))\n",
+        "mutable struct M\n n::Vector{Int}\nend\nstruct W\n m::M\nend\nbump(r, w) = (w.m.n[1] += 1; nothing)\nbump(1, W(M([0])))\n",
+        // returned, or written back as an in-out first argument
+        "struct D\n v::Vector{Int}\nend\nf(x, d) = (d.v[1] = x; d)\nf(1, D([0]))\n",
+        "struct D\n v::Vector{Int}\nend\nset!(d, x) = (d.v[1] = x; nothing)\nd = D([0])\nset!(d, 1)\n",
+        // a struct that is never written through
+        "struct D\n v::Vector{Int}\nend\nf(x, d) = (d.v[1] = x; nothing)\n",
     ] {
         let w = warnings(quiet);
         assert!(w.is_empty(), "{quiet}: {w:?}");
