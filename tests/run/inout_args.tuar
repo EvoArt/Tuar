@@ -1,0 +1,133 @@
+# `!` functions write back every argument they change (in-out beyond the first argument).
+# Every case here is one where Julia's shared arrays and Tuar's in-out write-back agree.
+
+function fill_rates!(P, rowsum, r)
+    for i in 1:size(P, 1)
+        s = 0.0
+        for j in 1:size(P, 2)
+            P[i, j] = r * i + j
+            s += P[i, j]
+        end
+        rowsum[i] = s
+    end
+    return nothing
+end
+
+P = zeros(2, 3)
+rs = zeros(2)
+fill_rates!(P, rs, 1.0)
+println(P)
+println(rs)
+
+# passed on to an in-out position of another call
+function outer!(P, rowsum)
+    fill_rates!(P, rowsum, 2.0)
+    rowsum[1] += 100
+    P
+end
+outer!(P, rs)
+println(rs)
+
+# in a loop (compiled code)
+function many!(P, rowsum, n)
+    t = 0.0
+    for k in 1:n
+        fill_rates!(P, rowsum, Float64(k))
+        t += rowsum[2]
+    end
+    t
+end
+println(many!(P, rs, 1000), " ", rs)
+
+# several outputs, not the first argument among them
+function moments!(x, m, v)
+    m[1] = sum(x) / length(x)
+    v[1] = sum((x .- m[1]) .^ 2) / length(x)
+    nothing
+end
+m = [0.0]; v = [0.0]
+moments!([1.0, 2.0, 3.0, 6.0], m, v)
+println(m, " ", v)
+
+# a reassigned parameter is the function's own: the caller's array is unchanged
+function reb!(x, b)
+    b = [9.0, 9.0]
+    b[1] = 1.0
+    x[1] = b[1]
+    nothing
+end
+x = [0.0]; b = [5.0, 5.0]
+reb!(x, b)
+println(x, " ", b)
+
+# an argument read but not changed
+function cp!(dest, src)
+    dest .= src
+end
+s = [1.0, 2.0]; d = zeros(2)
+cp!(d, s)
+s[1] = 7.0
+println(d, " ", s)
+
+# places: a field of a mutable struct, an element of a vector, a field of an immutable struct,
+# a view
+mutable struct Scratch
+    buf::Vector{Float64}
+end
+sv = Scratch(zeros(2))
+fill_rates!(P, sv.buf, 3.0)
+println(sv.buf)
+vv = [zeros(2), zeros(2)]
+fill_rates!(P, vv[2], 1.0)
+println(vv)
+struct Holder
+    buf::Vector{Float64}
+end
+h = Holder(zeros(2))
+fill_rates!(P, h.buf, 1.0)
+println(h.buf)
+big = zeros(4)
+fill_rates!(P, view(big, 2:3), 1.0)
+println(big)
+
+# inside a function, through a local and a field
+function use_scratch(n)
+    P = zeros(2, 2)
+    s = Scratch(zeros(2))
+    acc = zeros(2)
+    for k in 1:n
+        fill_rates!(P, acc, 1.0)
+        fill_rates!(P, s.buf, 2.0)
+    end
+    (acc, s.buf)
+end
+println(use_scratch(3))
+
+# a `!` closure
+step! = (X, acc) -> (X[1] += 1; acc[1] += X[1]; nothing)
+X = [0]; acc = [0]
+for i in 1:3
+    step!(X, acc)
+end
+println(X, " ", acc)
+
+# methods that change different arguments
+g!(x, b::Int) = (x[1] = b; nothing)
+g!(x, b::Vector) = (b[1] = 42; x[1] = 1; nothing)
+bv = [0]; xv = [0]
+g!(xv, bv)
+println(bv, " ", xv)
+g!(xv, 5)
+println(xv)
+
+# a Dict and a mutable struct as in-out arguments
+function count!(seen, counts, k)
+    push!(seen, k)
+    counts[k] = get(counts, k, 0) + 1
+    nothing
+end
+seen = Int[]; counts = Dict{Int,Int}()
+for k in (1, 2, 1)
+    count!(seen, counts, k)
+end
+println(seen, " ", counts[1], " ", counts[2])

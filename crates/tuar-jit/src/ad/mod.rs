@@ -408,7 +408,7 @@ fn inline(f: &mut Func, b: B, k: usize, g: &Func) {
             nb.insts.push(i);
         }
         nb.term = blk.term.clone().map(|t| match t {
-            Term::Ret(v, x) => Term::Jump(Edge { to: cont, args: std::iter::once(rv(v)).chain(x.map(rv)).collect() }),
+            Term::Ret(v, x) => Term::Jump(Edge { to: cont, args: std::iter::once(rv(v)).chain(x.into_iter().map(rv)).collect() }),
             mut t => {
                 t.map_uses(&mut |v| rv(v));
                 for e in t.edges_mut() {
@@ -421,20 +421,26 @@ fn inline(f: &mut Func, b: B, k: usize, g: &Func) {
         f.blocks.push(nb);
     }
     let r = f.new_val(None);
-    let fin = if *inout && g.inout { Some(f.new_val(None)) } else { None };
+    // the in-out arguments' final values, by position (in `g`'s return order)
+    let fins: Vec<(u32, V)> = if *inout { (0..64).filter(|k| g.inout_mask() >> k & 1 != 0).map(|k| (k, f.new_val(None))).collect() } else { Vec::new() };
     let tail = f.blocks[b as usize].insts.split_off(k + 1);
     f.blocks[b as usize].insts.pop();
     let term = f.blocks[b as usize].term.take();
     f.blocks[b as usize].term = Some(Term::Jump(Edge { to: bbase, args: args.clone() }));
-    f.blocks.push(Block { params: std::iter::once(r).chain(fin).collect(), insts: tail, term });
-    // the call's result is the continuation's parameter; its final value the second one
+    f.blocks.push(Block { params: std::iter::once(r).chain(fins.iter().map(|x| x.1)).collect(), insts: tail, term });
+    // the call's result is the continuation's parameter; its final values the next ones
     let mut subst: HashMap<V, V> = HashMap::new();
     subst.insert(call.dst, r);
-    if let Some(fin) = fin {
+    if !fins.is_empty() {
+        let fin_at = |k: u32| fins.iter().find(|x| x.0 == k).map(|x| x.1);
         for blk in &mut f.blocks {
             blk.insts.retain(|i| match i.op {
-                Op::Final(c) if c == call.dst => {
-                    subst.insert(i.dst, fin);
+                Op::Final(c) if c == call.dst && fin_at(0).is_some() => {
+                    subst.insert(i.dst, fin_at(0).unwrap());
+                    false
+                }
+                Op::FinalAt(c, k) if c == call.dst && fin_at(k).is_some() => {
+                    subst.insert(i.dst, fin_at(k).unwrap());
                     false
                 }
                 _ => true,

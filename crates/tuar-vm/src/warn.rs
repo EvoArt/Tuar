@@ -2,7 +2,7 @@
 //! in Julia because Tuar's arrays are values (PLAN.md decision 4):
 //!
 //! - a function that changes an argument in place, where the caller will not see the change: one
-//!   not called `f!`, or `f!` changing an argument other than its first;
+//!   not called `f!` (a `!` function writes back every argument it changes, `Lambda::inout_own`);
 //! - writing through a variable bound to a view, which in Tuar is a copy of the slice.
 //!
 //! The checks are conservative: a parameter that is reassigned or returned is never reported, and a
@@ -33,7 +33,7 @@ pub fn check_function(it: &mut Interp, name: &str, params: &[ParamSpec], body: &
     let mut suspects = Vec::new();
     for (k, p) in params.iter().enumerate() {
         let Some(pname) = &p.name else { continue };
-        if (inout && k == 0) || p.vararg || assigned.contains(pname) || is_returned(body, pname) {
+        if inout || p.vararg || assigned.contains(pname) || is_returned(body, pname) {
             continue;
         }
         if field_writes.contains(pname) {
@@ -43,12 +43,10 @@ pub fn check_function(it: &mut Interp, name: &str, params: &[ParamSpec], body: &
             continue;
         }
         let what = if anonymous { "this function".to_string() } else { format!("`{name}`") };
-        let fix = if inout {
-            "Only the first argument of a `!` function is written back: make it the first, or return it.".to_string()
-        } else if anonymous {
+        let fix = if anonymous {
             format!("Return `{pname}` instead.")
         } else {
-            format!("Rename it `{name}!` (Tuar writes the first argument back) or return `{pname}`.")
+            format!("Rename it `{name}!` (Tuar writes back the arguments a `!` function changes) or return `{pname}`.")
         };
         warn(it, line, format!("{what} changes its argument `{pname}` in place, but Tuar passes arrays by value, so the caller's array is unchanged. {fix}"));
     }

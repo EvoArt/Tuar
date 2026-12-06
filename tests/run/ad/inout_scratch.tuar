@@ -1,0 +1,29 @@
+# Gradients through a `!` call that fills several scratch buffers (in-out arguments beyond the
+# first): the buffers are scratch, not outputs. Expected values from the closed forms below.
+function rates!(P, rowsum, θ)
+    for i in 1:2
+        s = 0.0
+        for j in 1:2
+            P[i, j] = θ[j] * i
+            s += P[i, j]
+        end
+        rowsum[i] = s
+    end
+    nothing
+end
+function ll(θ)
+    P = zeros(2, 2); rs = zeros(2)
+    rates!(P, rs, θ)
+    log(rs[1]) + log(rs[2]) + P[2, 1]
+end
+println(ll([0.5, 1.5]))
+println(gradient(ll, [0.5, 1.5]))   # rs = i(θ₁+θ₂): 2/(θ₁+θ₂) + 2, 2/(θ₁+θ₂) = [3.0, 1.0]
+# scratch buffer passed in from outside (captured data)
+struct W; buf::Vector{Float64}; end
+function ll2(θ, w)
+    P = zeros(2, 2); rs = w.buf
+    rates!(P, rs, θ)
+    log(rs[1]) + log(rs[2])
+end
+w = W(zeros(2))
+println(gradient(θ -> ll2(θ, w), [0.5, 1.5]))   # [1.0, 1.0]

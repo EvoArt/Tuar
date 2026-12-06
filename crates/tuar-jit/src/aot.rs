@@ -218,9 +218,9 @@ pub fn resolve_desc(it: &Interp, d: &mut RtDesc, s: &str) -> Result<(), String> 
 }
 
 /// One manifest line: `F key ret owned inout native entry`.
-pub fn spec_line(it: &Interp, key: &str, ret: Kind, owned: &[bool], inout: bool, native: &str, entry: &str) -> Option<String> {
+pub fn spec_line(it: &Interp, key: &str, ret: Kind, owned: &[bool], inout: u64, native: &str, entry: &str) -> Option<String> {
     let owned: String = owned.iter().map(|o| if *o { '1' } else { '0' }).collect();
-    Some(format!("F\t{key}\t{}\t{owned}\t{}\t{native}\t{entry}", kind_ser(it, ret)?, inout as u8))
+    Some(format!("F\t{key}\t{}\t{owned}\t{inout}\t{native}\t{entry}", kind_ser(it, ret)?))
 }
 
 pub fn manifest(it: &Interp, out: &AotOut) -> Result<String, String> {
@@ -324,7 +324,7 @@ pub fn symbol(name: &str) -> Option<*const u8> {
 pub struct AotSpec {
     pub ret: String,
     pub owned: Vec<bool>,
-    pub inout: bool,
+    pub inout: u64,
     pub native: String,
     pub entry: usize,
 }
@@ -394,7 +394,7 @@ fn load(obj: &[u8], manifest: &str) -> Result<Loaded, String> {
             (Some("F"), Some(rest)) => {
                 let p: Vec<&str> = rest.split('\t').collect();
                 let [key, ret, owned, inout, native, entry] = p[..] else { return Err("bad spec line".into()) };
-                specs.insert(key.to_string(), (ret.to_string(), owned.chars().map(|c| c == '1').collect::<Vec<_>>(), inout == "1", native.to_string(), entry.to_string()));
+                specs.insert(key.to_string(), (ret.to_string(), owned.chars().map(|c| c == '1').collect::<Vec<_>>(), inout.parse::<u64>().map_err(|_| "bad spec line".to_string())?, native.to_string(), entry.to_string()));
             }
             _ => return Err(format!("bad manifest line `{line}`")),
         }

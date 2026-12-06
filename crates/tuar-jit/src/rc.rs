@@ -362,7 +362,7 @@ impl<'a> Rc_<'a> {
             let mut tail: Vec<Inst> = Vec::new();
             let consumed: Vec<V> = match &term {
                 Term::Jump(e) => e.args.iter().copied().filter(|v| self.is_arr(*v)).collect(),
-                Term::Ret(v, x) => std::iter::once(*v).chain(*x).filter(|v| self.is_arr(*v)).collect(),
+                Term::Ret(v, x) => std::iter::once(*v).chain(x.iter().copied()).filter(|v| self.is_arr(*v)).collect(),
                 _ => vec![],
             };
             let after: Set = match &term {

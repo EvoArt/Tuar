@@ -55,6 +55,7 @@ pub fn build_with(it: &Interp, lam: &Lambda, data: bool) -> IResult<Func> {
         globals: data.then(Vec::new),
         prelude: Vec::new(),
         const_arrays: HashMap::new(),
+        inout: it.inout_mask_of_lambda(lam) & if lam.nparams >= 64 { u64::MAX } else { (1u64 << lam.nparams) - 1 },
     };
     let entry = b.new_block();
     b.seal(entry);
@@ -135,6 +136,8 @@ struct Builder<'a> {
     /// checks of its indices can be removed).
     prelude: Vec<Inst>,
     const_arrays: HashMap<u32, V>,
+    /// The in-out parameters (`Interp::inout_mask` of the function this is a method of).
+    inout: u64,
 }
 
 impl<'a> Builder<'a> {
@@ -203,7 +206,13 @@ impl<'a> Builder<'a> {
     }
 
     fn ret(&mut self, v: V) {
-        let x = if self.lam.inout { Some(self.read(0, self.cur)) } else { None };
+        // in-out parameters: the final value (the value passed in, for one that is reassigned)
+        let mut x = Vec::new();
+        for k in 0..self.lam.nparams.min(64) {
+            if self.inout >> k & 1 != 0 {
+                x.push(if k > 0 && self.lam.inout_rebound >> k & 1 != 0 { self.blocks[0].params[k] } else { self.read(k as u32, self.cur) });
+            }
+        }
         self.terminate(Term::Ret(v, x));
     }
 
@@ -473,20 +482,55 @@ impl<'a> Builder<'a> {
                 let Some(xs) = self.emit_args(args)? else { return Ok(None) };
                 self.call(fv, xs, false)?
             }
-            CallInout { f, args, kw, target } => {
+            CallInout { f, args, kw, places, after } => {
                 if !kw.is_empty() {
                     return bail("keyword arguments");
                 }
-                let LValue::Local(s) = target else { return bail("in-out call on a global") };
                 let Some(fv) = callee_value(self.it, f) else { return bail(format!("call of a non-constant function{}", self.callee_desc(f))) };
-                // T0's order: the other arguments, then the in-out variable
-                let Some(rest) = self.emit_args(&args[1..])? else { return Ok(None) };
-                let x = self.read(*s, self.cur);
-                let mut xs = vec![x];
-                xs.extend(rest);
+                let mask = match &fv {
+                    Value::Func(fid) => self.it.inout_mask_ro(*fid),
+                    _ => 1,
+                };
+                if args.iter().any(|a| a.splat) {
+                    return bail("splatted arguments");
+                }
+                if after.iter().any(|(k, _)| mask >> k & 1 != 0) {
+                    return bail("in-out argument that is a field or element");
+                }
+                // the in-out variables, by position
+                let mut slots: Vec<Option<u32>> = vec![None; args.len()];
+                for p in places.iter().filter(|p| p.pos < 64 && mask >> p.pos & 1 != 0) {
+                    let LValue::Local(s) = p.lv else { return bail("in-out call on a global") };
+                    if slots.contains(&Some(s)) {
+                        return bail("a variable passed to two in-out arguments");
+                    }
+                    slots[p.pos as usize] = Some(s);
+                }
+                if slots[0].is_none() && mask & 1 != 0 {
+                    return bail("in-out call whose first argument is not a variable");
+                }
+                // T0's order: the other arguments, then the in-out variables
+                let mut xs: Vec<V> = Vec::with_capacity(args.len());
+                for (a, s) in args.iter().zip(&slots) {
+                    if s.is_none() {
+                        let Some(x) = self.emit(&a.node, true)? else { return Ok(None) };
+                        xs.push(x);
+                    } else {
+                        xs.push(0);
+                    }
+                }
+                for (k, s) in slots.iter().enumerate() {
+                    if let Some(s) = s {
+                        xs[k] = self.read(*s, self.cur);
+                    }
+                }
                 let r = self.call(fv, xs, true)?;
-                let fin = self.push(Op::Final(r));
-                self.write(*s, self.cur, fin);
+                for (k, s) in slots.iter().enumerate() {
+                    if let Some(s) = s {
+                        let fin = self.push(if k == 0 { Op::Final(r) } else { Op::FinalAt(r, k as u32) });
+                        self.write(*s, self.cur, fin);
+                    }
+                }
                 r
             }
             Vect(args) => {
@@ -1187,7 +1231,7 @@ impl<'a> Builder<'a> {
     // ------------------------------------------------------------------------- finishing
 
     fn finish(self) -> IResult<Func> {
-        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, globals, prelude, asserts, .. } = self;
+        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, globals, prelude, asserts, inout, .. } = self;
         blocks[0].insts.splice(0..0, prelude);
         let nvals = var.len();
         let nparams = blocks[0].params.len();
@@ -1202,6 +1246,7 @@ impl<'a> Builder<'a> {
             updated: vec![false; nparams],
             calls_user,
             inout: lam.inout,
+            inout_more: inout & !1,
             unrolled,
             asserts,
             globals: globals.unwrap_or_default().into_iter().map(|(g, _)| g).collect(),
@@ -1428,12 +1473,13 @@ fn scan<'n>(n: &'n Node, s: &mut Scan<'n>) {
             args(xs, s);
             kw.iter().for_each(|(_, x)| scan(x, s));
         }
-        CallInout { f, args: xs, kw, target } => {
+        CallInout { f, args: xs, kw, places, after } => {
             s.calls = true;
-            scan_lvalue(target, s);
+            places.iter().for_each(|p| scan_lvalue(&p.lv, s));
             scan(f, s);
             args(xs, s);
             kw.iter().for_each(|(_, x)| scan(x, s));
+            after.iter().for_each(|(_, x)| scan(x, s));
         }
         Tuple(xs) | Vect(xs) => args(xs, s),
         NamedTuple(_, xs) => xs.iter().for_each(|x| scan(x, s)),
@@ -1642,7 +1688,7 @@ impl Classes {
     /// value), copy-on-write checks, type assertions and block arguments.
     pub fn of(f: &Func) -> Classes {
         let mut c = Classes((0..f.nvals).collect());
-        let mut first_arg: HashMap<V, V> = HashMap::new();
+        let mut call_args: HashMap<V, &[V]> = HashMap::new();
         for &b in &f.rpo {
             for inst in &f.blocks[b as usize].insts {
                 match &inst.op {
@@ -1650,11 +1696,16 @@ impl Classes {
                     // a tuple shares its arrays' buffers
                     Op::MkTuple(xs) | Op::MkClosure(_, xs) => xs.iter().for_each(|x| c.union(*x, inst.dst)),
                     Op::Call { args, inout: true, .. } => {
-                        first_arg.insert(inst.dst, args[0]);
+                        call_args.insert(inst.dst, args);
                     }
                     Op::Final(call) => {
-                        if let Some(a) = first_arg.get(call) {
-                            c.union(*a, inst.dst);
+                        if let Some(a) = call_args.get(call) {
+                            c.union(a[0], inst.dst);
+                        }
+                    }
+                    Op::FinalAt(call, k) => {
+                        if let Some(a) = call_args.get(call) {
+                            c.union(a[*k as usize], inst.dst);
                         }
                     }
                     _ => {}
@@ -1686,9 +1737,14 @@ pub fn updated_params(f: &Func) -> Vec<bool> {
     let mut c = Classes::of(f);
     let mut upd = std::collections::HashSet::new();
     for &b in &f.rpo {
+        let mut args_of: HashMap<V, &[V]> = HashMap::new();
         for inst in &f.blocks[b as usize].insts {
             let a = match &inst.op {
-                Op::Call { args, inout: true, .. } => Some(args[0]),
+                Op::Call { args, inout: true, .. } => {
+                    args_of.insert(inst.dst, args);
+                    Some(args[0])
+                }
+                Op::FinalAt(call, k) => args_of.get(call).map(|a| a[*k as usize]),
                 op => op.updates(),
             };
             if let Some(a) = a {

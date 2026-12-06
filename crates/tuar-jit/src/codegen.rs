@@ -58,11 +58,13 @@ fn ty_types(t: Ty) -> Vec<Type> {
     }
 }
 
-/// Types a native function returns: the result, then (in-out) the final in-out argument.
+/// Types a native function returns: the result, then (in-out) the final in-out arguments.
 pub fn ret_sig(s: &Spec) -> Vec<Type> {
     let mut v = ty_types(s.t.ret);
-    if s.lam.inout {
-        v.extend(kind_types(s.params[0]));
+    for (k, p) in s.params.iter().enumerate().take(64) {
+        if s.inout >> k & 1 != 0 {
+            v.extend(kind_types(*p));
+        }
     }
     v
 }
@@ -162,8 +164,9 @@ struct Gen<'a, 'b> {
     blocks: Vec<Option<Block>>,
     /// Constant operands (for strength reduction of `^`, `%`, `÷`).
     consts: Vec<Option<Lit>>,
-    /// Final in-out argument returned by each in-out call (read by `Final`).
-    finals: HashMap<V, Vec<Cv>>,
+    /// Final in-out arguments returned by each in-out call, by position (read by `Final`,
+    /// `FinalAt`).
+    finals: HashMap<(V, u32), Vec<Cv>>,
     /// What to release if the instruction being emitted raises.
     unwind: Unwind,
     ctx: Cv,
@@ -433,7 +436,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 }
                 Term::Ret(v, x) => {
                     let mut vals = self.coerce(*v, self.spec.t.ret);
-                    if let Some(x) = x {
+                    for x in x {
                         vals.extend(self.vals[*x as usize].clone());
                     }
                     self.b.ins().return_(&vals);
@@ -762,14 +765,16 @@ impl<'a, 'b> Gen<'a, 'b> {
                             }
                         };
                         let nret = ty_types(callee.t.ret).len();
+                        let fin_kinds: Vec<(u32, Kind)> = callee.params.iter().enumerate().take(64).filter(|(k, _)| callee.inout >> k & 1 != 0).map(|(k, p)| (k as u32, *p)).collect();
                         let mut cargs = vec![self.ctx];
                         cargs.extend(flat);
                         let c = self.b.ins().call(fr, &cargs);
                         let mut res = self.b.inst_results(c).to_vec();
                         self.check_err(true);
-                        let fin = res.split_off(nret);
-                        if !fin.is_empty() {
-                            self.finals.insert(dst, fin);
+                        let mut fin = res.split_off(nret);
+                        for (k, p) in fin_kinds {
+                            let rest = fin.split_off(kind_types(p).len().min(fin.len()));
+                            self.finals.insert((dst, k), std::mem::replace(&mut fin, rest));
                         }
                         res
                     }
@@ -827,7 +832,8 @@ impl<'a, 'b> Gen<'a, 'b> {
                 arr
             }
             Op::TypeAssert(a, _) => self.vals[*a as usize].clone(),
-            Op::Final(c) => self.finals.get(c).cloned().ok_or_else(|| Bail("final value of a call without one".into()))?,
+            Op::Final(c) => self.finals.get(&(*c, 0)).cloned().ok_or_else(|| Bail("final value of a call without one".into()))?,
+            Op::FinalAt(c, k) => self.finals.get(&(*c, *k)).cloned().ok_or_else(|| Bail("final value of a call without one".into()))?,
             Op::Select(c, a, b) => {
                 let c = self.val(*c);
                 let (x, y) = (self.val(*a), self.val(*b));
@@ -1005,7 +1011,7 @@ impl<'a, 'b> Gen<'a, 'b> {
         let res = load(self, ret);
         if inout {
             let fin = load(self, kinds[0]);
-            self.finals.insert(dst, fin);
+            self.finals.insert((dst, 0), fin);
         }
         res
     }

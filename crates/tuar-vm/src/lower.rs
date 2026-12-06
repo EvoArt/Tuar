@@ -120,8 +120,11 @@ pub enum Node {
     Bin(BinOp, u32, Box<Node>, Box<Node>),
     Neg(u32, Box<Node>),
     Call { f: Box<Node>, args: Vec<Arg>, kw: Vec<(Sym, Node)>, cache: CallCache },
-    /// `f!(x, ...)`: `x` is in-out (PLAN.md decision 4).
-    CallInout { f: Box<Node>, args: Vec<Arg>, kw: Vec<(Sym, Node)>, target: LValue },
+    /// `f!(x, ...)`: an in-out call (PLAN.md decision 4). `places` are the arguments that are
+    /// variables; those the callee's in-out set (`Interp::inout_mask`) names are moved into the
+    /// call and written back. `after` writes back other place arguments (`c.v`, `@view a[i]`),
+    /// evaluated into temporaries that are among `places`, when the callee's set names them.
+    CallInout { f: Box<Node>, args: Vec<Arg>, kw: Vec<(Sym, Node)>, places: Vec<InoutPlace>, after: Vec<(u32, Node)> },
     Tuple(Vec<Arg>),
     NamedTuple(Vec<Sym>, Vec<Node>),
     Vect(Vec<Arg>),
@@ -169,6 +172,35 @@ pub enum Node {
     TypeVal(Type),
 }
 
+/// An argument of an in-out call that is a variable: the argument in position `pos` (counting
+/// from 0) reads `lv`; `root` is the variable whose value the argument is part of (`lv` itself, or
+/// for a temporary standing in for `c.v`, `c`), for the check that no two in-out arguments
+/// overlap (`name`: its name, for the message).
+#[derive(Clone)]
+pub struct InoutPlace {
+    pub pos: u32,
+    pub lv: LValue,
+    pub root: Option<LValue>,
+    pub name: Sym,
+}
+
+/// The function a parameter is passed to in an in-out call, at a position other than the first:
+/// whether that changes the parameter depends on the callee's in-out set (`Interp::inout_mask`).
+#[derive(Clone, Copy, Debug)]
+pub enum DepCallee {
+    Global(u32),
+    Func(u32),
+    /// A local closure or any other value: assumed to change it.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct InoutDep {
+    pub param: u32,
+    pub callee: DepCallee,
+    pub pos: u32,
+}
+
 pub enum PathRoot {
     Var(LValue),
     /// Not a variable that can be written (a captured one, by name, or any other expression: ""):
@@ -187,8 +219,11 @@ pub enum PathOp {
     Index { idx: Vec<Node>, val: Node, broadcast: bool },
     Field { field: Sym, val: Node },
     Broadcast { val: Node },
-    /// In-out call; the first argument is the place.
-    Call { f: Node, rest: Vec<Arg>, kw: Vec<(Sym, Node)> },
+    /// In-out call; the first argument is the place. `places` and `after` are those of
+    /// `Node::CallInout` for the other arguments (`places` also lists the path's root at 0).
+    Call { f: Node, rest: Vec<Arg>, kw: Vec<(Sym, Node)>, places: Vec<InoutPlace>, after: Vec<(u32, Node)> },
+    /// Replace the value at the place (an in-out argument's write-back).
+    Replace { val: Node },
 }
 
 impl PathOp {
@@ -198,11 +233,12 @@ impl PathOp {
                 idx.iter().for_each(|n| g(n));
                 g(val)
             }
-            PathOp::Field { val, .. } | PathOp::Broadcast { val } => g(val),
-            PathOp::Call { f, rest, kw } => {
+            PathOp::Field { val, .. } | PathOp::Broadcast { val } | PathOp::Replace { val } => g(val),
+            PathOp::Call { f, rest, kw, after, .. } => {
                 g(f);
                 rest.iter().for_each(|a| g(&a.node));
                 kw.iter().for_each(|(_, n)| g(n));
+                after.iter().for_each(|(_, n)| g(n));
             }
         }
     }
@@ -232,7 +268,18 @@ pub struct Lambda {
     pub kwrest: Option<u32>,
     pub nslots: usize,
     pub body: Node,
+    /// A `!` function with parameters: its first parameter is in-out.
     pub inout: bool,
+    /// In-out parameters found in the body (bit k: parameter k): the first of a `!` function, and
+    /// the others that the body changes in place (`x[i] = v`, `x.f = v`, `x .= v`, `g!(x, ...)`,
+    /// nested places rooted at `x`) and never reassigns. Only for `!` functions.
+    pub inout_own: u64,
+    /// Parameters (other than the first) passed to in-out calls at other positions: in-out if the
+    /// callee's in-out set has that position (resolved by `Interp::inout_mask`).
+    pub inout_deps: Vec<InoutDep>,
+    /// Parameters other than the first that the body reassigns: an in-out call hands back the
+    /// value passed in, not the parameter's final value.
+    pub inout_rebound: u64,
     pub slot_names: Vec<Sym>,
     pub line: u32,
     /// The file it was defined in (empty in the standard library).
@@ -520,6 +567,9 @@ impl<'a> Lowerer<'a> {
             nslots: sc.slot_names.len(),
             body,
             inout: false,
+            inout_own: 0,
+            inout_deps: Vec::new(),
+            inout_rebound: 0,
             slot_names: sc.slot_names,
             line,
             file: self.it.file_sym(),
@@ -638,6 +688,8 @@ impl<'a> Lowerer<'a> {
             cap_slots.push(*slot);
             cap_nodes.push(self.read_var(n)?);
         }
+        let vararg = params.last().is_some_and(|p| p.vararg);
+        let (inout_own, inout_rebound, inout_deps) = if is_inout(name) && !params.is_empty() { inout_params(&body, params.len() as u32 - vararg as u32) } else { (0, 0, Vec::new()) };
         let lam = Lambda {
             name: Rc::from(name),
             nparams: params.len(),
@@ -649,6 +701,9 @@ impl<'a> Lowerer<'a> {
             body,
             // `f!(x, ...)` writes its first argument back (there is none in `f!()`)
             inout: is_inout(name) && !params.is_empty(),
+            inout_own,
+            inout_deps,
+            inout_rebound,
             slot_names: sc.slot_names,
             line,
             file: self.it.file_sym(),
@@ -1610,24 +1665,8 @@ impl<'a> Lowerer<'a> {
             }
             // in-out call: `f!(x, ...)` with `x` a variable or a nested place (`f!(c.v, ...)`)
             if is_inout(name) {
-                let first = args.iter().position(|x| !x.is_head("parameters"));
-                match first.map(|k| &args[k]) {
-                    Some(Expr::Sym(target)) if !self.is_captured(target) => {
-                        let target = target.clone();
-                        let fnode = self.callee_var(name)?;
-                        let (largs, kw) = self.lower_args(args)?;
-                        let lv = self.index_target(&target)?;
-                        return Ok(Node::CallInout { f: Box::new(fnode), args: largs, kw, target: lv });
-                    }
-                    Some(x) if self.is_place(x)? => {
-                        let f = self.callee_var(name)?;
-                        let mut rest = args.to_vec();
-                        rest.remove(first.unwrap());
-                        let (rest, kw) = self.lower_args(&rest)?;
-                        let (root, steps) = self.lower_path(x)?;
-                        return Ok(Self::set_path(root, steps, PathOp::Call { f, rest, kw }));
-                    }
-                    _ => {}
+                if let Some(n) = self.lower_inout_call(name, args)? {
+                    return Ok(n);
                 }
             }
         }
@@ -1673,6 +1712,86 @@ impl<'a> Lowerer<'a> {
         };
         let (largs, kw) = self.lower_args(args)?;
         Ok(Node::Call { f: Box::new(fnode), args: largs, kw, cache: CallCache::default() })
+    }
+
+    /// `f!(args...)`: the first argument is in-out, and so is any other that `f!` changes
+    /// (`Interp::inout_mask`, known when the call runs). Arguments that are places can be written
+    /// back: variables (moved into the call), and nested places (`c.v`, `a[i]`, `@view a[r]`),
+    /// read into a temporary that is written back through the path. `None`: no argument is a
+    /// place (a plain call).
+    fn lower_inout_call(&mut self, name: &str, args: &[Expr]) -> LResult<Option<Node>> {
+        let positional: Vec<usize> = (0..args.len()).filter(|&k| !args[k].is_head("parameters") && !args[k].is_head("kw")).collect();
+        let Some(&first) = positional.first() else { return Ok(None) };
+        // places after a splatted argument have no known position
+        let nplace = positional.iter().position(|&k| args[k].is_head("...")).unwrap_or(positional.len());
+        let first_path = match &args[first] {
+            Expr::Sym(s) => self.is_captured(s),
+            x => nplace > 0 && self.is_place(x)?,
+        };
+        let any_place = |lw: &mut Self| -> LResult<bool> {
+            for &k in &positional[..nplace] {
+                if lw.is_place(&args[k])? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if !any_place(self)? {
+            return Ok(None);
+        }
+        let fnode = self.callee_var(name)?;
+        let (mut pre, mut tmps) = (Vec::new(), Vec::new());
+        let (mut places, mut after) = (Vec::new(), Vec::new());
+        // the other arguments, in order; places get a slot
+        let mut rest: Vec<Expr> = Vec::with_capacity(args.len());
+        for (k, x) in args.iter().enumerate() {
+            let pos = positional.iter().position(|&p| p == k);
+            let Some(pos) = pos.filter(|&p| p < nplace && (p > 0 || !first_path)) else {
+                if pos != Some(0) || !first_path {
+                    rest.push(x.clone());
+                }
+                continue;
+            };
+            // (a module global other than the first argument, inside a function, is read only:
+            // compiled code may treat it as a constant)
+            let toplevel = self.fns.last().is_none_or(|f| f.toplevel);
+            match x {
+                Expr::Sym(s) if !self.is_captured(s) && (pos == 0 || toplevel || self.is_local(s)) => {
+                    let lv = self.index_target(s)?;
+                    places.push(InoutPlace { pos: pos as u32, lv, root: Some(lv), name: Rc::from(s.as_str()) });
+                    rest.push(x.clone());
+                }
+                Expr::Sym(s) if !self.is_captured(s) => rest.push(x.clone()),
+                x if pos > 0 && self.is_place(x)? => {
+                    // read into a temporary; write back through the path if the callee changes it
+                    let (root, steps) = self.lower_path(x)?;
+                    let v = self.lower(x)?;
+                    let (tname, t) = self.temp();
+                    pre.push(Node::SetLocal(t, Box::new(v)));
+                    tmps.push(t);
+                    let root_lv = match &root {
+                        PathRoot::Var(lv) => Some(*lv),
+                        PathRoot::Value(..) => None,
+                    };
+                    places.push(InoutPlace { pos: pos as u32, lv: LValue::Local(t), root: root_lv, name: Rc::from(place_root_name(x)) });
+                    after.push((pos as u32, Self::set_path(root, steps, PathOp::Replace { val: Node::Local(t) })));
+                    rest.push(Expr::Sym(tname));
+                }
+                _ => rest.push(x.clone()),
+            }
+        }
+        let call = if first_path {
+            let (rest, kw) = self.lower_args(&rest)?;
+            let (root, steps) = self.lower_path(&args[first])?;
+            if let PathRoot::Var(lv) = &root {
+                places.insert(0, InoutPlace { pos: 0, lv: *lv, root: Some(*lv), name: Rc::from(place_root_name(&args[first])) });
+            }
+            Self::set_path(root, steps, PathOp::Call { f: fnode, rest, kw, places, after })
+        } else {
+            let (largs, kw) = self.lower_args(&rest)?;
+            Node::CallInout { f: Box::new(fnode), args: largs, kw, places, after }
+        };
+        Ok(Some(with_temps(pre, tmps, call)))
     }
 
     /// The function an in-out call calls: `#map!` is a hidden builtin.
@@ -2785,6 +2904,83 @@ pub(crate) fn collect_lhs(lhs: &Expr, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+/// The variable at the root of a place expression (`c` in `c.v[i]`), for messages.
+fn place_root_name(e: &Expr) -> &str {
+    match e {
+        Expr::Sym(s) => s,
+        Expr::Node(h, a) if (h == "." || h == "ref") && !a.is_empty() => place_root_name(&a[0]),
+        _ => match view_of(e) {
+            Some(a) if !a.is_empty() => place_root_name(&a[0]),
+            _ => "?",
+        },
+    }
+}
+
+/// The in-out parameters a `!` function's body shows (`Lambda::inout_own`, `inout_rebound`,
+/// `inout_deps`), for its `np` positional parameters (slots `0..np`).
+fn inout_params(body: &Node, np: u32) -> (u64, u64, Vec<InoutDep>) {
+    fn bit(s: u32, np: u32) -> u64 {
+        if s < np && s < 64 { 1 << s } else { 0 }
+    }
+    fn pat(p: &Pattern, np: u32, out: &mut u64) {
+        match p {
+            Pattern::Slot(s) => *out |= bit(*s, np),
+            Pattern::Tuple(ps) => ps.iter().for_each(|p| pat(p, np, out)),
+        }
+    }
+    fn callee(f: &Node) -> DepCallee {
+        match f {
+            Node::Global(g) => DepCallee::Global(*g),
+            Node::Const(Value::Func(fid)) => DepCallee::Func(*fid),
+            _ => DepCallee::Unknown,
+        }
+    }
+    fn places(ps: &[InoutPlace], f: &Node, np: u32, own: &mut u64, deps: &mut Vec<InoutDep>) {
+        for p in ps {
+            if let LValue::Local(s) = p.lv {
+                if bit(s, np) == 0 {
+                    continue;
+                }
+                if p.pos == 0 {
+                    *own |= bit(s, np);
+                } else {
+                    deps.push(InoutDep { param: s, callee: callee(f), pos: p.pos });
+                }
+            }
+        }
+    }
+    fn walk(n: &Node, np: u32, own: &mut u64, reb: &mut u64, deps: &mut Vec<InoutDep>) {
+        let local = |lv: &LValue| if let LValue::Local(s) = lv { bit(*s, np) } else { 0 };
+        match n {
+            Node::SetLocal(s, _) | Node::ForRange { slot: s, .. } => *reb |= bit(*s, np),
+            Node::ForIter { pat: p, .. } => pat(p, np, reb),
+            Node::Comprehension { specs, .. } => specs.iter().for_each(|(p, _)| pat(p, np, reb)),
+            Node::Destructure { targets, .. } => targets.iter().for_each(|t| *reb |= local(t)),
+            Node::Try { var: Some(v), .. } => *reb |= local(v),
+            Node::SetIndex { target, .. } | Node::BroadcastAssign { target, .. } => *own |= local(target),
+            Node::SetField { target: Some(t), .. } => *own |= local(t),
+            Node::SetPath { root, op, .. } => {
+                if let PathRoot::Var(lv) = root {
+                    *own |= local(lv);
+                }
+                if let PathOp::Call { f, places: ps, .. } = &**op {
+                    places(ps, f, np, own, deps);
+                }
+            }
+            Node::CallInout { f, places: ps, .. } => places(ps, f, np, own, deps),
+            _ => {}
+        }
+        n.for_each_child(&mut |c| walk(c, np, own, reb, deps));
+    }
+    let (mut own, mut reb, mut deps) = (0, 0, Vec::new());
+    walk(body, np, &mut own, &mut reb, &mut deps);
+    // the first parameter is in-out whatever the body does
+    reb &= !1;
+    own = (own & !reb) | 1;
+    deps.retain(|d| bit(d.param, np) & reb == 0);
+    (own, reb, deps)
 }
 
 /// Is `name` an in-out `f!` function (whose first argument is written back)? Not the operator `!`.

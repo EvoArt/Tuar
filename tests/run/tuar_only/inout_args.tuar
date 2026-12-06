@@ -1,0 +1,52 @@
+# In-out arguments beyond the first: what differs from Julia.
+
+function two!(a, b)
+    a[1] = 1
+    b[1] = 2
+    nothing
+end
+
+# one variable in two in-out arguments: Julia would alias them, Tuar refuses
+v = [0, 0]
+try
+    two!(v, v)
+catch e
+    println(sprint(showerror, e))
+end
+println(v)
+function inner(v)
+    two!(v, v)
+end
+try
+    inner([0, 0])
+catch e
+    println(sprint(showerror, e))
+end
+
+# ... also two places with the same root
+mutable struct M
+    a::Vector{Int}
+    b::Vector{Int}
+end
+mm = M([0], [0])
+try
+    two!(mm.a, mm.b)
+catch e
+    println(sprint(showerror, e))
+end
+
+# the same variable where only one argument is in-out: the other gets the value before the call
+first_only!(a, b) = (a[1] = b[1] + 10; nothing)
+w = [1, 2]
+first_only!(w, w)
+println(w)
+
+# an expression in an in-out position: nothing to write back
+two!(zeros(Int, 1), v)
+println(v)
+
+# a non-`!` function still changes only its own copy
+notinout(a, b) = (b[1] = 99; nothing)
+z = [0]
+notinout(1, z)
+println(z)

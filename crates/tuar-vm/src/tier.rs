@@ -679,7 +679,7 @@ impl Kind {
 }
 
 /// Entry point: `entry(ctx, args, ret)`; `args` holds the flattened arguments, `ret` receives the
-/// flattened result followed (in-out functions) by the final value of the first argument.
+/// flattened result followed (in-out functions) by the final values of the in-out arguments.
 pub type EntryFn = unsafe extern "C" fn(*mut JitCtx, *const u64, *mut u64);
 
 /// A compiled specialisation of a method, callable from the interpreter.
@@ -690,9 +690,10 @@ pub struct NativeEntry {
     /// (copy-on-write, as T0 would before writing) and gives it up.
     pub owned: Vec<bool>,
     pub ret: Kind,
-    /// `!` function: native code hands back the final value of the first argument (also when it
-    /// raises), which the caller writes back to its variable.
-    pub inout: bool,
+    /// `!` function: its in-out arguments (bit k: argument k, `Interp::inout_mask`). Native code
+    /// hands back their final values, which the caller writes back to its variables; the first
+    /// argument's also when it raises.
+    pub inout: u64,
     /// Signature, e.g. `f(::Float64)` (profiler, logs).
     pub name: String,
 }
@@ -933,16 +934,18 @@ pub fn is_hot(lam: &Lambda, fid: u32, it: &Interp) -> bool {
 
 impl Interp {
     /// Tier-up hook, called by `call_fid` once method `m` has been selected. `None`: run in T0.
-    pub(crate) fn tier_call(&mut self, fid: u32, m: u32, key: u64, args: &mut Vec<Value>) -> Option<R> {
-        self.tier_call_lam(None, fid, m, key, 0, args)
+    /// `out`: an in-out call's set (`call_native_out`).
+    pub(crate) fn tier_call(&mut self, fid: u32, m: u32, key: u64, args: &mut Vec<Value>, out: u64) -> Option<R> {
+        self.tier_call_lam(None, fid, m, key, 0, args, out)
     }
 
     /// `tier_call` of a closure (its captured values follow its arguments in `args`).
     pub(crate) fn tier_call_closure(&mut self, c: &Rc<Closure>, key: u64, caps: u32, args: &mut Vec<Value>) -> Option<R> {
-        self.tier_call_lam(Some(c), closure_fid(&c.lambda), 0, key, caps, args)
+        self.tier_call_lam(Some(c), closure_fid(&c.lambda), 0, key, caps, args, 0)
     }
 
-    fn tier_call_lam(&mut self, clo: Option<&Rc<Closure>>, fid: u32, m: u32, key: u64, caps: u32, args: &mut Vec<Value>) -> Option<R> {
+    #[allow(clippy::too_many_arguments)]
+    fn tier_call_lam(&mut self, clo: Option<&Rc<Closure>>, fid: u32, m: u32, key: u64, caps: u32, args: &mut Vec<Value>, out: u64) -> Option<R> {
         let epoch = self.epoch;
         let state = {
             let lam: &Lambda = match clo {
@@ -1020,11 +1023,11 @@ impl Interp {
         };
         if let Some(p) = &mut self.prof {
             p.enter(crate::prof::Where::T1, Rc::as_ptr(&ne) as usize, || ne.name.clone());
-            let r = self.call_native(&ne, args);
+            let r = self.call_native_out(&ne, args, out);
             self.prof.as_mut().unwrap().exit();
             return Some(r);
         }
-        Some(self.call_native(&ne, args))
+        Some(self.call_native_out(&ne, args, out))
     }
 
     /// `f(::T1, ::T2)` for messages.
@@ -1036,14 +1039,22 @@ impl Interp {
 
     /// Call native code with interpreter values.
     pub fn call_native(&mut self, ne: &NativeEntry, args: &mut Vec<Value>) -> R {
+        self.call_native_out(ne, args, 0)
+    }
+
+    /// `call_native` for an in-out call with set `out`: on return `args[k]` holds the new value
+    /// of each argument `k` in it (as passed in, for one the function does not hand back).
+    pub fn call_native_out(&mut self, ne: &NativeEntry, args: &mut Vec<Value>, out: u64) -> R {
         let mut words = std::mem::take(&mut self.native_words);
         words.clear();
         for (i, a) in args.iter_mut().enumerate() {
             let k = ne.params[i];
             match a {
                 a @ Value::Arr(_) if k.is_array() && ne.owned[i] => {
-                    // hand over a unique reference (T0 copies on write the same way)
-                    let Value::Arr(mut rc) = std::mem::replace(a, Value::Nothing) else { unreachable!() };
+                    // hand over a unique reference (T0 copies on write the same way); keep one that
+                    // the caller wants back but the function does not hand back
+                    let keep = i < 64 && out >> i & 1 != 0 && ne.inout >> i & 1 == 0;
+                    let Value::Arr(mut rc) = (if keep { a.clone() } else { std::mem::replace(a, Value::Nothing) }) else { unreachable!() };
                     Rc::make_mut(&mut rc);
                     let data = arr_data_ptr(&rc);
                     let dims = rc.dims.clone();
@@ -1054,7 +1065,7 @@ impl Interp {
                 a => k.push_words(a, &mut words),
             }
         }
-        let nret = ne.ret.words() + if ne.inout { ne.params[0].words() } else { 0 };
+        let nret = ne.ret.words() + (0..ne.params.len().min(64)).filter(|k| ne.inout >> k & 1 != 0).map(|k| ne.params[k].words()).sum::<usize>();
         let mut small = [0u64; 16];
         let mut big = Vec::new();
         let ret: &mut [u64] = if nret <= small.len() {
@@ -1079,11 +1090,11 @@ impl Interp {
         self.jit_ctx.stack_limit = saved_limit;
         if self.jit_ctx.err != 0 {
             self.jit_ctx.err = 0;
-            if ne.inout {
+            if ne.inout & 1 != 0 {
                 let p = std::mem::replace(&mut self.jit_ctx.final_, 0) as *const Array;
                 assert!(!p.is_null(), "in-out native function raised without handing back its argument");
                 // SAFETY: native code handed over a reference to a live array.
-                *args = vec![Value::Arr(unsafe { Rc::from_raw(p) })];
+                args[0] = Value::Arr(unsafe { Rc::from_raw(p) });
             }
             let e = self.jit_ctx.error.take().unwrap_or_else(|| TuarError::new("native code failed", self.line));
             return Err(Ctrl::Err(Box::new(e)));
@@ -1092,8 +1103,12 @@ impl Interp {
         let take_arr = |p: u64| Value::Arr(unsafe { Rc::from_raw(p as *const Array) });
         // SAFETY: native code returned a flattened value of kind `ne.ret` (references for us)
         let v = unsafe { ne.ret.from_words(ret, true) };
-        if ne.inout {
-            *args = vec![take_arr(ret[ne.ret.words()])];
+        let mut at = ne.ret.words();
+        for k in 0..ne.params.len().min(64) {
+            if ne.inout >> k & 1 != 0 {
+                args[k] = take_arr(ret[at]);
+                at += ne.params[k].words();
+            }
         }
         Ok(v)
     }
@@ -1140,10 +1155,16 @@ impl Node {
                 f(iter);
                 f(body)
             }
-            Call { f: g, args, kw, .. } | CallInout { f: g, args, kw, .. } => {
+            Call { f: g, args, kw, .. } => {
                 f(g);
                 args.iter().for_each(|a| f(&a.node));
                 kw.iter().for_each(|(_, n)| f(n));
+            }
+            CallInout { f: g, args, kw, after, .. } => {
+                f(g);
+                args.iter().for_each(|a| f(&a.node));
+                kw.iter().for_each(|(_, n)| f(n));
+                after.iter().for_each(|(_, n)| f(n));
             }
             Tuple(args) | Vect(args) => args.iter().for_each(|a| f(&a.node)),
             NamedTuple(_, vs) => vs.iter().for_each(|n| f(n)),

@@ -85,7 +85,7 @@ impl<'a> Fwd<'a> {
                         let k = tuar_vm::tier::tuple_kind(&[self.pk(y).unwrap_or(Kind::Float), self.g.kind(ty).unwrap_or(Kind::Float)]);
                         self.g.emit(Op::MkTuple(vec![y, ty]), Some(k))
                     };
-                    self.g.set_term(Term::Ret(r, None));
+                    self.g.set_term(Term::Ret(r, vec![]));
                 }
                 Term::Jump(_) | Term::Br(..) => {
                     let edges: Vec<Edge> = term.edges().into_iter().cloned().collect();

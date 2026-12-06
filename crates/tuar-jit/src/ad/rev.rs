@@ -346,6 +346,7 @@ impl<'a> Rev<'a> {
             for inst in &p.blocks[b as usize].insts {
                 let a = match &inst.op {
                     Op::Call { args, inout: true, .. } => Some(args[0]),
+                    Op::FinalAt(c, k) => p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.dst == *c).and_then(|i| if let Op::Call { args, .. } = &i.op { args.get(*k as usize).copied() } else { None }),
                     op => op.updates(),
                 };
                 if let Some(a) = a {
@@ -1102,7 +1103,7 @@ impl<'a> Rev<'a> {
         let gk = self.g.kind(grad);
         let tk = tuar_vm::tier::tuple_kind(&[ret_k, gk.unwrap_or(Kind::Float)]);
         let r = self.g.emit(Op::MkTuple(vec![y, grad]), Some(tk));
-        self.g.set_term(Term::Ret(r, None));
+        self.g.set_term(Term::Ret(r, vec![]));
         // the tape: each forward block pushes what its reverse block pops
         for c in 0..nb {
             let saved = std::mem::take(&mut self.saved[c]);
@@ -1990,7 +1991,7 @@ pub fn op_desc(op: &Op) -> String {
         Op::GetField(_, f) => format!("the field access .{f}"),
         Op::NewStruct(..) => "a struct".into(),
         Op::MkTuple(_) | Op::MkClosure(..) | Op::Part(..) => "a tuple or closure".into(),
-        Op::Final(_) => "an in-out call (`f!`)".into(),
+        Op::Final(_) | Op::FinalAt(..) => "an in-out call (`f!`)".into(),
         Op::Select(..) => "`ifelse`".into(),
         Op::Bin(op, ..) => format!("the operator {}", op.name()),
         Op::Index(..) | Op::Elt(..) => "indexing".into(),

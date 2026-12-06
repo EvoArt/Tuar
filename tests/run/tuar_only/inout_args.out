@@ -1,0 +1,7 @@
+`v` is passed to two in-out arguments of `two!` (1 and 2): each in-out argument must be a different variable (pass a copy to one of them)
+[0, 0]
+`v` is passed to two in-out arguments of `two!` (1 and 2): each in-out argument must be a different variable (pass a copy to one of them)
+`mm` is passed to two in-out arguments of `two!` (1 and 2): each in-out argument must be a different variable (pass a copy to one of them)
+[11, 2]
+[2, 0]
+[0]

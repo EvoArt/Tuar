@@ -95,7 +95,6 @@ fn mutation_warnings() {
     one("function fill_it(a)\n a[1] = 99\n nothing\nend\n", "`fill_it` changes its argument `a`");
     one("f(a) = (a .= 0; nothing)\n", "Rename it `f!`");
     one("f(a::Vector{Float64}) = (push!(a, 1.0); 3)\n", "argument `a`");
-    one("function f!(x, y)\n y[1] = x[1]\n x\nend\n", "`f!` changes its argument `y`");
     one("g(x) = foreach(v -> v[1] = 0, x)\n", "this function changes its argument `v`");
     one("function f(x)\n y = @view x[1:2]\n y[1] = 0\n x\nend\n", "`y` is a view");
     one("f(d::Dict) = (d[1] = 2; length(d))\n", "argument `d`");
@@ -108,6 +107,8 @@ fn mutation_warnings() {
         "function f(a)\n a[1] = 99\n a\nend\n",
         "function f(a)\n a[1] = 99\n return (a, 1)\nend\n",
         "function f!(a, n)\n a[1] = n\nend\n",
+        // a `!` function writes back every argument it changes
+        "function f!(x, y)\n y[1] = x[1]\n x\nend\n",
         "mutable struct P\n n::Int\nend\nfunction step(p)\n p.n += 1\n nothing\nend\n",
         "function f(a)\n b = copy(a)\n b[1] = 0\n b\nend\n",
         "function f(a)\n a = copy(a)\n a[1] = 0\n sum(a)\nend\n",

@@ -95,6 +95,9 @@ pub enum Op {
     Bail(Rc<str>),
     /// The final value of the in-out argument of the call that defines the operand.
     Final(V),
+    /// The final value of in-out argument `k` (not the first) of the call that defines the
+    /// operand (the callee's `Func::inout_more` has `k`).
+    FinalAt(V, u32),
     /// Number of elements of an array.
     Len(V),
     /// `a[i]` (linear) / `a[i, j]` where the indices are known to be in bounds: no check.
@@ -170,6 +173,7 @@ impl Op {
             | Op::TypeAssert(a, _)
             | Op::Check(_, a)
             | Op::Final(a)
+            | Op::FinalAt(a, _)
             | Op::Inc(a)
             | Op::Dec(a)
             | Op::Unique(a)
@@ -196,6 +200,7 @@ impl Op {
             | Op::TypeAssert(a, _)
             | Op::Check(_, a)
             | Op::Final(a)
+            | Op::FinalAt(a, _)
             | Op::Inc(a)
             | Op::Dec(a)
             | Op::Unique(a)
@@ -293,8 +298,9 @@ pub enum Term {
     Jump(Edge),
     /// Branch on a Bool.
     Br(V, Edge, Edge),
-    /// Return a value; in-out functions also hand back the final value of their in-out argument.
-    Ret(V, Option<V>),
+    /// Return a value; in-out functions also hand back the final values of their in-out
+    /// arguments (`Func::inout_mask`, in order).
+    Ret(V, Vec<V>),
 }
 
 impl Term {
@@ -316,7 +322,7 @@ impl Term {
     pub fn uses(&self) -> Vec<V> {
         match self {
             Term::Br(c, ..) => vec![*c],
-            Term::Ret(v, x) => std::iter::once(*v).chain(*x).collect(),
+            Term::Ret(v, x) => std::iter::once(*v).chain(x.iter().copied()).collect(),
             _ => vec![],
         }
     }
@@ -325,7 +331,7 @@ impl Term {
             Term::Br(c, ..) => *c = f(*c),
             Term::Ret(v, x) => {
                 *v = f(*v);
-                if let Some(x) = x {
+                for x in x {
                     *x = f(*x);
                 }
             }
@@ -359,6 +365,9 @@ pub struct Func {
     pub calls_user: bool,
     /// `!` function: the caller takes back the final value of the first parameter.
     pub inout: bool,
+    /// Other in-out parameters (bit k: parameter k; `Interp::inout_mask`): the caller takes back
+    /// their final values too.
+    pub inout_more: u64,
     /// Unrolled loop bodies (candidates for SIMD code).
     pub unrolled: Vec<Unrolled>,
     /// Non-constant globals the function reads, passed as its last parameters (only when built
@@ -378,6 +387,11 @@ pub struct Unrolled {
 }
 
 impl Func {
+    /// The in-out parameters (bit k: parameter k).
+    pub fn inout_mask(&self) -> u64 {
+        self.inout as u64 | self.inout_more
+    }
+
     pub fn term(&self, b: B) -> &Term {
         self.blocks[b as usize].term.as_ref().unwrap_or(&Term::Unreachable)
     }
@@ -467,6 +481,7 @@ impl Func {
                     Op::MkClosure(lam, xs) => format!("closure {}[{}]", lam.name, list(xs)),
                     Op::Bail(why) => format!("unsupported: {why}"),
                     Op::Final(c) => format!("final {}", name(*c)),
+                    Op::FinalAt(c, k) => format!("final {} #{}", name(*c), k + 1),
                     Op::Len(a) => format!("length({})", name(*a)),
                     Op::Elt(a, idx) => format!("elt {}[{}]", name(*a), list(idx)),
                     Op::Index(a, idx) => format!("{}[{}]", name(*a), list(idx)),
@@ -517,8 +532,8 @@ impl Func {
                 Term::Unreachable => "unreachable".to_string(),
                 Term::Jump(e) => format!("jump {}", edge(e)),
                 Term::Br(c, a, e) => format!("br {}, {}, {}", name(*c), edge(a), edge(e)),
-                Term::Ret(v, None) => format!("return {}", name(*v)),
-                Term::Ret(v, Some(x)) => format!("return {} (final {})", name(*v), name(*x)),
+                Term::Ret(v, x) if x.is_empty() => format!("return {}", name(*v)),
+                Term::Ret(v, x) => format!("return {} (final {})", name(*v), x.iter().map(|x| name(*x)).collect::<Vec<_>>().join(", ")),
             };
             let _ = writeln!(out, "    {t}");
         }

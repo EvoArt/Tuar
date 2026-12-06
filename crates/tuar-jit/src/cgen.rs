@@ -646,6 +646,9 @@ fn emit_spec(jit: &Jit, it: &Interp, sid: usize, types: &mut Types) -> Result<(S
             }
         }
     }
+    if s.inout > 1 {
+        return Err(vec![(s.lam.line, "an in-out argument other than the first".into())]);
+    }
     let ret = kind_of(s.t.ret);
     let rty = if s.lam.inout {
         let r = types.ctype(ret);
@@ -876,8 +879,8 @@ impl<'a> Em<'a> {
                     let ret = s.t.ret;
                     let r = self.coerce(v, ret);
                     if self.inout {
-                        let fin = match x {
-                            Some(x) => self.v(x),
+                        let fin = match x.first() {
+                            Some(x) => self.v(*x),
                             None => "0".into(),
                         };
                         let rty = self.rty.clone();
@@ -1024,6 +1027,7 @@ impl<'a> Em<'a> {
             }
             Op::TypeAssert(a, _) => self.set(dst, &format!("v{a}")),
             Op::Final(c) => self.set(dst, &format!("fin{c}")),
+            Op::FinalAt(..) => self.unsupported("an in-out argument other than the first".to_string()),
             Op::Fill(v, dims) => {
                 let e = match self.kind(*v) {
                     Kind::Float => {
@@ -1246,6 +1250,9 @@ impl<'a> Em<'a> {
                 let call = format!("jf{csid}(c{}{})", if cargs.is_empty() { "" } else { ", " }, cargs.join(", "));
                 let fail = self.fail();
                 let l = self.loc();
+                if callee.inout > 1 {
+                    return self.unsupported(format!("`{name}` has an in-out argument other than the first"));
+                }
                 if callee.lam.inout {
                     self.finals.insert(dst);
                     self.w(&format!("{{ jr{csid} r_ = {call}; if (c->err) {{ jrt_trace(c, {l}); {fail} }} v{dst} = r_.r; fin{dst} = r_.fin; }}"));

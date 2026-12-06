@@ -811,17 +811,22 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
         // `f!(x)` hands its final `x` back; only supported when `x` is an array updated in place
         return bail("in-out function with a scalar first argument");
     }
+    if params.iter().enumerate().take(64).any(|(k, p)| f.inout_more >> k & 1 != 0 && !p.is_array()) {
+        return bail("in-out function with an in-out argument that is not an array");
+    }
     let mut t = Typed { tys: vec![Ty::Bottom; f.nvals as usize], ret: Ty::Bottom, targets: vec![None; f.ncalls as usize], cst: vec![Cst::Unk; f.nvals as usize], ret_cst: Cst::Unk, reach: Vec::new() };
     for (p, k) in f.blocks[0].params.iter().zip(params) {
         t.tys[*p as usize] = Ty::K(*k);
         t.cst[*p as usize] = comptime::kind_lit(*k).map_or(Cst::Var, Cst::Lit);
     }
-    // in-out calls: call value -> its in-out argument
+    // in-out calls: (call value, position) -> its in-out argument
     let mut finals = HashMap::new();
     for &b in &f.rpo {
         for inst in &f.blocks[b as usize].insts {
             if let Op::Call { args, inout: true, .. } = &inst.op {
-                finals.insert(inst.dst, args[0]);
+                for (k, a) in args.iter().enumerate() {
+                    finals.insert((inst.dst, k as u32), *a);
+                }
             }
         }
     }
@@ -980,7 +985,7 @@ fn call_ty(it: &Interp, jit: &mut Jit, fv: &Value, ks: Vec<Kind>, lits: &[Option
     })
 }
 
-fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V, V>) -> IResult<(Ty, Cst)> {
+fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V, u32), V>) -> IResult<(Ty, Cst)> {
     let lits = |t: &Typed, vs: &[V]| -> Vec<Option<Lit>> { vs.iter().map(|v| t.cst[*v as usize].lit()).collect() };
     match op {
         Op::Call { f, args, site, inout, .. } => {
@@ -1101,7 +1106,7 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V,
     Ok((ty, cst))
 }
 
-fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<V, V>) -> IResult<Ty> {
+fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V, u32), V>) -> IResult<Ty> {
     let tys = &t.tys;
     let ty = |v: &V| tys[*v as usize];
     let need_bool = |x: Ty| match x {
@@ -1185,7 +1190,12 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             need_bool(ty(b))?;
             Ty::K(Kind::Bool)
         }
-        Op::Final(c) => match (finals.get(c), ty(c)) {
+        Op::Final(c) => match (finals.get(&(*c, 0)), ty(c)) {
+            (_, Ty::Bottom) => Ty::Bottom,
+            (Some(a), _) => ty(a),
+            (None, _) => return bail("final value of a non-in-out call"),
+        },
+        Op::FinalAt(c, k) => match (finals.get(&(*c, *k)), ty(c)) {
             (_, Ty::Bottom) => Ty::Bottom,
             (Some(a), _) => ty(a),
             (None, _) => return bail("final value of a non-in-out call"),

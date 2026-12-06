@@ -53,6 +53,8 @@ pub struct Spec {
     pub t: Typed,
     /// Owned array parameters (the function updates them); others are borrowed.
     pub owned: Vec<bool>,
+    /// In-out parameters (bit k: parameter k; `ir::Func::inout_mask`).
+    pub inout: u64,
     /// The IR with reference counting made explicit, and its value types (after `rc.rs`).
     pub code: Option<ir::Func>,
     pub ctys: Vec<Ty>,
@@ -228,6 +230,7 @@ impl Jit {
             None => vec![false; params.len()],
         };
         let sid = self.specs.len();
+        let inout = ir.as_ref().map_or(lam.inout as u64, |f| f.inout_mask());
         self.specs.push(Spec {
             fid,
             m,
@@ -237,6 +240,7 @@ impl Jit {
             ir,
             t: Typed::default(),
             owned,
+            inout,
             code: None,
             ctys: Vec::new(),
             state,
@@ -256,6 +260,10 @@ impl Jit {
         let img = aot::loaded()?;
         let key = aot::spec_key(it, fid, m, params)?;
         let a = img.specs.get(&key)?;
+        // (a method defined since may have widened the function's in-out set)
+        if a.inout != it.inout_mask_of_lambda(lam) & if lam.nparams >= 64 { u64::MAX } else { (1u64 << lam.nparams) - 1 } {
+            return None;
+        }
         let ret = aot::kind_de(it, &a.ret)?;
         let sid = self.specs.len();
         self.specs.push(Spec {
@@ -267,6 +275,7 @@ impl Jit {
             ir: None,
             t: Typed { ret: Ty::K(ret), ..Typed::default() },
             owned: a.owned.clone(),
+            inout: a.inout,
             code: None,
             ctys: Vec::new(),
             state: SpecState::Compiled,
@@ -553,7 +562,7 @@ impl Jit {
                     Ty::Bottom => Kind::Nothing,
                 };
                 let key = aot::spec_key(it, s.fid, s.m, &s.params).ok_or_else(|| Bail("specialisation cannot be named".into()))?;
-                let line = aot::spec_line(it, &key, ret, &s.owned, s.lam.inout, &names[k].0, &names[k].1).ok_or_else(|| Bail("result kind cannot be named".into()))?;
+                let line = aot::spec_line(it, &key, ret, &s.owned, s.inout, &names[k].0, &names[k].1).ok_or_else(|| Bail("result kind cannot be named".into()))?;
                 self.aot.as_mut().unwrap().specs.push(line);
                 self.specs[sid].state = SpecState::Compiled;
             }
@@ -573,7 +582,7 @@ impl Jit {
             };
             let name = self.sig_desc(sid);
             let s = &mut self.specs[sid];
-            s.entry = Some(Rc::new(NativeEntry { entry, params: s.params.clone(), owned: s.owned.clone(), ret, inout: s.lam.inout, name }));
+            s.entry = Some(Rc::new(NativeEntry { entry, params: s.params.clone(), owned: s.owned.clone(), ret, inout: s.inout, name }));
             s.state = SpecState::Compiled;
         }
         Ok(())
@@ -657,6 +666,7 @@ impl Jit {
             params,
             lam: lam.clone(),
             name,
+            inout: f.inout_mask(),
             ir: Some(Rc::new(f)),
             t: Typed::default(),
             owned,

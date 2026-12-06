@@ -1,5 +1,5 @@
 //! T0 tier: tree-walking interpreter over lowered `Node`s.
-use crate::lower::{Arg, BinOp, CallCache, LValue, Lambda, Lowerer, Node, PathOp, PathRoot, PathStep, Pattern};
+use crate::lower::{Arg, BinOp, CallCache, InoutPlace, LValue, Lambda, Lowerer, Node, PathOp, PathRoot, PathStep, Pattern};
 use crate::value::*;
 use tuar_syntax::Expr;
 use std::cell::Cell;
@@ -70,11 +70,13 @@ pub struct Function {
     /// What the builtin does with `missing`: nothing special, `missing` for a `missing` argument
     /// (1), or for an array with one (2).
     pub missing: u8,
+    /// The in-out set (`Interp::inout_mask`) and the epoch + 1 it was found in (0: not yet).
+    pub inout_cache: std::cell::Cell<(u32, u64)>,
 }
 
 impl Function {
     fn new(name: Sym, base: bool) -> Function {
-        Function { name, methods: Vec::new(), builtin: None, base, missing: 0 }
+        Function { name, methods: Vec::new(), builtin: None, base, missing: 0, inout_cache: Default::default() }
     }
 }
 
@@ -111,9 +113,6 @@ pub struct Interp {
     pub base_mode: bool,
     /// `Logging.with_logger(f, NullLogger())` depth: log messages are dropped while above 0.
     pub log_muted: i32,
-    /// The next `invoke` writes argument `force_inout - 1` back, when above 0 (`call_inout` on an
-    /// anonymous closure, or on a callable object, whose method takes the object first).
-    force_inout: u8,
     /// The running function, when it may lose a write through a field of a parameter
     /// (`Lambda::field_suspects`); otherwise `None`.
     cur_lam: Option<Rc<Lambda>>,
@@ -224,7 +223,6 @@ impl Interp {
             entry_file: String::new(),
             base_mode: false,
             log_muted: 0,
-            force_inout: 0,
             cur_lam: None,
             jit: None,
             jit_mode: crate::tier::JitMode::Off,
@@ -638,7 +636,7 @@ impl Interp {
                     lw.lower_thunk(s, line)?
                 };
                 let lam = Rc::new(lam);
-                match self.invoke(&lam, &mut Vec::new(), &[], &[]) {
+                match self.invoke(&lam, &mut Vec::new(), &[], &[], 0) {
                     Ok(v) => Ok(v),
                     Err(Ctrl::Err(e)) => Err(*e),
                     Err(Ctrl::Return(v)) => Ok(v),
@@ -1029,6 +1027,9 @@ impl Interp {
             nslots: n,
             body: Node::NewStruct(sid, n),
             inout: false,
+            inout_own: 0,
+            inout_deps: Vec::new(),
+            inout_rebound: 0,
             slot_names: fields.clone(),
             line,
             file: self.file_sym(),
@@ -1430,14 +1431,15 @@ impl Interp {
         self.call_value_cached(f, args, kw, None)
     }
 
-    /// `f!(x, ...)`: on return `args[0]` holds the new `x`. The call decides, not the callee's
-    /// name: an anonymous closure called as `latent!(X, ...)` writes `X` back too.
-    fn call_inout(&mut self, f: &Value, args: &mut Vec<Value>, kw: &[(Sym, Value)]) -> R {
+    /// `f!(x, ...)`: on return `args[k]` holds the new value of each argument `k` in `mask`, the
+    /// callee's in-out set (`inout_mask_of`). The call decides, not the callee's name: an
+    /// anonymous closure called as `latent!(X, ...)` writes `X` back too.
+    fn call_inout(&mut self, f: &Value, args: &mut Vec<Value>, kw: &[(Sym, Value)], mask: u64) -> R {
         match f {
-            Value::Closure(c) if !c.lambda.inout => {
+            Value::Func(fid) => self.call_fid_ext(*fid, args, kw, None, mask),
+            Value::Closure(c) => {
                 let c = c.clone();
-                self.force_inout = 1;
-                self.invoke(&c.lambda, args, kw, &c.captures)
+                self.invoke(&c.lambda, args, kw, &c.captures, mask)
             }
             Value::Struct(_) | Value::MStruct(_) => {
                 // `(s::S)(x, ...)`: the method gets the object first, so `x` is its second argument
@@ -1446,14 +1448,163 @@ impl Interp {
                     let m = self.dispatch(fid, args);
                     if m != NO_METHOD {
                         let lam = self.fns[fid as usize].methods[m as usize].lambda.clone();
-                        self.force_inout = 2;
-                        return self.invoke(&lam, args, kw, &[]);
+                        let r = self.invoke(&lam, args, kw, &[], 2);
+                        if !args.is_empty() {
+                            args.remove(0);
+                        }
+                        return r;
                     }
                     args.remove(0);
                 }
                 self.call_value(f, args, kw)
             }
             _ => self.call_value(f, args, kw),
+        }
+    }
+
+    /// The in-out set of calling `f` as `f!(...)` (bit k: argument k is written back).
+    pub fn inout_mask_of(&mut self, f: &Value) -> u64 {
+        match f {
+            Value::Func(fid) => self.inout_mask(*fid),
+            Value::Closure(c) if c.lambda.inout => self.lambda_inout_mask(&c.lambda.clone()),
+            _ => 1,
+        }
+    }
+
+    /// The in-out set of a `!` function (bit k: its argument k is written back): the first
+    /// argument, and every other that one of its methods changes (`Lambda::inout_own`), directly
+    /// or by passing it on to an in-out position of another call (`Lambda::inout_deps`), found
+    /// together for the functions those calls reach (a fixpoint). Cached until a method is defined.
+    pub fn inout_mask(&mut self, fid: u32) -> u64 {
+        let (e, m) = self.fns[fid as usize].inout_cache.get();
+        if e == self.epoch.wrapping_add(1) {
+            return m;
+        }
+        // load the standard library functions the dependencies name
+        let mut seen = vec![fid];
+        let mut i = 0;
+        while i < seen.len() {
+            let g = seen[i];
+            i += 1;
+            let deps: Vec<crate::lower::DepCallee> = self.fns[g as usize].methods.iter().flat_map(|m| m.lambda.inout_deps.iter().map(|d| d.callee)).collect();
+            for d in deps {
+                if let crate::lower::DepCallee::Global(gl) = d {
+                    if matches!(self.globals[gl as usize], Value::Undef) {
+                        let _ = self.global_lazy(gl);
+                    }
+                }
+                if let Some(h) = self.dep_fid(d) {
+                    if !seen.contains(&h) {
+                        seen.push(h);
+                    }
+                }
+            }
+        }
+        self.inout_mask_ro(fid)
+    }
+
+    /// `inout_mask` without loading anything (a dependency on a function not defined yet is
+    /// assumed to change the argument; such a result is not cached).
+    pub fn inout_mask_ro(&self, fid: u32) -> u64 {
+        let stamp = self.epoch.wrapping_add(1);
+        let (e, m) = self.fns[fid as usize].inout_cache.get();
+        if e == stamp {
+            return m;
+        }
+        let mut undefined = false;
+        let mut order = vec![fid];
+        let mut i = 0;
+        while i < order.len() {
+            let g = order[i];
+            i += 1;
+            let deps: Vec<crate::lower::DepCallee> = self.fns[g as usize].methods.iter().flat_map(|m| m.lambda.inout_deps.iter().map(|d| d.callee)).collect();
+            for d in deps {
+                if let crate::lower::DepCallee::Global(gl) = d {
+                    undefined |= matches!(self.globals[gl as usize], Value::Undef);
+                }
+                if let Some(h) = self.dep_fid(d) {
+                    if !order.contains(&h) && self.fns[h as usize].inout_cache.get().0 != stamp {
+                        order.push(h);
+                    }
+                }
+            }
+        }
+        let mut masks: Vec<u64> = order
+            .iter()
+            .map(|&g| {
+                let f = &self.fns[g as usize];
+                f.methods.iter().fold(crate::lower::is_inout(&f.name) as u64, |m, x| m | x.lambda.inout_own)
+            })
+            .collect();
+        loop {
+            let mut changed = false;
+            for (k, &g) in order.iter().enumerate() {
+                let lams: Vec<Rc<Lambda>> = self.fns[g as usize].methods.iter().map(|m| m.lambda.clone()).collect();
+                for lam in lams {
+                    for d in &lam.inout_deps {
+                        let cm = match self.dep_fid(d.callee) {
+                            Some(h) => match order.iter().position(|&x| x == h) {
+                                Some(j) => masks[j],
+                                None => self.fns[h as usize].inout_cache.get().1,
+                            },
+                            None => u64::MAX,
+                        };
+                        if d.pos < 64 && cm >> d.pos & 1 != 0 && masks[k] >> d.param & 1 == 0 {
+                            masks[k] |= 1 << d.param;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if !undefined {
+            for (g, m) in order.iter().zip(&masks) {
+                self.fns[*g as usize].inout_cache.set((stamp, *m));
+            }
+        }
+        masks[0]
+    }
+
+    /// The in-out set of a `!` closure (as `inout_mask`, for one lambda).
+    fn lambda_inout_mask(&mut self, lam: &Rc<Lambda>) -> u64 {
+        let mut m = lam.inout_own;
+        for d in &lam.inout_deps {
+            let cm = match self.dep_fid(d.callee) {
+                Some(h) => self.inout_mask(h),
+                None => u64::MAX,
+            };
+            if d.pos < 64 && cm >> d.pos & 1 != 0 {
+                m |= 1 << d.param;
+            }
+        }
+        m
+    }
+
+    /// The in-out set of the function `lam` is a method of (`inout_mask_ro`); 0 if `lam` is not
+    /// a `!` function's method.
+    pub fn inout_mask_of_lambda(&self, lam: &Lambda) -> u64 {
+        if !lam.inout {
+            return 0;
+        }
+        let p = lam as *const Lambda;
+        match self.fns.iter().position(|f| f.methods.iter().any(|m| Rc::as_ptr(&m.lambda) == p)) {
+            Some(fid) => self.inout_mask_ro(fid as u32),
+            None => 1,
+        }
+    }
+
+    /// The function an in-out dependency calls, if it is a known one.
+    fn dep_fid(&self, d: crate::lower::DepCallee) -> Option<u32> {
+        match d {
+            crate::lower::DepCallee::Func(f) => Some(f),
+            crate::lower::DepCallee::Global(g) => match &self.globals[g as usize] {
+                Value::Func(f) => Some(*f),
+                _ => None,
+            },
+            crate::lower::DepCallee::Unknown => None,
         }
     }
 
@@ -1493,7 +1644,7 @@ impl Interp {
                         args.truncate(n);
                     }
                 }
-                self.invoke(&c.lambda, args, kw, &c.captures)
+                self.invoke(&c.lambda, args, kw, &c.captures, c.lambda.inout as u64)
             }
             Value::Type(t) => {
                 if let Type::Struct(id) = **t {
@@ -1528,6 +1679,24 @@ impl Interp {
     }
 
     pub fn call_fid(&mut self, fid: u32, args: &mut Vec<Value>, kw: &[(Sym, Value)], cache: Option<&CallCache>) -> R {
+        self.call_fid_ext(fid, args, kw, cache, 0)
+    }
+
+    /// `call_fid`; `out` (an in-out call's set, `inout_mask`): on return `args[k]` holds the new
+    /// value of each argument `k` in it.
+    fn call_fid_ext(&mut self, fid: u32, args: &mut Vec<Value>, kw: &[(Sym, Value)], cache: Option<&CallCache>, out: u64) -> R {
+        if out > 1 && self.fns[fid as usize].methods.iter().all(|m| !m.lambda.inout) {
+            // a builtin changes only its first argument: hand the others back as they were
+            let kept: Vec<(usize, Value)> = (1..64.min(args.len())).filter(|k| out >> k & 1 != 0).map(|k| (k, args[k].clone())).collect();
+            let r = self.call_fid_ext(fid, args, kw, cache, 1);
+            for (k, v) in kept {
+                if args.len() <= k {
+                    args.resize(k + 1, Value::Nothing);
+                    args[k] = v;
+                }
+            }
+            return r;
+        }
         let f = &self.fns[fid as usize];
         if f.methods.is_empty() {
             if let Some(b) = f.builtin {
@@ -1602,7 +1771,7 @@ impl Interp {
         }
         if !t0_only && self.jit_mode != crate::tier::JitMode::Off && key != 0 && kw.is_empty() {
             self.tier_failed = false;
-            if let Some(r) = self.tier_call(fid, m, key, args) {
+            if let Some(r) = self.tier_call(fid, m, key, args, out) {
                 return r;
             }
             if self.tier_failed {
@@ -1612,7 +1781,8 @@ impl Interp {
             }
         }
         let lam = self.fns[fid as usize].methods[m as usize].lambda.clone();
-        self.invoke(&lam, args, kw, &[])
+        let out = if out == 0 { lam.inout as u64 } else { out };
+        self.invoke(&lam, args, kw, &[], out)
     }
 
     /// A builtin called with a foreign argument: if it fails, the object's owner gets a go
@@ -1700,6 +1870,19 @@ impl Interp {
         let f = &self.fns[fid as usize];
         let tys = args.iter().map(|a| format!("::{}", self.type_name_of(a))).collect::<Vec<_>>().join(", ");
         let mut msg = format!("MethodError: no method matching {}({tys})", f.name);
+        if f.base {
+            let usage = match f.name.as_ref() {
+                "lm" => "Use lm(@formula(y ~ x), df) with a DataFrame, or lm(X, y) with a matrix and response vector.",
+                "glm" => "Use glm(@formula(y ~ x), df, family) or glm(X, y, family). Pass a distribution instance such as Poisson() as the family.",
+                "brm" => "Use brm(@formula(y ~ x), data; family = gaussian()) with a DataFrame or named tuple of columns.",
+                "canonicallink" => "GLM families include Normal(), Bernoulli(), Binomial(), Poisson(), Gamma(), Geometric(), InverseGaussian(), and NegativeBinomial().",
+                _ => "",
+            };
+            if !usage.is_empty() {
+                msg.push('\n');
+                msg.push_str(usage);
+            }
+        }
         if !f.methods.is_empty() {
             msg.push_str("\n\nClosest candidates are:");
             for m in &f.methods {
@@ -1777,13 +1960,17 @@ impl Interp {
         a.len() >= b.len() && a.iter().zip(b).all(|(x, y)| self.types.subtype(x, y)) && a != b
     }
 
-    pub fn invoke(&mut self, lam: &Rc<Lambda>, args: &mut Vec<Value>, kw: &[(Sym, Value)], caps: &[Value]) -> R {
-        let inout_slot = match std::mem::take(&mut self.force_inout) {
-            0 if lam.inout => Some(0),
-            0 => None,
-            // (not into a vararg tuple)
-            k if lam.vararg && k as usize >= lam.nparams => None,
-            k => Some(k as usize - 1),
+    /// Run `lam`. `out`: in-out arguments (bit k: argument k), handed back in `args[k]` on
+    /// return, as the parameter's final value (as the value passed in, for a parameter the body
+    /// reassigns, `Lambda::inout_rebound`).
+    pub fn invoke(&mut self, lam: &Rc<Lambda>, args: &mut Vec<Value>, kw: &[(Sym, Value)], caps: &[Value], out: u64) -> R {
+        // (not into a vararg tuple)
+        let fixed = if lam.vararg { lam.nparams - 1 } else { lam.nparams }.min(64);
+        let out = out & if fixed == 64 { u64::MAX } else { (1u64 << fixed) - 1 };
+        let kept: Vec<(usize, Value)> = if out & lam.inout_rebound != 0 {
+            (0..fixed.min(args.len())).filter(|k| (out & lam.inout_rebound) >> k & 1 != 0).map(|k| (k, args[k].clone())).collect()
+        } else {
+            Vec::new()
         };
         if self.depth > MAX_DEPTH {
             return Err(self.err("StackOverflowError: recursion too deep"));
@@ -1863,9 +2050,15 @@ impl Interp {
             }
             Err(_) => Err(self.err("syntax: break or continue outside a loop")),
         };
-        if let Some(k) = inout_slot {
+        if out != 0 {
             args.clear();
-            args.push(std::mem::replace(&mut self.stack[base + k], Value::Nothing));
+            let hi = 64 - out.leading_zeros() as usize;
+            for k in 0..hi {
+                args.push(if out >> k & 1 != 0 { std::mem::replace(&mut self.stack[base + k], Value::Nothing) } else { Value::Nothing });
+            }
+            for (k, v) in kept {
+                args[k] = v;
+            }
         }
         self.stack.truncate(base);
         self.base = saved_base;
@@ -2429,21 +2622,52 @@ impl Interp {
     /// it, put it back.
     #[inline(never)]
     fn eval_set_path(&mut self, root: &PathRoot, steps: &[PathStep], op: &PathOp) -> R {
+        let r = self.eval_set_path_inner(root, steps, op)?;
+        if let PathOp::Call { f, after, .. } = op {
+            if !after.is_empty() {
+                let fv = self.eval(f)?;
+                let mask = self.inout_mask_of(&fv);
+                for (pos, n) in after {
+                    if mask >> pos & 1 != 0 {
+                        self.eval(n)?;
+                    }
+                }
+            }
+        }
+        Ok(r)
+    }
+
+    fn eval_set_path_inner(&mut self, root: &PathRoot, steps: &[PathStep], op: &PathOp) -> R {
         let mut act = match op {
             PathOp::Index { val, .. } => Act::Index(Vec::new(), self.eval(val)?, matches!(op, PathOp::Index { broadcast: true, .. })),
             PathOp::Field { field, val } => Act::Field(field.clone(), self.eval(val)?),
             PathOp::Broadcast { val } => Act::Broadcast(self.eval(val)?),
-            PathOp::Call { f, rest, kw } => {
+            PathOp::Call { f, rest, kw, places, .. } => {
                 let fv = self.eval(f)?;
-                let mut args = self.eval_args(rest)?;
-                args.insert(0, Value::Nothing);
+                let mask = self.inout_mask_of(&fv);
+                let mut args = vec![Value::Nothing];
+                for (k, a) in rest.iter().enumerate() {
+                    let pos = k as u32 + 1;
+                    if !a.splat && pos < 64 && mask >> pos & 1 != 0 && places.iter().any(|p| p.pos == pos) {
+                        args.push(Value::Nothing);
+                        continue;
+                    }
+                    let v = self.eval(&a.node)?;
+                    if a.splat {
+                        self.splat_into(v, &mut args)?;
+                    } else {
+                        args.push(v);
+                    }
+                }
                 let kw = self.eval_kw(kw)?;
+                self.inout_exclusive(&fv, places, mask)?;
                 // user code may look at the container being modified: it then gets a copy of the
                 // element instead of the element itself
                 let is_fn = |v: &Value| matches!(v, Value::Func(_) | Value::Closure(_));
                 let plain = matches!(fv, Value::Func(f) if self.fns[f as usize].methods.is_empty()) && !args.iter().any(is_fn) && !kw.iter().any(|(_, v)| is_fn(v));
-                Act::Call(fv, args, kw, plain)
+                Act::Call(fv, args, kw, plain, places.clone(), mask)
             }
+            PathOp::Replace { val } => Act::Replace(self.eval(val)?),
         };
         let mut sv = Vec::with_capacity(steps.len());
         for s in steps {
@@ -2490,7 +2714,7 @@ impl Interp {
                 if !same_object(&before, &cur) {
                     return Err(self.err(if name.is_empty() {
                         "nested assignment needs a variable (or a field of a mutable struct) at its root: Tuar arrays are values".to_string()
-                    } else if matches!(op, PathOp::Call { .. }) {
+                    } else if matches!(op, PathOp::Call { .. } | PathOp::Replace { .. }) {
                         format!("cannot modify `{name}` inside a closure: Tuar closures capture variables by value, so this would change only the closure's copy (return the new value, or use a `Ref`)")
                     } else {
                         format!("cannot assign into `{name}[...]` inside a closure: Tuar closures capture variables by value, so this would change only the closure's copy (return the new array instead)")
@@ -2516,7 +2740,7 @@ impl Interp {
         let movable = |v: &Value| match v {
             Value::MStruct(_) | Value::Cell(_) | Value::Foreign(_) => false,
             Value::Struct(_) => matches!(rest.first(), Some(Step::Field(_))),
-            _ => !matches!(act, Act::Call(_, _, _, false)),
+            _ => !matches!(act, Act::Call(_, _, _, false, ..)),
         };
         match step {
             Step::Field(f) => {
@@ -2681,15 +2905,89 @@ impl Interp {
                 crate::index::broadcast_assign(cur, v.clone()).map_err(|m| self.err(m))?;
                 Ok(v.clone())
             }
-            Act::Call(f, args, kw, _) => {
+            Act::Call(f, args, kw, _, places, mask) => {
+                let mask = *mask;
+                let moved = |p: &InoutPlace| p.pos > 0 && p.pos < 64 && mask >> p.pos & 1 != 0;
+                let ps: Vec<InoutPlace> = places.iter().filter(|p| moved(p)).cloned().collect();
+                for p in &ps {
+                    match self.take_place(p.lv) {
+                        Ok(v) => args[p.pos as usize] = v,
+                        Err(e) => {
+                            for q in &ps {
+                                if q.pos == p.pos {
+                                    break;
+                                }
+                                let v = std::mem::replace(&mut args[q.pos as usize], Value::Nothing);
+                                *self.lv_slot(q.lv) = v;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
                 args[0] = std::mem::replace(cur, Value::Nothing);
-                let r = self.call_inout(f, args, kw);
+                let f = f.clone();
+                let r = self.call_inout(&f, args, kw, mask);
                 if !args.is_empty() {
                     *cur = std::mem::replace(&mut args[0], Value::Nothing);
                 }
+                for p in &ps {
+                    if let Some(v) = args.get_mut(p.pos as usize) {
+                        let v = std::mem::replace(v, Value::Nothing);
+                        *self.lv_slot(p.lv) = v;
+                    }
+                }
                 r
             }
+            Act::Replace(v) => {
+                *cur = std::mem::replace(v, Value::Nothing);
+                Ok(Value::Nothing)
+            }
         }
+    }
+
+    /// Move a variable's value out for an in-out call.
+    fn take_place(&mut self, lv: LValue) -> R {
+        let cur = std::mem::replace(self.lv_slot(lv), Value::Nothing);
+        if let Value::Undef = cur {
+            *self.lv_slot(lv) = cur;
+            if let LValue::Global(g) = lv {
+                if let Ok(v) = self.global_lazy(g) {
+                    let _ = v;
+                    return Ok(std::mem::replace(self.lv_slot(lv), Value::Nothing));
+                }
+            }
+            let name = match lv {
+                LValue::Global(g) => format!("`{}`", self.global_names[g as usize]),
+                LValue::Local(_) => "variable passed to a `!` function".into(),
+            };
+            return Err(self.err(format!("UndefVarError: {name} not defined")));
+        }
+        Ok(cur)
+    }
+
+    /// No variable may be in two in-out arguments of one call (Julia would alias them; Tuar's
+    /// in-out arguments are each the caller's own variable).
+    fn inout_exclusive(&mut self, f: &Value, places: &[InoutPlace], mask: u64) -> Result<(), Ctrl> {
+        if mask & (mask - 1) == 0 {
+            return Ok(());
+        }
+        let ps: Vec<&InoutPlace> = places.iter().filter(|p| p.pos < 64 && mask >> p.pos & 1 != 0 && p.root.is_some()).collect();
+        for (i, p) in ps.iter().enumerate() {
+            if let Some(q) = ps[..i].iter().find(|q| q.root == p.root) {
+                let name = p.name.clone();
+                let fname = match f {
+                    Value::Func(fid) => self.fns[*fid as usize].name.to_string(),
+                    Value::Closure(c) => c.lambda.name.to_string(),
+                    _ => "the function".into(),
+                };
+                return Err(self.err(format!(
+                    "`{name}` is passed to two in-out arguments of `{fname}` ({} and {}): each in-out argument must be a different variable (pass a copy to one of them)",
+                    q.pos + 1,
+                    p.pos + 1
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// `x[i...] = v` (or `.= v`) where `x` is in `slot`.
@@ -2787,11 +3085,16 @@ impl Interp {
                 Value::Float(x) => Ok(Value::Float(-x)),
                 other => self.call_fid(*fid, &mut vec![other], &[], None),
             },
-            Node::CallInout { f, args, kw, target } => {
+            Node::CallInout { f, args, kw, places, after } => {
                 let fv = self.eval(f)?;
+                let mask = self.inout_mask_of(&fv);
+                let moved = |p: &InoutPlace| p.pos < 64 && mask >> p.pos & 1 != 0;
                 let mut argv = Vec::with_capacity(args.len());
-                argv.push(Value::Nothing);
-                for a in &args[1..] {
+                for (k, a) in args.iter().enumerate() {
+                    if !a.splat && places.iter().any(|p| p.pos as usize == k && moved(p)) {
+                        argv.push(Value::Nothing);
+                        continue;
+                    }
                     let v = self.eval(&a.node)?;
                     if a.splat {
                         self.splat_into(v, &mut argv)?;
@@ -2800,22 +3103,25 @@ impl Interp {
                     }
                 }
                 let kwv = if kw.is_empty() { Vec::new() } else { self.eval_kw(kw)? };
-                let cur = std::mem::replace(self.lv_slot(*target), Value::Nothing);
-                if let Value::Undef = cur {
-                    *self.lv_slot(*target) = cur;
-                    let name = match target {
-                        LValue::Global(g) => format!("`{}`", self.global_names[*g as usize]),
-                        LValue::Local(_) => "variable passed to a `!` function".into(),
-                    };
-                    return Err(self.err(format!("UndefVarError: {name} not defined")));
+                self.inout_exclusive(&fv, places, mask)?;
+                for p in places.iter().filter(|p| moved(p)) {
+                    argv[p.pos as usize] = self.take_place(p.lv)?;
                 }
-                argv[0] = cur;
-                let r = self.call_inout(&fv, &mut argv, &kwv);
-                if !argv.is_empty() {
-                    let v = std::mem::replace(&mut argv[0], Value::Nothing);
-                    *self.lv_slot(*target) = v;
+                let r = self.call_inout(&fv, &mut argv, &kwv, mask);
+                for p in places.iter().filter(|p| moved(p)) {
+                    if let Some(v) = argv.get_mut(p.pos as usize) {
+                        let v = std::mem::replace(v, Value::Nothing);
+                        *self.lv_slot(p.lv) = v;
+                    }
                 }
-                r
+                r.and_then(|r| {
+                    for (pos, n) in after {
+                        if mask >> pos & 1 != 0 {
+                            self.eval(n)?;
+                        }
+                    }
+                    Ok(r)
+                })
             }
             Node::Tuple(args) => Ok(Value::tuple(self.eval_args(args)?)),
             Node::NamedTuple(names, vals) => {
@@ -3544,8 +3850,11 @@ enum Act {
     Index(Vec<Value>, Value, bool),
     Field(Sym, Value),
     Broadcast(Value),
-    /// function, arguments (the place's value goes first), keywords, runs no user code
-    Call(Value, Vec<Value>, Vec<(Sym, Value)>, bool),
+    /// function, arguments (the place's value goes first), keywords, runs no user code, the
+    /// other place arguments, the in-out set
+    Call(Value, Vec<Value>, Vec<(Sym, Value)>, bool, Vec<InoutPlace>, u64),
+    /// replace the value (an in-out argument's write-back)
+    Replace(Value),
 }
 
 /// Is `b` still the value `a` was (nothing was replaced or updated)?
