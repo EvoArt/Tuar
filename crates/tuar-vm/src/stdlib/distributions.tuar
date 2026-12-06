@@ -1455,6 +1455,34 @@ function MvNormal(μ::AbstractVector, Σ::AbstractMatrix)
     return MvNormal(m, S, L, _tril_inv(L), h, ok)
 end
 MvNormal(Σ::AbstractMatrix) = MvNormal(zeros(size(Σ, 1)), Σ)
+# From the Cholesky factorisation of Σ (Turing's `MvNormal(μ, PDMat(F))`), without factorising:
+# with `F` from an LKJCholesky, `Cholesky(Diagonal(σ) * F.L)` is that of the covariance.
+function MvNormal(μ::AbstractVector, F::Cholesky)
+    n = length(μ)
+    _check_arg(size(F.factors, 1) == n, "MvNormal", "size(Σ) == (length(μ), length(μ))")
+    L = F.L
+    S = zeros(n, n)
+    h = 0.0
+    ok = true
+    for i in 1:n
+        ok = ifelse(L[i, i] > 0, ok, false)
+        h = h + log(ifelse(L[i, i] > 0, L[i, i], 1.0))
+        for j in 1:i
+            s = 0.0
+            for k in 1:j
+                s = s + L[i, k] * L[j, k]
+            end
+            S[i, j] = s
+            S[j, i] = s
+        end
+    end
+    return MvNormal(_mv_fvec(μ), copy(S), L, _tril_inv(L), h, ok)
+end
+MvNormal(F::Cholesky) = MvNormal(zeros(size(F.factors, 1)), F)
+# PDMats' positive-definite matrix, as Turing models write it (`MvNormal(μ, PDMat(F))`): MvNormal
+# takes the matrix or its Cholesky factorisation directly, so this passes it through.
+PDMat(F::Cholesky) = F
+PDMat(A::AbstractMatrix) = A
 MvNormal(μ::AbstractVector, σ::Real) = MvNormal(μ, diagm(fill(float(σ)^2, length(μ))))
 MvNormal(μ::AbstractVector, J::UniformScaling) = MvNormal(μ, diagm(fill(float(J.λ), length(μ))))
 function Base.show(io::IO, d::MvNormal)
@@ -1678,6 +1706,68 @@ function rand(rng::AbstractRNG, d::LKJ)
     return R
 end
 rand(d::LKJ) = rand(default_rng(), d)
+
+# --------------------------------------------------------------------------------- LKJCholesky
+
+"""
+    LKJCholesky(d, η, uplo = 'L')
+
+The LKJ distribution on the Cholesky factors of `d`×`d` correlation matrices: a draw `F` is a
+`Cholesky`, with `F.L * F.U` distributed as `LKJ(d, η)`. In a model, `F.L` is what a
+non-centred parameterisation needs (`Diagonal(σ) * F.L * z`), with no factorisation.
+"""
+struct LKJCholesky <: Distribution
+    d::Int
+    η::Float64
+    lower::Bool     # draws hold the factor in the lower triangle (uplo 'L')
+    logc0::Float64
+end
+function LKJCholesky(d::Integer, η::Real, uplo::Char = 'L')
+    (uplo == 'L' || uplo == 'U') || throw(ArgumentError("uplo must be 'L' or 'U'"))
+    D = LKJ(d, η)
+    return LKJCholesky(D.d, D.η, uplo == 'L', D.logc0)
+end
+Base.show(io::IO, d::LKJCholesky) = print(io, "LKJCholesky{Float64}(\nd: ", d.d, "\nη: ", d.η, "\nuplo: ", d.lower ? 'L' : 'U', "\n)\n")
+_show_plain(io, d::LKJCholesky) = show(io, d)
+Base.size(d::LKJCholesky) = (d.d, d.d)
+params(d::LKJCholesky) = (d.d, d.η, d.lower ? 'L' : 'U')
+function insupport(d::LKJCholesky, F::Cholesky)
+    size(F.factors, 1) == d.d || return false
+    L = F.L
+    for i in 1:d.d
+        s = 0.0
+        for j in 1:i
+            s = s + L[i, j]^2
+        end
+        isapprox(s, 1.0) || return false
+    end
+    return true
+end
+# log c0 + Σᵢ (d - i + 2η - 2) log Lᵢᵢ: LKJ's density with the Jacobian of L ↦ L L'
+function logpdf(d::LKJCholesky, F::Cholesky)
+    size(F.factors, 1) == d.d || error("DimensionMismatch: the factor's size differs from the LKJCholesky's")
+    s = d.logc0
+    for i in 2:d.d
+        s = s + (d.d - i + 2 * d.η - 2) * log(F.factors[i, i])
+    end
+    return s
+end
+pdf(d::LKJCholesky, F::Cholesky) = exp(logpdf(d, F))
+function rand(rng::AbstractRNG, d::LKJCholesky)
+    n = d.d
+    z = zeros(n, n)
+    for j in 1:(n - 1)
+        b = d.η + (n - 1 - j) / 2
+        for i in (j + 1):n
+            z[i, j] = 2 * rand(rng, Beta(b, b)) - 1
+        end
+    end
+    L = _lkj_chol(z)
+    return Cholesky(d.lower ? L : permutedims(L), d.lower, 0)
+end
+rand(d::LKJCholesky) = rand(default_rng(), d)
+rand(rng::AbstractRNG, d::LKJCholesky, m::Integer) = [rand(rng, d) for _ in 1:m]
+rand(d::LKJCholesky, m::Integer) = rand(default_rng(), d, m)
 
 # --------------------------------------------------------------------------------- Categorical
 

@@ -1,0 +1,94 @@
+# LKJCholesky: a Cholesky factor as a parameter, `F.L` in models (derived properties in compiled
+# code), non-centred varying effects, and MvNormal from a Cholesky factorisation.
+using Turing, Random, Statistics, LinearAlgebra, PDMats
+
+# ---- AD through the factor, against central differences
+g(θ) = (F = _ppl_val(θ, 0, LKJCholesky(3, 2.0)); R = F.L * F.U; R[2, 1] + 2 * R[3, 1] + 3 * R[3, 2] + F.U[2, 3])
+θ = [0.3, -0.5, 0.8]
+v, gr = value_and_gradient(g, θ)
+fd = [(g(θ .+ 1.0e-6 .* (1:3 .== i)) - g(θ .- 1.0e-6 .* (1:3 .== i))) / 2.0e-6 for i in 1:3]
+println(round(v; digits = 10), " ", maximum(abs.(gr .- fd)) < 1.0e-6)
+# `Cholesky(M).L` of a computed factor; a vector broadcast across a matrix's columns, whose
+# adjoint sums each row
+fc(θ) = sum(abs2, [θ[1], θ[2]] .+ Cholesky([1.0 0.0; θ[3] sqrt(1 - θ[3]^2)]).L * [θ[1] 1.0; 2.0 θ[2]])
+fv(θ) = sum(sin.([θ[1], θ[2]] .* [θ[3] 1.0; 2.0 θ[1]] .+ [θ[2], θ[3]]))
+for f in (fc, fv)
+    v, gr = value_and_gradient(f, θ)
+    fd = [(f(θ .+ 1.0e-6 .* (1:3 .== i)) - f(θ .- 1.0e-6 .* (1:3 .== i))) / 2.0e-6 for i in 1:3]
+    println(maximum(abs.(gr .- fd)) < 1.0e-6)
+end
+# the same density on the unconstrained scale as LKJ's (the factor's Jacobian included)
+h(θ) = _ppl_lpj(θ, 0, LKJCholesky(4, 2.0)) - _ppl_lpj(θ, 0, LKJ(4, 2.0))
+println(round(h([0.3, -0.5, 0.8, 1.2, -2.0, 0.1]); digits = 12), " ", round(h([2.3, 0.5, -1.8, 0.2, 0.0, 3.1]); digits = 12))
+k(θ) = (F = _ppl_val(θ, 0, LKJCholesky(3, 1.5, 'U')); _ppl_lpj(θ, 0, LKJCholesky(3, 1.5, 'U')) + sum(F.U))
+println(round.(value_and_gradient(k, θ)[2] .- value_and_gradient(θ -> (F = _ppl_val(θ, 0, LKJCholesky(3, 1.5)); _ppl_lpj(θ, 0, LKJCholesky(3, 1.5)) + sum(F.L)), θ)[2]; digits = 12))
+
+# ---- the prior: R = L L' has LKJ's moments (Var R[i, j] = 1 / (2η + d - 1))
+@model function prior()
+    F ~ LKJCholesky(3, 2.0)
+end
+ch = sample(Xoshiro(1), prior(), 4000)
+Rs = [F.L * F.U for F in ch[:F]]
+println("LKJCholesky(3, 2): var R[2,1] ", round(var([R[2, 1] for R in Rs]); digits = 2), " var R[3,2] ", round(var([R[3, 2] for R in Rs]); digits = 2), " (exact 1/6), mean ", round(mean([R[3, 1] for R in Rs]); digits = 1))
+println(ch[:F][1].uplo, " ", all(F -> insupport(LKJCholesky(3, 2.0), F), ch[:F]))
+s = string(ch)
+println(occursin("(F.L*F.U)[2,1]", s), " ", occursin("(F.L*F.U)[3,2]", s), " ", occursin("(F.L*F.U)[1,1]", s))
+
+# ---- Statistical Rethinking 14.3: cafés, non-centred
+rng = Xoshiro(5)
+a, b, σ_a, σ_b, ρ = 3.5, -1.0, 1.0, 0.5, -0.7
+Σ0 = [σ_a^2 ρ*σ_a*σ_b; ρ*σ_a*σ_b σ_b^2]
+ab0 = rand(rng, MvNormal([a, b], Σ0), 20)
+cafe = repeat(1:20, inner = 10)
+afternoon = repeat([0, 1], 100)
+wait = [rand(rng, Normal(ab0[1, c] + ab0[2, c] * t, 0.5)) for (c, t) in zip(cafe, afternoon)]
+@model function cafes_nc(cafe, afternoon, wait)
+    a ~ Normal(5, 2)
+    b ~ Normal(-1, 0.5)
+    σ_cafe ~ filldist(Exponential(1), 2)
+    σ ~ Exponential(1)
+    F ~ LKJCholesky(2, 2)
+    z ~ filldist(Normal(), 2, 20)
+    ab = [a, b] .+ Diagonal(σ_cafe) * F.L * z
+    wait .~ Normal.(ab[1, cafe] .+ ab[2, cafe] .* afternoon, σ)
+    ρ := (F.L * F.U)[2, 1]
+end
+ch = sample(Xoshiro(6), cafes_nc(cafe, afternoon, wait), 1000)
+println("cafés, non-centred: ρ ", round(mean(ch[:ρ]); digits = 1), " σ_cafe ", round.(mean(ch[:σ_cafe]); digits = 1),
+        " a ", round(mean(ch[:a]); digits = 1), " b ", round(mean(ch[:b]); digits = 1), " σ ", round(mean(ch[:σ]); digits = 1))
+println(ch[:ρ][1] == ch[:F][1].L[2, 1])
+
+# ---- the same, centred, in Turing's form: MvNormal from the covariance's Cholesky factor
+@model function cafes_c(cafe, afternoon, wait)
+    a ~ Normal(5, 2)
+    b ~ Normal(-1, 0.5)
+    σ_cafe ~ filldist(Exponential(1), 2)
+    σ ~ Exponential(1)
+    F ~ LKJCholesky(2, 2)
+    Σ_L = Diagonal(σ_cafe) * F.L
+    ab ~ filldist(MvNormal([a, b], PDMat(Cholesky(Σ_L))), 20)
+    wait .~ Normal.(ab[1, cafe] .+ ab[2, cafe] .* afternoon, σ)
+end
+ch = sample(Xoshiro(7), cafes_c(cafe, afternoon, wait), 1000)
+println("cafés, centred: ρ ", round(mean(F.L[2, 1] for F in ch[:F]); digits = 1), " σ_cafe ", round.(mean(ch[:σ_cafe]); digits = 1))
+
+# ---- MvNormal(μ, ::Cholesky) is MvNormal(μ, Σ)
+Lc = [2.0 0.0; 0.6 0.8]
+d1 = MvNormal([1.0, -1.0], Cholesky(Lc))
+d2 = MvNormal([1.0, -1.0], Lc * Lc')
+println(round(logpdf(d1, [0.3, 0.2]) - logpdf(d2, [0.3, 0.2]); digits = 12), " ", cov(d1) == Lc * Lc')
+
+# ---- init and predict with a factor
+@model function mvobs(Y)
+    μ ~ MvNormal(zeros(2), 10.0)
+    σ ~ filldist(Exponential(1), 2)
+    F ~ LKJCholesky(2, 1.0)
+    Y ~ filldist(MvNormal(μ, Cholesky(Diagonal(σ) * F.L)), size(Y, 2))
+end
+rng = Xoshiro(9)
+Y = rand(rng, MvNormal([1.0, 2.0], [1.0 0.8; 0.8 1.0]), 200)
+F0 = Cholesky([1.0 0.0; 0.5 sqrt(0.75)])
+ch = sample(Xoshiro(10), mvobs(Y), 500; init = (F = F0, μ = [0.0, 0.0]))
+println("ρ ", round(mean(F.L[2, 1] for F in ch[:F]); digits = 1), " μ ", round.(mean(ch[:μ]); digits = 1))
+pr = predict(Xoshiro(11), mvobs(fill(missing, 2, 5)), ch)
+println(size(pr[:Y][1]), " ", round(cor([y[1, 1] for y in pr[:Y]], [y[2, 1] for y in pr[:Y]]); digits = 1))

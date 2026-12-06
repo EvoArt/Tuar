@@ -26,3 +26,33 @@ dim: 3
 
 Dirichlet{Float64, Vector{Float64}, Float64}(alpha=[1.5, 2.0, 3.0])
 Categorical{Float64, Vector{Float64}}(support=Base.OneTo(3), p=[0.2, 0.3, 0.5])
+Cholesky{Float64, Matrix{Float64}}([1.0 0.0 0.0; 0.3 0.9539392014169457 0.0; -0.2 0.4 0.8944271909999159], 'L', 0)
+Cholesky{Float64, Matrix{Float64}}
+L factor:
+3×3 LowerTriangular{Float64, Matrix{Float64}}:
+  1.0   ⋅         ⋅ 
+  0.3  0.953939   ⋅ 
+ -0.2  0.4       0.894427
+L true true true U
+U true
+LKJCholesky{Float64}(
+d: 3
+η: 2.0
+uplo: L
+)
+
+(3, 2.0, 'L') (3, 3)
+LKJCholesky{Float64}(
+d: 3
+η: 2.0
+uplo: U
+)
+-0.9800929086 -0.9329375689
+-2.4194524713
+-2.1520176982
+-0.9571127264 0.0
+-0.9800929086 true true true
+false
+L true U 3
+0.17
+0.0 true

@@ -251,7 +251,7 @@ pub struct Lambda {
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
     "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys", "StaticArrays",
-    "Test", "Docs", "PPL", "PracticalBayes", "Turing", "Tables", "Logging",
+    "Test", "Docs", "PPL", "PracticalBayes", "Turing", "Tables", "Logging", "PDMats",
 ];
 
 thread_local! {

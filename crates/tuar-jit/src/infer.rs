@@ -212,6 +212,7 @@ const RT_NAMES: &[&str] = &[
     "ones",
     "error",
     "_tmul",
+    "_rowsum",
     "diagm",
     "diag",
     "permutedims",
@@ -471,6 +472,21 @@ pub fn uniform_scalar(k: Kind) -> Option<Kind> {
     (matches!(e, Kind::Int | Kind::Float | Kind::Bool) && elts.iter().all(|x| *x == e) && matches!(k, Kind::Tuple(_))).then_some(e)
 }
 
+/// `x.name` for a struct without that field: `getproperty(x, :name)` if a method other than the
+/// generic one applies (Julia's derived properties, e.g. `cholesky(A).L`), as in the interpreter.
+/// The function, and the kind of the symbol argument.
+pub fn derived_property(it: &Interp, def: u32, field: &str) -> Option<(Value, Kind)> {
+    if it.types.structs[def as usize].fields.iter().any(|f| &**f == field) {
+        return None;
+    }
+    let Some(Value::Func(fid)) = it.global_value("getproperty") else { return None };
+    let m = it.dispatch_types(*fid, &[Type::Struct(def), Type::Symbol])?;
+    if it.fns[*fid as usize].methods[m as usize].sig.first() == Some(&Type::Any) {
+        return None;
+    }
+    Some((Value::Func(*fid), Kind::Const(tuar_vm::tier::const_id(&Value::Sym(Rc::from(field))))))
+}
+
 fn elt_call(it: &Interp, jit: &mut Jit, f: &Value, elts: &[Kind]) -> IResult<Ty> {
     match resolve(it, f, elts)? {
         Target::Intr(i) => Ok(Ty::K(intr_kind(i, elts))),
@@ -590,6 +606,7 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("diag", [MatF]) => VecF,
         ("unique", [a @ (VecF | VecI)]) => *a,
         ("permutedims", [MatF]) => MatF,
+        ("_rowsum", [MatF]) => VecF,
         ("factorial", [Int]) => Int,
         ("falses" | "trues", [Int]) => VecB,
         // (with the element type first; others are `Op::Fill`, build.rs)
@@ -1193,6 +1210,10 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
         Op::GetField(o, field) => match ty(o) {
             Ty::Bottom => Ty::Bottom,
             Ty::K(Kind::Struct(def)) => {
+                if let Some((g, sym)) = derived_property(it, def, field) {
+                    // (`comptime::specialise` makes it the call)
+                    return elt_call(it, jit, &g, &[Kind::Struct(def), sym]);
+                }
                 let d = &it.types.structs[def as usize];
                 let Some(i) = d.fields.iter().position(|f| f == field) else {
                     return bail(format!("type {} has no field {field}", d.name));

@@ -1923,6 +1923,18 @@ impl Interp {
             return Ok(());
         }
         self.stmt_loaded[k as usize] = true;
+        // methods of a standard-library type not loaded yet (`MvNormal(μ, F::Cholesky)`, loaded
+        // with `Cholesky`): its definition first, the first statement defining it, or the struct
+        // would replace the function these methods create
+        for d in STDLIB_STMTS[k as usize].4 {
+            if STDLIB_TYPES.contains(d) && self.global_value(d).is_none() {
+                if let Some(&first) = self.lazy.get(*d).and_then(|l| l.first()) {
+                    if first != k && STDLIB_STMTS[first as usize].4.contains(d) {
+                        self.load_stmt(first)?;
+                    }
+                }
+            }
+        }
         let (fi, start, end, line, _, _) = STDLIB_STMTS[k as usize];
         let (file, src, _, _) = STDLIB[fi as usize];
         let text = &src[start as usize..end as usize];

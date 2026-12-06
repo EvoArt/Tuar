@@ -43,29 +43,69 @@ end
 
 # ------------------------------------------------------------------------------------ Cholesky
 
+# Julia's `uplo::Char` is held as a Bool (`.uplo` gives the Char), so that compiled and
+# differentiated code can carry a Cholesky (an LKJCholesky draw in a model).
 struct Cholesky <: Factorization
     factors::Matrix{Float64}
-    uplo::Char
+    lower::Bool     # the factor is in the lower triangle (uplo 'L'), else the upper ('U')
     info::Int
+end
+function Cholesky(factors::AbstractMatrix, uplo::Char, info::Integer)
+    (uplo == 'L' || uplo == 'U') || throw(ArgumentError("uplo argument must be either 'U' (upper) or 'L' (lower)"))
+    return Cholesky(_chol_fmat(factors), uplo == 'L', Int(info))
+end
+# `Cholesky(L)` of a triangular factor (Julia's `Cholesky(::LowerTriangular)`): lower unless
+# only the upper triangle is non-zero
+function Cholesky(A::AbstractMatrix)
+    n = size(A, 1)
+    F = _chol_fmat(A)
+    up = true
+    for j in 1:n, i in (j + 1):n
+        up = ifelse(F[i, j] == 0, up, false)
+    end
+    return Cholesky(copy(F), !up || n == 1, 0)
+end
+_chol_fmat(A::Matrix{Float64}) = A
+function _chol_fmat(A::AbstractMatrix)
+    S = zeros(size(A, 1), size(A, 2))
+    for j in 1:size(A, 2), i in 1:size(A, 1)
+        S[i, j] = A[i, j]
+    end
+    return S
 end
 function cholesky(A::AbstractMatrix)
     U, L = _chol(A)
     # stored as Julia stores it: U in the upper triangle, A's strict lower triangle below
-    Cholesky(triu(U) + tril(float(A), -1), 'U', 0)
+    Cholesky(triu(U) + tril(float(A), -1), false, 0)
 end
 cholesky(C::Cholesky) = C
+# The lower (`lower`) or upper factor, from factors stored in the lower (`stored_lower`) or the
+# upper triangle. Plain loops with index arithmetic only, which the AD follows.
+function _chol_factor(A, stored_lower::Bool, lower::Bool)
+    n = size(A, 1)
+    T = zeros(n, n)
+    for j in 1:n, i in j:n
+        # entry (i, j) of L is L's own (i, j) or U's (j, i)
+        T[ifelse(lower, i, j), ifelse(lower, j, i)] = A[ifelse(stored_lower, i, j), ifelse(stored_lower, j, i)]
+    end
+    return copy(T)
+end
 function getproperty(C::Cholesky, d::Symbol)
-    if d === :U || d === :UL
-        triu(C.factors)
+    if d === :U
+        _chol_factor(C.factors, C.lower, false)
     elseif d === :L
-        permutedims(triu(C.factors))
+        _chol_factor(C.factors, C.lower, true)
+    elseif d === :UL
+        _chol_factor(C.factors, C.lower, C.lower)
+    elseif d === :uplo
+        C.lower ? 'L' : 'U'
     else
         getfield(C, d)
     end
 end
-propertynames(C::Cholesky) = (:U, :L, :UL)
+propertynames(C::Cholesky) = (:L, :U, :UL)
 Base.show(io::IO, C::Cholesky) = (print(io, "Cholesky{Float64, Matrix{Float64}}("); show(io, C.factors); print(io, ", "); show(io, C.uplo); print(io, ", ", C.info, ")"))
-_show_plain(io, C::Cholesky) = print(io, "Cholesky{Float64, Matrix{Float64}}\nU factor:\n", _display_tri(C.factors, true))
+_show_plain(io, C::Cholesky) = print(io, "Cholesky{Float64, Matrix{Float64}}\n", C.lower ? "L" : "U", " factor:\n", _display_tri(C.factors, !C.lower))
 size(C::Cholesky) = size(C.factors)
 size(C::Cholesky, k::Integer) = size(C.factors, k)
 function \(C::Cholesky, b::AbstractArray)

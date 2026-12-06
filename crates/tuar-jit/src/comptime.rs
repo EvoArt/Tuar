@@ -571,9 +571,18 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
     };
     let fixed = |v: V| matches!(t.tys.get(v as usize), Some(Ty::K(Kind::SArr(_))));
     let on_fixed = |i: &Inst| fixed(i.dst) || i.op.operands().into_iter().any(fixed);
+    // `x.name` meaning `getproperty(x, :name)` (`infer::derived_property`)
+    // (needs only the object's type, so also while other values are still unknown)
+    let derived = |i: &Inst| match &i.op {
+        Op::GetField(o, fld) => match t.tys.get(*o as usize) {
+            Some(Ty::K(Kind::Struct(def))) => infer::derived_property(it, *def, fld).is_some(),
+            _ => false,
+        },
+        _ => false,
+    };
     let work = f.rpo.iter().any(|&b| {
         f.blocks[b as usize].insts.iter().any(|i| {
-            matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some() || unrolled(i) || matches!(i.op, Op::Len(a) | Op::Elt(a, _) if tuple(a)) || on_fixed(i)
+            matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some() || unrolled(i) || matches!(i.op, Op::Len(a) | Op::Elt(a, _) if tuple(a)) || on_fixed(i) || derived(i)
         })
             || matches!(f.term(b), Term::Br(c, ..) if cond(c).is_some())
     });
@@ -644,6 +653,20 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
         let mut out = Vec::with_capacity(insts.len());
         for inst in insts {
             match inst.op {
+                Op::GetField(o, ref fld) if derived(&inst) => {
+                    let Some(Kind::Struct(def)) = s.kind(o) else { unreachable!() };
+                    let (g, sk) = infer::derived_property(it, def, fld).expect("derived");
+                    let Kind::Const(id) = sk else { unreachable!() };
+                    let sv = s.emit(&mut out, &inst, Op::Const(Lit::Const(id)), sk);
+                    let target = infer::resolve(it, &g, &[Kind::Struct(def), sk])?;
+                    let site = s.f.ncalls;
+                    s.f.ncalls += 1;
+                    s.targets.push(Some(target));
+                    let name = s.name(&g);
+                    let mut i = inst.clone();
+                    i.op = Op::Call { f: g, name, args: vec![o, sv], site, inout: false };
+                    out.push(i);
+                }
                 // (code not reached by inference)
                 Op::CallVal { f: g, .. } | Op::BcastVal { f: g, .. } if !fold && s.kind(g).is_none() => out.push(inst),
                 Op::CallVal { f: g, ref args, site } => {

@@ -533,6 +533,11 @@ impl<'a> Rev<'a> {
             return Ok(());
         }
         match (is_arr(self.pk(v)), is_arr(self.g.kind(c))) {
+            // a vector broadcast across a matrix's columns (`v .+ M`): the rows' sums
+            (true, true) if self.pk(v) == Some(Kind::VecF) && self.g.kind(c) == Some(Kind::MatF) => {
+                let r = self.g.call("_rowsum", vec![c], Kind::VecF)?;
+                self.add_arr(v, r)
+            }
             (true, _) => self.add_arr(v, c),
             (false, true) => {
                 let s = self.g.call("sum", vec![c], Kind::Float)?;

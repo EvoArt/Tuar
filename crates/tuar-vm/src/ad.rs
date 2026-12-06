@@ -24,6 +24,7 @@ pub fn register(it: &mut Interp) {
         ("hessian", b_hessian),
         ("hvp", b_hvp),
         ("_outer", b_outer),
+        ("_rowsum", b_rowsum),
     ];
     for (name, f) in table {
         it.def_builtin(name, *f);
@@ -424,6 +425,22 @@ fn b_hessian(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         h.extend(floats(&hv).ok_or_else(|| it.err("internal error: Hessian column"))?);
     }
     Ok(Value::arr(Array { dims: vec![n, n], data: ArrData::F64(h) }))
+}
+
+/// `_rowsum(A)` = vec(sum(A; dims = 2)) (pullback of a vector broadcast across a matrix's columns).
+fn b_rowsum(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let Some(Value::Arr(x)) = a.first() else {
+        return Err(it.err("MethodError: _rowsum takes a matrix"));
+    };
+    let (m, n) = (x.dims[0], x.dims.get(1).copied().unwrap_or(1));
+    let v = crate::builtins::f64s(it, &a[0])?;
+    let mut r = vec![0.0; m];
+    for j in 0..n {
+        for i in 0..m {
+            r[i] += v[i + j * m];
+        }
+    }
+    Ok(Value::arr(Array { dims: vec![m], data: ArrData::F64(r) }))
 }
 
 /// `_outer(u, v)` = u * v' (pullback of a matrix-vector product with respect to the matrix).

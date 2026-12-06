@@ -45,18 +45,19 @@
 # (evaluation modes, a layout per block, prepared AD) is done here by writing the code for the
 # case at hand.
 #
-# Multivariate distributions (MvNormal, Dirichlet, LKJ; Categorical is univariate) are read from
-# θ through their own changes of variables (stick-breaking for Dirichlet, canonical partial
-# correlations for LKJ, so a correlation matrix is exact by construction) and `filldist(D, n)` of
-# one is a matrix with a column per copy, `D` built once. Their structs hold arrays; the AD takes
-# them apart where their fields are read.
+# Multivariate distributions (MvNormal, Dirichlet, LKJ, LKJCholesky; Categorical is univariate)
+# are read from θ through their own changes of variables (stick-breaking for Dirichlet, canonical
+# partial correlations for LKJ and LKJCholesky, so a correlation matrix or its Cholesky factor is
+# exact by construction) and `filldist(D, n)` of one is a matrix with a column per copy, `D` built
+# once. Their structs hold arrays; the AD takes them apart where their fields are read. An
+# LKJCholesky value is a `Cholesky`, and `F.L` in the model is its `getproperty`, compiled.
 #
 # `predict` reruns the :trace version with the chain's values given and everything else (data
 # passed as `missing`) drawn from its distribution.
 #
 # Not yet: GradMode (closed-form GLM gradients; brm has them), MAP / Laplace, imputing missing
 # data while sampling (`predict` draws it afterwards), a multivariate parameter indexed in a loop
-# (`ab[:, j] ~ MvNormal(...)`; use `filldist`), LKJCholesky, chains on threads
+# (`ab[:, j] ~ MvNormal(...)`; use `filldist`), chains on threads
 # (`MCMCThreads()` runs them one after the other).
 
 # ------------------------------------------------------------------------------------ model
@@ -366,6 +367,7 @@ function _ppl_product(d)
     f = d.args[1]
     f isa Expr && f.head == :. && length(f.args) == 2 && f.args[2] isa QuoteNode && (f = f.args[2].value)
     f == :filldist && length(d.args) == 3 && return (:fill, d.args[2], d.args[3])
+    f == :filldist && length(d.args) == 4 && return (:fill, d.args[2], Expr(:tuple, d.args[3], d.args[4]))
     f == :arraydist && length(d.args) == 2 && return (:array, d.args[2], nothing)
     return nothing
 end
@@ -412,6 +414,16 @@ _ppl_blen(a) = 1
 # `x ~ filldist(D, n)` with `D` computed once: the value (a vector, or for a multivariate `D` a
 # matrix with one column per copy) and its log density, with (`_ppl_flpj`) or without the
 # Jacobian. Loops over scalars: `D`'s own work (an MvNormal's Cholesky factor) is done once.
+# (the count of `filldist(D, n)` or `filldist(D, m, n)`)
+_ppl_fcount(n::Integer) = n
+_ppl_fcount(n::Tuple) = n[1] * n[2]
+function _ppl_fval(θ, k, d::UnivariateDistribution, n::Tuple)
+    X = zeros(n[1], n[2])
+    for j in 1:n[2], i in 1:n[1]
+        X[i, j] = _ppl_val(θ, k + (j - 1) * n[1] + i - 1, d)
+    end
+    return copy(X)
+end
 function _ppl_fval(θ, k, d::UnivariateDistribution, n)
     x = zeros(n)
     for i in 1:n
@@ -444,7 +456,7 @@ end
 function _ppl_flpj(θ, k, d, n)
     m = _ppl_ulen(d)
     s = 0.0
-    for j in 1:n
+    for j in 1:_ppl_fcount(n)
         s = s + _ppl_lpj(θ, k + (j - 1) * m, d)
     end
     return s
@@ -452,7 +464,7 @@ end
 function _ppl_flpn(θ, k, d, n)
     m = _ppl_ulen(d)
     s = 0.0
-    for j in 1:n
+    for j in 1:_ppl_fcount(n)
         s = s + _ppl_lpn(θ, k + (j - 1) * m, d)
     end
     return s
@@ -466,6 +478,7 @@ function _ppl_fobs(d::UnivariateDistribution, n, y)
     end
     return s
 end
+_ppl_fobs(d::UnivariateDistribution, n::Tuple, y) = _ppl_fobs(d, n[1] * n[2], y)
 function _ppl_fobs(d::MultivariateDistribution, n, Y)
     _ppl_checklen(Y, length(d) * n)
     s = 0.0
@@ -500,7 +513,7 @@ function _ppl_theta_vec(lhs, base, kind, d, n, len, c::_PPLGen)
         lpf = c.mode == :lp ? :_ppl_flpj : :_ppl_flpn
         stmts = Any[pre.stmts..., Expr(:(=), x, Expr(:call, :_ppl_fval, _PPL_TH, _PPL_K, di, nt)),
                     _ppl_addc(c, Expr(:call, lpf, _PPL_TH, _PPL_K, di, nt)),
-                    Expr(:(=), _PPL_K, Expr(:call, :+, _PPL_K, Expr(:call, :*, Expr(:call, :_ppl_ulen, di), nt))),
+                    Expr(:(=), _PPL_K, Expr(:call, :+, _PPL_K, Expr(:call, :*, Expr(:call, :_ppl_ulen, di), Expr(:call, :_ppl_fcount, nt)))),
                     Expr(:(=), lhs, x)]
         c.mode == :values && push!(stmts, Expr(:call, :_ppl_record, _PPL_REC, QuoteNode(base), Expr(:tuple), x))
         return Expr(:block, stmts...)
@@ -895,10 +908,14 @@ _ppl_lpj(θ, k, d::LKJ) = _ppl_lkjθ(d, θ, k, true)
 _ppl_lpn(θ, k, d::LKJ) = _ppl_lkjθ(d, θ, k, false)
 _ppl_invlink(d::LKJ, u) = _ppl_val(u, 0, d)
 function _ppl_link(d::LKJ, R)
-    n = d.d
     L, ok = _chol_lower(R)
     ok || throw(ArgumentError("init: the value given for an LKJ parameter is not positive definite"))
-    u = zeros(_ppl_ulen(d))
+    return _ppl_cpclink(L)
+end
+# the unconstrained values of the Cholesky factor L of a correlation matrix
+function _ppl_cpclink(L)
+    n = size(L, 1)
+    u = zeros((n * (n - 1)) ÷ 2)
     for i in 2:n
         acc = 0.0
         for j in 1:(i - 1)
@@ -909,21 +926,71 @@ function _ppl_link(d::LKJ, R)
     return u
 end
 
+# LKJCholesky: the same partial correlations, and the value is the Cholesky factor they define
+# (no R = L L', no factorising downstream). The Jacobian is that of y ↦ L: tanh, then
+# L[i, j] = z[i, j] √(1 - Σₖ₍ⱼ L[i, k]²) (Stan's cholesky_corr_constrain).
+_ppl_iscont(d::LKJCholesky) = true
+_ppl_ulen(d::LKJCholesky) = (d.d * (d.d - 1)) ÷ 2
+function _ppl_val(θ, k, d::LKJCholesky)
+    n = d.d
+    F = zeros(n, n)
+    for i in 1:n
+        acc = 0.0
+        for j in 1:(i - 1)
+            l = tanh(θ[k + ((i - 1) * (i - 2)) ÷ 2 + j]) * sqrt(1 - acc)
+            F[ifelse(d.lower, i, j), ifelse(d.lower, j, i)] = l
+            acc = acc + l * l
+        end
+        F[i, i] = sqrt(1 - acc)
+    end
+    return Cholesky(copy(F), d.lower, 0)
+end
+function _ppl_lkjcθ(d::LKJCholesky, θ, k, jac)
+    n = d.d
+    s = d.logc0
+    for i in 2:n
+        acc = 0.0
+        for j in 1:(i - 1)
+            y = θ[k + ((i - 1) * (i - 2)) ÷ 2 + j]
+            jac && (s = s + _ppl_log1mtanh2(y) + log(1 - acc) / 2)
+            l = tanh(y) * sqrt(1 - acc)
+            acc = acc + l * l
+        end
+        # (d - i + 2η - 2) log Lᵢᵢ
+        s = s + (n - i + 2 * d.η - 2) * log(1 - acc) / 2
+    end
+    return s
+end
+_ppl_lpj(θ, k, d::LKJCholesky) = _ppl_lkjcθ(d, θ, k, true)
+_ppl_lpn(θ, k, d::LKJCholesky) = _ppl_lkjcθ(d, θ, k, false)
+_ppl_invlink(d::LKJCholesky, u) = _ppl_val(u, 0, d)
+function _ppl_link(d::LKJCholesky, F)
+    insupport(d, F) || throw(ArgumentError("init: the value given for an LKJCholesky parameter is not the Cholesky factor of a correlation matrix"))
+    return _ppl_cpclink(F.L)
+end
+
 # --------------------------------------------------------- array-valued distributions
 
 abstract type _PPLProduct <: Distribution end
 
 """
     filldist(dist, n)
+    filldist(dist, m, n)
 
-`n` independent copies of the univariate `dist`, as one vector-valued distribution for one `~`.
+`n` independent copies of `dist`, as one distribution for one `~`: a vector for a univariate
+`dist`, a matrix with one column per copy for a multivariate one. `filldist(dist, m, n)`: an
+`m`×`n` matrix of independent copies of the univariate `dist` (`z ~ filldist(Normal(), 2, J)`).
 """
 struct Filldist <: _PPLProduct
     dist
     n::Int
+    rows::Int   # filldist(dist, m, n): m (the value is a matrix of n ÷ m columns), else 0
 end
+Filldist(d, n::Int) = Filldist(d, n, 0)
 filldist(d::UnivariateDistribution, n::Integer) = Filldist(d, Int(n))
 filldist(d::MultivariateDistribution, n::Integer) = Filldist(d, Int(n))
+filldist(d::UnivariateDistribution, m::Integer, n::Integer) = Filldist(d, Int(m * n), Int(m))
+_ppl_shape(d::Filldist, x) = d.rows > 0 ? reshape(x, d.rows, d.n ÷ d.rows) : x
 
 """
     arraydist(dists)
@@ -959,15 +1026,15 @@ rand(d::_PPLProduct) = rand(Random.default_rng(), d)
 # `filldist(D, n)` of a multivariate `D`: a matrix whose n columns are independent draws of `D`
 _ppl_mvfill(d::Filldist) = d.dist isa MultivariateDistribution
 function logpdf(d::Filldist, X::AbstractMatrix)
-    _ppl_mvfill(d) || throw(MethodError(logpdf, (d, X)))
+    (_ppl_mvfill(d) || d.rows > 0) || throw(MethodError(logpdf, (d, X)))
     return _ppl_fobs(d.dist, d.n, X)
 end
 function rand(rng::AbstractRNG, d::Filldist)
-    _ppl_mvfill(d) || return [rand(rng, d.dist) for i in 1:d.n]
+    _ppl_mvfill(d) || return _ppl_shape(d, [rand(rng, d.dist) for i in 1:d.n])
     return reduce(hcat, [rand(rng, d.dist) for j in 1:d.n])
 end
 function _ppl_invlink(d::Filldist, u)
-    _ppl_mvfill(d) || return [_ppl_fromx(d.dist, u[i]) for i in 1:d.n]
+    _ppl_mvfill(d) || return _ppl_shape(d, [_ppl_fromx(d.dist, u[i]) for i in 1:d.n])
     m = _ppl_ulen(d.dist)
     return reduce(hcat, [_ppl_invlink(d.dist, u[((j - 1) * m + 1):(j * m)]) for j in 1:d.n])
 end
@@ -1953,23 +2020,42 @@ function _ppl_rows(c::SymChain)
             end
             n < length(v1) && push!(notes, string(p, "[", n + 1, ":", length(v1), "] not shown (ch[:", p, "])"))
         elseif v1 isa AbstractMatrix && length(v1) > 0 && v1[1] isa Real
-            # a correlation matrix: its strict lower triangle; any other matrix: every element
-            r, q = size(v1)
-            iscor = r == q && all(i -> v1[i, i] == 1, 1:r) && v1 == permutedims(v1)
-            idx = iscor ? [(i, j) for j in 1:q for i in (j + 1):r] : [(i, j) for j in 1:q for i in 1:r]
-            n = length(idx) > _PPL_MAX_ROWS ? _PPL_MAX_ROWS ÷ 2 : length(idx)
-            for (i, j) in idx[1:n]
-                M = zeros(c.ndraws, c.nchains)
-                for k in 1:c.nchains, l in 1:c.ndraws
-                    M[l, k] = A[l, k][i, j]
-                end
-                push!(labels, string(p, "[", i, ",", j, "]"))
-                push!(st, _ppl_stat(M))
-            end
-            n < length(idx) && push!(notes, string(length(idx) - n, " more elements of ", p, " not shown (ch[:", p, "])"))
+            ml, ms, mn = _ppl_matrows(c, p, A, string(p))
+            append!(labels, ml)
+            append!(st, ms)
+            append!(notes, mn)
+        elseif v1 isa Cholesky
+            # the matrix it factorises (for an LKJCholesky, the correlation matrix)
+            ml, ms, mn = _ppl_matrows(c, p, map(F -> F.L * F.U, A), string("(", p, ".L*", p, ".U)"))
+            append!(labels, ml)
+            append!(st, ms)
+            append!(notes, mn)
         end
     end
     isempty(discrete) || push!(notes, "Discrete, not summarised: " * join(discrete, ", "))
+    return labels, st, notes
+end
+
+# A matrix parameter's rows (labels, statistics, notes): for a correlation matrix its strict
+# lower triangle, for any other every element.
+function _ppl_matrows(c, p, A, name)
+    labels = String[]
+    st = Any[]
+    notes = String[]
+    v1 = A[1, 1]
+    r, q = size(v1)
+    iscor = r == q && all(i -> abs(v1[i, i] - 1) < 1.0e-12, 1:r) && maximum(abs.(v1 .- permutedims(v1))) < 1.0e-12
+    idx = iscor ? [(i, j) for j in 1:q for i in (j + 1):r] : [(i, j) for j in 1:q for i in 1:r]
+    n = length(idx) > _PPL_MAX_ROWS ? _PPL_MAX_ROWS ÷ 2 : length(idx)
+    for (i, j) in idx[1:n]
+        M = zeros(c.ndraws, c.nchains)
+        for k in 1:c.nchains, l in 1:c.ndraws
+            M[l, k] = A[l, k][i, j]
+        end
+        push!(labels, string(name, "[", i, ",", j, "]"))
+        push!(st, _ppl_stat(M))
+    end
+    n < length(idx) && push!(notes, string(length(idx) - n, " more elements of ", p, " not shown (ch[:", p, "])"))
     return labels, st, notes
 end
 
