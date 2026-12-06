@@ -5386,6 +5386,7 @@ pub fn register(it: &mut Interp) {
         ("opnorm", crate::linalg::b_opnorm),
         ("_display_tri", crate::linalg::b_display_tri),
         ("_tmul", crate::linalg::b_tmul),
+        ("_outer", crate::linalg::b_outer),
         ("_display_string", crate::linalg::b_display_string),
         ("eps", b_eps),
         ("typemax", b_typemax),

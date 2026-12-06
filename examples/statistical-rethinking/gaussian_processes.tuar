@@ -1,0 +1,360 @@
+# Gaussian processes from Statistical Rethinking 2026 (CC0).
+
+function rr_distance_cov(D, amplitude_squared, decay, squared, nugget)
+    n = size(D, 1)
+    K = zeros(n, n)
+    for j in 1:n
+        for i in 1:n
+            d = D[i, j]
+            K[i, j] = amplitude_squared * exp(-decay * (squared ? d^2 : d))
+        end
+        K[j, j] += nugget
+    end
+    return copy(K)
+end
+
+function rr_squared_exponential(x, z, alpha, rho)
+    K = zeros(length(x), length(z))
+    for j in eachindex(z)
+        for i in eachindex(x)
+            K[i, j] = alpha^2 * exp(-0.5 * ((x[i] - z[j]) / rho)^2)
+        end
+    end
+    return copy(K)
+end
+
+function rr_add_diagonal(K, amount)
+    shifted = copy(K)
+    for j in 1:size(K, 1)
+        shifted[j, j] += amount
+    end
+    return copy(shifted)
+end
+
+# 16_gp_fast_f.stan. sigmax is independent of the likelihood in the lecture.
+@model function gp_fixed(x, y, alpha, rho, sigma)
+    sigmax ~ truncated(Normal(0.0, 1.0), 0.0)
+    K = rr_add_diagonal(rr_squared_exponential(x, x, alpha, rho), sigma^2)
+    y ~ MvNormal(K)
+end
+
+# 16_gp_fast_l.stan
+@model function gp_learned(x, y, ra, rb, alphal, alphah)
+    rho ~ Beta(ra, rb)
+    alpha ~ Uniform(alphal, alphah)
+    sigma ~ truncated(Normal(0.25, 0.25), 0.0)
+    K = rr_add_diagonal(rr_squared_exponential(x, x, alpha, rho), sigma^2)
+    y ~ MvNormal(K)
+end
+
+# Conditional simulation used by both GP scripts. The first result is the
+# latent function and the second adds observation noise.
+function gp_predict(rng, x, y, x_new, alpha, rho, sigma)
+    K = rr_add_diagonal(rr_squared_exponential(x, x, alpha, rho), sigma^2)
+    cross = rr_squared_exponential(x, x_new, alpha, rho)
+    Knew = rr_squared_exponential(x_new, x_new, alpha, rho)
+    mu = cross' * (K \ y)
+    covariance = rr_add_diagonal(Knew - cross' * (K \ cross), 1e-9)
+    f = rand(rng, MvNormal(mu, covariance))
+    return (; f, y = f + sigma * randn(rng, length(x_new)))
+end
+
+# 16_gaussian_processes.r:300 (mTdist)
+@model function tools_gp(T, S, D)
+    abar ~ Normal(3, 0.5)
+    etasq ~ Exponential(0.5)
+    rhosq ~ Exponential(2)
+    K = rr_distance_cov(D, etasq, rhosq, true, 0.01)
+    a ~ MvNormal(K)
+    for i in eachindex(T)
+        T[i] ~ Poisson(exp(abar + a[S[i]]))
+    end
+end
+
+# Keep the lower factor available outside the decomposition loops for reverse-mode AD.
+function rr_lower_cholesky(K)
+    n = size(K, 1)
+    L = zeros(n, n)
+    for j in 1:n
+        for i in j:n
+            value = K[i, j]
+            for k in 1:(j - 1)
+                value -= L[i, k] * L[j, k]
+            end
+            L[i, j] = i == j ? sqrt(value) : value / L[j, j]
+        end
+    end
+    return copy(L)
+end
+
+# 16_gaussian_processes.r:313 (mTdist_nc)
+@model function tools_gp_noncentered(T, S, D)
+    abar ~ Normal(3, 0.5)
+    etasq ~ Exponential(0.5)
+    rhosq ~ Exponential(2)
+    z ~ filldist(Normal(0, 1), size(D, 1))
+    K = rr_distance_cov(D, etasq, rhosq, true, 0.01)
+    a := rr_lower_cholesky(K) * z
+    for i in eachindex(T)
+        T[i] ~ Poisson(exp(abar + a[S[i]]))
+    end
+end
+
+# 16_gaussian_processes.r:378 (mTDP)
+@model function tools_population_gp(T, S, P, D)
+    abar ~ Exponential(1)
+    b ~ Exponential(1)
+    g ~ Exponential(1)
+    etasq ~ Exponential(0.5)
+    rhosq ~ Exponential(2)
+    K = rr_distance_cov(D, etasq, rhosq, true, 0.01)
+    a ~ MvNormal(K)
+    for i in eachindex(T)
+        T[i] ~ Poisson((abar * P[i]^b / g) * exp(a[S[i]]))
+    end
+end
+
+# 16_gaussian_processes.r:520,530 (mBMG0, mBMG).
+# A diagonal covariance with equal variances gives the same joint density.
+@model function primate_brain_independent(B, M, G)
+    a ~ Normal(0, 1)
+    bM ~ Normal(0, 0.5)
+    bG ~ Normal(0, 0.5)
+    sigma ~ Exponential(1)
+    for i in eachindex(B)
+        B[i] ~ Normal(a + bM * M[i] + bG * G[i], sigma)
+    end
+end
+
+# 16_gaussian_processes.r:598 (mBMG_brownian)
+@model function primate_brain_brownian(B, M, G, R)
+    a ~ Normal(0, 1)
+    bM ~ Normal(0, 0.5)
+    bG ~ Normal(0, 0.5)
+    sigma_sq ~ Exponential(1)
+    B ~ MvNormal(a .+ bM .* M .+ bG .* G, sigma_sq * R)
+end
+
+# 16_gaussian_processes.r:613
+@model function primate_brain_ou(B, Dmat)
+    a ~ Normal(0, 1)
+    etasq ~ truncated(Normal(1.0, 0.25), 0.0)
+    rho ~ truncated(Normal(3.0, 0.25), 0.0)
+    K = rr_distance_cov(Dmat, etasq, rho, false, 0.01)
+    B ~ MvNormal(fill(a, length(B)), K)
+end
+
+# 16_gaussian_processes.r:625
+@model function primate_brain_mass_ou(B, M, Dmat)
+    a ~ Normal(0, 1)
+    bM ~ Normal(0, 0.5)
+    etasq ~ truncated(Normal(1.0, 0.25), 0.0)
+    rho ~ truncated(Normal(3.0, 0.25), 0.0)
+    K = rr_distance_cov(Dmat, etasq, rho, false, 0.01)
+    B ~ MvNormal(a .+ bM .* M, K)
+end
+
+# 16_gaussian_processes.r:638
+@model function primate_brain_mass_group_ou(B, M, G, Dmat)
+    a ~ Normal(0, 1)
+    bM ~ Normal(0, 0.5)
+    bG ~ Normal(0, 0.5)
+    etasq ~ truncated(Normal(1.0, 0.25), 0.0)
+    rho ~ truncated(Normal(3.0, 0.25), 0.0)
+    K = rr_distance_cov(Dmat, etasq, rho, false, 0.01)
+    B ~ MvNormal(a .+ bM .* M .+ bG .* G, K)
+end
+
+function rr_merge_observations(observed, indices, values)
+    full = copy(observed)
+    for j in eachindex(indices)
+        full[indices[j]] = values[j]
+    end
+    return copy(full)
+end
+
+# 18_missing_data.r:189
+@model function primate_missing_independent(B, M, G, Dmat, B_miss, M_miss, G_miss)
+    a ~ Normal(0, 1)
+    bM ~ Normal(0, 0.5)
+    bG ~ Normal(0, 0.5)
+    etasq ~ truncated(Normal(1.0, 0.25), 0.0)
+    rho ~ truncated(Normal(3.0, 0.25), 0.0)
+    K = rr_distance_cov(Dmat, etasq, rho, false, 0.01)
+
+    # Imputation sites act as coordinates in the joint density of the completed data.
+    M_impute ~ filldist(Normal(0, 1), length(M_miss))
+    M_est := rr_merge_observations(M, M_miss, M_impute)
+    for j in eachindex(M_impute)
+        @addlogprob! -logpdf(Normal(0, 1), M_impute[j])
+    end
+    G_impute ~ filldist(Normal(0, 1), length(G_miss))
+    G_est := rr_merge_observations(G, G_miss, G_impute)
+    for j in eachindex(G_impute)
+        @addlogprob! -logpdf(Normal(0, 1), G_impute[j])
+    end
+    B_impute ~ filldist(Normal(0, 1), length(B_miss))
+    B_est := rr_merge_observations(B, B_miss, B_impute)
+    for j in eachindex(B_impute)
+        @addlogprob! -logpdf(Normal(0, 1), B_impute[j])
+    end
+
+    for i in eachindex(M_est)
+        @addlogprob! logpdf(Normal(0, 1), M_est[i])
+    end
+    for i in eachindex(G_est)
+        @addlogprob! logpdf(Normal(0, 1), G_est[i])
+    end
+    @addlogprob! logpdf(MvNormal(a .+ bM .* M_est .+ bG .* G_est, K), B_est)
+end
+
+# 18_missing_data.r:232
+@model function primate_missing_group_regression(B, M, G, Dmat, B_miss, M_miss, G_miss)
+    a ~ Normal(0, 1)
+    bM ~ Normal(0, 0.5)
+    bG ~ Normal(0, 0.5)
+    aG ~ Normal(0, 1)
+    bMG ~ Normal(0, 0.5)
+    sigma ~ Exponential(1)
+    etasq ~ truncated(Normal(1.0, 0.25), 0.0)
+    rho ~ truncated(Normal(3.0, 0.25), 0.0)
+    K = rr_distance_cov(Dmat, etasq, rho, false, 0.01)
+
+    # Imputation sites act as coordinates in the joint density of the completed data.
+    M_impute ~ filldist(Normal(0, 1), length(M_miss))
+    M_est := rr_merge_observations(M, M_miss, M_impute)
+    for j in eachindex(M_impute)
+        @addlogprob! -logpdf(Normal(0, 1), M_impute[j])
+    end
+    G_impute ~ filldist(Normal(0, 1), length(G_miss))
+    G_est := rr_merge_observations(G, G_miss, G_impute)
+    for j in eachindex(G_impute)
+        @addlogprob! -logpdf(Normal(0, 1), G_impute[j])
+    end
+    B_impute ~ filldist(Normal(0, 1), length(B_miss))
+    B_est := rr_merge_observations(B, B_miss, B_impute)
+    for j in eachindex(B_impute)
+        @addlogprob! -logpdf(Normal(0, 1), B_impute[j])
+    end
+
+    for i in eachindex(M_est)
+        @addlogprob! logpdf(Normal(0, 1), M_est[i])
+    end
+    for i in eachindex(G_est)
+        @addlogprob! logpdf(Normal(aG + bMG * M_est[i], sigma), G_est[i])
+    end
+    @addlogprob! logpdf(MvNormal(a .+ bM .* M_est .+ bG .* G_est, K), B_est)
+end
+
+# 18_missing_data.r:248
+@model function primate_missing_group_gp(B, M, G, Dmat, B_miss, M_miss, G_miss)
+    a ~ Normal(0, 1)
+    bM ~ Normal(0, 0.5)
+    bG ~ Normal(0, 0.5)
+    etasq ~ truncated(Normal(1.0, 0.25), 0.0)
+    rho ~ truncated(Normal(3.0, 0.25), 0.0)
+    K = rr_distance_cov(Dmat, etasq, rho, false, 0.01)
+    etasqG ~ truncated(Normal(1.0, 0.25), 0.0)
+    rhoG ~ truncated(Normal(3.0, 0.25), 0.0)
+    KG = rr_distance_cov(Dmat, etasqG, rhoG, false, 0.01)
+
+    # Imputation sites act as coordinates in the joint density of the completed data.
+    M_impute ~ filldist(Normal(0, 1), length(M_miss))
+    M_est := rr_merge_observations(M, M_miss, M_impute)
+    for j in eachindex(M_impute)
+        @addlogprob! -logpdf(Normal(0, 1), M_impute[j])
+    end
+    G_impute ~ filldist(Normal(0, 1), length(G_miss))
+    G_est := rr_merge_observations(G, G_miss, G_impute)
+    for j in eachindex(G_impute)
+        @addlogprob! -logpdf(Normal(0, 1), G_impute[j])
+    end
+    B_impute ~ filldist(Normal(0, 1), length(B_miss))
+    B_est := rr_merge_observations(B, B_miss, B_impute)
+    for j in eachindex(B_impute)
+        @addlogprob! -logpdf(Normal(0, 1), B_impute[j])
+    end
+
+    for i in eachindex(M_est)
+        @addlogprob! logpdf(Normal(0, 1), M_est[i])
+    end
+    @addlogprob! logpdf(MvNormal(KG), G_est)
+    @addlogprob! logpdf(MvNormal(a .+ bM .* M_est .+ bG .* G_est, K), B_est)
+end
+
+# 18_missing_data.r:295
+@model function primate_missing_group_regression_gp(B, M, G, Dmat, B_miss, M_miss, G_miss)
+    a ~ Normal(0, 1)
+    bM ~ Normal(0, 0.5)
+    bG ~ Normal(0, 0.5)
+    aG ~ Normal(0, 1)
+    bMG ~ Normal(0, 0.5)
+    etasq ~ truncated(Normal(1.0, 0.25), 0.0)
+    rho ~ truncated(Normal(3.0, 0.25), 0.0)
+    K = rr_distance_cov(Dmat, etasq, rho, false, 0.01)
+    etasqG ~ truncated(Normal(1.0, 0.25), 0.0)
+    rhoG ~ truncated(Normal(3.0, 0.25), 0.0)
+    KG = rr_distance_cov(Dmat, etasqG, rhoG, false, 0.01)
+
+    # Imputation sites act as coordinates in the joint density of the completed data.
+    M_impute ~ filldist(Normal(0, 1), length(M_miss))
+    M_est := rr_merge_observations(M, M_miss, M_impute)
+    for j in eachindex(M_impute)
+        @addlogprob! -logpdf(Normal(0, 1), M_impute[j])
+    end
+    G_impute ~ filldist(Normal(0, 1), length(G_miss))
+    G_est := rr_merge_observations(G, G_miss, G_impute)
+    for j in eachindex(G_impute)
+        @addlogprob! -logpdf(Normal(0, 1), G_impute[j])
+    end
+    B_impute ~ filldist(Normal(0, 1), length(B_miss))
+    B_est := rr_merge_observations(B, B_miss, B_impute)
+    for j in eachindex(B_impute)
+        @addlogprob! -logpdf(Normal(0, 1), B_impute[j])
+    end
+
+    for i in eachindex(M_est)
+        @addlogprob! logpdf(Normal(0, 1), M_est[i])
+    end
+    @addlogprob! logpdf(MvNormal(aG .+ bMG .* M_est, KG), G_est)
+    @addlogprob! logpdf(MvNormal(a .+ bM .* M_est .+ bG .* G_est, K), B_est)
+end
+
+# 18_missing_data.r:386 and 18_BMG_OU.stan
+@model function primate_missing_joint_gp(B, M, G, Dmat, B_miss, M_miss, G_miss)
+    a ~ Normal(0, 1)
+    bM ~ Normal(0, 0.5)
+    bG ~ Normal(0, 0.5)
+    aG ~ Normal(0, 1)
+    bMG ~ Normal(0, 0.5)
+    etasq ~ truncated(Normal(1.0, 0.25), 0.0)
+    rho ~ truncated(Normal(3.0, 0.25), 0.0)
+    K = rr_distance_cov(Dmat, etasq, rho, false, 0.01)
+    etasqG ~ truncated(Normal(1.0, 0.25), 0.0)
+    rhoG ~ truncated(Normal(3.0, 0.25), 0.0)
+    KG = rr_distance_cov(Dmat, etasqG, rhoG, false, 0.01)
+    etasqM ~ truncated(Normal(1.0, 0.25), 0.0)
+    rhoM ~ truncated(Normal(3.0, 0.25), 0.0)
+    KM = rr_distance_cov(Dmat, etasqM, rhoM, false, 0.01)
+
+    # Imputation sites act as coordinates in the joint density of the completed data.
+    M_impute ~ filldist(Normal(0, 1), length(M_miss))
+    M_est := rr_merge_observations(M, M_miss, M_impute)
+    for j in eachindex(M_impute)
+        @addlogprob! -logpdf(Normal(0, 1), M_impute[j])
+    end
+    G_impute ~ filldist(Normal(0, 1), length(G_miss))
+    G_est := rr_merge_observations(G, G_miss, G_impute)
+    for j in eachindex(G_impute)
+        @addlogprob! -logpdf(Normal(0, 1), G_impute[j])
+    end
+    B_impute ~ filldist(Normal(0, 1), length(B_miss))
+    B_est := rr_merge_observations(B, B_miss, B_impute)
+    for j in eachindex(B_impute)
+        @addlogprob! -logpdf(Normal(0, 1), B_impute[j])
+    end
+
+    @addlogprob! logpdf(MvNormal(KM), M_est)
+    @addlogprob! logpdf(MvNormal(aG .+ bMG .* M_est, KG), G_est)
+    @addlogprob! logpdf(MvNormal(a .+ bM .* M_est .+ bG .* G_est, K), B_est)
+end

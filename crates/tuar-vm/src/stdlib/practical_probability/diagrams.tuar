@@ -1,0 +1,129 @@
+# Draw graph layouts with the same Plot and SVG renderer as Tuar's statistical plots.
+const DAG_RADIUS = 0.3
+
+struct DAGView
+    graph::Union{DAG,ADMG}
+    positions::Dict{RV,Tuple{Float64,Float64}}
+    observed::Vector{RV}
+    title::String
+end
+
+"""
+    dag_view(g)
+
+Lay out the vertices of a DAG or ADMG from roots on the left to their
+descendants on the right. The layout is returned independently of rendering.
+"""
+function dag_view(g::Union{DAG,ADMG})
+    depth = Dict{RV,Int}()
+    levels = Dict{Int,Vector{RV}}()
+    for v in topological_order(g)
+        ps = parents(g, v)
+        d = isempty(ps) ? 0 : 1 + maximum(depth[p] for p in ps)
+        depth[v] = d
+        level = get(levels, d, RV[])
+        push!(level, v)
+        levels[d] = level
+    end
+    pos = Dict{RV,Tuple{Float64,Float64}}()
+    for (d, vs) in levels
+        for (i, v) in enumerate(vs)
+            pos[v] = (2.1d, 1.5 * ((length(vs) + 1) / 2 - i))
+        end
+    end
+    return DAGView(g, pos, RV[], "")
+end
+
+function dag_view(g::Union{DAG,ADMG}, s::Independence)
+    result = d_separated(g, s.X, s.Y, s.Z)
+    view = dag_view(g)
+    label = result ? "d-separated" : "d-connected"
+    return DAGView(g, view.positions, s.Z, string(s, "  (", label, ")"))
+end
+
+function dag_view(g::Union{DAG,ADMG}, p::Prob)
+    X = _rvsof(a for a in p.given if a isa Intervention)
+    observed = _rvsof(a for a in p.given if !(a isa Intervention))
+    view = dag_view(g)
+    cut = isempty(X) ? g : remove_incoming(g, X)
+    return DAGView(cut, view.positions, observed, string(p))
+end
+
+function _diagram_path!(layers, path; color="#647583", dash=false)
+    push!(layers, _series(:lines, first.(path), last.(path); color, dash, width=1.6))
+    return layers
+end
+
+function _diagram_label!(layers, x, y, label; color="#1d2b34", fontsize=13)
+    push!(layers, _series(:text, [x], [y]; text=[label], color, width=fontsize))
+    return layers
+end
+
+function _diagram_node!(layers, x, y, label; observed=false)
+    push!(layers, _series(:scatter, [x], [y]; color=observed ? "#d55e00" : "#0072b2", width=7))
+    _diagram_label!(layers, x, y, label)
+    return layers
+end
+
+function _diagram_arrow!(layers, a, b; double=false)
+    dx, dy = b[1] - a[1], b[2] - a[2]
+    distance = hypot(dx, dy)
+    ux, uy = dx / distance, dy / distance
+    offset = min(0.14, distance / 4)
+    start = (a[1] + offset * ux, a[2] + offset * uy)
+    stop = (b[1] - offset * ux, b[2] - offset * uy)
+    color = double ? "#a24d20" : "#647583"
+    _diagram_path!(layers, [start, stop]; color, dash=double)
+    _diagram_head!(layers, stop, ux, uy, color)
+    double && _diagram_head!(layers, start, -ux, -uy, color)
+    return layers
+end
+
+function _diagram_head!(layers, tip, ux, uy, color)
+    x, y = tip[1] - 0.13ux, tip[2] - 0.13uy
+    _diagram_path!(layers, [(x + 0.07uy, y - 0.07ux), tip, (x - 0.07uy, y + 0.07ux)]; color)
+    return layers
+end
+
+function _diagram_plot(layers, box; title, width, height)
+    width >= 160 && height >= 120 || throw(ArgumentError("diagram dimensions must be at least 160 × 120"))
+    x0, x1, y0, y1 = box
+    dx, dy = max((x1 - x0) / 2, 0.75), max((y1 - y0) / 2, 0.75)
+    ratio = (width - 40) / (height - 50)
+    dx, dy = max(dx, dy * ratio), max(dy, dx / ratio)
+    x, y = (x0 + x1) / 2, (y0 + y1) / 2
+    return _layer(_EMPTY_PLOT, layers; title, width, height, xlims=(x-dx, x+dx), ylims=(y-dy, y+dy),
+                  xaxis=false, yaxis=false, legend=false, margins=[20.0, 20.0, 32.0, 18.0])
+end
+
+"""
+    dagplot(g[, query]; title, width=640, height=400)
+
+Draw a DAG or ADMG as a Tuar plot. An independence statement marks its
+conditioning variables. A probability term with interventions draws the
+graph after removing the incoming edges to intervened variables.
+"""
+dagplot(g::Union{DAG,ADMG}, args...; kwargs...) = dagplot(dag_view(g, args...); kwargs...)
+
+function dagplot(v::DAGView; title=v.title, width=640, height=400)
+    layers = PlotSeries[]
+    for (a, b) in edges(v.graph)
+        _diagram_arrow!(layers, v.positions[a], v.positions[b])
+    end
+    if v.graph isa ADMG
+        for (a, b) in bidirected(v.graph)
+            _diagram_arrow!(layers, v.positions[a], v.positions[b]; double=true)
+        end
+    end
+    ns = nodes(v.graph)
+    isempty(ns) && return _diagram_plot(layers, (-1.0, 1.0, -1.0, 1.0); title, width, height)
+    for a in ns
+        x, y = v.positions[a]
+        _diagram_node!(layers, x, y, string(a.name); observed=a in v.observed)
+    end
+    xs = [v.positions[a][1] for a in ns]
+    ys = [v.positions[a][2] for a in ns]
+    margin = 0.4 + maximum(a -> 0.12length(string(a.name)), ns)
+    box = (minimum(xs) - 0.4, maximum(xs) + margin, minimum(ys) - 0.4, maximum(ys) + 0.4)
+    return _diagram_plot(layers, box; title, width, height)
+end

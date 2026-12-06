@@ -1,0 +1,173 @@
+# Discrete latent states, censoring, and event mixtures from Statistical Rethinking 2026 (CC0).
+
+# 02_globe_tossing_updating.r and 02_predictive_simulation.r
+@model function globe(water, tosses)
+    p ~ Uniform(0, 1)
+    water ~ Binomial(tosses, p)
+end
+
+# 10_confounds_poisson.r:247 (m5, embedded Stan). b has a prior only in upstream.
+@model function admissions_categorical_department(A, G, D, departments)
+    a ~ filldist(Normal(0, 1), 2 * departments)
+    theta ~ filldist(Normal(0, 1), 2 * departments)
+    u ~ filldist(Normal(0, 1), length(A))
+    b ~ truncated(Normal(0.0, 0.5), 0.0)
+    for i in eachindex(A)
+        first = (G[i] - 1) * departments
+        row_logit = theta[first + D[i]] + (G[i] == 1 && D[i] == 1 ? u[i] : 0.0)
+        normalizer = theta[first + 1] + (G[i] == 1 ? u[i] : 0.0)
+        for j in 2:departments
+            normalizer = rr_logadd(normalizer, theta[first + j])
+        end
+        @addlogprob! row_logit - normalizer
+        A[i] ~ BernoulliLogit(a[2 * (D[i] - 1) + G[i]] + u[i])
+    end
+end
+
+# 17_measurement_error.r:218,232,255,274 (mXn, mX, mX2, mX3).
+# The three false-positive likelihoods are algebraically identical.
+@model function himba_paternity_error(X, mom_id, dyad_id, f)
+    a ~ Normal(0, 1.5)
+    z ~ filldist(Normal(0, 1), maximum(mom_id))
+    sigma ~ truncated(Normal(0.0, 1.0), 0.0)
+    x ~ filldist(Normal(0, 1), maximum(dyad_id))
+    tau ~ truncated(Normal(0.0, 1.0), 0.0)
+    for i in eachindex(X)
+        eta = a + z[mom_id[i]] * sigma + x[dyad_id[i]] * tau
+        log_seen = -log1pexp(-eta)
+        log_not_seen = -log1pexp(eta)
+        if X[i] == 1
+            @addlogprob! rr_logadd(log_seen, log(f) + log_not_seen)
+        else
+            @addlogprob! log1p(-f) + log_not_seen
+        end
+    end
+end
+
+# B08 black cats new script.r:77,94,135,145,167,177 (m1 and m2).
+@model function cat_adoption(days, color, adopted, include_censored)
+    P ~ filldist(Beta(1, 10), maximum(color))
+    for i in eachindex(days)
+        p = P[color[i]]
+        if adopted[i] == 1
+            @addlogprob! log(p) + (days[i] - 1) * log1p(-p)
+        elseif include_censored
+            @addlogprob! days[i] * log1p(-p)
+        end
+    end
+end
+
+# B08 black cats new script.r:218,241 (m3, m3u).
+# The upstream models treat imputed event days as continuous. Supply one
+# bound per censored row, in order. Observed-day auxiliaries integrate out.
+function rr_cat_imputation(days, color, adopted, P, times)
+    ll = 0.0
+    k = 0
+    for i in eachindex(days)
+        day = Float64(days[i])
+        if adopted[i] == 0
+            k += 1
+            day = times[k]
+        end
+        p = P[color[i]]
+        ll += log(p) + (day - 1) * log1p(-p)
+    end
+    return ll
+end
+
+@model function cat_adoption_imputed(days, color, adopted, lower)
+    P ~ filldist(Beta(1, 10), maximum(color))
+    excess ~ filldist(Exponential(1), length(lower))
+    times := lower .+ excess
+    @addlogprob! rr_cat_imputation(days, color, adopted, P, times) + sum(excess)
+end
+
+@model function cat_adoption_imputed_bounded(days, color, adopted, lower, upper)
+    P ~ filldist(Beta(1, 10), maximum(color))
+    times ~ arraydist(Uniform.(lower, upper))
+    @addlogprob! rr_cat_imputation(days, color, adopted, P, times)
+end
+
+# 18_missing_data.r:469,486,502 (m0, m1, m2).
+# The latent Exponential for a censored row integrates to its survival factor.
+@model function exponential_adoption(y, censored, include_censored)
+    lambda ~ Exponential(2)
+    for i in eachindex(y)
+        if censored[i] == 0
+            @addlogprob! log(lambda) - lambda * y[i]
+        elseif include_censored
+            @addlogprob! -lambda * y[i]
+        end
+    end
+end
+
+# 19_gen_lin_madness.r:160 (m16.2, rethinking::Boxes_model).
+@model function boxes_mixture(y, majority_first)
+    p ~ Dirichlet(5, 4.0)
+    for i in eachindex(y)
+        mass = p[4] / 3
+        if y[i] == 2
+            mass += p[1]
+        elseif y[i] == 3
+            mass += p[2]
+        elseif y[i] == 1
+            mass += p[3]
+        end
+        first = majority_first[i] == 1 ? 2 : 3
+        if y[i] == first
+            mass += p[5]
+        end
+        @addlogprob! log(mass)
+    end
+end
+
+# B10_HMMs_basic.R:37,138. A column contains all surveys of one individual.
+# A single column and mortality_beta=50 reproduce m0. Use 10 for m1.
+survival_hmm(seen, mortality_beta) = _survival_hmm(Float64.(seen), mortality_beta)
+
+@model function _survival_hmm(seen, mortality_beta)
+    phi ~ Beta(1, mortality_beta)
+    seen_alive ~ Beta(1, 4)
+    seen_dead ~ Beta(1, 100)
+    for subject in 1:size(seen, 2)
+        @addlogprob! rr_survival_forward(seen, subject, phi, seen_alive, seen_dead)
+    end
+end
+
+# Scalar log-domain recursion keeps the AD state small. Everyone starts alive.
+function rr_survival_forward(seen, subject, phi, seen_alive, seen_dead)
+    alive = logpdf(Bernoulli(seen_alive), seen[1, subject])
+    dead = -Inf
+    for t in 2:size(seen, 1)
+        y = seen[t, subject]
+        dead = rr_logadd(dead, alive + log(phi)) + logpdf(Bernoulli(seen_dead), y)
+        alive += log1p(-phi) + logpdf(Bernoulli(seen_alive), y)
+    end
+    return rr_logadd(alive, dead)
+end
+
+# Smoothing for one record after fitting. Column t has the probabilities for day t.
+function survival_state_probabilities(seen, phi, seen_alive, seen_dead)
+    n = length(seen)
+    forward = zeros(2, n)
+    forward[1, 1] = logpdf(Bernoulli(seen_alive), seen[1])
+    forward[2, 1] = -Inf
+    for t in 2:n
+        forward[1, t] = forward[1, t - 1] + log1p(-phi) + logpdf(Bernoulli(seen_alive), seen[t])
+        forward[2, t] = rr_logadd(forward[2, t - 1], forward[1, t - 1] + log(phi)) +
+                        logpdf(Bernoulli(seen_dead), seen[t])
+    end
+    total = rr_logadd(forward[1, n], forward[2, n])
+    posterior = zeros(2, n)
+    future_alive = 0.0
+    future_dead = 0.0
+    for t in n:-1:1
+        posterior[1, t] = exp(forward[1, t] + future_alive - total)
+        posterior[2, t] = exp(forward[2, t] + future_dead - total)
+        survived = log1p(-phi) + logpdf(Bernoulli(seen_alive), seen[t]) + future_alive
+        died = log(phi) + logpdf(Bernoulli(seen_dead), seen[t]) + future_dead
+        future_alive = rr_logadd(survived, died)
+        future_dead += logpdf(Bernoulli(seen_dead), seen[t])
+    end
+    return posterior
+end

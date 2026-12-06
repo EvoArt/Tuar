@@ -1,0 +1,55 @@
+# Row-reduction for affine probability constraints.
+function _rref(M::AbstractMatrix)
+    R = copy(M)
+    m, n = size(R)
+    pivots = Int[]
+    r = 1
+    for c in 1:n
+        r > m && break
+        p = r - 1 + argmax(abs.(R[r:m, c]))
+        abs(R[p, c]) <= 1e-12 && continue
+        if p != r
+            row = R[r, :]
+            R[r, :] = R[p, :]
+            R[p, :] = row
+        end
+        R[r, :] = R[r, :] ./ R[r, c]
+        for i in 1:m
+            i == r && continue
+            f = R[i, c]
+            abs(f) <= 1e-12 || (R[i, :] = R[i, :] .- f .* R[r, :])
+        end
+        push!(pivots, c)
+        r += 1
+    end
+    return R, pivots
+end
+
+# A particular solution and a matrix of null-space basis vectors as columns.
+function _affine_solutions(A::AbstractMatrix, b::AbstractVector)
+    n = size(A, 2)
+    R, pivots = _rref(hcat(A, b))
+    any(==(n + 1), pivots) && return nothing
+    x = zeros(Float64, n)
+    for (k, c) in enumerate(pivots)
+        x[c] = R[k, n + 1]
+    end
+    free = Int[c for c in 1:n if !(c in pivots)]
+    N = zeros(Float64, n, length(free))
+    for (j, f) in enumerate(free)
+        N[f, j] = 1.0
+        for (k, c) in enumerate(pivots)
+            N[c, j] = -R[k, f]
+        end
+    end
+    return x, N
+end
+
+_eye(n) = [i == j ? 1.0 : 0.0 for i in 1:n, j in 1:n]
+
+function _solve_unique(A, b)
+    sol = _affine_solutions(A, b)
+    (sol !== nothing && size(sol[2], 2) == 0) ||
+        throw(ArgumentError("the linear system does not have a unique solution"))
+    return sol[1]
+end

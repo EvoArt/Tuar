@@ -1,0 +1,94 @@
+# Model specifications adapted from Richard McElreath's Statistical Rethinking 2026 course (CC0).
+
+# 17_measurement_error.r:20 (mCP)
+@model function primates_naive_age(C, P)
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 1)
+    sigma ~ Exponential(1)
+    for i in eachindex(C)
+        mu = a + b * P[i]
+        C[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 17_measurement_error.r:74 (m15.1)
+@model function divorce_outcome_error(D_obs, A, M, D_sd)
+    a ~ Normal(0, 0.2)
+    bA ~ Normal(0, 0.5)
+    bM ~ Normal(0, 0.5)
+    sigma ~ Exponential(1)
+    D_true = Vector{Float64}(undef, length(D_obs))
+    for i in eachindex(D_obs)
+        mu = a + bA * A[i] + bM * M[i]
+        D_true[i] ~ Normal(mu, sigma)
+    end
+    for i in eachindex(D_obs)
+        D_obs[i] ~ Normal(D_true[i], D_sd[i])
+    end
+end
+
+# 17_measurement_error.r:108 (mDAM)
+@model function divorce_observed_outcome(D_obs, A, M)
+    a ~ Normal(0, 0.2)
+    bA ~ Normal(0, 0.5)
+    bM ~ Normal(0, 0.5)
+    sigma ~ Exponential(1)
+    for i in eachindex(D_obs)
+        mu = a + bA * A[i] + bM * M[i]
+        D_obs[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 17_measurement_error.r:164 (m15.2)
+@model function divorce_joint_error(D_obs, M_obs, A, D_sd, M_sd)
+    a ~ Normal(0, 0.2)
+    bA ~ Normal(0, 0.5)
+    bM ~ Normal(0, 0.5)
+    aM ~ Normal(0, 0.2)
+    bAM ~ Normal(0, 0.5)
+    tau ~ Exponential(1)
+    M_true = Vector{Float64}(undef, length(D_obs))
+    for i in eachindex(D_obs)
+        nu = aM + bAM * A[i]
+        M_true[i] ~ Normal(nu, tau)
+    end
+    sigma ~ Exponential(1)
+    D_true = Vector{Float64}(undef, length(D_obs))
+    for i in eachindex(D_obs)
+        mu = a + bA * A[i] + bM * M_true[i]
+        D_true[i] ~ Normal(mu, sigma)
+    end
+    for i in eachindex(D_obs)
+        D_obs[i] ~ Normal(D_true[i], D_sd[i])
+    end
+    for i in eachindex(M_obs)
+        M_obs[i] ~ Normal(M_true[i], M_sd[i])
+    end
+end
+
+# McElreath 2023 lecture 08, slide 83 (mQOJ). Pass standardized scores and 1-based IDs.
+@model function wine_item_response(score, wine, judge, wine_origin)
+    quality ~ filldist(Normal(0, 1), maximum(wine))
+    harshness ~ filldist(Normal(0, 1), maximum(judge))
+    discrimination ~ filldist(Exponential(1), maximum(judge))
+    origin ~ filldist(Normal(0, 1), maximum(wine_origin))
+    sigma ~ Exponential(1)
+    for i in eachindex(score)
+        underlying = quality[wine[i]] + origin[wine_origin[i]] - harshness[judge[i]]
+        score[i] ~ Normal(underlying * discrimination[judge[i]], sigma)
+    end
+end
+
+# Paulina Sell's 2026 A08 exercise with judge and wine origins as grouped predictors.
+@model function wine_item_response_origin(score, wine, judge_origin, wine_origin)
+    quality ~ filldist(Normal(0, 1), maximum(wine))
+    harshness ~ filldist(Normal(0, 1), maximum(judge_origin))
+    discrimination ~ filldist(Exponential(1), maximum(judge_origin))
+    origin ~ filldist(Normal(0, 1), maximum(wine_origin))
+    sigma ~ Exponential(1)
+    for i in eachindex(score)
+        j = judge_origin[i]
+        underlying = quality[wine[i]] + origin[wine_origin[i]] - harshness[j]
+        score[i] ~ Normal(underlying * discrimination[j], sigma)
+    end
+end

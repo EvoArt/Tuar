@@ -1,0 +1,129 @@
+# Two-phase simplex with Bland's rule for the bounds reported by deduce.
+
+# min c'x subject to A x = b, x ≥ 0. Returns (:optimal, value, x),
+# (:infeasible, nothing, nothing) or (:unbounded, nothing, nothing).
+function _simplex(c::AbstractVector, A::AbstractMatrix, b::AbstractVector)
+    A, b, c = Float64.(A), Float64.(b), Float64.(c)
+    # independent rows only
+    R, piv = _rref(hcat(A, b))
+    any(==(size(A, 2) + 1), piv) && return (:infeasible, nothing, nothing)
+    A, b = R[1:length(piv), 1:end-1], R[1:length(piv), end]
+    m, n = size(A)
+    for i in 1:m
+        if b[i] < 0
+            A[i, :] .= .-A[i, :]; b[i] = -b[i]
+        end
+    end
+    tol = 1e-10
+    # phase 1: artificials n+1 … n+m
+    tab = hcat(A, _eye(m), b)
+    basis = collect(n+1:n+m)
+    obj1 = vcat(zeros(Float64, n), ones(Float64, m))
+    bounded, basis = _run_simplex!(tab, basis, obj1, tol)
+    bounded || return (:unbounded, nothing, nothing)
+    if _objective(tab, basis, obj1) > tol
+        return (:infeasible, nothing, nothing)
+    end
+    # drive artificials out of the basis
+    for i in 1:m
+        basis[i] > n || continue
+        for j in 1:n
+            if abs(tab[i, j]) > tol
+                _pivot!(tab, i, j)
+                basis[i] = j
+                break
+            end
+        end
+    end
+    tab2 = hcat(tab[:, 1:n], tab[:, end])
+    bounded, basis = _run_simplex!(tab2, basis, c, tol)
+    bounded || return (:unbounded, nothing, nothing)
+    x = zeros(Float64, n)
+    for (i, j) in enumerate(basis)
+        x[j] = tab2[i, end]
+    end
+    return (:optimal, dot(c, x), x)
+end
+
+_objective(tab, basis, obj) = sum(obj[basis[i]] * tab[i, end] for i in eachindex(basis))
+
+function _pivot!(tab, r, s)
+    tab[r, :] ./= tab[r, s]
+    for i in axes(tab, 1)
+        i == r && continue
+        f = tab[i, s]
+        iszero(f) || (tab[i, :] .-= f .* tab[r, :])
+    end
+    return tab
+end
+
+# Update the tableau in place and return whether it is bounded, with the final basis.
+function _run_simplex!(tab, basis, obj, tol)
+    basis = copy(basis)
+    m = size(tab, 1)
+    n = size(tab, 2) - 1
+    for _ in 1:100_000
+        # reduced costs
+        y = [obj[basis[i]] for i in 1:m]
+        s = nothing
+        for j in 1:n
+            j in basis && continue
+            rc = obj[j] - sum((y[i] * tab[i, j] for i in 1:m); init=0.0)
+            if rc < -tol
+                s = j                     # Bland: the first improving column
+                break
+            end
+        end
+        s === nothing && return (true, basis)
+        r = nothing
+        best = nothing
+        for i in 1:m
+            tab[i, s] > tol || continue
+            ratio = tab[i, end] / tab[i, s]
+            if best === nothing || ratio < best - tol || (abs(ratio - best) <= tol && basis[i] < basis[r])
+                best, r = ratio, i
+            end
+        end
+        r === nothing && return (false, basis)
+        _pivot!(tab, r, s)
+        basis[r] = s
+    end
+    throw(ErrorException("the simplex method did not converge"))
+end
+
+# min and max of c'x over {A x = b, x ≥ 0}.
+function _lp_range(c, A, b)
+    lo = _simplex(c, A, b)
+    lo[1] === :infeasible && throw(ArgumentError("the constraints are inconsistent (no probabilities satisfy them)"))
+    hi = _simplex(.-c, A, b)
+    (lo[1] === :optimal && hi[1] === :optimal) || throw(ArgumentError("the bounds are infinite"))
+    return (lo[2], -hi[2])
+end
+
+# ---------------------------------------------------------------------------
+# Bounds in deduce
+# ---------------------------------------------------------------------------
+
+# Bounds on an undetermined query over the cell probabilities: a linear form
+# directly, a conditional probability P(T | G) by the Charnes–Cooper
+# transformation (y = t p, t = 1 / P(G)). `nothing` for other shapes.
+function _deduce_bounds(e::PExpr, S::_EventSpace)
+    A, b = S.A, S.b
+    n = size(A, 2)
+    if e isa Prob && !isempty(e.given)
+        num = _cellvec(S, vcat(e.targets, e.given))
+        den = _cellvec(S, e.given)
+        # variables (y, t): A y - b t = 0, den ⋅ y = 1, y, t ≥ 0
+        A2 = vcat(hcat(A, -b), hcat(reshape(den, 1, length(den)), zeros(Int, 1, 1)))
+        b2 = vcat(zeros(Int, size(A, 1)), 1)
+        return _lp_range(vcat(num, 0), A2, b2)
+    end
+    c = try
+        _linform(S, e)
+    catch
+        return nothing
+    end
+    e isa Literal && return nothing
+    return _lp_range(c, A, b)
+end
+

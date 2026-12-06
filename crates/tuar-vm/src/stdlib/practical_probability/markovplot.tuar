@@ -1,0 +1,208 @@
+# Layouts for finite-state transition graphs and time-unrolled HMMs.
+
+"A positioned transition, with its original probability."
+struct MarkovTransition
+    from::Int
+    to::Int
+    probability::Real
+    path::Vector{Tuple{Float64,Float64}}     # ends at the base of the arrowhead
+    head::Vector{Tuple{Float64,Float64}}
+    labelpos::Tuple{Float64,Float64}
+end
+
+"""
+Backend-independent layout returned by `markov_view`. Every node is an
+ellipse with half-axes `nodesize` (a circle unless a state's name needs more
+room).
+"""
+struct MarkovView
+    states::Vector{Any}
+    positions::Vector{Tuple{Float64,Float64}}
+    transitions::Vector{MarkovTransition}
+    absorbing::Vector{Bool}
+    bbox::Tuple{Float64,Float64,Float64,Float64}
+    nodesize::Tuple{Float64,Float64}
+end
+
+# Sizes in layout units, matching the DAG drawings: nodes of radius
+# DAG_RADIUS, names 0.24 high, probabilities 0.17.
+const _MC_FONT = 0.24
+const _MC_PFONT = 0.17
+const _MC_HEAD = (0.16, 0.065)     # arrowhead length and half-width
+const _MC_LOOP = 0.22              # radius of a self-loop
+
+_mcunit(v) = (l = hypot(v[1], v[2]); (v[1]/l, v[2]/l))
+# distance from the centre of an ellipse with half-axes (rx, ry) to its edge along u
+_mcreach((rx, ry), u) = 1/sqrt((u[1]/rx)^2 + (u[2]/ry)^2)
+_mcinside(p, c, (rx, ry)) = ((p[1]-c[1])/rx)^2 + ((p[2]-c[2])/ry)^2 < 1
+# half the extent along the unit vector n of a label of `nchar` characters, height fs
+_mcextent(n, nchar, fs) = abs(n[1])*(0.55 * fs * nchar + 0.04)/2 + abs(n[2])*fs/2
+
+function _mcnodesize(states)
+    w = 0.5 * 0.55 * _MC_FONT * maximum(s -> length(string(s)), states; init=1) + 0.08
+    return w <= 1.2DAG_RADIUS ? (max(w, DAG_RADIUS), max(w, DAG_RADIUS)) : (w, DAG_RADIUS)
+end
+
+# the point on the segment from `pin` (inside the node) to `pout` that lies on its outline
+function _mcbisect(pin, pout, c, size)
+    for _ in 1:30
+        m = (pin .+ pout) ./ 2
+        _mcinside(m, c, size) ? (pin = m) : (pout = m)
+    end
+    return pout
+end
+
+# Cut an arrowhead off the end of a path: the line stops at the head's base.
+function _mchead(path)
+    len, hw = _MC_HEAD
+    tip = path[end]
+    k = length(path) - 1
+    while k > 1 && hypot((path[k] .- tip)...) < len
+        k -= 1
+    end
+    u = _mcunit(tip .- path[k])
+    base = tip .- len .* u
+    return [path[1:k]; [base]], [tip, (base[1]-hw*u[2], base[2]+hw*u[1]), (base[1]+hw*u[2], base[2]-hw*u[1])]
+end
+
+"""
+    markov_view(mc; minprob=0, selfloops=true, positions=nothing) -> MarkovView
+
+Lay out a finite Markov chain. Arrows follow `P[i,j]` from state `i` to state
+`j`; zero probabilities are omitted. `minprob` hides probabilities at or below
+the threshold without renormalising them. Self-loops and reciprocal arrows
+are curved. `positions` is an optional vector of `(x,y)` pairs in state order;
+by default the states sit on a circle, the first at the top (or on the left of
+two), in clockwise order. Absorbing states (exactly `P[i,i] == 1`) are shaded
+by `markovplot`.
+"""
+function markov_view(mc::MarkovChain; minprob=0, selfloops=true, positions=nothing)
+    n = length(mc)
+    n > 0 || throw(ArgumentError("cannot plot an empty chain"))
+    isfinite(minprob) && 0 <= minprob <= 1 || throw(ArgumentError("minprob must be in [0,1]"))
+    size = _mcnodesize(mc.states)
+    pos = if positions === nothing
+        # a triangle needs room inside for the labels of three inner curves
+        radius = n == 1 ? 0.0 : max(n == 3 ? 1.45 : 1.0, n/4, (2size[1] + 1.1)/(2sinpi(1/n)))
+        offset = 0.5 + (iseven(n) ? 1/n : 0.0)
+        [(radius*cospi(offset - 2(i-1)/n), radius*sinpi(offset - 2(i-1)/n)) for i in 1:n]
+    else
+        [(Float64(p[1]), Float64(p[2])) for p in positions]
+    end
+    length(pos) == n && all(p -> all(isfinite, p), pos) || throw(ArgumentError("give one finite position per state"))
+    all(i == j || hypot((pos[i] .- pos[j])...) > 0.8 for i in 1:n for j in 1:n) ||
+        throw(ArgumentError("node positions must be at least 0.8 units apart"))
+    transitions = MarkovTransition[]
+    extents = Tuple{Float64,Float64}[]
+    centre = (sum(first, pos)/n, sum(last, pos)/n)
+    for i in 1:n, j in 1:n
+        prob = mc.P[i, j]
+        (prob <= minprob || (!selfloops && i == j)) && continue
+        a, b = pos[i], pos[j]
+        nchar = length(_numstr(prob))
+        if i == j
+            # Loops point away from the graph, clear of the other arrows.
+            r = hypot((a .- centre)...)
+            u = r < 1e-12 ? (0.0, 1.0) : (a .- centre) ./ r
+            c = a .+ (_mcreach(size, u) + 0.1) .* u
+            φ0 = atan(-u[2], -u[1])                  # this end of the circle is inside the node
+            pts = [(c[1] + _MC_LOOP*cos(φ0 + 2π*t/180), c[2] + _MC_LOOP*sin(φ0 + 2π*t/180)) for t in 0:180]
+            out = findall(p -> !_mcinside(p, a, size), pts)
+            k, l = first(out), last(out)
+            path = [[_mcbisect(pts[k-1], pts[k], a, size)]; pts[k:l]; [_mcbisect(pts[l+1], pts[l], a, size)]]
+            labelpos = a .+ (_mcreach(size, u) + 0.1 + _MC_LOOP + 0.05 + _mcextent(u, nchar, _MC_PFONT)) .* u
+        else
+            u = _mcunit(b .- a)
+            perp = (-u[2], u[1])
+            bend = mc.P[j, i] > minprob ? 0.35 : 0.0
+            c = (a .+ b) ./ 2 .+ bend .* perp
+            ua, ub = _mcunit(c .- a), _mcunit(b .- c)
+            start, stop = a .+ _mcreach(size, ua) .* ua, b .- _mcreach(size, ub) .* ub
+            path = [(1-t)^2 .* start .+ 2t*(1-t) .* c .+ t^2 .* stop for t in range(0, 1; length=32)]
+            mid = 0.25 .* start .+ 0.5 .* c .+ 0.25 .* stop
+            labelpos = mid .+ (0.06 + _mcextent(perp, nchar, _MC_PFONT)) .* perp
+        end
+        line, head = _mchead(path)
+        push!(transitions, MarkovTransition(i, j, prob, line, head, labelpos))
+        append!(extents, path)
+        w = 0.55 * _MC_PFONT*nchar/2 + 0.02
+        append!(extents, [labelpos .- (w, _MC_PFONT/2), labelpos .+ (w, _MC_PFONT/2)])
+    end
+    for p in pos
+        append!(extents, [p .- size, p .+ size])
+    end
+    xs, ys = first.(extents), last.(extents)
+    bbox = (minimum(xs)-0.1, maximum(xs)+0.1, minimum(ys)-0.1, maximum(ys)+0.1)
+    return MarkovView(copy(mc.states), pos, transitions, [isone(mc.P[i,i]) for i in 1:n], bbox, size)
+end
+
+
+"""
+    markovplot(mc; minprob=0, selfloops=true, positions=nothing, labels=true)
+
+Return a Tuar plot of the finite chain. Use `markov_view` to inspect the
+positions, paths, and weights.
+"""
+markovplot(mc::MarkovChain; minprob=0, selfloops=true, positions=nothing, kwargs...) =
+    markovplot(markov_view(mc; minprob, selfloops, positions); kwargs...)
+
+function markovplot(v::MarkovView; labels=true, color=:source, title="", width=640, height=480)
+    layers = PlotSeries[]
+    for t in v.transitions
+        c = color === :source ? _plot_palette(t.from) : color
+        _diagram_path!(layers, t.path; color=c)
+        _diagram_path!(layers, [t.head[2], t.head[1], t.head[3]]; color=c)
+        if labels
+            x, y = t.labelpos
+            _diagram_label!(layers, x, y, _numcell(t.probability); color=c, fontsize=12)
+        end
+    end
+    for i in eachindex(v.states)
+        x, y = v.positions[i]
+        _diagram_node!(layers, x, y, string(v.states[i]); observed=v.absorbing[i])
+    end
+    return _diagram_plot(layers, v.bbox; title, width, height)
+end
+
+"""
+    hmm_view(hidden, emissions; observed=true)
+    hmm_view(X::RV, Y::RV, n; observed=true)
+
+Lay out an HMM with hidden states above their emissions. Observed emissions
+can be selected with a Boolean vector.
+"""
+function hmm_view(hidden::AbstractVector{RV}, emissions::AbstractVector{RV}; observed=true)
+    n = length(hidden)
+    n > 0 && length(emissions) == n ||
+        throw(ArgumentError("give equally sized, nonempty hidden and emission sequences"))
+    ns = vcat(hidden, emissions)
+    allunique(ns) || throw(ArgumentError("HMM variables must be distinct"))
+    mask = observed isa Bool ? fill(observed, n) : collect(observed)
+    length(mask) == n && all(v -> v isa Bool, mask) ||
+        throw(ArgumentError("observed must be a Boolean or a Boolean vector over time"))
+    pos = Dict{RV,Tuple{Float64,Float64}}()
+    es = Pair[]
+    for t in 1:n
+        x = 1.5 * (t - 1)
+        pos[hidden[t]] = (x, 0.0)
+        pos[emissions[t]] = (x, -1.3)
+        push!(es, hidden[t] => emissions[t])
+        t < n && push!(es, hidden[t] => hidden[t+1])
+    end
+    return DAGView(DAG(es...; nodes=ns), pos, RV[emissions[t] for t in 1:n if mask[t]], "")
+end
+
+function hmm_view(x::RV, y::RV, n::Integer; kwargs...)
+    n >= 1 || throw(ArgumentError("an HMM diagram needs at least one step"))
+    return hmm_view(RV[x[t] for t in 1:n], RV[y[t] for t in 1:n]; kwargs...)
+end
+
+function hmm_view(bn::BayesNet, hidden::AbstractVector{RV}, emissions::AbstractVector{RV}; kwargs...)
+    v = hmm_view(hidden, emissions; kwargs...)
+    issetequal(nodes(bn.dag), nodes(v.graph)) && issetequal(edges(bn.dag), edges(v.graph)) ||
+        throw(ArgumentError("BayesNet graph does not match the supplied HMM sequences"))
+    return v
+end
+
+"""Draw a time-unrolled HMM using `hmm_view`. Returns a Tuar plot."""
+hmmplot(args...; observed=true, kwargs...) = dagplot(hmm_view(args...; observed); kwargs...)

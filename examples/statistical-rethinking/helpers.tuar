@@ -1,0 +1,65 @@
+using SpecialFunctions, LogExpFunctions
+
+function rr_basis(coefficients, basis, column)
+    value = 0.0
+    for row in eachindex(coefficients)
+        value += coefficients[row] * basis[row, column]
+    end
+    return value
+end
+
+function rr_student(y, nu, mu, sigma)
+    return logpdf(TDist(nu), (y - mu) / sigma) - log(sigma)
+end
+
+# Increasing cutpoints with an ordinary Normal density on the ordered scale.
+function rr_ordered(raw)
+    cuts = zeros(length(raw))
+    cuts[1] = raw[1]
+    for j in 2:length(raw)
+        cuts[j] = cuts[j - 1] + exp(raw[j])
+    end
+    return copy(cuts)
+end
+
+function rr_cut_prior(cuts, raw)
+    correction = loggamma(length(raw) + 1.0)
+    for j in eachindex(raw)
+        correction += logpdf(Normal(0, 1), cuts[j]) - logpdf(Normal(0, 1), raw[j])
+        if j > 1
+            correction += raw[j]
+        end
+    end
+    return correction
+end
+
+function rr_ordered_logit(y, eta, cuts)
+    if y == 1
+        return -log1pexp(eta - cuts[1])
+    end
+    if y == length(cuts) + 1
+        return -log1pexp(cuts[y - 1] - eta)
+    end
+    lower = cuts[y - 1] - eta
+    upper = cuts[y] - eta
+    return -log1pexp(-upper) - log1pexp(lower) + log1mexp(lower - upper)
+end
+
+function rr_education(delta, level)
+    value = 0.0
+    for j in 1:(level - 1)
+        value += delta[j]
+    end
+    return value
+end
+
+# Stable for finite inputs and for a zero-probability component (-Inf).
+function rr_logadd(a, b)
+    if a == -Inf
+        return b
+    elseif a > b
+        return a + log1pexp(b - a)
+    else
+        return b + log1pexp(a - b)
+    end
+end

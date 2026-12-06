@@ -101,6 +101,9 @@ pub fn lost_field_write(it: &mut Interp, lam: &crate::lower::Lambda, slot: u32, 
 
 /// Record a warning (and print it, unless `TUAR_WARN=0` or the embedder collects output).
 pub fn warn(it: &mut Interp, line: u32, msg: String) {
+    if crate::modules::is_embedded_source(&it.file) {
+        return;
+    }
     let file = it.file.clone();
     let w = (msg, line);
     if it.warnings.contains(&w) {

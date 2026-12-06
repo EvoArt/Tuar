@@ -138,6 +138,21 @@ fn is_diagonal(a: &M) -> bool {
     (0..a.n).all(|j| (0..a.m).all(|i| i == j || a.at(i, j) == 0.0))
 }
 
+/// The outer product of two vectors, used by the matrix-vector pullback.
+pub fn b_outer(it: &mut Interp, args: &mut Vec<Value>, _: &[(Sym, Value)]) -> R {
+    nargs(it, "_outer", args, 2, 2)?;
+    let (a, av) = mat(it, "_outer", &args[0])?;
+    let (b, bv) = mat(it, "_outer", &args[1])?;
+    if !av || !bv {
+        return Err(no_method(it, "_outer", args));
+    }
+    let mut data = Vec::with_capacity(a.m * b.m);
+    for &y in b.d.iter() {
+        data.extend(a.d.iter().map(|&x| x * y));
+    }
+    Ok(Value::arr(Array { dims: vec![a.m, b.m], data: ArrData::F64(data) }))
+}
+
 /// x' * y (both vectors) computed as a 1-element array: the scalar, as Julia.
 fn scalar_if_row_vec(x: &Value, y: &Value, r: Value) -> Value {
     let vec = |v: &Value| matches!(v, Value::Arr(a) if a.dims.len() == 1);

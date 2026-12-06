@@ -1,0 +1,37 @@
+# Dynamical models from Statistical Rethinking 2026.
+
+# B09_new_lynx.R:54 and 19_gen_lin_madness.r:317 (m16.5), from
+# rethinking::Lynx_Hare_model. Columns of pelts are lynx and hare, respectively.
+# The upstream solve starts at t=0 and first advances to t=2. Work with log
+# populations to preserve positivity during fixed-step fourth-order RK integration.
+@model function lynx_hare(pelts, steps_per_year)
+    centers = [1.0, 0.05, 1.0, 0.05]
+    scales = [0.5, 0.05, 0.5, 0.05]
+    theta ~ arraydist(truncated.(Normal.(centers, scales), 0.0))
+    sigma ~ filldist(Exponential(1), 2)
+    pop_init ~ filldist(LogNormal(log(10.0), 1), 2)
+    p ~ filldist(Beta(40, 200), 2)
+
+    lynx = log(pop_init[1])
+    hare = log(pop_init[2])
+    dt = 1.0 / steps_per_year
+    for t in 1:size(pelts, 1)
+        if t > 1
+            steps = t == 2 ? 2 * steps_per_year : steps_per_year
+            for step in 1:steps
+                l1 = dt * (theta[4] * exp(hare) - theta[3])
+                h1 = dt * (theta[1] - theta[2] * exp(lynx))
+                l2 = dt * (theta[4] * exp(hare + h1 / 2) - theta[3])
+                h2 = dt * (theta[1] - theta[2] * exp(lynx + l1 / 2))
+                l3 = dt * (theta[4] * exp(hare + h2 / 2) - theta[3])
+                h3 = dt * (theta[1] - theta[2] * exp(lynx + l2 / 2))
+                l4 = dt * (theta[4] * exp(hare + h3) - theta[3])
+                h4 = dt * (theta[1] - theta[2] * exp(lynx + l3))
+                lynx += (l1 + 2 * l2 + 2 * l3 + l4) / 6
+                hare += (h1 + 2 * h2 + 2 * h3 + h4) / 6
+            end
+        end
+        pelts[t, 1] ~ LogNormal(lynx + log(p[1]), sigma[1])
+        pelts[t, 2] ~ LogNormal(hare + log(p[2]), sigma[2])
+    end
+end

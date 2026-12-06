@@ -177,6 +177,71 @@ function rand(rng::AbstractRNG, d::Normal, n::Integer)
     x
 end
 
+# ---------------------------------------------------------------------- Lower-truncated Normal
+
+struct TruncatedNormal <: ContinuousUnivariateDistribution
+    μ::Float64
+    σ::Float64
+    lower::Float64
+    logmass::Float64
+end
+
+"""
+    truncated(d::Normal; lower)
+
+The Normal distribution conditioned on a draw being at least `lower`.
+"""
+truncated(d::Normal; lower::Real) = truncated(d, lower)
+function truncated(d::Normal, lower::Real)
+    _check_dom(isfinite(lower), "truncated Normal", float(lower), "lower must be finite")
+    _check_dom(isfinite(d.μ) && isfinite(d.σ) && d.σ > 0, "truncated Normal",
+               d.σ, "the Normal must have finite parameters and positive scale")
+    mass = logccdf(d, lower)
+    _check_dom(isfinite(mass), "truncated Normal", mass, "the log tail mass must be finite")
+    return TruncatedNormal(d.μ, d.σ, Float64(lower), mass)
+end
+
+minimum(d::TruncatedNormal) = d.lower
+maximum(d::TruncatedNormal) = Inf
+mode(d::TruncatedNormal) = max(d.μ, d.lower)
+logpdf(d::TruncatedNormal, x::Real) = x < d.lower ? -Inf : normlogpdf(d.μ, d.σ, x) - d.logmass
+logccdf(d::TruncatedNormal, x::Real) = x <= d.lower ? 0.0 : min(0.0, normlogccdf(d.μ, d.σ, x) - d.logmass)
+logcdf(d::TruncatedNormal, x::Real) = log1mexp(logccdf(d, x))
+cdf(d::TruncatedNormal, x::Real) = -expm1(logccdf(d, x))
+ccdf(d::TruncatedNormal, x::Real) = exp(logccdf(d, x))
+
+function quantile(d::TruncatedNormal, p::Real)
+    0 <= p <= 1 || return NaN
+    p == 0 && return d.lower
+    p == 1 && return Inf
+    logtail = d.logmass + log1p(-p)
+    if logtail >= _loghalf
+        return max(d.lower, norminvcdf(d.μ, d.σ, -expm1(logtail)))
+    end
+    tail = exp(logtail)
+    if tail > floatmin(Float64)
+        return max(d.lower, norminvccdf(d.μ, d.σ, tail))
+    end
+    # Invert on the log scale when the base tail is too small for normal inversion.
+    lo = d.lower
+    step = max(d.σ, eps(abs(lo)))
+    hi = lo + step
+    while normlogccdf(d.μ, d.σ, hi) > logtail
+        step *= 2
+        hi = lo + step
+    end
+    for _ in 1:64
+        mid = lo + (hi - lo) / 2
+        (mid == lo || mid == hi) && break
+        if normlogccdf(d.μ, d.σ, mid) > logtail
+            lo = mid
+        else
+            hi = mid
+        end
+    end
+    return hi
+end
+
 # ------------------------------------------------------------------------------------ Uniform
 
 struct Uniform <: ContinuousUnivariateDistribution
@@ -1292,7 +1357,55 @@ function rand(rng::AbstractRNG, d::BernoulliLogit, n::Integer)
     x
 end
 
-# ---------------------------------------------------------------------------------- Geometric
+# Binomial with a stable log density on the log-odds scale.
+struct BinomialLogit <: DiscreteUnivariateDistribution
+    n::Int
+    logitp::Float64
+    function BinomialLogit(n::Integer, logitp::Real)
+        _check_dom(n >= 0, "BinomialLogit", n, "n >= zero(n)")
+        _check_dom(!isnan(logitp), "BinomialLogit", float(logitp), "logitp must not be NaN")
+        new(n, logitp)
+    end
+end
+params(d::BinomialLogit) = (d.n, d.logitp)
+ntrials(d::BinomialLogit) = d.n
+succprob(d::BinomialLogit) = logistic(d.logitp)
+failprob(d::BinomialLogit) = logistic(-d.logitp)
+mean(d::BinomialLogit) = d.n * succprob(d)
+var(d::BinomialLogit) = d.n * succprob(d) * failprob(d)
+minimum(d::BinomialLogit) = 0
+maximum(d::BinomialLogit) = d.n
+insupport(d::BinomialLogit, x::Real) = 0 <= x <= d.n && isinteger(x)
+function logpdf(d::BinomialLogit, x::Real)
+    insupport(d, x) || return -Inf
+    d.n == 0 && return 0.0
+    # Skip zero-count terms so infinite logits still describe point masses.
+    x == 0 && return -d.n * log1pexp(d.logitp)
+    x == d.n && return -d.n * log1pexp(-d.logitp)
+    failures = d.n - x
+    combinatorial = -log(d.n + 1.0) - logbeta(x + 1.0, failures + 1.0)
+    return combinatorial - x * log1pexp(-d.logitp) - failures * log1pexp(d.logitp)
+end
+function cdf(d::BinomialLogit, x::Real)
+    x < 0 && return 0.0
+    x >= d.n && return 1.0
+    return d.logitp > 0 ? binomccdf(d.n, failprob(d), d.n - floor(x) - 1) : binomcdf(d.n, succprob(d), x)
+end
+function ccdf(d::BinomialLogit, x::Real)
+    x < 0 && return 1.0
+    x >= d.n && return 0.0
+    return d.logitp > 0 ? binomcdf(d.n, failprob(d), d.n - floor(x) - 1) : binomccdf(d.n, succprob(d), x)
+end
+function rand(rng::AbstractRNG, d::BinomialLogit)
+    return d.logitp > 0 ? d.n - rand(rng, Binomial(d.n, failprob(d))) : rand(rng, Binomial(d.n, succprob(d)))
+end
+function quantile(d::BinomialLogit, p::Real)
+    0 <= p <= 1 || throw(DomainError(p, "quantile: p must be in [0, 1]"))
+    p == 1 && return d.logitp == -Inf ? 0 : d.n
+    return _discrete_quantile(d, p, mean(d))
+end
+
+# --------------------------------------------------------------------------------- Geometric
 
 struct Geometric <: DiscreteUnivariateDistribution
     p::Float64

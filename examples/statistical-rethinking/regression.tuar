@@ -1,0 +1,397 @@
+# Model specifications adapted from Richard McElreath's Statistical Rethinking 2026 course (CC0).
+
+# 00_title_twinkle.R:57 (m2)
+@model function title_spline(Y, B)
+    a0 ~ Normal(100, 10)
+    a ~ filldist(Normal(0, 10), size(B, 1))
+    log_sigma ~ Normal(0, 0.5)
+    for i in eachindex(Y)
+        mu = a0 + rr_basis(a, B, i)
+        Y[i] ~ Normal(mu, exp(log_sigma))
+    end
+end
+
+# 03_howell_new_weight_model.r:74 (m_validate)
+@model function howell_adults(W, H, Hbar)
+    a ~ Normal(60, 10)
+    b ~ LogNormal(0, 1)
+    sigma ~ Uniform(0, 10)
+    for i in eachindex(W)
+        mu = a + b * (H[i] - Hbar)
+        W[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 03_howell_new_weight_model.r:95 (m_validate)
+@model function howell_adults_log_slope(W, H, Hbar)
+    a ~ Normal(60, 10)
+    logb ~ Normal(0, 1)
+    sigma ~ Uniform(0, 10)
+    for i in eachindex(W)
+        mu = a + exp(logb) * (H[i] - Hbar)
+        W[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 03_howell_new_weight_model.r:173 (al)
+@model function howell_known_scale(W, H, Hbar)
+    a ~ Normal(60, 10)
+    b ~ LogNormal(0, 1)
+    for i in eachindex(W)
+        mu = a + b * (H[i] - Hbar)
+        W[i] ~ Normal(mu, 1)
+    end
+end
+
+# 03_howell_new_weight_model.r:297 (m_adults2)
+@model function howell_adults_by_sex(W, S, H, Hbar)
+    n_S = maximum(S)
+    a ~ filldist(Normal(60, 10), n_S)
+    b ~ filldist(LogNormal(0, 1), n_S)
+    sigma ~ Uniform(0, 10)
+    for i in eachindex(W)
+        mu = a[S[i]] + b[S[i]] * (H[i] - Hbar)
+        W[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 03_howell_new_weight_model.r:377 (m_parabola)
+@model function howell_quadratic(W, H)
+    a ~ Normal(60, 10)
+    b1 ~ Normal(0, 10)
+    b2 ~ Normal(0, 10)
+    sigma ~ Uniform(0, 10)
+    for i in eachindex(W)
+        mu = a + b1 * H[i] + b2 * H[i]^2
+        W[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 03_howell_new_weight_model.r:387 (m_cubic)
+@model function howell_quartic(W, H)
+    a ~ Normal(60, 10)
+    b1 ~ Normal(0, 10)
+    b2 ~ Normal(0, 10)
+    b3 ~ Normal(0, 10)
+    b4 ~ Normal(0, 10)
+    sigma ~ Uniform(0, 10)
+    for i in eachindex(W)
+        mu = a + b1 * H[i] + b2 * H[i]^2 + b3 * H[i]^3 + b4 * H[i]^4
+        W[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 03_howell_new_weight_model.r:399 (m_crazy)
+@model function howell_polynomial9(W, H)
+    a ~ Normal(60, 10)
+    b ~ filldist(Normal(0, 10), 9)
+    sigma ~ Uniform(0, 10)
+    for i in eachindex(W)
+        mu = a + b[1] * H[i] + b[2] * H[i]^2 + b[3] * H[i]^3 + b[4] * H[i]^4 + b[5] * H[i]^5 + b[6] * H[i]^6 + b[7] * H[i]^7 + b[8] * H[i]^8 + b[9] * H[i]^9
+        W[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 03_howell_new_weight_model.r:440 (m_logW)
+@model function howell_log_weight(logW, H, Hbar)
+    a ~ Normal(60, 10)
+    b ~ Normal(0, 10)
+    sigma ~ Uniform(0, 10)
+    for i in eachindex(logW)
+        mu = a + b * (H[i] - Hbar)
+        logW[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 03_prior_pred_OLS.r:11 (al)
+@model function normal_linear(y, x)
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 1)
+    for i in eachindex(y)
+        mu = a + b * x[i]
+        y[i] ~ Normal(mu, 1)
+    end
+end
+
+# 03_prior_pred_OLS.r:155 (al)
+@model function normal_quadratic(y, x)
+    a ~ Normal(0, 1)
+    b1 ~ Normal(0, 1)
+    b2 ~ Normal(0, 1)
+    for i in eachindex(y)
+        mu = a + b1 * x[i] + b2 * x[i]^2
+        y[i] ~ Normal(mu, 1)
+    end
+end
+
+# 03_prior_pred_OLS.r:264 (al)
+@model function normal_cubic(y, x)
+    a ~ Normal(0, 1)
+    b1 ~ Normal(0, 1)
+    b2 ~ Normal(0, 1)
+    b3 ~ Normal(0, 1)
+    for i in eachindex(y)
+        mu = a + b1 * x[i] + b2 * x[i]^2 + b3 * x[i]^3
+        y[i] ~ Normal(mu, 1)
+    end
+end
+
+# 04_height_weight_sex_categorical.r:19 (m_SW)
+@model function howell_weight_by_sex(W, S)
+    n_S = maximum(S)
+    a ~ filldist(Normal(60, 10), n_S)
+    sigma ~ Uniform(0, 10)
+    for i in eachindex(W)
+        mu = a[S[i]]
+        W[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 04_height_weight_sex_categorical.r:86 (m_SHW_full)
+@model function howell_joint_height_weight(W, H, S, Hbar)
+    n_S = maximum(S)
+    a ~ filldist(Normal(60, 10), n_S)
+    b ~ filldist(LogNormal(0, 1), n_S)
+    sigma ~ Uniform(0, 10)
+    h ~ filldist(Normal(160, 10), n_S)
+    tau ~ Uniform(0, 10)
+    for i in eachindex(W)
+        mu = a[S[i]] + b[S[i]] * (H[i] - Hbar)
+        W[i] ~ Normal(mu, sigma)
+    end
+    for i in eachindex(H)
+        nu = h[S[i]]
+        H[i] ~ Normal(nu, tau)
+    end
+end
+
+# 04_prior_pred_spline.r:63 (al)
+@model function cherry_blossom_spline(Y, B, tau)
+    a0 ~ Normal(100, 1)
+    a ~ filldist(Normal(0, tau), size(B, 1))
+    log_sigma ~ Normal(0, 0.5)
+    for i in eachindex(Y)
+        mu = a0 + rr_basis(a, B, i)
+        Y[i] ~ Normal(mu, exp(log_sigma))
+    end
+end
+
+# 04_prior_pred_spline.r:160 (al)
+@model function howell_height_spline(Y, B, tau)
+    a0 ~ Normal(120, 1)
+    a ~ filldist(Normal(0, tau), size(B, 1))
+    log_sigma ~ Normal(0, 0.5)
+    for i in eachindex(Y)
+        mu = a0 + rr_basis(a, B, i)
+        Y[i] ~ Normal(mu, exp(log_sigma))
+    end
+end
+
+# 05_elemental_confounds.r:118 (m_DMA)
+@model function divorce_both(D, M, A)
+    a ~ Normal(0, 0.2)
+    bM ~ Normal(0, 0.5)
+    bA ~ Normal(0, 0.5)
+    sigma ~ Exponential(1)
+    for i in eachindex(D)
+        mu = a + bM * M[i] + bA * A[i]
+        D[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 06_breen_collider_animation.R:17 (m6.11)
+@model function breen_collider(C, P, G)
+    a ~ Normal(0, 1)
+    b_PC ~ Normal(0, 1)
+    b_GC ~ Normal(0, 1)
+    sigma ~ Exponential(1)
+    for i in eachindex(C)
+        mu = a + b_PC * P[i] + b_GC * G[i]
+        C[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 07_overfitting_animations.r:46 (flist)
+@model function hominin_polynomial1(B, M)
+    a ~ Normal(0.5, 1)
+    b ~ Normal(0, 10)
+    log_sigma ~ Normal(0, 1)
+    for i in eachindex(B)
+        mu = a + b * M[i]
+        B[i] ~ Normal(mu, exp(log_sigma))
+    end
+end
+
+# 07_overfitting_animations.r:56 (flist)
+@model function hominin_polynomial2(B, M)
+    a ~ Normal(0.5, 1)
+    b ~ filldist(Normal(0, 10), 2)
+    log_sigma ~ Normal(0, 1)
+    for i in eachindex(B)
+        mu = a + b[1] * M[i] + b[2] * M[i]^2
+        B[i] ~ Normal(mu, exp(log_sigma))
+    end
+end
+
+# 07_overfitting_animations.r:66 (flist)
+@model function hominin_polynomial3(B, M)
+    a ~ Normal(0.5, 1)
+    b ~ filldist(Normal(0, 10), 3)
+    log_sigma ~ Normal(0, 1)
+    for i in eachindex(B)
+        mu = a + b[1] * M[i] + b[2] * M[i]^2 + b[3] * M[i]^3
+        B[i] ~ Normal(mu, exp(log_sigma))
+    end
+end
+
+# 07_overfitting_animations.r:76 (flist)
+@model function hominin_polynomial4(B, M)
+    a ~ Normal(0.5, 1)
+    b ~ filldist(Normal(0, 10), 4)
+    log_sigma ~ Normal(0, 1)
+    for i in eachindex(B)
+        mu = a + b[1] * M[i] + b[2] * M[i]^2 + b[3] * M[i]^3 + b[4] * M[i]^4
+        B[i] ~ Normal(mu, exp(log_sigma))
+    end
+end
+
+# 07_overfitting_animations.r:86 (flist)
+@model function hominin_polynomial5(B, M)
+    a ~ Normal(0.5, 1)
+    b ~ filldist(Normal(0, 10), 5)
+    log_sigma ~ Normal(0, 1)
+    for i in eachindex(B)
+        mu = a + b[1] * M[i] + b[2] * M[i]^2 + b[3] * M[i]^3 + b[4] * M[i]^4 + b[5] * M[i]^5
+        B[i] ~ Normal(mu, exp(log_sigma))
+    end
+end
+
+# 07_overfitting_animations.r:96 (flist)
+@model function hominin_polynomial6(B, M)
+    a ~ Normal(0.5, 1)
+    b ~ filldist(Normal(0, 10), 6)
+    log_sigma ~ Normal(0, 1)
+    for i in eachindex(B)
+        mu = a + b[1] * M[i] + b[2] * M[i]^2 + b[3] * M[i]^3 + b[4] * M[i]^4 + b[5] * M[i]^5 + b[6] * M[i]^6
+        B[i] ~ Normal(mu, exp(log_sigma))
+    end
+end
+
+# 07_overfitting_animations.r:351 (m00)
+@model function normal_log_scale(y)
+    mu ~ Normal(0, 1)
+    log_sigma ~ Normal(0, 1)
+    for i in eachindex(y)
+        y[i] ~ Normal(mu, exp(log_sigma))
+    end
+end
+
+# 07_overfitting_animations.r:403 (m6.6)
+@model function plant_growth_baseline(h1, h0)
+    p ~ LogNormal(0, 0.25)
+    sigma ~ Exponential(1)
+    for i in eachindex(h1)
+        mu = h0[i] * p
+        h1[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 07_overfitting_animations.r:411 (m6.7)
+@model function plant_growth_fungus(h1, h0, treatment, fungus)
+    a ~ LogNormal(0, 0.2)
+    bt ~ Normal(0, 0.5)
+    bf ~ Normal(0, 0.5)
+    sigma ~ Exponential(1)
+    for i in eachindex(h1)
+        p = a + bt * treatment[i] + bf * fungus[i]
+        mu = h0[i] * p
+        h1[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 07_overfitting_animations.r:422 (m6.8)
+@model function plant_growth_treatment(h1, h0, treatment)
+    a ~ LogNormal(0, 0.2)
+    bt ~ Normal(0, 0.5)
+    sigma ~ Exponential(1)
+    for i in eachindex(h1)
+        p = a + bt * treatment[i]
+        mu = h0[i] * p
+        h1[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 07_overfitting_animations.r:456 (m5.1)
+@model function divorce_age(D, A)
+    a ~ Normal(0, 0.2)
+    bA ~ Normal(0, 0.5)
+    sigma ~ Exponential(1)
+    for i in eachindex(D)
+        mu = a + bA * A[i]
+        D[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 07_overfitting_animations.r:464 (m5.2)
+@model function divorce_marriage(D, M)
+    a ~ Normal(0, 0.2)
+    bM ~ Normal(0, 0.5)
+    sigma ~ Exponential(1)
+    for i in eachindex(D)
+        mu = a + bM * M[i]
+        D[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 07_overfitting_animations.r:533 (m5.3t)
+@model function divorce_student(D, M, A)
+    a ~ Normal(0, 0.2)
+    bM ~ Normal(0, 0.5)
+    bA ~ Normal(0, 0.5)
+    sigma ~ Exponential(1)
+    for i in eachindex(D)
+        mu = a + bM * M[i] + bA * A[i]
+        @addlogprob! rr_student(D[i], 2, mu, sigma)
+    end
+end
+
+# 08_MCMC.r:408 (m0)
+@model function correlated_posterior_demo(y)
+    a1 ~ Normal(0, 0.5)
+    a2 ~ Normal(0, 0.5)
+    for i in eachindex(y)
+        mu = a1 + a2
+        y[i] ~ Normal(mu, 1)
+    end
+end
+
+# 08_MCMC.r:591 (m9.2)
+@model function normal_vague_priors(y)
+    alpha ~ Normal(0, 1000)
+    sigma ~ Exponential(1 / 0.0001)
+    for i in eachindex(y)
+        mu = alpha
+        y[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 08_MCMC.r:603 (m9.3)
+@model function normal_regularized(y)
+    alpha ~ Normal(1, 10)
+    sigma ~ Exponential(1)
+    for i in eachindex(y)
+        mu = alpha
+        y[i] ~ Normal(mu, sigma)
+    end
+end
+
+# LA04_sim heights validate example.r:15 (m3.1)
+@model function howell_validation(W, H)
+    a ~ Normal(0, 10)
+    b ~ Uniform(0, 1)
+    sigma ~ Uniform(0, 10)
+    for i in eachindex(W)
+        mu = a + b * H[i]
+        W[i] ~ Normal(mu, sigma)
+    end
+end

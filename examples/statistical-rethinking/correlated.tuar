@@ -1,0 +1,177 @@
+# Correlated effects and social networks from Statistical Rethinking 2026 (CC0).
+
+# 14_GLMM_slopes_.r:21,54,257 (m0, mc, mc1)
+@model function admissions_correlated(A, N, D, F)
+    abar ~ Normal(0, 1)
+    bbar ~ Normal(0, 0.5)
+    sigma ~ filldist(truncated(Normal(0, 1), 0.0), 2)
+    Rho ~ LKJ(2, 4)
+    ab ~ filldist(MvNormal(zeros(2), Diagonal(sigma) * Rho * Diagonal(sigma)), 6)
+    for i in eachindex(A)
+        eta = abar + ab[1, D[i]] + (bbar + ab[2, D[i]]) * F[i]
+        A[i] ~ BinomialLogit(N[i], eta)
+    end
+end
+
+# 14_GLMM_slopes_.r:298 (mc2)
+@model function admissions_independent(A, N, D, F)
+    abar ~ Normal(0, 1)
+    bbar ~ Normal(0, 0.5)
+    a ~ filldist(Normal(0, 1), 6)
+    b ~ filldist(Normal(0, 1), 6)
+    for i in eachindex(A)
+        eta = abar + a[D[i]] + (bbar + b[D[i]]) * F[i]
+        A[i] ~ BinomialLogit(N[i], eta)
+    end
+end
+
+# 14_GLMM_slopes_.r:390 (m14.2)
+@model function chimp_correlated(P, A, B, T)
+    tau_A ~ Exponential(1)
+    tau_B ~ Exponential(1)
+    sigma_A ~ filldist(Exponential(1), 4)
+    sigma_B ~ filldist(Exponential(1), 4)
+    Rho_A ~ LKJ(4, 4)
+    Rho_B ~ LKJ(4, 4)
+    abar ~ filldist(Normal(0, tau_A), maximum(A))
+    bbar ~ filldist(Normal(0, tau_B), maximum(B))
+    a ~ filldist(MvNormal(zeros(4), Diagonal(sigma_A) * Rho_A * Diagonal(sigma_A)), maximum(A))
+    b ~ filldist(MvNormal(zeros(4), Diagonal(sigma_B) * Rho_B * Diagonal(sigma_B)), maximum(B))
+    for i in eachindex(P)
+        P[i] ~ BernoulliLogit(abar[A[i]] + a[T[i], A[i]] + bbar[B[i]] + b[T[i], B[i]])
+    end
+end
+
+# 14_GLMM_slopes_.r:412 (m14.3)
+@model function chimp_correlated_noncentered(P, A, B, T)
+    n_A = maximum(A)
+    n_B = maximum(B)
+    tau_A ~ Exponential(1)
+    tau_B ~ Exponential(1)
+    sigma_A ~ filldist(Exponential(1), 4)
+    sigma_B ~ filldist(Exponential(1), 4)
+    L_A ~ LKJCholesky(4, 4)
+    L_B ~ LKJCholesky(4, 4)
+    zAbar ~ filldist(Normal(0, 1), n_A)
+    zBbar ~ filldist(Normal(0, 1), n_B)
+    zA ~ filldist(MvNormal(zeros(4), 1.0), n_A)
+    zB ~ filldist(MvNormal(zeros(4), 1.0), n_B)
+    abar := zAbar .* tau_A
+    bbar := zBbar .* tau_B
+    A_factor = L_A.L
+    B_factor = L_B.L
+    a := Diagonal(sigma_A) * A_factor * zA
+    b := Diagonal(sigma_B) * B_factor * zB
+    Rho_A := A_factor * A_factor'
+    Rho_B := B_factor * B_factor'
+    for i in eachindex(P)
+        P[i] ~ BernoulliLogit(abar[A[i]] + a[T[i], A[i]] + bbar[B[i]] + b[T[i], B[i]])
+    end
+end
+
+# 14_varying_slopes_bangladesh.R:78 (mCDUcov)
+@model function bangladesh_correlated(C, D, U)
+    abar ~ filldist(Normal(0, 1), 2)
+    Rho ~ LKJ(2, 4)
+    sigma ~ filldist(Exponential(1), 2)
+    v ~ filldist(MvNormal(abar, Diagonal(sigma) * Rho * Diagonal(sigma)), 61)
+    for i in eachindex(C)
+        C[i] ~ BernoulliLogit(v[1, D[i]] + v[2, D[i]] * U[i])
+    end
+end
+
+# 14_varying_slopes_bangladesh.R:93 (mCDUcov_nc)
+@model function bangladesh_correlated_noncentered(C, D, U)
+    abar ~ filldist(Normal(0, 1), 2)
+    L ~ LKJCholesky(2, 4)
+    sigma ~ filldist(Exponential(1), 2)
+    Z ~ filldist(MvNormal(zeros(2), 1.0), 61)
+    factor = L.L
+    v := Diagonal(sigma) * factor * Z
+    Rho := factor * factor'
+    for i in eachindex(C)
+        C[i] ~ BernoulliLogit(abar[1] + v[1, D[i]] + (abar[2] + v[2, D[i]]) * U[i])
+    end
+end
+
+# 15_social_networks.r and B04_social_networks.r:80
+@model function gifts_dyad(GAB, GBA, D)
+    a ~ Normal(0, 1)
+    sigma_T ~ Exponential(1)
+    L_T ~ LKJCholesky(2, 2)
+    Z ~ filldist(MvNormal(zeros(2), 1.0), maximum(D))
+    factor_T = L_T.L
+    T := sigma_T * (factor_T * Z)
+    Rho_T := factor_T * factor_T'
+    for i in eachindex(GAB)
+        etaAB = a + T[1, D[i]]
+        etaBA = a + T[2, D[i]]
+        GAB[i] ~ Poisson(exp(etaAB))
+        GBA[i] ~ Poisson(exp(etaBA))
+    end
+end
+
+# 15_social_networks.r and B04_social_networks.r:195
+@model function gifts_household(GAB, GBA, D, HA, HB)
+    a ~ Normal(0, 1)
+    sigma_T ~ Exponential(1)
+    L_T ~ LKJCholesky(2, 2)
+    Z ~ filldist(MvNormal(zeros(2), 1.0), maximum(D))
+    factor_T = L_T.L
+    T := sigma_T * (factor_T * Z)
+    Rho_T := factor_T * factor_T'
+    sigma_gr ~ filldist(Exponential(1), 2)
+    L_gr ~ LKJCholesky(2, 2)
+    Zgr ~ filldist(MvNormal(zeros(2), 1.0), max(maximum(HA), maximum(HB)))
+    factor_gr = L_gr.L
+    gr := Diagonal(sigma_gr) * factor_gr * Zgr
+    Rho_gr := factor_gr * factor_gr'
+    for i in eachindex(GAB)
+        etaAB = a + T[1, D[i]]
+        etaBA = a + T[2, D[i]]
+        etaAB += gr[1, HA[i]] + gr[2, HB[i]]
+        etaBA += gr[1, HB[i]] + gr[2, HA[i]]
+        GAB[i] ~ Poisson(exp(etaAB))
+        GBA[i] ~ Poisson(exp(etaBA))
+    end
+end
+
+# 15_social_networks.r and B04_social_networks.r:395
+@model function gifts_covariates(GAB, GBA, D, HA, HB, A, W)
+    a ~ Normal(0, 1)
+    sigma_T ~ Exponential(1)
+    L_T ~ LKJCholesky(2, 2)
+    Z ~ filldist(MvNormal(zeros(2), 1.0), maximum(D))
+    factor_T = L_T.L
+    T := sigma_T * (factor_T * Z)
+    Rho_T := factor_T * factor_T'
+    sigma_gr ~ filldist(Exponential(1), 2)
+    L_gr ~ LKJCholesky(2, 2)
+    Zgr ~ filldist(MvNormal(zeros(2), 1.0), max(maximum(HA), maximum(HB)))
+    factor_gr = L_gr.L
+    gr := Diagonal(sigma_gr) * factor_gr * Zgr
+    Rho_gr := factor_gr * factor_gr'
+    bW ~ filldist(Normal(0, 1), 2)
+    bA ~ Normal(0, 1)
+    for i in eachindex(GAB)
+        etaAB = a + T[1, D[i]]
+        etaBA = a + T[2, D[i]]
+        etaAB += gr[1, HA[i]] + gr[2, HB[i]]
+        etaBA += gr[1, HB[i]] + gr[2, HA[i]]
+        etaAB += bA * A[i] + bW[1] * W[HA[i]] + bW[2] * W[HB[i]]
+        etaBA += bA * A[i] + bW[1] * W[HB[i]] + bW[2] * W[HA[i]]
+        GAB[i] ~ Poisson(exp(etaAB))
+        GBA[i] ~ Poisson(exp(etaBA))
+    end
+end
+
+# 12_intro_multilevel_models.r:67 (mc)
+@model function cafes_poisson(y, cafe)
+    z ~ filldist(Normal(0, 1), maximum(cafe))
+    a_bar ~ Normal(2, 0.5)
+    sigma ~ Exponential(0.1)
+    a := a_bar .+ z .* sigma
+    for i in eachindex(y)
+        y[i] ~ Poisson(exp(a[cafe[i]]))
+    end
+end

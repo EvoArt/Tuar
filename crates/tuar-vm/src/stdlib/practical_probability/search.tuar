@@ -1,0 +1,85 @@
+# A deterministic presentation of equivalent probability expressions.
+_ekey(e) = sprint(show, e)
+_atom_order(a::RV) = (_astr(a), string(a.kind))
+_atom_order(a::Atom) = (_astr(a), string(typeof(a)))
+_sorted_atoms(atoms) = sort(atoms; by=_atom_order)
+
+"""
+    canonical(expr)
+
+Order the arguments, factors and terms of probability expressions for display.
+"""
+canonical(p::Prob) = Prob(_sorted_atoms(p.targets), _sorted_atoms(p.given), p.name)
+canonical(p::Product) = mul(sort(PExpr[canonical(f) for f in p.factors]; by=_ekey)...)
+canonical(s::Sum) = add(sort(PExpr[canonical(t) for t in s.terms]; by=t -> _ekey(_coef(t)[2]))...)
+canonical(q::Quotient) = divide(canonical(q.num), canonical(q.den))
+canonical(m::Marginal) = marg(sort(m.over; by=_atom_order), canonical(m.body))
+canonical(p::Power) = canonical(p.base)^p.p
+canonical(l::Log) = _log(canonical(l.arg))
+canonical(e::PExpr) = e
+canonical(eq::Equation) = Equation(canonical(eq.lhs), canonical(eq.rhs), eq.relation)
+
+# Beam search over probability expression rewrites.
+function _rewrite_all(e::PExpr, ctx::SimplifyContext)
+    out = Tuple{PExpr,String}[]
+    for r in _RULES
+        o = r(e, ctx)
+        o === nothing || push!(out, o)
+    end
+    cs = children(e)
+    for (i, c) in enumerate(cs)
+        for (ne, why) in _rewrite_all(c, ctx)
+            newcs = copy(cs)
+            newcs[i] = ne
+            push!(out, (rebuild(e, newcs), why))
+        end
+    end
+    return out
+end
+
+# Size of an expression: nodes, plus the arguments of each term.
+_esize(p::Prob) = 1 + length(p.targets) + length(p.given)
+_esize(::Literal) = 1
+_esize(e::Union{Expect,Variance}) = 1 + _rsize(e.f) + length(e.given)
+_esize(e::Covariance) = 1 + _rsize(e.f) + _rsize(e.g) + length(e.given)
+_esize(v::Value) = _rsize(v.f)
+_esize(e::PExpr) = 1 + sum(_esize, children(e); init=0)
+_rsize(x::RAdd) = 1 + sum(_rsize, x.terms)
+_rsize(x::RMul) = 1 + sum(_rsize, x.factors)
+_rsize(x::RPow) = 1 + _rsize(x.base)
+_rsize(x::RFun) = 1 + _rsize(x.arg)
+_rsize(x::RQ) = _esize(x.e)
+_rsize(::RExpr) = 1
+
+# Beam search over rule orders for the smallest normal form (an expression no
+# rule rewrites). The greedy first-match result is the fallback, kept on ties.
+function _search_simplify(e::PExpr, ctx::SimplifyContext, greedy::Derivation, maxsteps::Integer, beam::Integer)
+    best = greedy
+    bestcost = isempty(_rewrite_all(last(greedy), ctx)) ? _esize(last(greedy)) : typemax(Int)
+    seen = Set{PExpr}([canonical(e)])
+    frontier = [derivation(e)]
+    for _ in 1:maxsteps
+        next = Derivation[]
+        for d in frontier
+            moves = _rewrite_all(last(d), ctx)
+            if isempty(moves)
+                c = _esize(last(d))
+                c < bestcost && ((best, bestcost) = (d, c))
+                continue
+            end
+            for (ne, why) in moves
+                k = canonical(ne)
+                k in seen && continue
+                push!(seen, k)
+                nd = Derivation(copy(d.exprs), copy(d.rules))
+                _push!(nd, ne, why)
+                push!(next, nd)
+            end
+        end
+        isempty(next) && break
+        sort!(next; by=d -> _esize(last(d)))
+        frontier = next[1:min(beam, length(next))]
+    end
+    return best
+end
+

@@ -1,0 +1,283 @@
+# Model specifications adapted from Richard McElreath's Statistical Rethinking 2026 course (CC0).
+
+# 12_bonus_mundlak.r:28 (m0)
+@model function mundlak_pooled(Y, Z, g, X)
+    a ~ Normal(0, 10)
+    bxy ~ Normal(0, 1)
+    bzy ~ Normal(0, 1)
+    for i in eachindex(Y)
+        eta = a + bxy * X[i] + bzy * Z[g[i]]
+        Y[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# 12_bonus_mundlak.r:37 (mf)
+@model function mundlak_fixed(Y, g, Z, X)
+    n_g = maximum(g)
+    a ~ filldist(Normal(0, 10), n_g)
+    bxy ~ Normal(0, 1)
+    bzy ~ Normal(0, 1)
+    for i in eachindex(Y)
+        eta = a[g[i]] + bxy * X[i] + bzy * Z[g[i]]
+        Y[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# 12_bonus_mundlak.r:46 (mr)
+@model function mundlak_partial(Y, g, Z, X)
+    n_g = maximum(g)
+    z ~ filldist(Normal(0, 1), n_g)
+    bxy ~ Normal(0, 1)
+    bzy ~ Normal(0, 1)
+    abar ~ Normal(0, 1)
+    tau ~ Exponential(1)
+    a := abar .+ z .* tau
+    for i in eachindex(Y)
+        eta = a[g[i]] + bxy * X[i] + bzy * Z[g[i]]
+        Y[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# 12_bonus_mundlak.r:61 (mrx)
+@model function mundlak_contextual(Y, g, Z, Xbar, X)
+    n_g = maximum(g)
+    z ~ filldist(Normal(0, 1), n_g)
+    bxy ~ Normal(0, 1)
+    buy ~ Normal(0, 1)
+    bzy ~ Normal(0, 1)
+    abar ~ Normal(0, 1)
+    tau ~ Exponential(1)
+    a := abar .+ z .* tau
+    for i in eachindex(Y)
+        eta = a[g[i]] + bxy * X[i] + bzy * Z[g[i]] + buy * Xbar[g[i]]
+        Y[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# 12_bonus_mundlak.r:74 (mru)
+@model function mundlak_latent(Y, X, g, Z)
+    n_g = maximum(g)
+    u ~ filldist(Normal(0, 1), n_g)
+    z ~ filldist(Normal(0, 1), n_g)
+    aX ~ Normal(0, 1)
+    bxy ~ Normal(0, 1)
+    buy ~ Normal(0, 1)
+    bzy ~ Normal(0, 1)
+    bux ~ Exponential(1)
+    abar ~ Normal(0, 1)
+    tau ~ Exponential(1)
+    sigma ~ Exponential(1)
+    a := abar .+ z .* tau
+    for i in eachindex(Y)
+        eta = a[g[i]] + bxy * X[i] + bzy * Z[g[i]] + buy * u[g[i]]
+        Y[i] ~ BernoulliLogit(eta)
+    end
+    for i in eachindex(X)
+        mu = aX + bux * u[g[i]]
+        X[i] ~ Normal(mu, sigma)
+    end
+end
+
+# 12_intro_multilevel_models.r:200 (mST)
+@model function tadpoles_partial(S, T, D)
+    n_T = maximum(T)
+    a_bar ~ Normal(0, 1.5)
+    sigma ~ Exponential(1)
+    a ~ filldist(Normal(a_bar, sigma), n_T)
+    for i in eachindex(S)
+        eta = a[T[i]]
+        S[i] ~ BinomialLogit(D[i], eta)
+    end
+end
+
+# 12_intro_multilevel_models.r:209 (mSTnomem)
+@model function tadpoles_fixed_scale(S, T, D)
+    n_T = maximum(T)
+    a_bar ~ Normal(0, 1.5)
+    a ~ filldist(Normal(a_bar, 1), n_T)
+    for i in eachindex(S)
+        eta = a[T[i]]
+        S[i] ~ BinomialLogit(D[i], eta)
+    end
+end
+
+# 12_intro_multilevel_models.r:247 (mSTP)
+@model function tadpoles_predation(S, T, D, P)
+    n_T = maximum(T)
+    bP ~ Normal(0, 0.5)
+    a_bar ~ Normal(0, 1.5)
+    sigma ~ Exponential(1)
+    a ~ filldist(Normal(a_bar, sigma), n_T)
+    for i in eachindex(S)
+        eta = a[T[i]] + bP * P[i]
+        S[i] ~ BinomialLogit(D[i], eta)
+    end
+end
+
+# 12_intro_multilevel_models.r:290 (mx)
+@model function tadpoles_population_sim(S, tank, sigma, N)
+    n_tank = maximum(tank)
+    a_bar ~ Normal(0, 1.5)
+    a ~ filldist(Normal(a_bar, sigma), n_tank)
+    for i in eachindex(S)
+        eta = a[tank[i]]
+        S[i] ~ BinomialLogit(N[i], eta)
+    end
+end
+
+# 13_GLMM2.r:22 (m0)
+@model function admissions_unpooled_wider(A, G, D, N)
+    n_G = maximum(G)
+    n_D = maximum(D)
+    a ~ filldist(Normal(0, 1.5), n_G * n_D)
+    for i in eachindex(A)
+        eta = a[G[i] + (D[i] - 1) * n_G]
+        A[i] ~ BinomialLogit(N[i], eta)
+    end
+end
+
+# 13_GLMM2.r:30 (m1)
+@model function admissions_partial(A, G, D, N)
+    n_G = maximum(G)
+    n_D = maximum(D)
+    a_bar ~ Normal(0, 1)
+    sigma ~ Exponential(1)
+    a ~ filldist(Normal(a_bar, sigma), n_G * n_D)
+    for i in eachindex(A)
+        eta = a[G[i] + (D[i] - 1) * n_G]
+        A[i] ~ BinomialLogit(N[i], eta)
+    end
+end
+
+# 13_GLMM2.r:42 (m2)
+@model function admissions_varying_slopes(A, D, N, G1)
+    n_D = maximum(D)
+    a_bar ~ Normal(0, 1)
+    sigma ~ Exponential(1)
+    a ~ filldist(Normal(a_bar, sigma), n_D)
+    tau ~ Exponential(1)
+    b ~ filldist(Normal(0, tau), n_D)
+    for i in eachindex(A)
+        eta = a[D[i]] + b[D[i]] * G1[i]
+        A[i] ~ BinomialLogit(N[i], eta)
+    end
+end
+
+# 13_GLMM2.r:66 (mBT)
+@model function chimp_crossed(P, T, B, A)
+    n_T = maximum(T)
+    n_B = maximum(B)
+    n_A = maximum(A)
+    sigma_B ~ Exponential(1)
+    b ~ filldist(Normal(0, sigma_B), n_T * n_B)
+    a_bar ~ Normal(0, 1.5)
+    sigma_A ~ Exponential(1)
+    a ~ filldist(Normal(a_bar, sigma_A), n_A)
+    for i in eachindex(P)
+        eta = b[T[i] + (B[i] - 1) * n_T] + a[A[i]]
+        P[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# 13_GLMM2.r:79 (mBTnc)
+@model function chimp_crossed_noncentered(P, T, B, A)
+    n_T = maximum(T)
+    n_B = maximum(B)
+    n_A = maximum(A)
+    z_b ~ filldist(Normal(0, 1), n_T * n_B)
+    z_a ~ filldist(Normal(0, 1), n_A)
+    a_bar ~ Normal(0, 1.5)
+    sigma_A ~ Exponential(1)
+    sigma_B ~ Exponential(1)
+    a := a_bar .+ z_a .* sigma_A
+    b := z_b .* sigma_B
+    for i in eachindex(P)
+        eta = a_bar + z_a[A[i]] * sigma_A + z_b[T[i] + (B[i] - 1) * n_T] * sigma_B
+        P[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# 13_GLMM2.r:270 (mSPG)
+@model function tadpoles_predator_size(S, T, P, G, D)
+    n_T = maximum(T)
+    n_P = maximum(P)
+    n_G = maximum(G)
+    sigma ~ Exponential(1)
+    a ~ filldist(Normal(0, sigma), n_T)
+    b ~ filldist(Normal(0, 1), n_P * n_G)
+    for i in eachindex(S)
+        eta = a[T[i]] + b[P[i] + (G[i] - 1) * n_P]
+        S[i] ~ BinomialLogit(D[i], eta)
+    end
+end
+
+# 13_GLMM2.r:329 (m13.7)
+@model function funnel_centered()
+    v ~ Normal(0, 3)
+    x ~ Normal(0, exp(v))
+end
+
+# 13_GLMM2.r:338 (m13.7nc)
+@model function funnel_noncentered()
+    v ~ Normal(0, 3)
+    z ~ Normal(0, 1)
+    x := z * exp(v)
+end
+
+# 13_varying_features_bangladesh.R:16 (mCD)
+@model function bangladesh_intercepts(C, D)
+    abar ~ Normal(0, 1)
+    sigma ~ Exponential(1)
+    a ~ filldist(Normal(abar, sigma), 61)
+    for i in eachindex(C)
+        eta = a[D[i]]
+        C[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# 13_varying_features_bangladesh.R:60 (mCDU)
+@model function bangladesh_independent_centered(C, D, U)
+    abar ~ Normal(0, 1)
+    sigma ~ Exponential(1)
+    a ~ filldist(Normal(abar, sigma), 61)
+    bbar ~ Normal(0, 1)
+    tau ~ Exponential(1)
+    b ~ filldist(Normal(bbar, tau), 61)
+    for i in eachindex(C)
+        eta = a[D[i]] + b[D[i]] * U[i]
+        C[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# 13_varying_features_bangladesh.R:74 (mCDUnc)
+@model function bangladesh_independent_noncentered(C, D, U)
+    za ~ filldist(Normal(0, 1), 61)
+    zb ~ filldist(Normal(0, 1), 61)
+    abar ~ Normal(0, 1)
+    bbar ~ Normal(0, 1)
+    sigma ~ Exponential(1)
+    tau ~ Exponential(1)
+    a := abar .+ za .* sigma
+    b := bbar .+ zb .* tau
+    for i in eachindex(C)
+        eta = a[D[i]] + b[D[i]] * U[i]
+        C[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# B04_bonus_mundlak.r:72 (mf2)
+@model function mundlak_within(Y, X, Xbar_g, Z_g)
+    a ~ Normal(0, 10)
+    bxy ~ Normal(0, 1)
+    bzy ~ Normal(0, 1)
+    for i in eachindex(Y)
+        eta = a + bxy * (X[i] - Xbar_g[i]) + bzy * Z_g[i]
+        Y[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# LB03_ess acf example.r:28 (mess)
+@model function normal_ess_demo(D)
+    theta ~ filldist(Normal(0, 1), D)
+    theta_sq := theta .^ 2
+end

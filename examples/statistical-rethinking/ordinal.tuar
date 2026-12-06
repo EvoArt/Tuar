@@ -1,0 +1,177 @@
+# Ordered-logit models from Statistical Rethinking 2026 (CC0).
+
+# 11_ordered_categories.r:168 (mRX)
+@model function trolley_pooled(R, A, I, C, categories)
+    raw ~ filldist(Normal(0, 1), categories - 1)
+    alpha := rr_ordered(raw)
+    @addlogprob! rr_cut_prior(alpha, raw)
+    bA ~ Normal(0, 0.5)
+    bI ~ Normal(0, 0.5)
+    bC ~ Normal(0, 0.5)
+    for i in eachindex(R)
+        eta = bA * A[i] + bI * I[i] + bC * C[i]
+        @addlogprob! rr_ordered_logit(R[i], eta, alpha)
+    end
+end
+
+# 11_ordered_categories.r:187 (mRXG)
+@model function trolley_by_gender(R, A, I, C, categories, G)
+    raw ~ filldist(Normal(0, 1), categories - 1)
+    alpha := rr_ordered(raw)
+    @addlogprob! rr_cut_prior(alpha, raw)
+    groups = maximum(G)
+    bA ~ filldist(Normal(0, 0.5), groups)
+    bI ~ filldist(Normal(0, 0.5), groups)
+    bC ~ filldist(Normal(0, 0.5), groups)
+    for i in eachindex(R)
+        eta = bA[G[i]] * A[i] + bI[G[i]] * I[i] + bC[G[i]] * C[i]
+        @addlogprob! rr_ordered_logit(R[i], eta, alpha)
+    end
+end
+
+# 11_ordered_categories.r:251,264 (mRXE, mRXE2)
+@model function trolley_education(R, A, I, C, categories, E, concentration)
+    raw ~ filldist(Normal(0, 1), categories - 1)
+    alpha := rr_ordered(raw)
+    @addlogprob! rr_cut_prior(alpha, raw)
+    bA ~ Normal(0, 0.5)
+    bI ~ Normal(0, 0.5)
+    bC ~ Normal(0, 0.5)
+    bE ~ Normal(0, 0.5)
+    delta ~ Dirichlet(concentration)
+    for i in eachindex(R)
+        eta = bA * A[i] + bI * I[i] + bC * C[i]
+        eta += bE * rr_education(delta, E[i])
+        @addlogprob! rr_ordered_logit(R[i], eta, alpha)
+    end
+end
+
+# 11_ordered_categories.r:284,301 (mRXEYG, mRXEYGt)
+@model function trolley_education_age(R, A, I, C, categories, G, E, concentration, Y)
+    raw ~ filldist(Normal(0, 1), categories - 1)
+    alpha := rr_ordered(raw)
+    @addlogprob! rr_cut_prior(alpha, raw)
+    groups = maximum(G)
+    bA ~ filldist(Normal(0, 0.5), groups)
+    bI ~ filldist(Normal(0, 0.5), groups)
+    bC ~ filldist(Normal(0, 0.5), groups)
+    bE ~ filldist(Normal(0, 0.5), groups)
+    bY ~ filldist(Normal(0, 0.5), groups)
+    delta ~ Dirichlet(concentration)
+    for i in eachindex(R)
+        eta = bA[G[i]] * A[i] + bI[G[i]] * I[i] + bC[G[i]] * C[i] + bY[G[i]] * Y[i]
+        eta += bE[G[i]] * rr_education(delta, E[i])
+        @addlogprob! rr_ordered_logit(R[i], eta, alpha)
+    end
+end
+
+# 11_ordered_categories.r:322 (mRXEYG2t)
+@model function trolley_education_by_gender(R, A, I, C, categories, G, E, concentration, G1, G2, Y)
+    raw ~ filldist(Normal(0, 1), categories - 1)
+    alpha := rr_ordered(raw)
+    @addlogprob! rr_cut_prior(alpha, raw)
+    groups = maximum(G)
+    bA ~ filldist(Normal(0, 0.5), groups)
+    bI ~ filldist(Normal(0, 0.5), groups)
+    bC ~ filldist(Normal(0, 0.5), groups)
+    bE ~ filldist(Normal(0, 0.5), groups)
+    bY ~ filldist(Normal(0, 0.5), groups)
+    deltaF ~ Dirichlet(concentration)
+    deltaM ~ Dirichlet(concentration)
+    for i in eachindex(R)
+        eta = bA[G[i]] * A[i] + bI[G[i]] * I[i] + bC[G[i]] * C[i] + bY[G[i]] * Y[i]
+        education = G1[i] * rr_education(deltaF, E[i]) + G2[i] * rr_education(deltaM, E[i])
+        eta += bE[G[i]] * education
+        @addlogprob! rr_ordered_logit(R[i], eta, alpha)
+    end
+end
+
+# 13_GLMM2.r:145 (mRXSU)
+@model function trolley_crossed(R, A, I, C, categories, S, U)
+    raw ~ filldist(Normal(0, 1), categories - 1)
+    alpha := rr_ordered(raw)
+    @addlogprob! rr_cut_prior(alpha, raw)
+    bA ~ Normal(0, 0.5)
+    bI ~ Normal(0, 0.5)
+    bC ~ Normal(0, 0.5)
+    sigmaS ~ Exponential(1)
+    sigmaU ~ Exponential(1)
+    as ~ filldist(Normal(0, sigmaS), maximum(S))
+    au ~ filldist(Normal(0, sigmaU), maximum(U))
+    for i in eachindex(R)
+        eta = bA * A[i] + bI * I[i] + bC * C[i]
+        eta += as[S[i]] + au[U[i]]
+        @addlogprob! rr_ordered_logit(R[i], eta, alpha)
+    end
+end
+
+# 13_GLMM2.r:161 (mRXSUnc)
+@model function trolley_crossed_mixed(R, A, I, C, categories, S, U)
+    raw ~ filldist(Normal(0, 1), categories - 1)
+    alpha := rr_ordered(raw)
+    @addlogprob! rr_cut_prior(alpha, raw)
+    bA ~ Normal(0, 0.5)
+    bI ~ Normal(0, 0.5)
+    bC ~ Normal(0, 0.5)
+    sigmaS ~ truncated(Normal(0.0, 1.0), 0.0)
+    sigmaU ~ truncated(Normal(0.0, 1.0), 0.0)
+    zs ~ filldist(Normal(0, 1), maximum(S))
+    au ~ filldist(Normal(0, sigmaU), maximum(U))
+    for i in eachindex(R)
+        eta = bA * A[i] + bI * I[i] + bC * C[i]
+        eta += zs[S[i]] * sigmaS + au[U[i]]
+        @addlogprob! rr_ordered_logit(R[i], eta, alpha)
+    end
+end
+
+# 12_intro_multilevel_models.r:443 and 13_GLMM2.r:200 (mRXma)
+@model function trolley_crossed_education(R, A, I, C, categories, G, E, concentration, G1, G2, Y, S, U)
+    raw ~ filldist(Normal(0, 1), categories - 1)
+    alpha := rr_ordered(raw)
+    @addlogprob! rr_cut_prior(alpha, raw)
+    groups = maximum(G)
+    bA ~ filldist(Normal(0, 0.5), groups)
+    bI ~ filldist(Normal(0, 0.5), groups)
+    bC ~ filldist(Normal(0, 0.5), groups)
+    bE ~ filldist(Normal(0, 0.5), groups)
+    bY ~ filldist(Normal(0, 0.5), groups)
+    deltaF ~ Dirichlet(concentration)
+    deltaM ~ Dirichlet(concentration)
+    sigmaS ~ Exponential(1)
+    sigmaU ~ Exponential(1)
+    as ~ filldist(Normal(0, sigmaS), maximum(S))
+    au ~ filldist(Normal(0, sigmaU), maximum(U))
+    for i in eachindex(R)
+        eta = bA[G[i]] * A[i] + bI[G[i]] * I[i] + bC[G[i]] * C[i] + bY[G[i]] * Y[i]
+        education = G1[i] * rr_education(deltaF, E[i]) + G2[i] * rr_education(deltaM, E[i])
+        eta += bE[G[i]] * education
+        eta += as[S[i]] + au[U[i]]
+        @addlogprob! rr_ordered_logit(R[i], eta, alpha)
+    end
+end
+
+# 12_intro_multilevel_models.r:471 and 13_GLMM2.r:228 (mRXma2)
+@model function trolley_crossed_education_noncentered(R, A, I, C, categories, G, E, concentration, G1, G2, Y, S, U)
+    raw ~ filldist(Normal(0, 1), categories - 1)
+    alpha := rr_ordered(raw)
+    @addlogprob! rr_cut_prior(alpha, raw)
+    groups = maximum(G)
+    bA ~ filldist(Normal(0, 0.5), groups)
+    bI ~ filldist(Normal(0, 0.5), groups)
+    bC ~ filldist(Normal(0, 0.5), groups)
+    bE ~ filldist(Normal(0, 0.5), groups)
+    bY ~ filldist(Normal(0, 0.5), groups)
+    deltaF ~ Dirichlet(concentration)
+    deltaM ~ Dirichlet(concentration)
+    sigmaS ~ truncated(Normal(0.0, 1.0), 0.0)
+    sigmaU ~ truncated(Normal(0.0, 1.0), 0.0)
+    zs ~ filldist(Normal(0, 1), maximum(S))
+    zu ~ filldist(Normal(0, 1), maximum(U))
+    for i in eachindex(R)
+        eta = bA[G[i]] * A[i] + bI[G[i]] * I[i] + bC[G[i]] * C[i] + bY[G[i]] * Y[i]
+        education = G1[i] * rr_education(deltaF, E[i]) + G2[i] * rr_education(deltaM, E[i])
+        eta += bE[G[i]] * education
+        eta += zs[S[i]] * sigmaS + zu[U[i]] * sigmaU
+        @addlogprob! rr_ordered_logit(R[i], eta, alpha)
+    end
+end

@@ -1,0 +1,82 @@
+module SelectiveProbability
+using PracticalProbability: P, @rv
+
+function query()
+    @rv ImportedX ImportedY
+    P(ImportedX | ImportedY)
+end
+end
+
+using PracticalProbability, DataFrames, Distributions, LinearAlgebra
+
+@rv X Y Z θ::continuous
+@event A B
+@assert string(SelectiveProbability.query()) == "P(ImportedX | ImportedY)"
+@assert (@P(X | Y)) == P(X | Y)
+@assert string(P(θ | Y)) == "p(θ | Y)"
+@assert P(X, Y | Z) == P(Y, X | Z)
+@assert hash(P(X, Y | Z)) == hash(P(Y, X | Z))
+@assert simplify(bayes(P(X | Y)); search=true) == P(X | Y)
+@assert freevars(Σ(Y, P(X, Y | Z))) == [X, Z]
+@assert simplify(@hold(P(A ∩ A'))) == Literal(0)
+@assert simplify(P(A) + P(A')) == Literal(1)
+@assert simplify(P(A ∪ B), assume(disjoint(A, B))) == P(A) + P(B)
+@assert occursin("\\frac", latex(bayes(P(X | Y))))
+@assert occursin("chain rule", tabulate(simplify(bayes(P(X | Y)); trace=true)))
+
+g = @dag X → Y → Z
+@assert edges(@dag(X --> Y)) == [X => Y]
+@assert d_separated(g, X, Z, Y)
+@assert !d_separated(g, X, Z)
+@assert independencies(g)[1] == (X ⟂ Z | Y)
+@assert factorize(g) == P(X) * P(Y | X) * P(Z | Y)
+@assert occursin("<svg", svg(dagplot(g)))
+
+bn = BayesNet(X => [0.6, 0.4], (Y | X) => [0.9 0.2; 0.1 0.8],
+              (Z | Y) => [0.75 0.3; 0.25 0.7])
+@assert compute(P(X(1) | Y(1)), bn) ≈ 0.54 / 0.62
+@assert compute(P(Z(1) | Do(X(1))), bn) ≈ 0.705
+@assert verify(P(X | Y), bayes(P(X | Y)), bn)
+@assert compute(P(Y | X), bn)(Y => 1, X => 2) ≈ 0.2
+@assert occursin("<table>", tabulate_cpt(cpt(bn, Z); backend=:html))
+@assert compute(E(X), bn) ≈ 1.4
+@assert compute(Var(X), bn) ≈ 0.24
+@assert compute(H(X), bn) ≈ -0.6log(0.6) - 0.4log(0.4)
+@assert compute(MI(X, Y), bn) ≈ 0.26885337311396373
+
+frontdoor = @admg begin
+    X → Y → Z
+    X ↔ Z
+end
+@assert identify(P(Z | Do(X)), frontdoor) isa PExpr
+@assert isempty(adjustment_sets(frontdoor, X, Z))
+confounded = @dag begin
+    Z → (X, Y)
+    X → Y
+end
+@assert adjustment_sets(confounded, X, Y) == [[Z]]
+
+forced = deduce(P(A ∩ B), P(A) => 0.3, P(B) => 0.5, P(A ∪ B) => 0.6)
+@assert forced.determined && forced.value ≈ 0.2
+bounded = deduce(P(A ∩ B), P(A) => 0.3, P(B) => 0.5)
+@assert !bounded.determined && bounded.lower ≈ 0.0 && bounded.upper ≈ 0.3
+
+mc = MarkovChain([0.5 0.5; 0.25 0.75]; states=[:sun, :rain])
+@assert stationary(mc) ≈ [1/3, 2/3]
+@assert distribution(mc, [1.0, 0.0], 2) ≈ [0.375, 0.625]
+@assert hitting_time(mc, :rain) ≈ [2.0, 0.0]
+@assert mean_return_time(mc, :rain) ≈ 1.5
+@assert occursin("rain", svg(markovplot(mc)))
+@assert occursin("<svg", svg(plot(Beta(2, 2))))
+
+@assert occursin("Y_2", svg(hmmplot(X, Y, 3)))
+draw_data = DataFrame(x=[1.0, 0.0, -1.0], y=[0.5, 1.2, 0.8])
+sample = @sampleevents draw_data begin
+    High = y > 0.7
+    Positive = x > 0
+end
+@assert compute(P(High | Positive), sample) == 0.0
+dice = experiment(X => die(), Y => die(), Z => derived(+, X, Y))
+@assert compute(P(Z(7)), dice) ≈ 1/6
+
+println("PracticalProbability")

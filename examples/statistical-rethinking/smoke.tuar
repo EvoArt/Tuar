@@ -1,0 +1,177 @@
+include("models.tuar")
+using Random, Statistics
+
+# Tiny synthetic fixtures exercise tracing, AD, sampling, and recording.
+trace_only = "--trace" in ARGS
+filters = [arg for arg in ARGS if arg != "--trace"]
+
+function check_model(name, make_model, init = (;))
+    if !isempty(filters) && !any(x -> occursin(x, name), filters)
+        return true
+    end
+    try
+        rng = Xoshiro(2026)
+        model = make_model()
+        if trace_only
+            values = PPL._ppl_collect(PPL._ppl_trace(rng, model, init))
+            good = isfinite(logjoint(model, values))
+        else
+            sampler = NUTS(0.8; max_depth = 3)
+            chain = sample(rng, model, sampler, 2; n_adapts = 6, discard_initial = 6, init = init)
+            good = length(chain[:logjoint]) == 2 && all(isfinite, chain[:logjoint])
+        end
+        println(good ? "PASS " : "FAIL ", name)
+        return good
+    catch err
+        println("FAIL ", name, "  ", sprint(showerror, err))
+        return false
+    end
+end
+
+x = [0.2, 0.5, -0.1, 0.8]
+positive = [1.0, 1.4, 1.6, 2.0]
+height = [150.0, 160.0, 155.0, 165.0]
+weight = [45.0, 50.0, 48.0, 54.0]
+indicator = [1, 0, 1, 0]
+indicator2 = [0, 1, 0, 1]
+group = [1, 2, 1, 2]
+group2 = [1, 1, 2, 2]
+events = [2, 3, 4, 3]
+trials = [7, 8, 9, 10]
+B = [1.0 0.75 0.25 0.0; 0.0 0.25 0.75 1.0]
+distance = [abs(i - j) / 3.0 for i in 1:4, j in 1:4]
+correlation = [exp(-abs(i - j)) for i in 1:4, j in 1:4]
+no_missing = Int[]
+ok = true
+
+ok &= check_model("title_spline", () -> title_spline([100.1, 100.3, 99.9, 100.5], B))
+ok &= check_model("howell_adults", () -> howell_adults(weight, height, 157.5))
+ok &= check_model("howell_adults_log_slope", () -> howell_adults_log_slope(weight, height, 157.5))
+ok &= check_model("howell_known_scale", () -> howell_known_scale(weight, height, 157.5))
+ok &= check_model("howell_adults_by_sex", () -> howell_adults_by_sex(weight, group, height, 157.5))
+ok &= check_model("howell_quadratic", () -> howell_quadratic(weight, x))
+ok &= check_model("howell_quartic", () -> howell_quartic(weight, x))
+ok &= check_model("howell_polynomial9", () -> howell_polynomial9(weight, x))
+ok &= check_model("howell_log_weight", () -> howell_log_weight(x, height, 157.5))
+ok &= check_model("normal_linear", () -> normal_linear(x, x))
+ok &= check_model("normal_quadratic", () -> normal_quadratic(x, x))
+ok &= check_model("normal_cubic", () -> normal_cubic(x, x))
+ok &= check_model("howell_weight_by_sex", () -> howell_weight_by_sex(weight, group))
+ok &= check_model("howell_joint_height_weight", () -> howell_joint_height_weight(weight, height, group, 157.5))
+ok &= check_model("cherry_blossom_spline", () -> cherry_blossom_spline([100.1, 100.3, 99.9, 100.5], B, 0.8))
+ok &= check_model("howell_height_spline", () -> howell_height_spline([120.1, 120.3, 119.9, 120.5], B, 0.8))
+ok &= check_model("divorce_both", () -> divorce_both(x, x, x))
+ok &= check_model("breen_collider", () -> breen_collider(x, x, x))
+ok &= check_model("hominin_polynomial1", () -> hominin_polynomial1(x, x))
+ok &= check_model("hominin_polynomial2", () -> hominin_polynomial2(x, x))
+ok &= check_model("hominin_polynomial3", () -> hominin_polynomial3(x, x))
+ok &= check_model("hominin_polynomial4", () -> hominin_polynomial4(x, x))
+ok &= check_model("hominin_polynomial5", () -> hominin_polynomial5(x, x))
+ok &= check_model("hominin_polynomial6", () -> hominin_polynomial6(x, x))
+ok &= check_model("normal_log_scale", () -> normal_log_scale(x))
+ok &= check_model("plant_growth_baseline", () -> plant_growth_baseline(positive, positive))
+ok &= check_model("plant_growth_fungus", () -> plant_growth_fungus(positive, positive, x, x))
+ok &= check_model("plant_growth_treatment", () -> plant_growth_treatment(positive, positive, x))
+ok &= check_model("divorce_age", () -> divorce_age(x, x))
+ok &= check_model("divorce_marriage", () -> divorce_marriage(x, x))
+ok &= check_model("divorce_student", () -> divorce_student(x, x, x))
+ok &= check_model("correlated_posterior_demo", () -> correlated_posterior_demo(x))
+ok &= check_model("normal_vague_priors", () -> normal_vague_priors(x))
+ok &= check_model("normal_regularized", () -> normal_regularized(x))
+ok &= check_model("howell_validation", () -> howell_validation(weight, height))
+ok &= check_model("logistic_linear", () -> logistic_linear(indicator, x))
+ok &= check_model("admissions_sex", () -> admissions_sex(indicator, group))
+ok &= check_model("admissions_department", () -> admissions_department(indicator, group, group2))
+ok &= check_model("admissions_binomial_department", () -> admissions_binomial_department(events, group, group2, trials))
+ok &= check_model("admissions_binomial_sex", () -> admissions_binomial_sex(events, group, trials))
+ok &= check_model("admissions_observed_confound", () -> admissions_observed_confound(indicator, group, group2, x))
+ok &= check_model("admissions_latent_two_departments", () -> admissions_latent_two_departments(indicator, indicator2, group, group2, positive, positive))
+ok &= check_model("admissions_latent_department_one", () -> admissions_latent_department_one(indicator, indicator, group, group2, positive, positive))
+ok &= check_model("admissions_measurement_proxies", () -> admissions_measurement_proxies(indicator, x, x, x, group, group2))
+ok &= check_model("tools_intercept", () -> tools_intercept(events))
+ok &= check_model("tools_loglinear", () -> tools_loglinear(events, group, x))
+ok &= check_model("tools_power", () -> tools_power(events, group, positive))
+ok &= check_model("himba_mechanistic", () -> himba_mechanistic(positive, positive))
+ok &= check_model("himba_combined_scale", () -> himba_combined_scale(positive, positive))
+ok &= check_model("himba_fixed_scale", () -> himba_fixed_scale(positive, positive))
+ok &= check_model("himba_varying_shape", () -> himba_varying_shape(positive, positive))
+ok &= check_model("admissions_latent_unknown_loadings", () -> admissions_latent_unknown_loadings(indicator, indicator2, group, group2))
+ok &= check_model("mundlak_pooled", () -> mundlak_pooled(indicator, positive, group, x))
+ok &= check_model("mundlak_fixed", () -> mundlak_fixed(indicator, group, positive, x))
+ok &= check_model("mundlak_partial", () -> mundlak_partial(indicator, group, positive, x))
+ok &= check_model("mundlak_contextual", () -> mundlak_contextual(indicator, group, positive, positive, x))
+ok &= check_model("mundlak_latent", () -> mundlak_latent(indicator, x, group, positive))
+ok &= check_model("tadpoles_partial", () -> tadpoles_partial(events, group2, trials))
+ok &= check_model("tadpoles_fixed_scale", () -> tadpoles_fixed_scale(events, group2, trials))
+ok &= check_model("tadpoles_predation", () -> tadpoles_predation(events, group2, trials, indicator))
+ok &= check_model("tadpoles_population_sim", () -> tadpoles_population_sim(events, group, 0.8, trials))
+ok &= check_model("admissions_unpooled_wider", () -> admissions_unpooled_wider(events, group, group2, trials))
+ok &= check_model("admissions_partial", () -> admissions_partial(events, group, group2, trials))
+ok &= check_model("admissions_varying_slopes", () -> admissions_varying_slopes(events, group2, trials, x))
+ok &= check_model("chimp_crossed", () -> chimp_crossed(indicator, group2, group2, group))
+ok &= check_model("chimp_crossed_noncentered", () -> chimp_crossed_noncentered(indicator, group2, group2, group))
+ok &= check_model("tadpoles_predator_size", () -> tadpoles_predator_size(events, group2, group, group, trials))
+ok &= check_model("funnel_centered", () -> funnel_centered())
+ok &= check_model("funnel_noncentered", () -> funnel_noncentered())
+ok &= check_model("bangladesh_intercepts", () -> bangladesh_intercepts(indicator, group2))
+ok &= check_model("bangladesh_independent_centered", () -> bangladesh_independent_centered(indicator, group2, x))
+ok &= check_model("bangladesh_independent_noncentered", () -> bangladesh_independent_noncentered(indicator, group2, x))
+ok &= check_model("mundlak_within", () -> mundlak_within(indicator, x, x, x))
+ok &= check_model("normal_ess_demo", () -> normal_ess_demo(5))
+ok &= check_model("primates_naive_age", () -> primates_naive_age(x, x))
+ok &= check_model("divorce_outcome_error", () -> divorce_outcome_error(x, x, x, positive))
+ok &= check_model("divorce_observed_outcome", () -> divorce_observed_outcome(x, x, x))
+ok &= check_model("divorce_joint_error", () -> divorce_joint_error(x, x, x, positive, positive))
+ok &= check_model("trolley_pooled", () -> trolley_pooled([1, 3, 2, 4], x, x, x, 4))
+ok &= check_model("trolley_by_gender", () -> trolley_by_gender([1, 3, 2, 4], x, x, x, 4, group))
+ok &= check_model("trolley_education", () -> trolley_education([1, 3, 2, 4], x, x, x, 4, group, ones(7)))
+ok &= check_model("trolley_education_age", () -> trolley_education_age([1, 3, 2, 4], x, x, x, 4, group, group, ones(7), x))
+ok &= check_model("trolley_education_by_gender", () -> trolley_education_by_gender([1, 3, 2, 4], x, x, x, 4, group, group, ones(7), indicator2, indicator, x))
+ok &= check_model("trolley_crossed", () -> trolley_crossed([1, 3, 2, 4], x, x, x, 4, group, group2))
+ok &= check_model("trolley_crossed_mixed", () -> trolley_crossed_mixed([1, 3, 2, 4], x, x, x, 4, group, group2))
+ok &= check_model("trolley_crossed_education", () -> trolley_crossed_education([1, 3, 2, 4], x, x, x, 4, group, group, ones(7), indicator2, indicator, x, group, group2))
+ok &= check_model("trolley_crossed_education_noncentered", () -> trolley_crossed_education_noncentered([1, 3, 2, 4], x, x, x, 4, group, group, ones(7), indicator2, indicator, x, group, group2))
+
+ok &= check_model("admissions_correlated", () -> admissions_correlated(events, trials, group, indicator))
+ok &= check_model("admissions_independent", () -> admissions_independent(events, trials, group, indicator))
+ok &= check_model("admissions_correlated_prior", () -> admissions_correlated(Int[], Int[], Int[], Int[]))
+ok &= check_model("admissions_independent_prior", () -> admissions_independent(Int[], Int[], Int[], Int[]))
+ok &= check_model("chimp_correlated", () -> chimp_correlated(indicator, group, group2, [1, 2, 3, 4]))
+ok &= check_model("chimp_correlated_noncentered", () -> chimp_correlated_noncentered(indicator, group, group2, [1, 2, 3, 4]))
+ok &= check_model("bangladesh_correlated", () -> bangladesh_correlated(indicator, group, indicator2))
+ok &= check_model("bangladesh_correlated_noncentered", () -> bangladesh_correlated_noncentered(indicator, group, indicator2))
+ok &= check_model("gifts_dyad", () -> gifts_dyad(events, trials, group))
+ok &= check_model("gifts_household", () -> gifts_household(events, trials, group, group, group2))
+ok &= check_model("gifts_covariates", () -> gifts_covariates(events, trials, group, group, group2, x, x))
+ok &= check_model("globe", () -> globe(6, 9))
+ok &= check_model("admissions_categorical_department", () -> admissions_categorical_department(indicator, group, group2, 2))
+ok &= check_model("himba_paternity_error", () -> himba_paternity_error(indicator, group, group2, 0.1))
+ok &= check_model("cat_adoption_observed", () -> cat_adoption(trials, group, indicator, false))
+ok &= check_model("cat_adoption_censored", () -> cat_adoption(trials, group, indicator, true))
+ok &= check_model("cat_adoption_imputed_unbounded", () -> cat_adoption_imputed(trials, group, indicator, [8.0, 10.0]))
+ok &= check_model("cat_adoption_imputed_bounded", () -> cat_adoption_imputed_bounded(trials, group, indicator, [8.0, 10.0], [2000.0, 2000.0]))
+ok &= check_model("exponential_adoption", () -> exponential_adoption(positive, indicator, true))
+ok &= check_model("boxes_mixture", () -> boxes_mixture([1, 2, 3, 2], indicator))
+ok &= check_model("survival_hmm", () -> survival_hmm([1 1; 1 0; 0 1; 0 0], 10))
+ok &= check_model("gp_fixed", () -> gp_fixed(x, positive, 1.4, 0.35, 0.35))
+ok &= check_model("gp_learned", () -> gp_learned(x, positive, 2, 2, 0.1, 2.0))
+ok &= check_model("tools_gp", () -> tools_gp(events, [1, 2, 3, 4], distance))
+ok &= check_model("tools_gp_noncentered", () -> tools_gp_noncentered(events, [1, 2, 3, 4], distance))
+ok &= check_model("tools_population_gp", () -> tools_population_gp(events, [1, 2, 3, 4], positive, distance))
+ok &= check_model("primate_brain_independent", () -> primate_brain_independent(x, x, positive))
+ok &= check_model("primate_brain_brownian", () -> primate_brain_brownian(x, x, positive, correlation))
+ok &= check_model("primate_brain_ou", () -> primate_brain_ou(x, distance))
+ok &= check_model("primate_brain_mass_ou", () -> primate_brain_mass_ou(x, positive, distance))
+ok &= check_model("primate_brain_mass_group_ou", () -> primate_brain_mass_group_ou(x, x, positive, distance))
+ok &= check_model("primate_missing_independent", () -> primate_missing_independent(x, x, positive, distance, no_missing, [1], [2]))
+ok &= check_model("primate_missing_group_regression", () -> primate_missing_group_regression(x, x, positive, distance, no_missing, [1], [2]))
+ok &= check_model("primate_missing_group_gp", () -> primate_missing_group_gp(x, x, positive, distance, no_missing, [1], [2]))
+ok &= check_model("primate_missing_group_regression_gp", () -> primate_missing_group_regression_gp(x, x, positive, distance, no_missing, [1], [2]))
+ok &= check_model("primate_missing_joint_gp", () -> primate_missing_joint_gp(x, x, positive, distance, [4], [1], [2]))
+ok &= check_model("primate_missing_joint_gp_complete", () -> primate_missing_joint_gp(x, x, positive, distance, no_missing, no_missing, no_missing))
+ok &= check_model("lynx_hare", () -> lynx_hare([1.0 1.5; 1.2 1.3; 1.4 1.5], 12),
+                  (; theta = [1.0, 0.05, 1.0, 0.05], sigma = [0.5, 0.5], pop_init = [20.0, 20.0], p = [0.1, 0.1]))
+ok &= check_model("wine_item_response", () -> wine_item_response(x, group, group2, group))
+ok &= check_model("cafes_poisson", () -> cafes_poisson(events, group))
+ok &= check_model("wine_item_response_origin", () -> wine_item_response_origin(x, group, group2, group))
+ok || error("One or more model checks failed")

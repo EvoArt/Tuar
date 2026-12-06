@@ -21,6 +21,51 @@ use std::rc::Rc;
 
 pub const MAIN: usize = 0;
 
+/// Standard libraries with their own namespace use the package loader without a project or disk.
+const EMBEDDED_MODULES: &[(&str, &str, &str)] = &[(
+    "PracticalProbability",
+    "<stdlib>/practical_probability/PracticalProbability.tuar",
+    include_str!("stdlib/practical_probability/PracticalProbability.tuar"),
+)];
+
+fn embedded_module(name: &str) -> Option<(&'static str, &'static str)> {
+    EMBEDDED_MODULES.iter().find(|(module, _, _)| *module == name).map(|&(_, file, src)| (file, src))
+}
+
+pub(crate) fn is_embedded_source(file: &str) -> bool {
+    Path::new(file).starts_with("<stdlib>")
+}
+
+fn embedded_include(path: &Path) -> Option<&'static str> {
+    let file = path.strip_prefix("<stdlib>/practical_probability").ok()?.to_str()?;
+    Some(match file {
+        "atoms.tuar" => include_str!("stdlib/practical_probability/atoms.tuar"),
+        "expr.tuar" => include_str!("stdlib/practical_probability/expr.tuar"),
+        "graph.tuar" => include_str!("stdlib/practical_probability/graph.tuar"),
+        "facts.tuar" => include_str!("stdlib/practical_probability/facts.tuar"),
+        "rules.tuar" => include_str!("stdlib/practical_probability/rules.tuar"),
+        "eventrules.tuar" => include_str!("stdlib/practical_probability/eventrules.tuar"),
+        "admg.tuar" => include_str!("stdlib/practical_probability/admg.tuar"),
+        "printing.tuar" => include_str!("stdlib/practical_probability/printing.tuar"),
+        "numeric.tuar" => include_str!("stdlib/practical_probability/numeric.tuar"),
+        "odds.tuar" => include_str!("stdlib/practical_probability/odds.tuar"),
+        "tables.tuar" => include_str!("stdlib/practical_probability/tables.tuar"),
+        "assume.tuar" => include_str!("stdlib/practical_probability/assume.tuar"),
+        "linalg.tuar" => include_str!("stdlib/practical_probability/linalg.tuar"),
+        "lp.tuar" => include_str!("stdlib/practical_probability/lp.tuar"),
+        "markovchain.tuar" => include_str!("stdlib/practical_probability/markovchain.tuar"),
+        "expectation.tuar" => include_str!("stdlib/practical_probability/expectation.tuar"),
+        "information.tuar" => include_str!("stdlib/practical_probability/information.tuar"),
+        "search.tuar" => include_str!("stdlib/practical_probability/search.tuar"),
+        "diagrams.tuar" => include_str!("stdlib/practical_probability/diagrams.tuar"),
+        "markovplot.tuar" => include_str!("stdlib/practical_probability/markovplot.tuar"),
+        "adjustment.tuar" => include_str!("stdlib/practical_probability/adjustment.tuar"),
+        "experiments.tuar" => include_str!("stdlib/practical_probability/experiments.tuar"),
+        "samples.tuar" => include_str!("stdlib/practical_probability/samples.tuar"),
+        _ => return None,
+    })
+}
+
 pub struct Module {
     pub name: Sym,
     /// Prefix of the global keys this module owns: "" for Main, "M." for `M`, "M.Sub." for `M.Sub`.
@@ -326,8 +371,12 @@ impl Interp {
             if let Some(path) = literal_include(s) {
                 let dir = Path::new(&**file).parent().map(Path::to_path_buf).unwrap_or_default();
                 let full: PathBuf = dir.join(path);
-                let src = std::fs::read_to_string(&full)
-                    .map_err(|e| TuarError::new(format!("SystemError: opening file \"{}\": {e}", full.display()), line))?;
+                let src = if let Some(src) = embedded_include(&full) {
+                    std::borrow::Cow::Borrowed(src)
+                } else {
+                    std::borrow::Cow::Owned(std::fs::read_to_string(&full)
+                        .map_err(|e| TuarError::new(format!("SystemError: opening file \"{}\": {e}", full.display()), line))?)
+                };
                 let full_s: Rc<str> = Rc::from(full.display().to_string().as_str());
                 let ast = tuar_syntax::parse_toplevel(&src).map_err(|e| TuarError::new(format!("syntax: {}\n  in {}:{}", e.msg, full_s, e.line), line))?;
                 self.expand_includes(ast.args(), &full_s, 1, out, depth + 1)?;
@@ -474,7 +523,7 @@ impl Interp {
     /// If a `Project.toml` asks for package `name` to be replaced (`crate::pkg::replacement`), make
     /// the replacement what `name` means from now on: Tuar's standard library, or another package.
     fn apply_replacement(&mut self, name: &str, line: u32) -> Result<(), TuarError> {
-        if name == "." || crate::lower::is_known_module(name) || self.find_module(name).is_some() {
+        if name == "." || crate::lower::is_known_module(name) || embedded_module(name).is_some() || self.find_module(name).is_some() {
             return Ok(());
         }
         if self.loading_packages.is_empty() {
@@ -485,6 +534,11 @@ impl Interp {
         let Some(r) = crate::pkg::replacement(name, &start, loader.as_deref()) else { return Ok(()) };
         if let Some(rest) = r.strip_prefix("stdlib") {
             let target = rest.strip_prefix(':').unwrap_or(name).trim();
+            if rest.starts_with(':') && embedded_module(target).is_some() {
+                let m = self.load_package(target, line)?;
+                self.packages.insert(name.to_string(), m);
+                return Ok(());
+            }
             let provided = crate::lower::KNOWN_MODULES.contains(&target) || crate::interp::STDLIB.iter().any(|(_, _, ms, _)| ms.contains(&target));
             if !rest.is_empty() && !rest.starts_with(':') || !provided {
                 return Err(TuarError::new(format!("Project.toml asks for `{name}` to be replaced by \"{r}\", but Tuar's standard library has no module `{target}`"), line));
@@ -499,8 +553,7 @@ impl Interp {
         self.load_extensions(line)
     }
 
-    /// Load package `name` from the Julia environment (docs/packages.md): run its `src/<name>.jl`,
-    /// which defines `module <name>`.
+    /// Load an embedded standard library or the `src/<name>.jl` entry in the Julia environment.
     pub fn load_package(&mut self, name: &str, line: u32) -> Result<usize, TuarError> {
         if let Some(&m) = self.packages.get(name) {
             return Ok(m);
@@ -513,13 +566,18 @@ impl Interp {
         if self.loading_packages.is_empty() {
             self.pkg_start = Some(start_dir(self.project_file()));
         }
-        let start = self.pkg_start.clone().unwrap_or_else(|| start_dir(self.project_file()));
-        let entry = self.package_entry(name, &start).map_err(|msg| TuarError::new(msg, line))?;
-        let src = std::fs::read_to_string(&entry).map_err(|e| TuarError::new(format!("SystemError: opening file \"{}\": {e}", entry.display()), line))?;
-        let ast = tuar_syntax::parse_toplevel(&src).map_err(|e| TuarError::new(format!("syntax: {}\n  in {}:{}", e.msg, entry.display(), e.line), line))?;
+        let (entry, src) = if let Some((entry, src)) = embedded_module(name) {
+            (entry.to_string(), std::borrow::Cow::Borrowed(src))
+        } else {
+            let start = self.pkg_start.clone().unwrap_or_else(|| start_dir(self.project_file()));
+            let entry = self.package_entry(name, &start).map_err(|msg| TuarError::new(msg, line))?;
+            let src = std::fs::read_to_string(&entry).map_err(|e| TuarError::new(format!("SystemError: opening file \"{}\": {e}", entry.display()), line))?;
+            (entry.display().to_string(), std::borrow::Cow::Owned(src))
+        };
+        let ast = tuar_syntax::parse_toplevel(&src).map_err(|e| TuarError::new(format!("syntax: {}\n  in {entry}:{}", e.msg, e.line), line))?;
         self.loading_packages.push(name.to_string());
         let saved_mod = std::mem::replace(&mut self.cur_module, MAIN);
-        let saved_file = std::mem::replace(&mut self.file, entry.display().to_string());
+        let saved_file = std::mem::replace(&mut self.file, entry.clone());
         let saved_line = self.line;
         let mut r = Ok(Value::Nothing);
         let mut l = 1;
@@ -548,7 +606,7 @@ impl Interp {
             return Err(TuarError::new(format!("loading package `{name}` failed: {}", e.msg), line));
         }
         let Some(&m) = self.modules[MAIN].modules.get(name) else {
-            return Err(TuarError::new(format!("package `{name}`: {} does not define `module {name}`", entry.display()), line));
+            return Err(TuarError::new(format!("package `{name}`: {entry} does not define `module {name}`"), line));
         };
         self.packages.insert(name.to_string(), m);
         if Path::new(&entry).is_file() {

@@ -44,6 +44,8 @@ first call. `TUAR_NO_AOT=1 cargo build --release` skips that and builds faster.
 - **Distributions and random numbers** following Distributions.jl and Julia's generators.
 - **Automatic differentiation:** `gradient`, `jacobian`, `hessian`, `jvp`, `vjp`.
 - **Data frames, CSV and SVG plots.**
+- **PracticalProbability:** symbolic probability, causal graphs, discrete Bayesian networks,
+  information measures and finite Markov chains. Load it with `using PracticalProbability`.
 - **Modules and packages:** `using X` finds packages installed by Julia's package manager. Many
   packages use features Tuar does not have yet.
 - **Interop:** `interop/TuarCall.jl` (call Tuar from Julia), `interop/R/TuarCall` (call Tuar from
@@ -53,6 +55,26 @@ first call. `TUAR_NO_AOT=1 cargo build --release` skips that and builds faster.
 - **WebAssembly:** the interpreter builds for `wasm32-wasip1` (`crates/tuar-wasm`).
 
 There are complete scripts in `examples/`.
+
+## PracticalProbability
+
+```julia
+using PracticalProbability
+
+@rv X Y
+query = P(X | Y)
+println(bayes(query))
+
+bn = BayesNet(X => [0.6, 0.4], (Y | X) => [0.9 0.2; 0.1 0.8])
+println(compute(P(X(1) | Y(1)), bn))  # ≈ 0.871
+
+savefig("graph.svg", dagplot(dag(bn)))
+```
+
+The module is bundled with Tuar and runs without Julia or a package environment. It uses
+`Float64` probability tables and Tuar plots. The Julia package's exact rational arithmetic,
+model-reading and plotting backend extensions, and APIs for transformations, Gaussian models,
+counterfactuals and transportability remain unported.
 
 ## How it differs from Julia
 

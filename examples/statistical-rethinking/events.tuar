@@ -1,0 +1,218 @@
+# Model specifications adapted from Richard McElreath's Statistical Rethinking 2026 course (CC0).
+
+# 09_binomial_GLMs.r:48 (al)
+@model function logistic_linear(y, x)
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 1)
+    for i in eachindex(y)
+        eta = a + b * x[i]
+        y[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# 09_binomial_GLMs.r:172 (m1)
+@model function admissions_sex(A, G)
+    n_G = maximum(G)
+    a ~ filldist(Normal(0, 1), n_G)
+    for i in eachindex(A)
+        eta = a[G[i]]
+        A[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# 09_binomial_GLMs.r:182 (m2)
+@model function admissions_department(A, G, D)
+    n_G = maximum(G)
+    n_D = maximum(D)
+    a ~ filldist(Normal(0, 1), n_G * n_D)
+    for i in eachindex(A)
+        eta = a[G[i] + (D[i] - 1) * n_G]
+        A[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# 09_binomial_GLMs.r:221 (m2_bin)
+@model function admissions_binomial_department(A, G, D, N)
+    n_G = maximum(G)
+    n_D = maximum(D)
+    a ~ filldist(Normal(0, 1), n_G * n_D)
+    for i in eachindex(A)
+        eta = a[G[i] + (D[i] - 1) * n_G]
+        A[i] ~ BinomialLogit(N[i], eta)
+    end
+end
+
+# 09_binomial_GLMs.r:243 (mG)
+@model function admissions_binomial_sex(A, G, N)
+    n_G = maximum(G)
+    a ~ filldist(Normal(0, 1), n_G)
+    for i in eachindex(A)
+        eta = a[G[i]]
+        A[i] ~ BinomialLogit(N[i], eta)
+    end
+end
+
+# 10_confounds_poisson.r:74 (m3)
+@model function admissions_observed_confound(A, G, D, u)
+    n_G = maximum(G)
+    n_D = maximum(D)
+    a ~ filldist(Normal(0, 1), n_G * n_D)
+    buA ~ truncated(Normal(0.0, 1.0), 0.0)
+    for i in eachindex(A)
+        eta = a[G[i] + (D[i] - 1) * n_G] + buA * u[i]
+        A[i] ~ BernoulliLogit(eta)
+    end
+end
+
+# 10_confounds_poisson.r:102 (m3s)
+@model function admissions_latent_two_departments(A, D2, G, D, b, g)
+    n_G = maximum(G)
+    n_D = maximum(D)
+    a ~ filldist(Normal(0, 1), n_G * n_D)
+    delta ~ filldist(Normal(0, 1), n_G)
+    u ~ filldist(Normal(0, 1), length(A))
+    for i in eachindex(A)
+        eta = a[G[i] + (D[i] - 1) * n_G] + b[G[i]] * u[i]
+        A[i] ~ BernoulliLogit(eta)
+    end
+    for i in eachindex(D2)
+        eta_department = delta[G[i]] + g[G[i]] * u[i]
+        D2[i] ~ BernoulliLogit(eta_department)
+    end
+end
+
+# 10_confounds_poisson.r:190 (mGDu)
+@model function admissions_latent_department_one(A, D1, G, D, b, g)
+    n_G = maximum(G)
+    n_D = maximum(D)
+    a ~ filldist(Normal(0, 1), n_G * n_D)
+    delta ~ filldist(Normal(0, 1), n_G)
+    u ~ filldist(Normal(0, 1), length(A))
+    for i in eachindex(A)
+        eta = a[G[i] + (D[i] - 1) * n_G] + b[G[i]] * u[i]
+        A[i] ~ BernoulliLogit(eta)
+    end
+    for i in eachindex(D1)
+        eta_department = delta[G[i]] + g[G[i]] * u[i]
+        D1[i] ~ BernoulliLogit(eta_department)
+    end
+end
+
+# 10_confounds_poisson.r:288 (m4)
+@model function admissions_measurement_proxies(A, T1, T2, T3, G, D)
+    n_G = maximum(G)
+    n_D = maximum(D)
+    a ~ filldist(Normal(0, 1), n_G * n_D)
+    b ~ truncated(Normal(0.0, 1.0), 0.0)
+    u ~ filldist(Normal(0, 1), length(A))
+    tau ~ filldist(Exponential(1), 3)
+    for i in eachindex(A)
+        eta = a[G[i] + (D[i] - 1) * n_G] + b * u[i]
+        A[i] ~ BernoulliLogit(eta)
+    end
+    for i in eachindex(T1)
+        T1[i] ~ Normal(u[i], tau[1])
+    end
+    for i in eachindex(T2)
+        T2[i] ~ Normal(u[i], tau[2])
+    end
+    for i in eachindex(T3)
+        T3[i] ~ Normal(u[i], tau[3])
+    end
+end
+
+# 10_confounds_poisson.r:353 (m11.9)
+@model function tools_intercept(T)
+    a ~ Normal(3, 0.5)
+    for i in eachindex(T)
+        lambda = a
+        T[i] ~ Poisson(exp(lambda))
+    end
+end
+
+# 10_confounds_poisson.r:361 (m11.10)
+@model function tools_loglinear(T, C, P)
+    n_C = maximum(C)
+    a ~ filldist(Normal(3, 0.5), n_C)
+    b ~ filldist(Normal(0, 0.2), n_C)
+    for i in eachindex(T)
+        lambda = a[C[i]] + b[C[i]] * P[i]
+        T[i] ~ Poisson(exp(lambda))
+    end
+end
+
+# 10_confounds_poisson.r:421 (m11.11)
+@model function tools_power(T, C, P)
+    n_C = maximum(C)
+    a ~ filldist(Normal(1, 1), n_C)
+    b ~ filldist(Exponential(1), n_C)
+    g ~ Exponential(1)
+    for i in eachindex(T)
+        lambda = exp(a[C[i]]) * P[i]^b[C[i]] / g
+        T[i] ~ Poisson(lambda)
+    end
+end
+
+# 19_gen_lin_madness.r:56 (m16.1)
+@model function himba_mechanistic(W, H)
+    p ~ Beta(25, 50)
+    k ~ Exponential(1 / 0.5)
+    sigma ~ Exponential(1)
+    for i in eachindex(W)
+        mu = log(3.141593) + log(k) + 2 * log(p) + 3 * log(H[i])
+        W[i] ~ LogNormal(mu, sigma)
+    end
+end
+
+# 19_gen_lin_madness.r:65 (mWH1)
+@model function himba_combined_scale(W, H)
+    theta ~ Exponential(1)
+    sigma ~ Exponential(1)
+    for i in eachindex(W)
+        mu = log(3.141593) + log(theta) + 3 * log(H[i])
+        W[i] ~ LogNormal(mu, sigma)
+    end
+end
+
+# 19_gen_lin_madness.r:73 (mWH2)
+@model function himba_fixed_scale(W, H)
+    theta ~ Exponential(1)
+    sigma ~ Exponential(1)
+    for i in eachindex(W)
+        mu = 3 * log(H[i])
+        W[i] ~ LogNormal(mu, sigma)
+    end
+end
+
+# 19_gen_lin_madness.r:95 (mWH3)
+@model function himba_varying_shape(W, H)
+    b ~ Exponential(1)
+    p ~ Beta(2, 18)
+    k ~ Exponential(1 / 0.5)
+    ka ~ Normal(0, 0.5)
+    pa ~ Normal(0, 0.5)
+    sigma ~ Exponential(1)
+    for i in eachindex(W)
+        mu = log(3.141593) + k + ka * H[i] + 2 * (p + pa * H[i]) + 3 * log(H[i])
+        W[i] ~ LogNormal(mu, sigma)
+    end
+end
+
+# A10_sensitivity.R:88 (mGDu2)
+@model function admissions_latent_unknown_loadings(A, D2, G, D)
+    n_G = maximum(G)
+    n_D = maximum(D)
+    a ~ filldist(Normal(0, 1), n_G * n_D)
+    b ~ filldist(Uniform(0, 1), 2)
+    delta ~ filldist(Normal(0, 1), n_G)
+    g ~ filldist(Uniform(0, 1), 2)
+    u ~ filldist(Normal(0, 1), length(A))
+    for i in eachindex(A)
+        eta = a[G[i] + (D[i] - 1) * n_G] + b[G[i]] * u[i]
+        A[i] ~ BernoulliLogit(eta)
+    end
+    for i in eachindex(D2)
+        eta_department = delta[G[i]] + g[G[i]] * u[i]
+        D2[i] ~ BernoulliLogit(eta_department)
+    end
+end
