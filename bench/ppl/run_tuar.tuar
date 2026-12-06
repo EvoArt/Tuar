@@ -1,0 +1,63 @@
+# Tuar's NUTS on the benchmark models (models.jl): a short run first (compilation), then 1000
+# warm-up and 1000 kept iterations, timed; then the gradient of the log density alone (the
+# function NUTS calls, as `_ppl_run` builds it), timed over repeated calls. Appends
+# `tuar,model,seed,seconds,leapfrogs,gradient_us` to <out>/results.csv and writes the draws of
+# the reported parameters to <out>/tuar-<model>-<seed>.csv.
+#     tuar bench/ppl/run_tuar.tuar <out dir> <seeds, e.g. 1,2,3>
+using Random
+include("models.jl")
+
+out = ARGS[1]
+seeds = parse.(Int, split(ARGS[2], ","))
+
+function column(ch, name)
+    k = findfirst('[', name)
+    k === nothing && return collect(ch[Symbol(name)])
+    i = parse(Int, name[k+1:end-1])
+    return [v[i] for v in ch[Symbol(name[1:k-1])]]
+end
+
+# microseconds per call of the log density's gradient at the model's initial point
+function gradient_us(m)
+    rec = _ppl_trace(Xoshiro(1), m, NamedTuple{()}(()))
+    ps = Symbol[]
+    for n in rec.names
+        n in ps || push!(ps, n)
+    end
+    θ = _ppl_theta0(rec, ps)
+    lpf, fixed = _ppl_compile(m, :lp, ps)
+    fv = _ppl_fixvals(m, fixed, _ppl_collect(rec))
+    args = _ppl_argvals(m)
+    value_and_gradient(lpf, θ, fv..., args...)
+    n = 100
+    while true
+        t0 = time()
+        s = 0.0
+        for k in 1:n
+            s += value_and_gradient(lpf, θ, fv..., args...)[1]
+        end
+        dt = time() - t0
+        dt > 0.5 && return 1e6 * dt / n
+        n *= 4
+    end
+end
+
+for seed in seeds, (name, m, params) in benchmark_models()
+    sample(Xoshiro(seed + 100), m, NUTS(0.8), 20; n_adapts = 10)
+    t0 = time()
+    ch = sample(Xoshiro(seed), m, NUTS(0.8), 1000; n_adapts = 1000)
+    secs = time() - t0
+    steps = column(ch, "n_steps")
+    cols = [column(ch, p) for p in params]
+    open(joinpath(out, "tuar-$name-$seed.csv"), "w") do io
+        println(io, join(params, ","))
+        for i in 1:length(steps)
+            println(io, join([c[i] for c in cols], ","))
+        end
+    end
+    gus = gradient_us(m)
+    open(joinpath(out, "results.csv"), "a") do io
+        println(io, "tuar,$name,$seed,$secs,$(Int(sum(steps))),$gus")
+    end
+    println(name, ": ", round(secs; digits = 2), " s, ", Int(sum(steps)), " leapfrog steps, gradient ", round(gus; digits = 2), " µs")
+end
