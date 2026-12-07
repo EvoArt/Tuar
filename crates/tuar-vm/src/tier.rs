@@ -47,6 +47,39 @@ pub enum Kind {
     /// A fixed-size array of `Int`, `Float` or `Bool` ([`sarr_parts`], interned by [`sarr_kind`]):
     /// its elements' words, column-major, as a tuple's.
     SArr(u32),
+    /// A named tuple: names and element kinds ([`ntuple_parts`], interned by [`ntuple_kind`]),
+    /// held as a tuple of the elements. (In derivative code an element of kind
+    /// [`DROPPED`] stands for data compiled code does not support: reading it is an error.)
+    NTuple(u32),
+}
+
+/// The element kind of a named tuple's field that holds data compiled code does not support
+/// (derivative code only, `AdArgs`).
+pub const DROPPED: Kind = Kind::Func(u32::MAX);
+
+thread_local! {
+    #[allow(clippy::type_complexity)]
+    static NTUPLES: std::cell::RefCell<(Vec<(Rc<[Sym]>, Rc<[Kind]>)>, std::collections::HashMap<(Vec<Sym>, Vec<Kind>), u32>)> = std::cell::RefCell::new((Vec::new(), std::collections::HashMap::new()));
+}
+
+/// The kind of a named tuple with these names and element kinds.
+pub fn ntuple_kind(names: &[Sym], elts: &[Kind]) -> Kind {
+    NTUPLES.with(|t| {
+        let mut t = t.borrow_mut();
+        let key = (names.to_vec(), elts.to_vec());
+        if let Some(id) = t.1.get(&key) {
+            return Kind::NTuple(*id);
+        }
+        let id = t.0.len() as u32;
+        t.0.push((Rc::from(names), Rc::from(elts)));
+        t.1.insert(key, id);
+        Kind::NTuple(id)
+    })
+}
+
+/// Names and element kinds of named tuple kind `id`.
+pub fn ntuple_parts(id: u32) -> (Rc<[Sym]>, Rc<[Kind]>) {
+    NTUPLES.with(|t| t.borrow().0[id as usize].clone())
 }
 
 /// Largest fixed-size array compiled code holds unboxed.
@@ -275,12 +308,15 @@ pub enum AdArg {
     Leaf(Kind),
     /// A struct: its fields in order.
     Struct(u32, Vec<AdField>),
+    /// A named tuple: its names, and its elements in order.
+    Named(Rc<[Sym]>, Vec<AdField>),
 }
 
 #[derive(Clone, Debug)]
 pub enum AdField {
     Leaf(Kind),
     Struct(u32, Vec<AdField>),
+    Named(Rc<[Sym]>, Vec<AdField>),
     /// A value of a type compiled code does not support: reading it is an error.
     Dropped,
 }
@@ -314,7 +350,7 @@ impl AdArgs {
     fn build(args: &[Value], first_data: usize) -> Result<AdArgs, String> {
         let mut a = AdArgs { args: Vec::new(), values: Vec::new(), kinds: Vec::new(), key: Vec::new(), layouts: std::collections::HashMap::new() };
         for (i, v) in args.iter().enumerate() {
-            if let Some(k) = Kind::of(v) {
+            if let (Some(k), false) = (Kind::of(v), i >= first_data && matches!(v, Value::NamedTuple(_))) {
                 a.args.push(AdArg::Leaf(k));
                 a.values.push(v.clone());
                 a.kinds.push(k);
@@ -323,14 +359,28 @@ impl AdArgs {
             }
             match (i >= first_data, a.field(v, 0)?) {
                 (true, AdField::Struct(def, fs)) => a.args.push(AdArg::Struct(def, fs)),
+                (true, AdField::Named(names, fs)) => a.args.push(AdArg::Named(names, fs)),
                 _ => return Err(String::new()),
             }
         }
         Ok(a)
     }
 
-    // (the key marks a struct by `Const(u32::MAX - def)`, a dropped field by `Func(u32::MAX)`)
+    // (the key marks a struct by `Const(u32::MAX - def)`, a named tuple by its kind with no
+    // elements, a dropped field by `Func(u32::MAX)`)
     fn field(&mut self, v: &Value, depth: usize) -> Result<AdField, String> {
+        // a named tuple is always taken apart: its elements are what the code reads
+        if let Value::NamedTuple(nt) = v {
+            if depth > 8 {
+                return Err("data nested too deeply".into());
+            }
+            self.key.push(ntuple_kind(&nt.0, &[]));
+            let mut fs = Vec::new();
+            for x in nt.1.iter() {
+                fs.push(self.field(x, depth + 1)?);
+            }
+            return Ok(AdField::Named(Rc::from(&nt.0[..]), fs));
+        }
         if let Some(k) = Kind::of(v) {
             self.values.push(v.clone());
             self.kinds.push(k);
@@ -358,6 +408,7 @@ impl AdArgs {
             .map(|f| match f {
                 AdField::Leaf(k) => *k,
                 AdField::Struct(d, _) => Kind::Struct(*d),
+                AdField::Named(..) => named_kind(f),
                 AdField::Dropped => Kind::Nothing,
             })
             .collect();
@@ -370,6 +421,21 @@ impl AdArgs {
         }
         Ok(AdField::Struct(st.def, fs))
     }
+}
+
+/// The kind of a value given as data field by field (`AdArgs`).
+pub fn ad_field_kind(f: &AdField) -> Kind {
+    match f {
+        AdField::Leaf(k) => *k,
+        AdField::Struct(d, _) => Kind::Struct(*d),
+        AdField::Named(..) => named_kind(f),
+        AdField::Dropped => DROPPED,
+    }
+}
+
+fn named_kind(f: &AdField) -> Kind {
+    let AdField::Named(names, fs) = f else { unreachable!() };
+    ntuple_kind(names, &fs.iter().map(ad_field_kind).collect::<Vec<_>>())
 }
 
 /// Record the AD layout of a newly defined struct whose fields are not all scalars.
@@ -475,6 +541,7 @@ impl Kind {
             },
             Value::Struct(st) if struct_layout(st.def).is_some() => Kind::Struct(st.def),
             Value::Tuple(t) => tuple_kind(&t.iter().map(Kind::of).collect::<Option<Vec<_>>>()?),
+            Value::NamedTuple(nt) => ntuple_kind(&nt.0, &nt.1.iter().map(Kind::of).collect::<Option<Vec<_>>>()?),
             Value::SArr(a) if a.len() <= SARR_MAX => match &a.data {
                 ArrData::F64(_) => sarr_kind(&a.dims, Kind::Float),
                 ArrData::I64(_) => sarr_kind(&a.dims, Kind::Int),
@@ -493,6 +560,7 @@ impl Kind {
             Kind::Tuple(id) => Some(tuple_elts(id)),
             Kind::Closure(id) => Some(closure_parts(id).1),
             Kind::SArr(id) => Some(sarr_parts(id).1),
+            Kind::NTuple(id) => Some(ntuple_parts(id).1),
             _ => None,
         }
     }
@@ -506,6 +574,7 @@ impl Kind {
         match self {
             Kind::Func(_) | Kind::Const(_) | Kind::Closure(_) => true,
             Kind::Tuple(id) => tuple_elts(id).iter().any(|k| k.is_comptime()),
+            Kind::NTuple(id) => ntuple_parts(id).1.iter().any(|k| k.is_comptime()),
             _ => false,
         }
     }
@@ -517,7 +586,7 @@ impl Kind {
             Kind::VecF | Kind::VecI | Kind::VecB => 3,
             Kind::MatF => 4,
             Kind::Struct(def) => struct_layout(def).map_or(0, |l| l.len()),
-            Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) => self.elts().unwrap().iter().map(|k| k.words()).sum(),
+            Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) => self.elts().unwrap().iter().map(|k| k.words()).sum(),
         }
     }
     pub fn is_array(self) -> bool {
@@ -567,6 +636,7 @@ impl Kind {
             },
             Kind::Struct(def) => Type::Struct(def),
             Kind::Tuple(id) => Type::Tuple(Some(tuple_elts(id).iter().map(|k| k.jtype()).collect())),
+            Kind::NTuple(_) => Type::NamedTuple,
             Kind::SArr(id) => {
                 let (dims, elts) = sarr_parts(id);
                 let e = elts.first().map_or(Type::Float64, |k| k.jtype());
@@ -589,6 +659,7 @@ impl Kind {
             Kind::Closure(_) => "closure",
             Kind::Struct(_) => "struct",
             Kind::Tuple(_) => "Tuple",
+            Kind::NTuple(_) => "NamedTuple",
             Kind::SArr(_) => "fixed-size array",
         }
     }
@@ -609,6 +680,11 @@ impl Kind {
             (Kind::Struct(_), Value::Struct(st)) => struct_words(st, words),
             (Kind::Tuple(id), Value::Tuple(t)) => {
                 for (k, x) in tuple_elts(id).iter().zip(t.iter()) {
+                    k.push_words(x, words);
+                }
+            }
+            (Kind::NTuple(id), Value::NamedTuple(nt)) => {
+                for (k, x) in ntuple_parts(id).1.iter().zip(nt.1.iter()) {
                     k.push_words(x, words);
                 }
             }
@@ -659,7 +735,7 @@ impl Kind {
                 };
                 Value::SArr(Rc::new(Array { dims: dims.to_vec(), data }))
             }
-            Kind::Tuple(_) | Kind::Closure(_) => {
+            Kind::Tuple(_) | Kind::Closure(_) | Kind::NTuple(_) => {
                 let mut off = 0;
                 let mut out = Vec::new();
                 for k in self.elts().unwrap().iter() {
@@ -669,6 +745,7 @@ impl Kind {
                 }
                 match self {
                     Kind::Closure(id) => Value::Closure(Rc::new(Closure::new(closure_body(closure_parts(id).0), out))),
+                    Kind::NTuple(id) => Value::NamedTuple(Rc::new((ntuple_parts(id).0.to_vec(), out))),
                     _ => Value::tuple(out),
                 }
             }

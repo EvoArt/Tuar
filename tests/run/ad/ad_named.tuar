@@ -1,0 +1,59 @@
+# Named tuples in derivative code: built from x (literal, splatted, merged, NamedTuple{names}),
+# given as data (captured, global, argument; nested, holding structs), and callable structs.
+struct D
+    v::Vector{Float64}
+end
+d = D([3.0, 5.0])
+lik(m, d) = m.a * d.v[1] + m.b^2
+println(gradient(x -> lik((; a = x[1], b = x[2]), d), [1.0, 2.0]))
+println(gradient(x -> lik((a = x[1], b = x[2]), d), [1.0, 2.0]))
+
+# splatted and merged: later names replace earlier ones, in their first place
+const THETA = (; a = 0.15, b = 0.1, p = 0.6)
+mll(m, d) = m.a * m.p^2 + m.b * d.v[2] * m.p
+println(round.(gradient(v -> mll((; THETA..., p = v[1]), d), [0.6]); digits = 12))
+println(round.(gradient(v -> mll(merge(THETA, (; p = v[1], a = v[2])), d), [0.6, 2.0]); digits = 12))
+println(round.(gradient(v -> mll(merge(THETA, NamedTuple{(:p,)}((v[1],))), d), [0.5]); digits = 12))
+println(keys((; THETA..., p = 1.0)), " ", (; THETA..., p = 1.0).p)
+
+# as data: captured, global, argument; nested with a struct inside
+s = (d = D([1.0, 2.0]), k = 2.0)
+println(gradient(x -> x[1] * s.d.v[1] * s.k, [1.0]))
+println(gradient(x -> x[1]^2 * s.d.v[2] + s.k, [3.0]))
+h(x, s) = x[1] * s.k + sum(s.d.v) * x[2]
+println(gradient(x -> h(x, s), [1.0, 1.0]))
+let s2 = (inner = (w = [1.0, 2.0, 3.0], c = 4.0), name = "x")
+    println(gradient(x -> sum(s2.inner.w .* x) * s2.inner.c, [1.0, 1.0, 1.0]))
+    # a field compiled code cannot take is an error only if read
+    try
+        gradient(x -> x[1] * length(s2.name), [1.0])
+    catch e
+        println(occursin("name", sprint(showerror, e)))
+    end
+end
+
+# callable structs
+struct Fn{F}
+    f::F
+end
+(o::Fn)(m, d) = o.f(m, d)
+o = Fn(lik)
+println(gradient(x -> o((; a = x[1], b = x[2]), d), [1.0, 2.0]))
+struct Scale
+    c::Float64
+end
+(s::Scale)(x) = s.c * x
+sc = Scale(3.0)
+println(gradient(x -> sc(x[1])^2, [2.0]))
+
+# a named tuple in compiled code without AD
+q(m) = m.a + 2 * m.b
+function loopq(n)
+    t = 0.0
+    for i in 1:n
+        t += q((; a = Float64(i), b = 1.0))
+    end
+    return t
+end
+println(loopq(10))
+println(q(THETA))

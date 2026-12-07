@@ -570,6 +570,20 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
         _ => false,
     };
     let fixed = |v: V| matches!(t.tys.get(v as usize), Some(Ty::K(Kind::SArr(_))));
+    // `nt.a` of a named tuple: an element; `merge` of named tuples and `NamedTuple{names}(t)`:
+    // a new one from elements (`infer::named_plan`)
+    let named = |i: &Inst| match &i.op {
+        Op::GetField(o, _) => matches!(t.tys.get(*o as usize), Some(Ty::K(Kind::NTuple(_)))),
+        Op::Call { f: g, args, site, inout: false, .. } => {
+            t.targets.get(*site as usize).copied().flatten().is_none()
+                && matches!(t.tys.get(i.dst as usize), Some(Ty::K(Kind::NTuple(_))))
+                && args.iter().map(|a| match t.tys.get(*a as usize) {
+                    Some(Ty::K(k)) => Some(*k),
+                    _ => None,
+                }).collect::<Option<Vec<_>>>().is_some_and(|ks| infer::named_plan(it, g, &ks).is_some())
+        }
+        _ => false,
+    };
     let on_fixed = |i: &Inst| fixed(i.dst) || i.op.operands().into_iter().any(fixed);
     // `x.name` meaning `getproperty(x, :name)` (`infer::derived_property`)
     // (needs only the object's type, so also while other values are still unknown)
@@ -582,7 +596,7 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
     };
     let work = f.rpo.iter().any(|&b| {
         f.blocks[b as usize].insts.iter().any(|i| {
-            matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some() || unrolled(i) || matches!(i.op, Op::Len(a) | Op::Elt(a, _) if tuple(a)) || on_fixed(i) || derived(i)
+            matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some() || unrolled(i) || matches!(i.op, Op::Len(a) | Op::Elt(a, _) if tuple(a)) || on_fixed(i) || derived(i) || named(i)
         })
             || matches!(f.term(b), Term::Br(c, ..) if cond(c).is_some())
     });
@@ -667,8 +681,35 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
                     i.op = Op::Call { f: g, name, args: vec![o, sv], site, inout: false };
                     out.push(i);
                 }
+                Op::GetField(o, ref fld) if named(&inst) => {
+                    let Some(Kind::NTuple(id)) = s.kind(o) else { unreachable!() };
+                    let j = tier::ntuple_parts(id).0.iter().position(|n| n == fld).expect("inferred field");
+                    let mut i = inst.clone();
+                    i.op = Op::Part(o, j as u32);
+                    out.push(i);
+                }
+                Op::Call { f: ref g, ref args, .. } if named(&inst) => {
+                    let ks: Vec<Kind> = args.iter().map(|a| s.kind(*a).expect("inferred")).collect();
+                    let (names, from) = infer::named_plan(it, g, &ks).expect("named");
+                    let mut xs = Vec::with_capacity(from.len());
+                    for (a, j, k) in from {
+                        xs.push(s.emit(&mut out, &inst, Op::Part(args[a], j), k));
+                    }
+                    let mut i = inst.clone();
+                    i.op = Op::MkNamed(Rc::from(names), xs);
+                    out.push(i);
+                }
                 // (code not reached by inference)
                 Op::CallVal { f: g, .. } | Op::BcastVal { f: g, .. } if !fold && s.kind(g).is_none() => out.push(inst),
+                // `(o::T)(x...)`: the call method (`#functor`), the object first
+                Op::CallVal { f: g, ref args, .. } if matches!(s.kind(g), Some(Kind::Struct(_))) => {
+                    let Some(fv @ Value::Func(_)) = it.global_value("#functor").cloned() else { return bail("call of a struct that has no call method") };
+                    let name = s.name(&fv);
+                    let Op::CallVal { site, .. } = inst.op else { unreachable!() };
+                    let mut i = inst.clone();
+                    i.op = Op::Call { f: fv, name, args: std::iter::once(g).chain(args.iter().copied()).collect(), site, inout: false };
+                    out.push(i);
+                }
                 Op::CallVal { f: g, ref args, site } => {
                     let (fv, mut xs) = (s.callee(g)?, args.clone());
                     xs.extend(s.captured(g, &inst, &mut out));
@@ -1166,7 +1207,7 @@ impl Spec<'_> {
             for &b in &self.f.rpo {
                 let insts = &mut self.f.blocks[b as usize].insts;
                 let n = insts.len();
-                insts.retain(|i| used[i.dst as usize] || !matches!(i.op, Op::MkClosure(..) | Op::MkTuple(_) | Op::Part(..)));
+                insts.retain(|i| used[i.dst as usize] || !matches!(i.op, Op::MkClosure(..) | Op::MkTuple(_) | Op::MkNamed(..) | Op::Part(..)));
                 changed |= insts.len() != n;
             }
             if !changed {

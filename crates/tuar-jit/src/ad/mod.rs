@@ -27,7 +27,7 @@ use crate::ir::*;
 use tuar_vm::interp::Interp;
 use tuar_vm::lower::{BinOp, Lambda};
 use tuar_vm::tier::{AdMode, Kind};
-use tuar_vm::value::{Type, Value};
+use tuar_vm::value::{Sym, Type, Value};
 use rules::E;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -222,7 +222,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             loop {
                 let before: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
                 for b in &mut f.blocks {
-                    b.insts.retain(|i| !matches!(&i.op, Op::NewStruct(def, _) if tuar_vm::tier::struct_layout(*def).is_none() && !used.contains(&i.dst)));
+                    b.insts.retain(|i| used.contains(&i.dst) || !matches!(&i.op, Op::NewStruct(def, _) if tuar_vm::tier::struct_layout(*def).is_none()) && !matches!(i.op, Op::MkNamed(..)));
                 }
                 if f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() == before {
                     break;
@@ -271,16 +271,18 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
     }
 }
 
-/// Structs passed as data (`tuar_vm::tier::AdArgs`) arrive field by field: each such parameter
-/// becomes parameters for its fields, from which the entry block builds the struct again (a
-/// field compiled code cannot take is `nothing`, and reading it fails in inference). Scalar
-/// replacement then reads the fields from the parameters.
+/// Structs and named tuples passed as data (`tuar_vm::tier::AdArgs`) arrive field by field: each
+/// such parameter becomes parameters for its fields, from which the entry block builds the value
+/// again (a field compiled code cannot take is `nothing` in a struct, `tier::DROPPED` in a named
+/// tuple, and reading it fails in inference). Scalar replacement then reads the fields from the
+/// parameters.
 fn expand_struct_params(f: &mut Func, args: &[tuar_vm::tier::AdArg]) {
     use tuar_vm::tier::{AdArg, AdField};
     if args.iter().all(|a| matches!(a, AdArg::Leaf(_))) {
         return;
     }
-    fn build(f: &mut Func, def: u32, fs: &[AdField], dst: Option<V>, params: &mut Vec<V>, pre: &mut Vec<Inst>, line: u32) -> V {
+    // `def`: a struct; `None`: a named tuple with these names
+    fn build(f: &mut Func, def: Result<u32, &Rc<[Sym]>>, fs: &[AdField], dst: Option<V>, params: &mut Vec<V>, pre: &mut Vec<Inst>, line: u32) -> V {
         let mut xs = Vec::new();
         for fl in fs {
             xs.push(match fl {
@@ -289,16 +291,22 @@ fn expand_struct_params(f: &mut Func, args: &[tuar_vm::tier::AdArg]) {
                     params.push(v);
                     v
                 }
-                AdField::Struct(d, g) => build(f, *d, g, None, params, pre, line),
+                AdField::Struct(d, g) => build(f, Ok(*d), g, None, params, pre, line),
+                AdField::Named(names, g) => build(f, Err(names), g, None, params, pre, line),
                 AdField::Dropped => {
                     let v = f.new_val(None);
-                    pre.push(Inst::new(v, Op::Const(Lit::Nothing), line));
+                    let lit = if def.is_ok() { Lit::Nothing } else { Lit::Func(u32::MAX) };
+                    pre.push(Inst::new(v, Op::Const(lit), line));
                     v
                 }
             });
         }
         let d = dst.unwrap_or_else(|| f.new_val(None));
-        pre.push(Inst::new(d, Op::NewStruct(def, xs), line));
+        let op = match def {
+            Ok(def) => Op::NewStruct(def, xs),
+            Err(names) => Op::MkNamed(names.clone(), xs),
+        };
+        pre.push(Inst::new(d, op, line));
         d
     }
     let line = f.blocks[0].insts.first().map_or(0, |i| i.line);
@@ -307,7 +315,10 @@ fn expand_struct_params(f: &mut Func, args: &[tuar_vm::tier::AdArg]) {
     for (i, p) in old.iter().enumerate() {
         match args.get(i) {
             Some(AdArg::Struct(def, fs)) => {
-                build(f, *def, fs, Some(*p), &mut params, &mut pre, line);
+                build(f, Ok(*def), fs, Some(*p), &mut params, &mut pre, line);
+            }
+            Some(AdArg::Named(names, fs)) => {
+                build(f, Err(names), fs, Some(*p), &mut params, &mut pre, line);
             }
             _ => params.push(*p),
         }
@@ -377,7 +388,9 @@ fn changes(f: &Func, g: &Func) -> bool {
     let left = |f: &Func, skip: fn(&Op) -> bool| f.rpo.iter().flat_map(|b| f.blocks[*b as usize].insts.iter()).filter(|i| !skip(&i.op)).count();
     let constant = |o: &Op| matches!(o, Op::Const(_));
     let direct = |o: &Op| !matches!(o, Op::CallVal { .. } | Op::BcastVal { .. });
-    f.rpo != g.rpo || count(f) != count(g) || left(f, constant) != left(g, constant) || left(f, direct) != left(g, direct)
+    // (a named tuple's field read becomes an element read)
+    let field = |o: &Op| matches!(o, Op::GetField(..));
+    f.rpo != g.rpo || count(f) != count(g) || left(f, constant) != left(g, constant) || left(f, direct) != left(g, direct) || left(f, field) != left(g, field)
 }
 
 /// Replace the call at `f.blocks[b].insts[k]` by a copy of `g`'s body: the block is split at the
@@ -926,7 +939,7 @@ fn scalar_replace(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
     for blk in &f.blocks {
         for inst in &blk.insts {
             match &inst.op {
-                Op::NewStruct(..) | Op::MkTuple(_) | Op::MkClosure(..) | Op::TypeAssert(..) => {
+                Op::NewStruct(..) | Op::MkTuple(_) | Op::MkNamed(..) | Op::MkClosure(..) | Op::TypeAssert(..) => {
                     defs.insert(inst.dst, inst.op.clone());
                 }
                 Op::Const(Lit::Int(i)) => {
@@ -972,7 +985,7 @@ fn scalar_replace(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                     _ => None,
                 },
                 Op::Part(tv, i) => match defs.get(&root(*tv)) {
-                    Some(Op::MkTuple(xs) | Op::MkClosure(_, xs)) => xs.get(*i as usize).copied(),
+                    Some(Op::MkTuple(xs) | Op::MkNamed(_, xs) | Op::MkClosure(_, xs)) => xs.get(*i as usize).copied(),
                     _ => None,
                 },
                 Op::Index(tv, idx) if idx.len() == 1 => match (defs.get(&root(*tv)), ints.get(&idx[0])) {
@@ -1013,7 +1026,7 @@ pub fn diff_kind(k: Kind) -> bool {
     match k {
         Kind::Float | Kind::VecF | Kind::MatF => true,
         Kind::Struct(def) => tuar_vm::tier::struct_ad_layout(def).is_some_and(|l| l.iter().any(|k| matches!(k, Kind::Float | Kind::VecF | Kind::MatF))),
-        Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) => k.elts().unwrap().iter().any(|k| diff_kind(*k)),
+        Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) => k.elts().unwrap().iter().any(|k| diff_kind(*k)),
         _ => false,
     }
 }

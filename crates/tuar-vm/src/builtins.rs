@@ -4078,7 +4078,17 @@ fn b_getindex_splat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 /// `(; kw...)`: a named tuple of the keyword arguments.
 fn b_kwtuple(_: &mut Interp, _: &mut Vec<Value>, kw: Kw) -> R {
-    let (names, vals) = kw.iter().cloned().unzip();
+    // a name given again (`(; nt..., a = 1)`) replaces the value in its first place, as `merge`
+    let (mut names, mut vals): (Vec<Sym>, Vec<Value>) = (Vec::new(), Vec::new());
+    for (n, v) in kw.iter() {
+        match names.iter().position(|x| x == n) {
+            Some(i) => vals[i] = v.clone(),
+            None => {
+                names.push(n.clone());
+                vals.push(v.clone());
+            }
+        }
+    }
     Ok(Value::NamedTuple(Rc::new((names, vals))))
 }
 

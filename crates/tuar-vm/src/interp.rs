@@ -4125,10 +4125,16 @@ fn arg_key_packed(args: &[Value]) -> u64 {
                 Some(crate::tier::Kind::SArr(id)) if id < 0x1000 => 0xe000 | id as u64,
                 _ => return 0,
             },
+            // named tuples by their interned kind (names and element kinds)
+            Value::NamedTuple(_) => match crate::tier::Kind::of(a) {
+                Some(crate::tier::Kind::NTuple(id)) if id < 0x1000 => 0xf000 | id as u64,
+                _ => return 0,
+            },
             _ => return 0,
         };
         // (the fourth code shares its top bits with the count, 0x4: the ranges 0.., 0x6000..
-        // and 0xc000.. stay apart; tuples are 0xc000.., fixed-size arrays 0xe000..)
+        // and 0xc000.. stay apart; tuples are 0xc000.., fixed-size arrays 0xe000.., named tuples
+        // 0xf000..)
         if t > 0xffff || (0x2000..0x6000).contains(&t) {
             return 0;
         }

@@ -436,6 +436,72 @@ pub fn fixed_bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
     Some(k)
 }
 
+/// `merge(a, b, ...)` of named tuples (the built-in), `NamedTuple{names}(t)` with the names known:
+/// the names of the named tuple it gives, and where each element comes from (argument, element),
+/// with its kind. `comptime::specialise` writes it out with `Op::Part` and `Op::MkNamed`.
+#[allow(clippy::type_complexity)]
+pub fn named_plan(it: &Interp, f: &Value, ks: &[Kind]) -> Option<(Vec<tuar_vm::value::Sym>, Vec<(usize, u32, Kind)>)> {
+    use tuar_vm::tier::ntuple_parts;
+    let Value::Func(fid) = f else { return None };
+    let func = it.fns.get(*fid as usize)?;
+    func.builtin?;
+    match &*func.name {
+        "merge" if !ks.is_empty() && ks.iter().all(|k| matches!(k, Kind::NTuple(_))) => {
+            if !func.methods.is_empty() && !matches!(resolve(it, f, ks), Ok(Target::Rt(_))) {
+                return None;
+            }
+            let mut names: Vec<tuar_vm::value::Sym> = Vec::new();
+            let mut from = Vec::new();
+            for (a, k) in ks.iter().enumerate() {
+                let Kind::NTuple(id) = k else { unreachable!() };
+                let (ns, es) = ntuple_parts(*id);
+                for (j, (n, e)) in ns.iter().zip(es.iter()).enumerate() {
+                    match names.iter().position(|x| x == n) {
+                        Some(i) => from[i] = (a, j as u32, *e),
+                        None => {
+                            names.push(n.clone());
+                            from.push((a, j as u32, *e));
+                        }
+                    }
+                }
+            }
+            Some((names, from))
+        }
+        "#namedtuple" if ks.len() == 2 => {
+            let Kind::Tuple(nid) = ks[0] else { return None };
+            let names = tuar_vm::tier::tuple_elts(nid)
+                .iter()
+                .map(|k| match k {
+                    Kind::Const(c) => match tuar_vm::tier::const_value(*c) {
+                        Value::Sym(s) => Some(s),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let from = match ks[1] {
+                Kind::Tuple(id) => {
+                    let es = tuar_vm::tier::tuple_elts(id);
+                    if es.len() != names.len() {
+                        return None;
+                    }
+                    es.iter().enumerate().map(|(j, e)| (1, j as u32, *e)).collect()
+                }
+                Kind::NTuple(id) => {
+                    let (ns, es) = ntuple_parts(id);
+                    names
+                        .iter()
+                        .map(|n| ns.iter().position(|x| x == n).map(|j| (1, j as u32, es[j])))
+                        .collect::<Option<Vec<_>>>()?
+                }
+                _ => return None,
+            };
+            Some((names, from))
+        }
+        _ => None,
+    }
+}
+
 /// A fixed-size array built by calling type `f` (`SVector(1.0, 2.0)`, `SA[...]`) on scalars or
 /// on one tuple of scalars: its kind.
 pub fn fixed_ctor(f: &Value, ks: &[Kind]) -> Option<Kind> {
@@ -996,6 +1062,12 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
                 t.targets[*site as usize] = None;
                 return Ok((Ty::K(k), Cst::Var));
             }
+            if let (false, Some((names, from))) = (*inout, named_plan(it, f, &ks)) {
+                // (`comptime::specialise` writes it out)
+                t.targets[*site as usize] = None;
+                let es: Vec<Kind> = from.iter().map(|x| x.2).collect();
+                return Ok((Ty::K(tuar_vm::tier::ntuple_kind(&names, &es)), Cst::Var));
+            }
             if !*inout {
                 if let Some(per) = comptime::unroll_args(it, f, &ks, &ls) {
                     let ty = unrolled_ty(it, jit, ks[0], per)?;
@@ -1007,6 +1079,14 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
         }
         Op::CallVal { f, args, site } => {
             let (Some(mut ks), Ty::K(fk)) = (kinds(t, args), t.tys[*f as usize]) else { return Ok((Ty::Bottom, Cst::Unk)) };
+            if let Kind::Struct(_) = fk {
+                // `(o::T)(x...)`: a method of `#functor`, the object first (as T0)
+                let Some(g @ Value::Func(_)) = it.global_value("#functor").cloned() else { return bail("call of a struct that has no call method") };
+                let mut ls = lits(t, args);
+                ks.insert(0, fk);
+                ls.insert(0, None);
+                return call_ty(it, jit, &g, ks, &ls, *site, false, t);
+            }
             let Some(fv) = tuar_vm::tier::callable(fk) else { return bail(format!("call of a value of type {}", fk.name())) };
             let mut ls = lits(t, args);
             if let Kind::Closure(_) = fk {
@@ -1298,6 +1378,16 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                     _ => return bail(format!("struct {} with array fields", d.name)),
                 }
             }
+            Ty::K(Kind::NTuple(id)) => {
+                let (ns, es) = tuar_vm::tier::ntuple_parts(id);
+                match ns.iter().position(|n| n == field) {
+                    Some(i) if es[i] == tuar_vm::tier::DROPPED => {
+                        return bail(format!("the field `{field}` of the named tuple given as data holds a value of a type compiled code does not support"));
+                    }
+                    Some(i) => Ty::K(es[i]),
+                    None => return bail(format!("the named tuple has no field {field}")),
+                }
+            }
             Ty::K(k) => return bail(format!("field access on {}", k.name())),
         },
         Op::Bcast { f, op, args } => {
@@ -1314,6 +1404,15 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 return bail("tuple of functions or strings");
             }
             Ty::K(tuar_vm::tier::tuple_kind(&ks))
+        }
+        Op::MkNamed(names, xs) => {
+            let Some(ks) = kinds(t, xs) else {
+                return Ok(Ty::Bottom);
+            };
+            if jit.is_aot() && ks.iter().any(|k| k.is_comptime()) {
+                return bail("named tuple of functions or strings");
+            }
+            Ty::K(tuar_vm::tier::ntuple_kind(names, &ks))
         }
         Op::MkFixed(id, xs) => match kinds(t, xs) {
             Some(_) => Ty::K(Kind::SArr(*id)),

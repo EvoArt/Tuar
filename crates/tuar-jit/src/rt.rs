@@ -255,6 +255,17 @@ fn unbox(v: Value, k: Kind, out: *mut u64) -> Result<(), Value> {
                 off += k.words();
             }
         }
+        (Kind::NTuple(id), Value::NamedTuple(nt)) => {
+            if !fits(k, &Value::NamedTuple(nt.clone())) {
+                return Err(Value::NamedTuple(nt));
+            }
+            let mut off = 0;
+            for (k, x) in tuar_vm::tier::ntuple_parts(id).1.iter().zip(nt.1.iter()) {
+                // SAFETY: the element's words lie within the named tuple's
+                unbox(x.clone(), *k, unsafe { out.add(off) })?;
+                off += k.words();
+            }
+        }
         (Kind::SArr(_), Value::SArr(a)) if Kind::of(&Value::SArr(a.clone())) == Some(k) => {
             let mut ws = Vec::with_capacity(k.words());
             k.push_words(&Value::SArr(a), &mut ws);
@@ -295,6 +306,10 @@ fn fits(k: Kind, v: &Value) -> bool {
         (Kind::Tuple(id), Value::Tuple(t)) => {
             let elts = tuar_vm::tier::tuple_elts(id);
             elts.len() == t.len() && elts.iter().zip(t.iter()).all(|(k, x)| fits(*k, x))
+        }
+        (Kind::NTuple(id), Value::NamedTuple(nt)) => {
+            let (ns, es) = tuar_vm::tier::ntuple_parts(id);
+            *ns == nt.0[..] && es.iter().zip(nt.1.iter()).all(|(k, x)| fits(*k, x))
         }
         (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF, Value::Arr(a)) => (a.len() == 0 && matches!(a.data, ArrData::Any(_))) || Kind::of(v) == Some(k),
         (Kind::Struct(def), Value::Struct(st)) => st.def == def,

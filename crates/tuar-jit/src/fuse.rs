@@ -339,6 +339,7 @@ impl<'a> Fz<'a> {
             | Op::Elt(..)
             | Op::GetField(..)
             | Op::MkTuple(_)
+            | Op::MkNamed(..)
             | Op::MkFixed(..)
             | Op::MkClosure(..)
             | Op::Part(..)

@@ -336,8 +336,8 @@ impl<'a> Builder<'a> {
                     (Value::Func(fid), _) => self.lit(Lit::Func(*fid)),
                     // a type passed as a value (`floor(Int, x)`); type bindings are constants
                     (v @ Value::Type(_), _) => self.lit(Lit::Const(tuar_vm::tier::const_id(v))),
-                    // (derivative code takes a struct field by field, `tuar_vm::tier::AdArgs`)
-                    (v, _) if self.globals.is_some() && (tuar_vm::tier::Kind::of(v).is_some() || matches!(v, Value::Struct(_) | Value::MStruct(_))) => {
+                    // (derivative code takes a struct or named tuple field by field, `tuar_vm::tier::AdArgs`)
+                    (v, _) if self.globals.is_some() && (tuar_vm::tier::Kind::of(v).is_some() || matches!(v, Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_))) => {
                         let gs = self.globals.as_ref().unwrap();
                         match gs.iter().find(|(x, _)| *x == g as u32) {
                             Some((_, p)) => *p,
@@ -454,6 +454,11 @@ impl<'a> Builder<'a> {
                 self.push(Op::Neg(x))
             }
             Call { f, args, kw, .. } => {
+                if let (Some(Value::Func(fid)), true) = (callee_value(self.it, f), args.is_empty()) {
+                    if &*self.it.fns[fid as usize].name == "#kwtuple" {
+                        return self.emit_kwtuple(kw);
+                    }
+                }
                 if !kw.is_empty() {
                     return bail("keyword arguments");
                 }
@@ -614,6 +619,10 @@ impl<'a> Builder<'a> {
                 let Some(xs) = self.emit_args(args)? else { return Ok(None) };
                 self.push(Op::MkTuple(xs))
             }
+            NamedTuple(names, vals) => {
+                let Some(xs) = self.emit_all(&vals.iter().collect::<Vec<_>>())? else { return Ok(None) };
+                self.push(Op::MkNamed(Rc::from(&names[..]), xs))
+            }
             Destructure { targets, val } => {
                 let slots: Vec<u32> = targets
                     .iter()
@@ -731,6 +740,55 @@ impl<'a> Builder<'a> {
             Node::Local(s) => format!(" `{}`", self.slot_name(*s)),
             _ => String::new(),
         }
+    }
+
+    /// `(; a = x, nt..., b = y)`: named tuples of the runs of named values, merged in order with
+    /// the splatted ones (`merge`, which inference and `comptime::specialise` work out from the
+    /// names in the kinds).
+    fn emit_kwtuple(&mut self, kw: &[(Sym, Node)]) -> IResult<Option<V>> {
+        let merge = match self.it.global_value("merge") {
+            Some(v @ Value::Func(_)) => v.clone(),
+            _ => return bail("`merge` is not defined"),
+        };
+        let mut acc: Option<V> = None;
+        let mut run: (Vec<Sym>, Vec<V>) = (Vec::new(), Vec::new());
+        let flush = |b: &mut Self, acc: &mut Option<V>, run: &mut (Vec<Sym>, Vec<V>)| -> IResult<()> {
+            if run.0.is_empty() {
+                return Ok(());
+            }
+            let (ns, xs) = std::mem::take(run);
+            let t = b.push(Op::MkNamed(Rc::from(ns), xs));
+            *acc = Some(match *acc {
+                Some(a) => b.call(merge.clone(), vec![a, t], false)?,
+                None => t,
+            });
+            Ok(())
+        };
+        for (k, n) in kw {
+            let Some(x) = self.emit(n, true)? else { return Ok(None) };
+            if &**k == "..." {
+                flush(self, &mut acc, &mut run)?;
+                acc = Some(match acc {
+                    Some(a) => self.call(merge.clone(), vec![a, x], false)?,
+                    // (`merge` of one: a named tuple, as T0 checks)
+                    None => {
+                        let e = self.push(Op::MkNamed(Rc::from(Vec::new()), vec![]));
+                        self.call(merge.clone(), vec![e, x], false)?
+                    }
+                });
+            } else {
+                if run.0.contains(k) {
+                    flush(self, &mut acc, &mut run)?;
+                }
+                run.0.push(k.clone());
+                run.1.push(x);
+            }
+        }
+        flush(self, &mut acc, &mut run)?;
+        Ok(Some(match acc {
+            Some(a) => a,
+            None => self.push(Op::MkNamed(Rc::from(Vec::new()), vec![])),
+        }))
     }
 
     fn call(&mut self, fv: Value, args: Vec<V>, inout: bool) -> IResult<V> {
@@ -1694,7 +1752,7 @@ impl Classes {
                 match &inst.op {
                     Op::SetIndex(a, ..) | Op::SetElt(a, ..) | Op::TypeAssert(a, _) | Op::Unique(a) | Op::Part(a, _) => c.union(*a, inst.dst),
                     // a tuple shares its arrays' buffers
-                    Op::MkTuple(xs) | Op::MkClosure(_, xs) => xs.iter().for_each(|x| c.union(*x, inst.dst)),
+                    Op::MkTuple(xs) | Op::MkNamed(_, xs) | Op::MkClosure(_, xs) => xs.iter().for_each(|x| c.union(*x, inst.dst)),
                     Op::Call { args, inout: true, .. } => {
                         call_args.insert(inst.dst, args);
                     }

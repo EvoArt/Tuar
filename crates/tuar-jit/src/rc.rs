@@ -183,7 +183,7 @@ impl<'a> Rc_<'a> {
             Op::SetIndex(a, ..) | Op::SetElt(a, ..) | Op::Unique(a) => {
                 cons.push(*a);
             }
-            Op::MkTuple(xs) | Op::MkClosure(_, xs) => {
+            Op::MkTuple(xs) | Op::MkNamed(_, xs) | Op::MkClosure(_, xs) => {
                 cons.extend(xs.iter().copied().filter(|x| self.is_arr(*x)));
                 return (cons, borr);
             }

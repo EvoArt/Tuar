@@ -536,6 +536,8 @@ impl Types {
                 }
                 format!("jt{id}")
             }
+            // (laid out as the tuple of its elements)
+            Kind::NTuple(id) => self.ctype(tuar_vm::tier::tuple_kind(&tuar_vm::tier::ntuple_parts(id).1)),
             Kind::SArr(id) => {
                 if self.fixed.insert(id) {
                     let elts = tuar_vm::tier::sarr_parts(id).1;
@@ -552,7 +554,7 @@ impl Types {
 fn ref_paths(k: Kind) -> Vec<String> {
     fn go(k: Kind, base: &str, out: &mut Vec<String>) {
         match k {
-            Kind::Tuple(_) | Kind::Closure(_) => {
+            Kind::Tuple(_) | Kind::Closure(_) | Kind::NTuple(_) => {
                 for (i, e) in k.elts().unwrap().iter().enumerate() {
                     go(*e, &format!("{base}.e{i}"), out);
                 }
@@ -971,7 +973,7 @@ impl<'a> Em<'a> {
                 let vals: Vec<String> = xs.iter().map(|x| if float { self.fv(*x) } else { self.v(*x) }).collect();
                 self.set(dst, &format!("({t}){{{}}}", if vals.is_empty() { "0".into() } else { vals.join(", ") }));
             }
-            Op::MkTuple(xs) | Op::MkClosure(_, xs) => {
+            Op::MkTuple(xs) | Op::MkNamed(_, xs) | Op::MkClosure(_, xs) => {
                 let t = self.cty(dst);
                 let vals: Vec<String> = xs.iter().map(|x| self.v(*x)).collect();
                 self.set(dst, &format!("({t}){{{}}}", if vals.is_empty() { "0".into() } else { vals.join(", ") }));

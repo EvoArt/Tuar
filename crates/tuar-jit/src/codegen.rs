@@ -47,7 +47,7 @@ fn kind_types(k: Kind) -> Vec<Type> {
         Kind::VecF | Kind::VecI | Kind::VecB => vec![types::I64; 3],
         Kind::MatF => vec![types::I64; 4],
         Kind::Struct(def) => tuar_vm::tier::struct_layout(def).expect("struct layout").iter().flat_map(|f| kind_types(*f)).collect(),
-        Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) => k.elts().unwrap().iter().flat_map(|e| kind_types(*e)).collect(),
+        Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) => k.elts().unwrap().iter().flat_map(|e| kind_types(*e)).collect(),
     }
 }
 
@@ -686,7 +686,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 }
                 out
             }
-            Op::MkTuple(xs) | Op::MkClosure(_, xs) => xs.iter().flat_map(|x| self.vals[*x as usize].clone()).collect(),
+            Op::MkTuple(xs) | Op::MkNamed(_, xs) | Op::MkClosure(_, xs) => xs.iter().flat_map(|x| self.vals[*x as usize].clone()).collect(),
             Op::MkFixed(id, xs) => {
                 let float = tuar_vm::tier::sarr_parts(*id).1.first() == Some(&Kind::Float);
                 let mut out = Vec::with_capacity(xs.len());
