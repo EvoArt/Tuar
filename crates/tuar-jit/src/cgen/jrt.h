@@ -13,6 +13,12 @@
 #ifndef JRT_H
 #define JRT_H
 
+/* MinGW: its own printf, which has C99's 64-bit integer formats (the old msvcrt's does not). Before
+ * any system header. */
+#if defined(__MINGW32__) && !defined(__USE_MINGW_ANSI_STDIO)
+#define __USE_MINGW_ANSI_STDIO 1
+#endif
+
 #include "jrt_config.h"
 
 #include <stdint.h>
