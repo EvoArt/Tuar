@@ -1,0 +1,29 @@
+# `->` binds tighter on its left than any operator
+v = [3, 1, 2] |> sort |> u -> u .* 2
+println(v)
+println(5 |> x -> x + 1)
+println([1, 2, 3] |> x -> sum(x) |> s -> s^2)
+twice = 4 |>
+    x -> x * 2 |>
+    y -> y + 1
+println(twice)
+println(map(x -> -x, [1, 2]), " ", (true ? 1 : x -> x), " ", (:a => x -> x + 1)[2](3))
+
+# two arrays that must both be made one's own at one call
+function mix!(a, b)
+    for i in eachindex(a)
+        a[i] += b[i]
+        b[i] = 2 * a[i]
+    end
+    nothing
+end
+function rounds(a, b, n)
+    for _ in 1:n
+        mix!(a, b)
+    end
+    sum(a) + 100 * sum(b)
+end
+for _ in 1:200
+    rounds(ones(4), fill(2.0, 4), 3)
+end
+println(rounds(ones(4), fill(2.0, 4), 3))

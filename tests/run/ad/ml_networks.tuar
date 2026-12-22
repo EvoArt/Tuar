@@ -1,0 +1,39 @@
+# Neural networks: hand-written backpropagation, and networks inside gradients and models.
+check(name, ok) = println(ok ? "ok   " : "FAIL ", name)
+near(a, b, tol) = maximum(abs.(a .- b)) < tol
+rng = Xoshiro(1)
+
+# networks: backpropagation agrees with the automatic derivative
+for (p, q) in ((tanh, relu), (sigmoid, softplus), (gelu, swish))
+    net = Chain(2, Dense(5, p), Dense(4, q), Dense(2))
+    w = initial_weights(net; rng) .+ 0.1 .* randn(rng, nparams(net))
+    X, Y = randn(rng, 20, 2), randn(rng, 20, 2)
+    loss(w, X, Y, net) = 0.5 * sum(abs2.(net(X, w) .- Y))
+    g = zeros(length(w))
+    units = sum(net.sizes)
+    l, _ = _nn_grad!(g, zeros(3 * units), units, w, permutedims(X), permutedims(Y), collect(1:20), 1, 20, net.sizes, net.acts, net.drops, 0, 1)
+    check("network gradient, $(nameof(p)) and $(nameof(q))", near(g, gradient(loss, w, X, Y, net), 1e-10) && near(l, loss(w, X, Y, net), 1e-10))
+end
+
+# a network with weights drawn from a prior, against finite differences
+using PPL
+net = Chain(Dense(1 => 4, tanh), Dense(1))
+@model function bnn(X, y, net)
+    σ ~ Exponential(1)
+    w ~ filldist(Normal(0, 1), nparams(net))
+    f = net(X, w)
+    for i in eachindex(y)
+        y[i] ~ Normal(f[i, 1], σ)
+    end
+end
+x = collect(-2:0.2:2)
+X = reshape(x, length(x), 1)
+y = sin.(x)
+logp(w, X, Y, net) = sum(-0.5 .* w .^ 2) + sum(-0.5 .* ((Y .- net(X, w)) ./ 0.3) .^ 2)
+Y = reshape(y, length(y), 1)
+w = randn(rng, nparams(net))
+fd = [(h = 1e-5 .* (eachindex(w) .== j); (logp(w .+ h, X, Y, net) - logp(w .- h, X, Y, net)) / 2e-5) for j in eachindex(w)]
+check("network in a log posterior", near(gradient(logp, w, X, Y, net), fd, 1e-5))
+draws = sample(Xoshiro(2), bnn(X, y, net), NUTS(0.8; max_depth = 6), 200; n_adapts = 200)
+fitted = mean([net(X, w)[:, 1] for w in vec(draws[:w])])
+check("posterior mean curve follows the data", near(fitted, y, 0.2))

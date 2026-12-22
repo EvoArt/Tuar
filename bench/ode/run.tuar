@@ -1,0 +1,8 @@
+# ODEs in Tuar: ARGS[1] is OrdinaryDiffEqTuar.jl
+include(ARGS[1])
+using .OrdinaryDiffEqTuar, StaticArrays
+states(s) = s.values
+include("problems.tuar")
+report_all("tuar")
+lotka_gradient(p, _) = gradient(lotka_loss, p)[1]
+report("tuar", "lotka_gradient", lotka_gradient, [0.55, 0.028, 0.024, 0.8], 0.0)

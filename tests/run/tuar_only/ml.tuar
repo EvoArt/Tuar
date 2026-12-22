@@ -1,0 +1,111 @@
+# The machine learning library. Printed values are exact or checks that hold on every platform.
+check(name, ok) = println(ok ? "ok   " : "FAIL ", name)
+near(a, b, tol = 1e-6) = maximum(abs.(a .- b)) < tol
+
+rng = Xoshiro(1)
+n = 240
+df = DataFrame(a = round.(randn(rng, n); digits = 1), b = randn(rng, n), g = rand(rng, ["u", "v", "w"], n), id = ["r$i" for i in 1:n])
+df.y = 2 .* df.a .+ (df.g .== "v") .+ 0.3 .* randn(rng, n)
+df.s = [v > 0 ? "yes" : "no" for v in df.a .+ df.b .+ 0.3 .* randn(rng, n)]
+df.k = [v < -0.5 ? "low" : v < 0.7 ? "mid" : "top" for v in df.a .+ 0.2 .* randn(rng, n)]
+
+# formulas and coding
+m = df |> fit(DecisionTree(), y ~ everything() - id - s - k)
+println(m.coding.names, " ", m.coding.labels, " ", classes(m))
+println(names(df |> select(:b, :a)), " ", names(select(df, Not(:id, :s))), " ", names(select(df, Not(:id), :id)))
+msg(f) = try f(); "no error" catch e; sprint(showerror, e) end
+println(msg(() -> df |> fit(KNN(), y ~ everything())))
+println(msg(() -> df |> fit(KNN())))
+println(msg(() -> Tuned(KNN(); kk = 1:3) |> t -> fit(t, y ~ a, df)))
+
+# one tree: the first split is the best of all, by brute force
+function best_split(X, y, leaf)
+    best = (-1.0, 0)
+    for j in 1:size(X, 2), c in unique(X[:, j])
+        l, r = y[X[:, j] .<= c], y[X[:, j] .> c]
+        if min(length(l), length(r)) >= leaf
+            gain = sum(abs2, y .- mean(y)) - sum(abs2, l .- mean(l)) - sum(abs2, r .- mean(r))
+            gain > best[1] + 1e-9 && (best = (gain, j))
+        end
+    end
+    best
+end
+m = df |> fit(DecisionTree(min_gain = 0), y ~ a + b + g)
+t = m.state.trees
+gain, column = best_split(m.X, m.y, 7)
+check("tree: best first split", t.feat[1] == column && near(t.gain[1], gain))
+check("tree: gains add up to the fall of the residual sum of squares", near(sum(abs2, m.y .- mean(m.y)) - sum(t.gain), sum(abs2, m.y .- predict(m))))
+check("tree: leaf sizes", minimum(t.count) >= 7)
+
+# boosting: one round is Newton steps on the leaves, shrunk
+m = fit(GradientBoosting(rounds = 1, max_depth = 1, learning_rate = 0.5, lambda = 2.0), y ~ a, df)
+left = m.X[:, 1] .<= m.state.trees.thr[1]
+r = m.y .- mean(m.y)
+check("boosting: leaf values", near(predict(m), mean(m.y) .+ 0.5 .* [q ? sum(r[left]) / (sum(left) + 2) : sum(r[.!left]) / (sum(.!left) + 2) for q in left]))
+m = fit(GradientBoosting(rounds = 60), k ~ a + b, df)
+check("boosting: training loss falls", all(diff(m.state.train) .< 0))
+check("boosting: probabilities", near(sum(predict(m, df; type = :prob); dims = 2), 1.0))
+
+# elastic net: optimality conditions, and no penalty is glm
+f = s ~ a + b + g
+m = df |> fit(ElasticNet(alpha = 0.5, lambda = 0.05), f)
+Z = (m.X .- mean(m.X; dims = 1)) ./ (std(m.X; dims = 1) .* sqrt((n - 1) / n))
+b = m.state.B[m.state.best][:, 1]
+u = Z' * ((m.y .== 2) .- predict(m, df; type = :prob)[:, 2]) ./ n .- 0.025 .* b
+check("elastic net: optimal", all([b[j] == 0 ? abs(u[j]) <= 0.025 + 1e-7 : abs(u[j] - 0.025 * sign(b[j])) < 1e-7 for j in eachindex(b)]))
+df.s01 = Float64.(df.s .== "yes")
+check("lasso, λ = 0: glm", near(coef(df |> fit(Lasso(lambda = 0), s ~ a + b)), coef(glm(@formula(s01 ~ a + b), df, Binomial())), 1e-5))
+check("ridge, λ = 0: lm", near(coef(df |> fit(Ridge(lambda = 0), y ~ a + b)), coef(lm(@formula(y ~ a + b), df)), 1e-5))
+
+# networks (their gradients: tests/run/ad/ml_networks.tuar)
+println(Chain(Dense(3 => 8, relu), Dropout(0.2), Dense(1)))
+println(msg(() -> Chain(Dense(8), Dense(1))))
+
+# nearest neighbours
+m = fit(KNN(1), y ~ a + b, df)
+check("1 nearest neighbour repeats the training data", predict(m) == m.y)
+X = [0.0 0; 1 0; 0 1; 5 5]
+check("3 nearest", near(predict(fit(KNN(3), X, [1.0, 2, 3, 100]), [0.1 0.1]), 2.0))
+
+# every model, through the same calls
+models = [Baseline(), DecisionTree(), RandomForest(trees = 40), GradientBoosting(rounds = 40), NeuralNet(Dense(8, tanh); epochs = 60),
+          Lasso(folds = 4, nlambda = 30), KNN(9), Tuned(KNN(); k = [3, 9], folds = 3)]
+train, test = df |> train_test_split(test = 0.25, strata = :k, rng = rng)
+println(nrow(train), " ", nrow(test), " ", [count(==(c), test.k) == round(Int, 0.25 * count(==(c), df.k)) for c in ("low", "mid", "top")])
+for model in models
+    a = train |> fit(model, y ~ a + b + g; rng = rng) |> evaluate(test)
+    c = train |> fit(model, k ~ a + b + g; rng = rng)
+    e = c |> evaluate(test)
+    good = model isa Baseline ? a.r2 < 0.05 : a.r2 > 0.8 && e.accuracy > 0.8 && e.auc > 0.9
+    check(_ml_name(model), good && sum((c |> confusion(test)).counts) == nrow(test) && size(test |> augment(c), 2) == size(test, 2) + 4)
+end
+a = train |> fit(RandomForest(trees = 20), y ~ a + b; rng = Xoshiro(3)) |> predict(test)
+check("the same rng, the same forest", a == (train |> fit(RandomForest(trees = 20), y ~ a + b; rng = Xoshiro(3)) |> predict(test)))
+check("importance finds the signal", (train |> fit(RandomForest(trees = 20), y ~ a + b; rng = rng) |> importance).variable[1] == "a")
+
+# a model of one's own
+struct Nearest0 <: MLModel end
+ml_train(::Nearest0, X, y, K, rng) = mean(y)
+ml_score(::Nearest0, s, X, K) = fill(s, size(X, 1), 1)
+c = df |> compare(["mine" => Nearest0(), "baseline" => Baseline()], y ~ a; folds = 4, rng = rng)
+check("own model", c.values[1] == c.values[2] && names(DataFrame(c))[1:3] == ["model", "rmse", "rmse_se"])
+
+# metrics
+println(auc([0.1, 0.4, 0.35, 0.8], [false, false, true, true]), " ", auc([1, 1, 1], [true, false, true]), " ", accuracy(["a", "b"], ["a", "c"]), " ", rmse([1.0, 2], [1.0, 4]), " ", mae([1.0, 2], [1.0, 4]))
+println(confusion(["a", "b", "b"], ["a", "a", "b"]))
+
+# without a response
+pts = DataFrame(p = vcat(randn(rng, 50), 10 .+ randn(rng, 30)), q = vcat(randn(rng, 50), 10 .+ randn(rng, 30)))
+m = pts |> fit(KMeans(2); rng = rng)
+println(m.state.cluster == vcat(fill(1, 50), fill(2, 30)))
+p = pts |> fit(PCA(2; standardize = false))
+S = predict(p, pts)
+check("components: uncorrelated scores with the components' variances", abs(cov(S[:, 1], S[:, 2])) < 1e-9 && near([var(S[:, 1]), var(S[:, 2])], p.state.variance))
+
+# every plot draws
+tree = train |> fit(DecisionTree(), k ~ a + b)
+draws(p) = startswith(svg(p), "<svg")
+check("plots", all(draws, [tree |> plot, tree |> boundaryplot(test), tree |> confusion(test) |> plot, tree |> partialplot(train, :a),
+                           train |> fit(NeuralNet(epochs = 5, validation = 0.2), y ~ a + g; rng = rng) |> plot, train |> fit(Lasso(folds = 3), y ~ a + b + g; rng = rng) |> plot,
+                           tree |> importance(test; rng = rng) |> importanceplot, tree |> roc(test; class = "low") |> plot, m |> plot, p |> plot, c |> plot,
+                           plot(tuning(train |> fit(Tuned(KNN(); k = 1:4:9), y ~ a; rng = rng)))]))

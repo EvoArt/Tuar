@@ -1,0 +1,2145 @@
+# Machine learning: one interface over decision trees, random forests, gradient boosting, neural
+# networks, the elastic net, nearest neighbours, k-means and principal components.
+#
+#     train, test = penguins |> train_test_split(test = 0.25)
+#     m = train |> fit(RandomForest(), species ~ everything())
+#     test |> predict(m); m |> evaluate(test); m |> importance; m |> plot
+#
+# A model such as `RandomForest(trees = 200)` is a plain value holding settings; `fit` returns an
+# `MLFit`, whatever the model. The formula decides the task: a numeric response is regression, any
+# other (text, Bool) classification. Text columns become indicator columns, and models that need
+# standardised inputs standardise them, so the same call works for every model.
+#
+# Everything after the encoding of the data works on a matrix X, a vector y and K, the number of
+# classes (0: regression; otherwise y holds class numbers 1.0 ... K). A model is two methods:
+#     ml_train(model, X, y, K, rng) -> state
+#     ml_score(model, state, X, K)  -> n × max(K, 1) predictions (class probabilities)
+# so a user's own `struct MyModel <: MLModel` with these two methods works with `fit`, `crossval`,
+# `compare`, `Tuned`, `evaluate` and the plots. The kernels are in mltrees.tuar and mlnets.tuar.
+
+abstract type MLModel end
+# models without a response
+abstract type MLUnsupervised <: MLModel end
+
+# ------------------------------------------------------------------------------------- models
+
+"""
+    DecisionTree(; max_depth = 30, min_leaf = 7, min_gain = 0.01, bins = 256)
+
+A single regression or classification tree (CART). A split must leave `min_leaf` rows on each
+side and lower the impurity (residual sum of squares, or Gini) by at least `min_gain` times that
+of the root. `plot(fit)` draws the tree.
+"""
+struct DecisionTree <: MLModel
+    max_depth::Int
+    min_leaf::Int
+    min_gain::Float64
+    bins::Int
+end
+DecisionTree(; max_depth = 30, min_leaf = 7, min_gain = 0.01, bins = 256) = DecisionTree(max_depth, min_leaf, Float64(min_gain), bins)
+
+"""
+    RandomForest(; trees = 500, mtry, min_leaf, max_depth = 60, bins = 64)
+
+Breiman's random forest: each tree is grown on a bootstrap sample, trying `mtry` random columns at
+each split (default: a third of them for regression, the square root of their number for
+classification). `min_leaf` defaults to 5 for regression and 1 for classification. Predictions are
+the mean of the trees' predictions (class proportions). The fit reports its out-of-bag error.
+"""
+struct RandomForest <: MLModel
+    trees::Int
+    mtry
+    min_leaf
+    max_depth::Int
+    bins::Int
+end
+RandomForest(; trees = 500, mtry = nothing, min_leaf = nothing, max_depth = 60, bins = 64) = RandomForest(trees, mtry, min_leaf, max_depth, bins)
+
+"""
+    GradientBoosting(; rounds = 200, learning_rate = 0.1, max_depth = 4, min_weight = 1, lambda = 1,
+                     min_gain = 0, subsample = 1, colsample = 1, bins = 64, validation = 0, patience = 20)
+
+Gradient boosted trees with XGBoost's second-order splits: squared error for regression, logistic
+loss for two classes and softmax (one tree per class and round) for more. `lambda` is the L2
+penalty on leaf values, `min_gain` XGBoost's `gamma`, `min_weight` its `min_child_weight`.
+`subsample` is the share of rows used by each tree and `colsample` the share of columns tried at
+each split. With `validation > 0` that share of the rows is held out, boosting stops when their
+loss has not improved for `patience` rounds, and the best number of rounds is kept.
+"""
+struct GradientBoosting <: MLModel
+    rounds::Int
+    learning_rate::Float64
+    max_depth::Int
+    min_weight::Float64
+    lambda::Float64
+    min_gain::Float64
+    subsample::Float64
+    colsample::Float64
+    bins::Int
+    validation::Float64
+    patience::Int
+end
+GradientBoosting(; rounds = 200, learning_rate = 0.1, max_depth = 4, min_weight = 1.0, lambda = 1.0, min_gain = 0.0, subsample = 1.0,
+                 colsample = 1.0, bins = 64, validation = 0.0, patience = 20) =
+    GradientBoosting(rounds, Float64(learning_rate), max_depth, Float64(min_weight), Float64(lambda), Float64(min_gain), Float64(subsample),
+                     Float64(colsample), bins, Float64(validation), patience)
+
+"""
+    NeuralNet(layers...; epochs = 200, learning_rate = 0.003, batch = 32, weight_decay = 0,
+              validation = 0, patience = 20)
+
+A feed-forward network with the given hidden layers (`Dense`, `Dropout`; default
+`Dense(32, relu)`). The output layer is added: one unit for regression, a softmax over the classes
+for classification. Inputs (and a numeric response) are standardised. Training is Adam on
+mini-batches with decoupled weight decay. `validation` and `patience` stop it early, as in
+`GradientBoosting`, and keep the best weights.
+
+    NeuralNet(Dense(64, relu), Dropout(0.2), Dense(32, relu); epochs = 100)
+"""
+struct NeuralNet <: MLModel
+    layers
+    epochs::Int
+    learning_rate::Float64
+    batch::Int
+    weight_decay::Float64
+    validation::Float64
+    patience::Int
+end
+NeuralNet(layers...; epochs = 200, learning_rate = 0.003, batch = 32, weight_decay = 0.0, validation = 0.0, patience = 20) =
+    NeuralNet(isempty(layers) ? (Dense(32, relu),) : layers, epochs, Float64(learning_rate), batch, Float64(weight_decay), Float64(validation), patience)
+
+"""
+    ElasticNet(; alpha = 1, lambda, nlambda = 100, folds = 10)
+    Lasso(; ...), Ridge(; ...)
+
+Linear, logistic or multinomial regression with the penalty λ (α Σ|β| + (1 - α) Σβ² / 2), fitted by
+coordinate descent along a path of λ, as glmnet does. Without `lambda`, the value with the
+smallest cross-validated deviance is used. `Lasso` is `alpha = 1` and `Ridge` is `alpha = 0`.
+"""
+struct ElasticNet <: MLModel
+    alpha::Float64
+    lambda
+    nlambda::Int
+    folds::Int
+end
+ElasticNet(; alpha = 1.0, lambda = nothing, nlambda = 100, folds = 10) = ElasticNet(Float64(alpha), lambda, nlambda, folds)
+Lasso(; kw...) = ElasticNet(; alpha = 1.0, kw...)
+Ridge(; kw...) = ElasticNet(; alpha = 0.0, kw...)
+
+"""
+    KNN(k = 5; weights = :uniform)
+
+k nearest neighbours by Euclidean distance on standardised inputs. `weights = :distance` weights
+each neighbour by the inverse of its distance.
+"""
+struct KNN <: MLModel
+    k::Int
+    weights::Symbol
+end
+KNN(k::Integer = 5; weights = :uniform) = KNN(Int(k), weights)
+
+"""
+    Baseline()
+
+Predicts the mean response, or the class proportions, for every row: what a useful model must beat.
+"""
+struct Baseline <: MLModel
+end
+
+"""
+    Tuned(model; folds = 5, metric, setting = values, ...)
+
+`model` with the given settings chosen by cross-validation over every combination of the values,
+then fitted to all the data: `Tuned(KNN(), k = 1:2:31)`. It is a model like any other, so
+`crossval` and `compare` repeat the choice inside each fold and their estimates stay honest.
+`metric` is `:rmse` by default for regression and `:brier` for classification. The fit has the
+results in `tuning(m)`, and `plot(tuning(m))` draws them.
+"""
+struct Tuned <: MLModel
+    model
+    grid
+    folds::Int
+    metric
+end
+Tuned(model::MLModel; folds = 5, metric = nothing, grid...) = Tuned(model, (; grid...), folds, metric)
+
+"""
+    KMeans(k; restarts = 10, maxiter = 100, standardize = true)
+
+k-means clustering: Lloyd's algorithm from `restarts` k-means++ starts, keeping the best.
+"""
+struct KMeans <: MLUnsupervised
+    k::Int
+    restarts::Int
+    maxiter::Int
+    standardize::Bool
+end
+KMeans(k::Integer; restarts = 10, maxiter = 100, standardize = true) = KMeans(Int(k), restarts, maxiter, standardize)
+
+"""
+    PCA(k = 2; standardize = true)
+
+The first `k` principal components. `predict` gives the scores, a rows × k matrix.
+"""
+struct PCA <: MLUnsupervised
+    k::Int
+    standardize::Bool
+end
+PCA(k::Integer = 2; standardize = true) = PCA(Int(k), standardize)
+
+_ml_name(::DecisionTree) = "Decision tree"
+_ml_name(::RandomForest) = "Random forest"
+_ml_name(::GradientBoosting) = "Gradient boosting"
+_ml_name(::NeuralNet) = "Neural network"
+_ml_name(m::ElasticNet) = m.alpha == 1 ? "Lasso" : m.alpha == 0 ? "Ridge" : "Elastic net"
+_ml_name(::KNN) = "k nearest neighbours"
+_ml_name(::Baseline) = "Baseline"
+_ml_name(m::Tuned) = _ml_name(m.model) * ", tuned"
+_ml_name(::KMeans) = "k-means"
+_ml_name(::PCA) = "Principal components"
+_ml_name(m::MLModel) = string(nameof(typeof(m)))
+
+# `name = value` for each setting that is not the default
+function _ml_settings(m::MLModel)
+    d = _ml_default(m)
+    String[string(f, " = ", getfield(m, f)) for f in fieldnames(typeof(m)) if d === nothing || getfield(m, f) != getfield(d, f)]
+end
+_ml_default(::DecisionTree) = DecisionTree()
+_ml_default(::RandomForest) = RandomForest()
+_ml_default(::GradientBoosting) = GradientBoosting()
+_ml_default(::NeuralNet) = NeuralNet()
+_ml_default(m::ElasticNet) = ElasticNet(alpha = m.alpha in (0, 1) ? m.alpha : NaN)     # (named Ridge or Lasso)
+_ml_default(m::KMeans) = KMeans(m.k == 0 ? 1 : 0)
+_ml_default(m) = nothing
+function _ml_settings(m::NeuralNet)
+    d = NeuralNet()
+    String[[string(l) for l in m.layers]; ["$f = $(getfield(m, f))" for f in (:epochs, :learning_rate, :batch, :weight_decay, :validation, :patience) if getfield(m, f) != getfield(d, f)]]
+end
+_ml_settings(m::Tuned) = String[_ml_settings(m.model); "tuned over " * join([string(k) for k in keys(m.grid)], ", ")]
+Base.show(io::IO, m::MLModel) = print(io, nameof(typeof(m)), "(", join(_ml_settings(m), ", "), ")")
+
+# `model` with the settings in `nt` replaced
+function _ml_with(model, nt)
+    fs = fieldnames(typeof(model))
+    for k in keys(nt)
+        k in fs || throw(ArgumentError("$(nameof(typeof(model))) has no setting `$k` (it has $(join([string(f) for f in fs], ", ")))"))
+    end
+    vals = Any[f in keys(nt) ? nt[f] : getfield(model, f) for f in fs]
+    typeof(model)(vals...)
+end
+
+# --------------------------------------------------------------------------------- data coding
+
+"""
+    everything()
+
+In the formula of a machine learning model, every column not named elsewhere in it:
+`y ~ everything()`, or without some, `y ~ everything() - id - date`.
+"""
+everything() = throw(ArgumentError("everything() stands for the other columns in a formula of `fit`, e.g. `fit(RandomForest(), y ~ everything(), df)`"))
+
+struct _MLCoding
+    formula
+    terms        # per term, its factors (_Factor of models.tuar)
+    names        # one per column of X
+    groups       # the term each column belongs to
+    labels       # one per term
+    classes      # nothing for regression
+end
+
+_is_everything(t) = t isa FunctionTerm && startswith(t.label, "everything()")
+
+# `everything()` written out as columns
+function _ml_expand(f::FormulaTerm, df)
+    any(_is_everything, f.rhs) || return f, Symbol[]
+    left = f.lhs isa Symbol ? [f.lhs] : f.lhs === nothing ? Symbol[] : collect(f.lhs.syms)
+    out = []
+    added = Symbol[]
+    named = Symbol[]
+    for t in f.rhs
+        # (columns after a minus, or already in the formula on their own)
+        _is_everything(t) ? append!(named, collect(t.syms)) : t isa Symbol && push!(named, t)
+    end
+    for t in f.rhs
+        if _is_everything(t)
+            for s in propertynames(df)
+                if !(s in left) && !(s in named)
+                    push!(out, s)
+                    push!(added, s)
+                end
+            end
+        else
+            push!(out, t)
+        end
+    end
+    isempty(out) && throw(ArgumentError("fit: the formula leaves no predictor columns"))
+    FormulaTerm(f.lhs, out, f.intercept), added
+end
+
+function _ml_coding(f::FormulaTerm, df, rows, added)
+    terms = []
+    names = String[]
+    groups = Int[]
+    labels = String[]
+    for t in f.rhs
+        facs = []
+        for g in _factors(t)
+            v = _fvals(df, g, rows)
+            if _isnumeric(v)
+                push!(facs, _Factor(_fkey(g), g, nothing, false))
+            else
+                lv = sort(unique(v))
+                length(lv) < 2 && g in added && continue
+                length(lv) < 2 && throw(ArgumentError("fit: column $(_fkey(g)) has the same value in every row used"))
+                g in added && length(lv) == length(rows) && length(rows) > 10 && throw(ArgumentError("fit: column $(_fkey(g)) has a different value in every row, so it cannot help prediction. Leave it out with `everything() - $(_fkey(g))`"))
+                # two levels need one indicator; more get one each, so that trees can split off any
+                push!(facs, _Factor(_fkey(g), g, lv, length(lv) > 2))
+            end
+        end
+        isempty(facs) && continue
+        push!(terms, facs)
+        push!(labels, _tname(t))
+        for s in _kron_names(facs)
+            push!(names, s)
+            push!(groups, length(terms))
+        end
+    end
+    isempty(terms) && throw(ArgumentError("fit: the formula has no predictors that vary"))
+    _MLCoding(f, terms, names, groups, labels, nothing)
+end
+
+function _ml_matrix(c::_MLCoding, df, rows)
+    X = zeros(length(rows), length(c.names))
+    k = 0
+    for facs in c.terms
+        M = _kron_cols([_fcols(fac, df, rows) for fac in facs])
+        for j in 1:size(M, 2)
+            X[:, k + j] = M[:, j]
+        end
+        k += size(M, 2)
+    end
+    _ml_check(X, c.names)
+end
+function _ml_check(X, names)
+    for j in 1:size(X, 2)
+        all(isfinite, X[:, j]) || throw(ArgumentError("predictor $(names[j]) has NaN or infinite values"))
+    end
+    X
+end
+
+_rhs_syms(f) = _formula_syms(f; lhs = false)
+# a response as written, `log(price)`
+_ml_label(t) = t isa Symbol ? string(t) : _fkey(t)
+
+# rows for prediction: every one, so a missing predictor is an error
+function _ml_newX(c::_MLCoding, df::DataFrame)
+    syms = _rhs_syms(c.formula)
+    rows = _mf_rows(df, syms, "predict")
+    length(rows) == nrow(df) || throw(ArgumentError("predict: $(nrow(df) - length(rows)) rows have a missing predictor. Remove them with `dropmissing(df, $(repr(syms)))` or fill them in"))
+    _ml_matrix(c, df, rows)
+end
+
+# the response as numbers: (y, classes), with classes `nothing` for regression
+function _ml_response(v, task)
+    numeric = _isnumeric(v)
+    bool = numeric && length(v) > 0 && v[1] isa Bool
+    class = task === :classification || (task === nothing && (!numeric || bool))
+    if !class
+        numeric || throw(ArgumentError("fit: regression needs a numeric response"))
+        y = Float64.(v)
+        all(isfinite, y) || throw(ArgumentError("fit: the response has NaN or infinite values"))
+        return y, nothing
+    end
+    lv = sort(unique(v))
+    length(lv) < 2 && throw(ArgumentError("fit: the response has only one class, $(repr(lv[1]))"))
+    task === nothing || length(lv) <= 1000 || throw(ArgumentError("fit: the response has $(length(lv)) different values, too many for classes"))
+    return Float64.(_levelcodes(v, lv)), lv
+end
+
+# --------------------------------------------------------------------------------------- fit
+
+struct MLFit
+    model        # the model used (with the settings chosen, for a Tuned model)
+    coding
+    classes      # nothing for regression, clustering and components
+    state        # what ml_train returned
+    X
+    y            # response, or class numbers; nothing for unsupervised models
+    tuning       # nothing, or the TuningResult of a Tuned model
+end
+
+_ml_K(m::MLFit) = m.classes === nothing ? 0 : length(m.classes)
+
+# (model used, state, tuning)
+_ml_run(model::MLModel, X, y, K, rng) = (model, ml_train(model, X, y, K, rng), nothing)
+
+"""
+    fit(model, y ~ x + z, df; rng, task)
+    df |> fit(model, y ~ x + z)
+    fit(model, X, y)
+
+Fit a machine learning model. The response's type decides between regression (numeric) and
+classification (text or Bool); `task = :classification` treats numbers as classes. Formulas are
+those of `lm`, and `y ~ everything()` uses every other column. Rows with a missing value in a
+column used are left out. `KMeans` and `PCA` take no formula: `df |> fit(KMeans(3))` uses the
+numeric columns. Fits are random for some models: give `rng = Xoshiro(1)` for a repeatable one.
+"""
+function fit(model::MLModel, f::FormulaTerm, df::DataFrame; rng = default_rng(), task = nothing)
+    model isa MLUnsupervised && throw(ArgumentError("fit: $(nameof(typeof(model))) has no response, so it takes no formula: `df |> select(:a, :b) |> fit($(model))`"))
+    task in (nothing, :regression, :classification) || throw(ArgumentError("fit: task must be :regression or :classification"))
+    X, y, c = _ml_data(f, df, task)
+    used, state, tun = _ml_run(model, X, y, c.classes === nothing ? 0 : length(c.classes), rng)
+    MLFit(used, c, c.classes, state, X, y, tun)
+end
+function _ml_data(f, df, task)
+    g, added = _ml_expand(f, df)
+    rows = _complete_fit_rows(df, _formula_syms(g), "fit")
+    c = _ml_coding(g, df, rows, added)
+    y, classes = _ml_response(_fvals(df, g.lhs, rows), task)
+    _ml_matrix(c, df, rows), y, _MLCoding(c.formula, c.terms, c.names, c.groups, c.labels, classes)
+end
+
+function fit(model::MLModel, X::AbstractMatrix, y::AbstractVector; rng = default_rng(), task = nothing)
+    size(X, 1) == length(y) || throw(DimensionMismatch("fit: X has $(size(X, 1)) rows but y has $(length(y))"))
+    c = _matrix_coding(size(X, 2))
+    XX = _ml_check(Float64.(X), c.names)
+    yy, classes = _ml_response(y, task)
+    used, state, tun = _ml_run(model, XX, yy, classes === nothing ? 0 : length(classes), rng)
+    MLFit(used, c, classes, state, XX, yy, tun)
+end
+_matrix_coding(p) = (nm = ["x$j" for j in 1:p]; _MLCoding(nothing, nothing, nm, collect(1:p), nm, nothing))
+
+function fit(model::MLUnsupervised, df::DataFrame; rng = default_rng())
+    cols = Symbol[s for s in propertynames(df) if _isnumeric(df._cols[_df_find(df, s)])]
+    isempty(cols) && throw(ArgumentError("fit: the data frame has no numeric columns"))
+    f = FormulaTerm(nothing, Any[s for s in cols], false)
+    rows = _complete_fit_rows(df, cols, "fit")
+    c = _ml_coding(f, df, rows, Symbol[])
+    X = _ml_matrix(c, df, rows)
+    MLFit(model, c, nothing, ml_train(model, X, nothing, 0, rng), X, nothing, nothing)
+end
+function fit(model::MLUnsupervised, X::AbstractMatrix; rng = default_rng())
+    c = _matrix_coding(size(X, 2))
+    XX = _ml_check(Float64.(X), c.names)
+    MLFit(model, c, nothing, ml_train(model, XX, nothing, 0, rng), XX, nothing, nothing)
+end
+fit(model::MLModel, df::DataFrame; kw...) = throw(ArgumentError("fit: $(nameof(typeof(model))) needs a formula naming the response, e.g. `df |> fit($(nameof(typeof(model)))(), y ~ everything())`"))
+# for pipes: `df |> fit(model, formula)` and `df |> fit(KMeans(3))`
+fit(model::MLModel, f::FormulaTerm; kw...) = df -> fit(model, f, df; kw...)
+fit(model::MLModel; kw...) = df -> fit(model, df; kw...)
+
+"""
+    classes(m)
+
+The classes of a classification model, in the order of the columns of `predict(m, df; type = :prob)`.
+"""
+classes(m::MLFit) = m.classes
+"The cross-validation results of a `Tuned` model (`nothing` for others)."
+tuning(m::MLFit) = m.tuning
+nobs(m::MLFit) = Float64(size(m.X, 1))
+formula(m::MLFit) = m.coding.formula
+
+# ------------------------------------------------------------------------------------ predict
+
+"""
+    predict(m, df; type = :response), m |> predict(df)
+
+Predictions for new rows: numbers for regression, the most probable class for classification.
+`type = :prob` gives the class probabilities, a rows × `classes(m)` matrix. For `KMeans` the
+nearest cluster and for `PCA` the matrix of scores. `predict(m)` predicts the training rows.
+"""
+predict(m::MLFit, df::DataFrame; type = :response) = _ml_predict(m, _ml_newX(m.coding, df), type)
+function predict(m::MLFit, X::AbstractMatrix; type = :response)
+    size(X, 2) == size(m.X, 2) || throw(DimensionMismatch("predict: X has $(size(X, 2)) columns but the model was fitted with $(size(m.X, 2))"))
+    _ml_predict(m, _ml_check(Float64.(X), m.coding.names), type)
+end
+predict(m::MLFit; type = :response) = _ml_predict(m, m.X, type)
+predict(df::DataFrame; kw...) = m -> predict(m, df; kw...)
+
+function _ml_predict(m::MLFit, X, type)
+    m.model isa MLUnsupervised && return ml_score(m.model, m.state, X, 0)
+    type in (:response, :prob) || throw(ArgumentError("predict: type must be :response or :prob"))
+    S = ml_score(m.model, m.state, X, _ml_K(m))
+    if m.classes === nothing
+        type === :prob && throw(ArgumentError("predict: type = :prob is for classification"))
+        return S[:, 1]
+    end
+    type === :prob ? S : m.classes[_row_argmax(S)]
+end
+function _row_argmax(S::Matrix{Float64})
+    n, k = size(S)
+    out = ones(Int, n)
+    for j in 2:k
+        for i in 1:n
+            if S[i, j] > S[i, out[i]]
+                out[i] = j
+            end
+        end
+    end
+    out
+end
+
+"""
+    augment(m, df), df |> augment(m)
+
+`df` with the predictions of `m` added: `prediction`, and for classification `prob_<class>`; for
+`KMeans`, `cluster`; for `PCA`, `PC1`, `PC2`, ...
+"""
+function augment(m::MLFit, df::DataFrame)
+    X = _ml_newX(m.coding, df)
+    if m.model isa PCA
+        S = _ml_predict(m, X, :response)
+        for j in 1:size(S, 2)
+            df[!, Symbol("PC", j)] = S[:, j]
+        end
+        return df
+    end
+    if m.model isa MLUnsupervised
+        df[!, :cluster] = _ml_predict(m, X, :response)
+        return df
+    end
+    if m.classes === nothing
+        df[!, :prediction] = _ml_predict(m, X, :response)
+        return df
+    end
+    P = _ml_predict(m, X, :prob)
+    df[!, :prediction] = m.classes[_row_argmax(P)]
+    for k in eachindex(m.classes)
+        df[!, Symbol("prob_", m.classes[k])] = P[:, k]
+    end
+    df
+end
+augment(m::MLFit) = df -> augment(m, df)
+
+# ------------------------------------------------------------------------------------ metrics
+
+# (The library itself calls the names starting with `_`, so that a program's own variable
+# `rmse = ...` or `auc = ...` does not get in its way.)
+"Share of predictions equal to the truth."
+accuracy(yhat, y) = _accuracy(yhat, y)
+"Root mean squared error."
+rmse(yhat, y) = _rmse(yhat, y)
+"Mean absolute error."
+mae(yhat, y) = _mae(yhat, y)
+_accuracy(yhat, y) = (_same_length(yhat, y, "accuracy"); count([yhat[i] == y[i] for i in 1:length(y)]) / length(y))
+_rmse(yhat, y) = (_same_length(yhat, y, "rmse"); sqrt(sum(abs2, yhat .- y) / length(y)))
+_mae(yhat, y) = (_same_length(yhat, y, "mae"); sum(abs.(yhat .- y)) / length(y))
+_same_length(a, b, f) = length(a) == length(b) || throw(DimensionMismatch("$f: $(length(a)) predictions for $(length(b)) values"))
+
+"""
+    auc(score, positive)
+
+Area under the ROC curve: the probability that a random positive case has a higher score than a
+random negative one, counting ties as half. `positive` is a vector of Bool.
+"""
+auc(score, positive) = _auc(score, positive)
+function _auc(score, positive)
+    _same_length(score, positive, "auc")
+    s = Float64.(score)
+    o = sortperm(s)
+    _auc_sorted(s[o], Float64.(positive)[o])
+end
+function _auc_sorted(s::Vector{Float64}, pos::Vector{Float64})
+    n = length(s)
+    np = 0.0
+    ranks = 0.0
+    i = 1
+    while i <= n
+        j = i
+        while j < n && s[j + 1] == s[i]
+            j += 1
+        end
+        r = (i + j) / 2
+        for k in i:j
+            ranks += pos[k] * r
+            np += pos[k]
+        end
+        i = j + 1
+    end
+    nn = n - np
+    (np == 0.0 || nn == 0.0) && return NaN
+    (ranks - np * (np + 1) / 2) / (np * nn)
+end
+
+function _class_losses(S::Matrix{Float64}, y::Vector{Float64})
+    n, K = size(S)
+    ll = 0.0
+    br = 0.0
+    for i in 1:n
+        c = floor(Int, y[i])
+        ll -= log(max(S[i, c], 1e-15))
+        for k in 1:K
+            u = S[i, k] - (k == c ? 1.0 : 0.0)
+            br += u * u
+        end
+    end
+    (ll / n, br / n)
+end
+
+# all metrics of predictions S (as ml_score) of y
+function _ml_metrics(S, y, K)
+    if K == 0
+        f = S[:, 1]
+        sst = sum(abs2, y .- sum(y) / length(y))
+        return (; rmse = _rmse(f, y), mae = _mae(f, y), r2 = 1 - sum(abs2, y .- f) / sst)
+    end
+    ll, br = _class_losses(S, y)
+    a = K == 2 ? _auc(S[:, 2], y .== 2) : _mean_auc(S, y, K)
+    (; accuracy = _accuracy(Float64.(_row_argmax(S)), y), auc = a, brier = K == 2 ? br / 2 : br, logloss = ll)
+end
+function _mean_auc(S, y, K)
+    a = [_auc(S[:, k], y .== k) for k in 1:K]
+    a = a[.!isnan.(a)]
+    isempty(a) ? NaN : sum(a) / length(a)
+end
+_ml_higher(metric) = metric in (:accuracy, :auc, :r2)
+
+# the rows of `df` usable for evaluation: (X, y), y in the coding of the fit
+function _ml_evaldata(m::MLFit, df)
+    m.y === nothing && throw(ArgumentError("$(nameof(typeof(m.model))) has no response to compare predictions with"))
+    c = m.coding
+    c.formula === nothing && throw(ArgumentError("the model was fitted to a matrix: compare `predict(m, X)` with y, e.g. `rmse(predict(m, X), y)`"))
+    rows = _complete_fit_rows(df, _formula_syms(c.formula), "evaluate")
+    v = _fvals(df, c.formula.lhs, rows)
+    y = m.classes === nothing ? Float64.(v) : Float64.(_levelcodes(v, m.classes))
+    m.classes !== nothing && minimum(y) == 0 && throw(ArgumentError("the data have a class the model was not fitted with: $(repr(v[findfirst(==(0.0), y)]))"))
+    _ml_matrix(c, df, rows), y
+end
+
+"""
+    evaluate(m, df), m |> evaluate(df)
+
+How well `m` predicts the rows of `df`, as a named tuple. Regression: `rmse`, `mae`, `r2`.
+Classification: `accuracy`; `auc` (for more than two classes, the mean of each class against the
+rest); `brier` (mean squared error of the probabilities); `logloss`.
+"""
+function evaluate(m::MLFit, df::DataFrame)
+    X, y = _ml_evaldata(m, df)
+    _ml_metrics(ml_score(m.model, m.state, X, _ml_K(m)), y, _ml_K(m))
+end
+evaluate(df::DataFrame) = m -> evaluate(m, df)
+
+struct ConfusionMatrix
+    classes
+    counts::Matrix{Float64}     # truth × prediction
+end
+"""
+    confusion(m, df), m |> confusion(df), confusion(yhat, y)
+
+Counts of each true class (rows) by predicted class (columns). `plot` draws it.
+"""
+confusion(m::MLFit, df::DataFrame) = _confusion_of(m, df)
+function _confusion_of(m::MLFit, df::DataFrame)
+    m.classes === nothing && throw(ArgumentError("confusion: the model is not a classifier"))
+    X, y = _ml_evaldata(m, df)
+    _confusion(m.classes, _row_argmax(ml_score(m.model, m.state, X, _ml_K(m))), y)
+end
+confusion(df::DataFrame) = m -> confusion(m, df)
+function confusion(yhat::AbstractVector, y::AbstractVector)
+    _same_length(yhat, y, "confusion")
+    lv = sort(unique(vcat(collect(y), collect(yhat))))
+    _confusion(lv, _levelcodes(yhat, lv), Float64.(_levelcodes(y, lv)))
+end
+function _confusion(lv, p, y)
+    C = zeros(length(lv), length(lv))
+    for i in eachindex(y)
+        C[Int(y[i]), p[i]] += 1
+    end
+    ConfusionMatrix(lv, C)
+end
+
+struct ROC
+    fpr::Vector{Float64}
+    tpr::Vector{Float64}
+    auc::Float64
+    class
+end
+"""
+    roc(m, df; class), m |> roc(df), roc(score, positive)
+
+The ROC curve of a classifier for `class` against the rest (default: the second class).
+`plot(r)` draws it and `plot(p, r; label)` adds it to another.
+"""
+function roc(m::MLFit, df::DataFrame; class = nothing)
+    m.classes === nothing && throw(ArgumentError("roc: the model is not a classifier"))
+    k = class === nothing ? 2 : findfirst(==(class), m.classes)
+    k === nothing && throw(ArgumentError("roc: $(repr(class)) is not one of the classes $(repr(m.classes))"))
+    X, y = _ml_evaldata(m, df)
+    _roc(ml_score(m.model, m.state, X, _ml_K(m))[:, k], y .== k, m.classes[k])
+end
+roc(df::DataFrame; kw...) = m -> roc(m, df; kw...)
+roc(score::AbstractVector, positive::AbstractVector) = _roc(Float64.(score), positive, true)
+function _roc(s, positive, class)
+    o = sortperm(s; rev = true)
+    s = s[o]
+    pos = Float64.(positive)[o]
+    np = sum(pos)
+    nn = length(pos) - np
+    np > 0 && nn > 0 || throw(ArgumentError("roc: the data need both positive and negative cases"))
+    x = [0.0]
+    y = [0.0]
+    tp = 0.0
+    fp = 0.0
+    for i in eachindex(s)
+        tp += pos[i]
+        fp += 1 - pos[i]
+        if i == length(s) || s[i + 1] != s[i]
+            push!(x, fp / nn)
+            push!(y, tp / np)
+        end
+    end
+    ROC(x, y, _auc(s, pos .== 1), class)
+end
+Base.show(io::IO, r::ROC) = print(io, "ROC curve for ", repr(r.class), ": AUC ", _fixed(r.auc, 3))
+
+# --------------------------------------------------------------------------------- resampling
+
+"""
+    train_test_split(df; test = 0.25, strata, rng), df |> train_test_split(test = 0.25)
+
+`(train, test)`: a random split of the rows. `strata = :column` splits within each value of a
+column, so both parts have the same mix of classes.
+"""
+function train_test_split(df::DataFrame; test = 0.25, strata = nothing, rng = default_rng())
+    0 < test < 1 || throw(ArgumentError("train_test_split: test must be between 0 and 1"))
+    n = nrow(df)
+    groups = strata === nothing ? [collect(1:n)] : _row_groups(df[!, strata])
+    held = fill(false, n)
+    for g in groups
+        o = g[randperm(rng, length(g))]
+        for i in 1:round(Int, test * length(g))
+            held[o[i]] = true
+        end
+    end
+    df[findall(.!held), :], df[findall(held), :]
+end
+train_test_split(; kw...) = df -> train_test_split(df; kw...)
+function _row_groups(v)
+    lv = sort(unique([ismissing(x) ? "missing" : x for x in v]))
+    c = [ismissing(x) ? findfirst(==("missing"), lv) : findfirst(==(x), lv) for x in v]
+    [findall(==(k), c) for k in eachindex(lv)]
+end
+
+# fold numbers 1 ... folds, balanced, and within each class for classification
+function _ml_folds(y, K, folds, rng)
+    n = length(y)
+    2 <= folds <= n || throw(ArgumentError("the number of folds must be between 2 and the number of rows ($n)"))
+    o = randperm(rng, n)
+    K > 0 && (o = o[sortperm(y[o])])       # classes together, in random order inside each
+    f = zeros(Int, n)
+    for i in 1:n
+        f[o[i]] = (i - 1) % folds + 1
+    end
+    f
+end
+
+# predictions for every row from models fitted without its fold
+function _ml_oof(model, X, y, K, f, folds, rng)
+    S = zeros(length(y), max(K, 1))
+    for k in 1:folds
+        tr = findall(!=(k), f)
+        te = findall(==(k), f)
+        K > 0 && length(unique(y[tr])) < K && throw(ArgumentError("cross-validation: a class has too few rows to appear in every training fold"))
+        used, state, _ = _ml_run(model, X[tr, :], y[tr], K, rng)
+        S[te, :] = ml_score(used, state, X[te, :], K)
+    end
+    S
+end
+_fold_metrics(S, y, K, f, folds) = [(te = findall(==(k), f); _ml_metrics(S[te, :], y[te], K)) for k in 1:folds]
+
+struct ModelComparison
+    names::Vector{String}
+    metrics                     # metric names
+    values                      # per model, folds × metrics
+    y
+    K::Int
+    scores                      # per model, the out-of-fold predictions
+    classes
+end
+
+"""
+    crossval(model, y ~ x, df; folds = 10, rng), df |> crossval(model, y ~ x)
+
+k-fold cross-validation (within classes, for classification): each fold is predicted by a model
+fitted to the others. Shows the mean and standard error over folds of each metric of `evaluate`;
+`plot` draws them and `DataFrame(cv)` is the table.
+"""
+crossval(model::MLModel, f::FormulaTerm, df::DataFrame; kw...) = _compare([_ml_name(model) => model], f, df; kw...)
+crossval(model::MLModel, f::FormulaTerm; kw...) = df -> crossval(model, f, df; kw...)
+
+"""
+    compare(["forest" => RandomForest(), "lasso" => Lasso()], y ~ x, df; folds = 10, rng)
+    df |> compare([RandomForest(), Lasso()], y ~ x)
+
+Cross-validate several models on the same folds.
+"""
+compare(models::AbstractVector, f::FormulaTerm, df::DataFrame; kw...) = _compare(models, f, df; kw...)
+function _compare(models, f, df; folds = 10, rng = default_rng(), task = nothing)
+    X, y, c = _ml_data(f, df, task)
+    K = c.classes === nothing ? 0 : length(c.classes)
+    fold = _ml_folds(y, K, folds, rng)
+    names = String[]
+    values = Any[]
+    scores = Any[]
+    metrics = nothing
+    for m in models
+        model = m isa Pair ? m[2] : m
+        model isa MLModel && !(model isa MLUnsupervised) || throw(ArgumentError("compare: $(repr(model)) is not a model with a response"))
+        S = _ml_oof(model, X, y, K, fold, folds, rng)
+        t = _fold_metrics(S, y, K, fold, folds)
+        metrics = keys(t[1])
+        push!(names, m isa Pair ? string(m[1]) : _ml_name(m))
+        push!(values, [t[k][j] for k in 1:folds, j in 1:length(metrics)])
+        push!(scores, S)
+    end
+    ModelComparison(names, metrics, values, y, K, scores, c.classes)
+end
+compare(models::AbstractVector, f::FormulaTerm; kw...) = df -> compare(models, f, df; kw...)
+
+_fmean(v) = (u = v[.!isnan.(v)]; isempty(u) ? NaN : sum(u) / length(u))
+_fse(v) = (u = v[.!isnan.(v)]; length(u) < 2 ? NaN : std(u) / sqrt(length(u)))
+
+# models from best to worst by the first metric
+function _ml_order(c::ModelComparison)
+    a = [_fmean(v[:, 1]) for v in c.values]
+    sortperm(_ml_higher(c.metrics[1]) ? -a : a)
+end
+
+# the table: one row per model, best first by the first metric
+function DataFrame(c::ModelComparison)
+    o = _ml_order(c)
+    cols = Any[c.names[o]]
+    nm = Any[:model]
+    for j in 1:length(c.metrics)
+        push!(nm, c.metrics[j], Symbol(c.metrics[j], "_se"))
+        push!(cols, [_fmean(c.values[i][:, j]) for i in o], [_fse(c.values[i][:, j]) for i in o])
+    end
+    DataFrame(cols, nm)
+end
+
+struct TuningResult
+    model
+    params                      # names of the settings tried
+    combos                      # vector of named tuples
+    metric::Symbol
+    means::Vector{Float64}
+    ses::Vector{Float64}
+    best::Int
+end
+
+function _ml_grid(grid)
+    ks = keys(grid)
+    isempty(ks) && throw(ArgumentError("Tuned: give at least one setting with the values to try, e.g. `Tuned(KNN(), k = 1:2:31)`"))
+    combos = Any[(;)]
+    for k in ks
+        vals = grid[k] isa AbstractVector || grid[k] isa AbstractRange ? collect(grid[k]) : [grid[k]]
+        combos = Any[merge(c, NamedTuple{(k,)}((v,))) for c in combos for v in vals]
+    end
+    combos
+end
+
+function _ml_run(t::Tuned, X, y, K, rng)
+    combos = _ml_grid(t.grid)
+    models = [_ml_with(t.model, c) for c in combos]
+    metric = t.metric === nothing ? (K == 0 ? :rmse : :brier) : t.metric
+    f = _ml_folds(y, K, t.folds, rng)
+    means = Float64[]
+    ses = Float64[]
+    for m in models
+        r = _fold_metrics(_ml_oof(m, X, y, K, f, t.folds, rng), y, K, f, t.folds)
+        metric in keys(r[1]) || throw(ArgumentError("Tuned: metric must be one of $(join([string(k) for k in keys(r[1])], ", "))"))
+        v = [x[metric] for x in r]
+        push!(means, _fmean(v))
+        push!(ses, _fse(v))
+    end
+    best = _ml_higher(metric) ? argmax(means) : argmin(means)
+    used, state, _ = _ml_run(models[best], X, y, K, rng)
+    (used, state, TuningResult(t.model, keys(t.grid), combos, metric, means, ses, best))
+end
+
+function DataFrame(t::TuningResult)
+    cols = Any[[c[p] for c in t.combos] for p in t.params]
+    DataFrame(Any[cols..., t.means, t.ses, [i == t.best for i in eachindex(t.means)]], Any[t.params..., t.metric, :se, :chosen])
+end
+
+# ---------------------------------------------------------------------- trees, forests, boosting
+
+struct _TreeState
+    trees::_Trees
+    base::Float64               # added to regression predictions
+    oob                         # out-of-bag predictions and the rows that have them, or nothing
+end
+
+function ml_train(m::DecisionTree, X, y, K, rng)
+    n, p = size(X)
+    B, cuts, nb = _ml_bin(X, m.bins)
+    G = _tree_targets(y, K)
+    root = K == 0 ? sum(abs2, G) : n - sum(abs2, [count(==(Float64(k)), y) for k in 1:K]) / n
+    t = _tree_grow(B, n, nb, collect(1:n), G, ones(n), max(K, 1), 0.0, max(m.min_gain * root, 1e-12 * root), m.max_depth, m.min_leaf, 0.0, p, 1)
+    _TreeState(_join_trees(max(K, 1), [t], [1], cuts), K == 0 ? sum(y) / n : 0.0, nothing)
+end
+
+function _count_rows(rows::Vector{Int}, n::Int)
+    c = zeros(Int, n)
+    for r in rows
+        c[r] += 1
+    end
+    c
+end
+
+function ml_train(m::RandomForest, X, y, K, rng)
+    n, p = size(X)
+    m.trees > 0 || throw(ArgumentError("RandomForest: trees must be positive"))
+    k = max(K, 1)
+    mtry = m.mtry === nothing ? max(1, K == 0 ? div(p, 3) : floor(Int, sqrt(p))) : clamp(Int(m.mtry), 1, p)
+    leaf = m.min_leaf === nothing ? (K == 0 ? 5 : 1) : Int(m.min_leaf)
+    B, cuts, nb = _ml_bin(X, m.bins)
+    G = _tree_targets(y, K)
+    H = ones(n)
+    tiny = 1e-12 * (K == 0 ? sum(abs2, G) : n)
+    F = zeros(n * k)
+    seen = zeros(n)
+    parts = Any[]
+    for i in 1:m.trees
+        rows = rand(rng, 1:n, n)
+        t = _tree_grow(B, n, nb, rows, G, H, k, 0.0, tiny, m.max_depth, leaf, 0.0, mtry, rand(rng, 1:2147483646))
+        used = _count_rows(rows, n)
+        _tree_add!(F, B, n, k, 1.0, t[2], t[3], t[4], t[5], t[6], used, 1)
+        seen = seen .+ (used .== 0)
+        push!(parts, _trim_tree(t, k))
+    end
+    base = K == 0 ? sum(y) / n : 0.0
+    S = reshape(F, n, k) ./ max.(seen, 1.0) .+ base
+    _TreeState(_join_trees(k, parts, ones(Int, m.trees), cuts), base, (S, findall(seen .> 0)))
+end
+# drop the unused end of a tree's arrays
+_trim_tree(t, k) = (n = t[1]; (n, t[2][1:n], t[3][1:n], t[4][1:n], t[5][1:n], t[6][1:(n * k)], t[7][1:n], t[8][1:n]))
+
+ml_score(m::Union{DecisionTree, RandomForest}, s, X, K) = _trees_predict(s.trees, X, max(K, 1)) ./ _ntrees(s.trees) .+ s.base
+
+struct _BoostState
+    trees::_Trees
+    base::Vector{Float64}       # starting score of each output
+    train::Vector{Float64}      # loss after each round
+    valid::Vector{Float64}      # on the held-out rows (empty without validation)
+    rounds::Int                 # rounds kept
+end
+
+# 1 for rows held out for early stopping, 0 for the others
+function _ml_holdout(y, K, share, rng)
+    n = length(y)
+    0 <= share < 1 || throw(ArgumentError("validation must be a share of the rows, between 0 and 1"))
+    use = zeros(Int, n)
+    share == 0 && return use
+    folds = clamp(round(Int, 1 / share), 2, n)
+    f = share <= 0.5 ? _ml_folds(y, K, folds, rng) : 3 .- _ml_folds(y, K, 2, rng)
+    use[f .== 1] .= 1
+    use
+end
+
+function ml_train(m::GradientBoosting, X, y, K, rng)
+    n, p = size(X)
+    0 < m.subsample <= 1 && 0 < m.colsample <= 1 || throw(ArgumentError("GradientBoosting: subsample and colsample must be in (0, 1]"))
+    B, cuts, nb = _ml_bin(X, m.bins)
+    use = _ml_holdout(y, K, m.validation, rng)
+    train = findall(use .== 0)
+    q = K <= 2 ? 1 : K
+    yt = y[train]
+    share(k) = clamp(count(==(Float64(k)), yt) / length(yt), 1e-6, 1 - 1e-6)
+    base = K == 0 ? [sum(yt) / length(yt)] : K == 2 ? [log(share(2) / share(1))] : [log(share(k)) for k in 1:K]
+    F = vec(_same_rows(base, n))
+    mtry = clamp(round(Int, m.colsample * p), 1, p)
+    nsub = max(1, round(Int, m.subsample * length(train)))
+    all0 = zeros(Int, n)
+    parts = Any[]
+    outs = Int[]
+    tl = Float64[]
+    vl = Float64[]
+    best = Inf
+    kept = 0
+    for r in 1:m.rounds
+        rows = nsub == length(train) ? train : train[randperm(rng, length(train))[1:nsub]]
+        # every class's gradient is taken before any of this round's trees is added
+        gh = [_boost_gh(F, y, K, k) for k in 1:q]
+        for k in 1:q
+            g, h = gh[k]
+            # (the kernel's gain is twice XGBoost's, so min_gain is doubled)
+            t = _tree_grow(B, n, nb, rows, g, h, 1, m.lambda, max(2 * m.min_gain, 1e-12), m.max_depth, 1, m.min_weight, mtry, rand(rng, 1:2147483646))
+            t = _trim_tree(t, 1)
+            t = (t[1], t[2], t[3], t[4], t[5], m.learning_rate .* t[6], t[7], t[8])
+            _tree_add!(F, B, n, 1, 1.0, t[2], t[3], t[4], t[5], t[6], all0, k)
+            push!(parts, t)
+            push!(outs, k)
+        end
+        push!(tl, _boost_loss(F, y, K, use, 0))
+        kept = r
+        if m.validation > 0
+            push!(vl, _boost_loss(F, y, K, use, 1))
+            best = min(best, vl[r])
+            r - argmin(vl) >= m.patience && break
+        end
+    end
+    kept = m.validation > 0 ? argmin(vl) : kept
+    _BoostState(_join_trees(1, parts[1:(kept * q)], outs[1:(kept * q)], cuts), base, tl, vl, kept)
+end
+
+function ml_score(m::GradientBoosting, s, X, K)
+    F = _trees_predict(s.trees, X, K <= 2 ? 1 : K) .+ s.base'
+    K == 0 && return F
+    K == 2 || return _softmax_rows(F)
+    p = logistic.(F[:, 1])
+    hcat(1 .- p, p)
+end
+
+# ---------------------------------------------------------------------------- neural networks
+
+# column means and standard deviations (1 for a constant column)
+function _ml_scale(X::Matrix{Float64})
+    n, p = size(X)
+    mu = zeros(p)
+    sd = ones(p)
+    for j in 1:p
+        s = 0.0
+        for i in 1:n
+            s += X[i, j]
+        end
+        m = s / n
+        v = 0.0
+        for i in 1:n
+            v += (X[i, j] - m) * (X[i, j] - m)
+        end
+        mu[j] = m
+        if v > 1e-24 * n * (1.0 + m * m)
+            sd[j] = sqrt(v / n)
+        end
+    end
+    (mu, sd)
+end
+_ml_standard(X, sc) = (X .- sc[1]') ./ sc[2]'
+
+struct _NetState
+    net
+    w::Vector{Float64}
+    scale
+    yscale                      # (mean, sd) of a numeric response
+    train::Vector{Float64}
+    valid::Vector{Float64}
+    epoch::Int                  # the epoch whose weights were kept
+end
+
+function ml_train(m::NeuralNet, X, y, K, rng)
+    n, p = size(X)
+    use = _ml_holdout(y, K, m.validation, rng)
+    tr = findall(use .== 0)
+    va = findall(use .== 1)
+    sc = _ml_scale(X[tr, :])
+    Z = permutedims(_ml_standard(X, sc))
+    if K == 0
+        ym = sum(y[tr]) / length(tr)
+        ys = std(y[tr])
+        ys = ys > 0 ? ys : 1.0
+        Y = reshape((y .- ym) ./ ys, 1, n)
+    else
+        ym, ys = 0.0, 1.0
+        Y = [y[i] == k ? 1.0 : 0.0 for k in 1:K, i in 1:n]
+    end
+    net = Chain(p, m.layers..., Dense(max(K, 1)))
+    w = initial_weights(net; rng = rng)
+    a = zeros(length(w))
+    b = zeros(length(w))
+    decay = m.weight_decay .* _nn_isweight(net)
+    loss = K == 0 ? 0 : 1
+    step = 0
+    seed = rand(rng, 1:2147483646)
+    tl = Float64[]
+    vl = Float64[]
+    best = w
+    kept = m.epochs
+    Zv = permutedims(Z[:, va])
+    Yv = Y[:, va]
+    for e in 1:m.epochs
+        order = tr[randperm(rng, length(tr))]
+        l, step, seed = _nn_epoch!(w, a, b, Z, Y, order, net.sizes, net.acts, net.drops, loss, m.batch, m.learning_rate, decay, step, seed)
+        isfinite(l) || throw(ArgumentError("NeuralNet: training diverged in epoch $e. Try a smaller learning_rate"))
+        push!(tl, l)
+        if !isempty(va)
+            push!(vl, _nn_loss(net(Zv, w), Yv, loss))
+            if argmin(vl) == e
+                best = w
+                kept = e
+            elseif e - argmin(vl) >= m.patience
+                break
+            end
+        end
+    end
+    _NetState(net, isempty(va) ? w : best, sc, (ym, ys), tl, vl, kept)
+end
+function ml_score(m::NeuralNet, s, X, K)
+    F = s.net(_ml_standard(X, s.scale), s.w)
+    K == 0 ? F .* s.yscale[2] .+ s.yscale[1] : _softmax_rows(F)
+end
+
+# ------------------------------------------------------------------------------- elastic net
+
+# Coordinate descent for ½ Σ w (r - Δb0 - X Δb)² + λ (α|b|₁ + (1 - α)|b|²/2), updating b and the
+# residuals r in place. After each full pass, only the nonzero coefficients are cycled until they
+# settle. Returns the change of the intercept.
+function _enet_cd!(b::Vector{Float64}, r::Vector{Float64}, X::Matrix{Float64}, w::Vector{Float64}, lam::Float64, alpha::Float64, tol::Float64)
+    n, p = size(X)
+    xw = zeros(p)
+    sw = 0.0
+    for i in 1:n
+        sw += w[i]
+    end
+    for j in 1:p
+        s = 0.0
+        for i in 1:n
+            s += w[i] * X[i, j] * X[i, j]
+        end
+        xw[j] = s
+    end
+    b0 = 0.0
+    full = true
+    for it in 1:100000
+        most = 0.0
+        s = 0.0
+        for i in 1:n
+            s += w[i] * r[i]
+        end
+        d = s / sw
+        b0 += d
+        for i in 1:n
+            r[i] -= d
+        end
+        most = sw * d * d
+        for j in 1:p
+            if (full || b[j] != 0.0) && xw[j] > 0.0
+                g = xw[j] * b[j]
+                s = 0.0
+                for i in 1:n
+                    s += w[i] * X[i, j] * r[i]
+                end
+                g += s
+                a = abs(g) - lam * alpha
+                u = a > 0.0 ? (g > 0.0 ? a : -a) / (xw[j] + lam * (1.0 - alpha)) : 0.0
+                d = u - b[j]
+                if d != 0.0
+                    b[j] = u
+                    for i in 1:n
+                        r[i] -= d * X[i, j]
+                    end
+                    most = max(most, xw[j] * d * d)
+                end
+            end
+        end
+        if most < tol
+            full && break
+            full = true
+        else
+            full = false
+        end
+    end
+    b0
+end
+
+# The same problem on the covariances ("covariance updates" of glmnet): A = X'WX and g = X'Wr, with
+# X and r centred by their weighted means, both updated for b. A pass costs p² instead of n p.
+function _gram_cd!(b::Vector{Float64}, g::Vector{Float64}, A::Matrix{Float64}, lam::Float64, alpha::Float64, tol::Float64)
+    p = length(b)
+    full = true
+    for it in 1:1000000
+        most = 0.0
+        for j in 1:p
+            v = A[j, j]
+            if (full || b[j] != 0.0) && v > 0.0
+                s = g[j] + v * b[j]
+                a = abs(s) - lam * alpha
+                u = a > 0.0 ? (s > 0.0 ? a : -a) / (v + lam * (1.0 - alpha)) : 0.0
+                d = u - b[j]
+                if d != 0.0
+                    b[j] = u
+                    for k in 1:p
+                        g[k] -= d * A[k, j]
+                    end
+                    most = max(most, v * d * d)
+                end
+            end
+        end
+        if most < tol
+            full && break
+            full = true
+        else
+            full = false
+        end
+    end
+    nothing
+end
+# (A, g, weighted means of the columns, weighted mean of r) for `_gram_cd!`
+function _gram(X::Matrix{Float64}, w::Vector{Float64}, r::Vector{Float64})
+    n, p = size(X)
+    A = zeros(p, p)
+    g = zeros(p)
+    m = zeros(p)
+    v = zeros(n)
+    sw = 0.0
+    sr = 0.0
+    for i in 1:n
+        sw += w[i]
+        sr += w[i] * r[i]
+    end
+    rbar = sr / sw
+    for j in 1:p
+        s = 0.0
+        for i in 1:n
+            v[i] = w[i] * X[i, j]
+            s += v[i]
+        end
+        m[j] = s / sw
+        t = 0.0
+        for i in 1:n
+            t += v[i] * r[i]
+        end
+        g[j] = t - s * rbar
+        for k in 1:j
+            t = 0.0
+            for i in 1:n
+                t += v[i] * X[i, k]
+            end
+            t -= s * m[k]
+            A[j, k] = t
+            A[k, j] = t
+        end
+    end
+    (A, g, m, rbar)
+end
+# more columns than this: updates on the residuals, `_enet_cd!`
+const _GRAM_MAX = 200
+
+# One λ of the logistic or multinomial fit: the classes in turn, each with a quadratic
+# approximation of its log likelihood (glmnet's partial Newton steps), until nothing changes.
+# E (n × q, flat) holds the linear predictors, B (p × q, flat) the coefficients, b0 the intercepts;
+# q = 1 for two classes. Returns the mean deviance / 2 (log loss).
+function _enet_class!(B::Vector{Float64}, b0::Vector{Float64}, E::Vector{Float64}, X::Matrix{Float64}, y::Vector{Float64}, q::Int,
+                      lam::Float64, alpha::Float64, tol::Float64)
+    n, p = size(X)
+    w = zeros(n)
+    r = zeros(n)
+    b = zeros(p)
+    old = zeros(p)
+    for it in 1:1000
+        most = 0.0
+        for k in 1:q
+            o = (k - 1) * n
+            c = q == 1 ? 2.0 : float(k)
+            for i in 1:n
+                u = 0.0
+                if q == 1
+                    u = 1 / (1 + exp(-E[i]))
+                else
+                    t = E[i]
+                    for l in 2:q
+                        t = max(t, E[(l - 1) * n + i])
+                    end
+                    s = 0.0
+                    for l in 1:q
+                        s += exp(E[(l - 1) * n + i] - t)
+                    end
+                    u = exp(E[o + i] - t) / s
+                end
+                v = max(u * (1.0 - u), 1e-5)
+                w[i] = v / n
+                r[i] = ((y[i] == c ? 1.0 : 0.0) - u) / v
+            end
+            for j in 1:p
+                b[j] = B[(k - 1) * p + j]
+                old[j] = b[j]
+            end
+            d = 0.0
+            if p <= 200
+                A, g, m, d = _gram(X, w, r)
+                _gram_cd!(b, g, A, lam, alpha, 0.1 * tol)
+                for j in 1:p
+                    d -= (b[j] - old[j]) * m[j]
+                end
+            else
+                d = _enet_cd!(b, r, X, w, lam, alpha, 0.1 * tol)
+            end
+            b0[k] += d
+            most = max(most, d * d)
+            for i in 1:n
+                E[o + i] += d
+            end
+            for j in 1:p
+                u = b[j] - old[j]
+                if u != 0.0
+                    B[(k - 1) * p + j] = b[j]
+                    most = max(most, u * u)
+                    for i in 1:n
+                        E[o + i] += u * X[i, j]
+                    end
+                end
+            end
+        end
+        if most < tol
+            break
+        end
+    end
+    loss = 0.0
+    for i in 1:n
+        if q == 1
+            loss += log1pexp(y[i] == 2.0 ? -E[i] : E[i])
+        else
+            t = E[i]
+            for l in 2:q
+                t = max(t, E[(l - 1) * n + i])
+            end
+            s = 0.0
+            for l in 1:q
+                s += exp(E[(l - 1) * n + i] - t)
+            end
+            loss += log(s) + t - E[(floor(Int, y[i]) - 1) * n + i]
+        end
+    end
+    loss / n
+end
+
+struct _EnetState
+    scale
+    lambdas::Vector{Float64}
+    b0::Matrix{Float64}         # outputs × λ
+    B                           # per λ, columns × outputs (standardised scale)
+    cv::Vector{Float64}         # cross-validated loss per λ (empty when λ was given)
+    cvse::Vector{Float64}
+    best::Int
+end
+
+# the largest λ with any nonzero coefficient
+function _enet_lmax(Z, y, K, alpha)
+    n = length(y)
+    q = K == 0 ? [y .- sum(y) / n] : [(u = Float64.(y .== k); u .- sum(u) / n) for k in (K == 2 ? (2:2) : (1:K))]
+    maximum([maximum(abs.(Z' * u)) for u in q]) / n / max(alpha, 1e-3)
+end
+
+# coefficients along `lambdas` (decreasing), warm-started; the path ends early once the fit is
+# (almost) perfect, and later λ keep its last coefficients. Changes of the standardised
+# coefficients below √tol count as converged.
+function _enet_path(Z, y, K, alpha, lambdas, tol)
+    n, p = size(Z)
+    q = K <= 2 ? 1 : K
+    b0 = zeros(q, length(lambdas))
+    B = Any[]
+    if K == 0
+        m = sum(y) / n
+        r = y .- m
+        null = sum(abs2, r) / n
+        b = zeros(p)
+        a = m
+        done = null == 0
+        w = fill(1 / n, n)
+        gram = p <= _GRAM_MAX
+        A, g, _, _ = gram ? _gram(Z, w, r) : (nothing, nothing, nothing, nothing)
+        for l in eachindex(lambdas)
+            if !done
+                if gram
+                    # (the columns of Z have mean 0, so the intercept stays the mean of y)
+                    _gram_cd!(b, g, A, lambdas[l], alpha, tol * null)
+                    r = y .- m .- Z * b
+                else
+                    a += _enet_cd!(b, r, Z, w, lambdas[l], alpha, tol * null)
+                end
+                done = lambdas[l] > 0 && sum(abs2, r) / n < 1e-3 * null
+            end
+            b0[1, l] = a
+            push!(B, reshape(b, p, 1))
+        end
+        return b0, B
+    end
+    share = [count(==(Float64(k)), y) / n for k in 1:K]
+    a = K == 2 ? [log(share[2] / share[1])] : log.(share)
+    E = vec(_same_rows(a, n))
+    b = zeros(p * q)
+    null = -sum(share .* log.(share))
+    done = false
+    for l in eachindex(lambdas)
+        if !done
+            loss = _enet_class!(b, a, E, Z, y, q, lambdas[l], alpha, tol)
+            done = lambdas[l] > 0 && loss < 0.01 * null
+        end
+        b0[:, l] = a
+        push!(B, reshape(b, p, q))
+    end
+    b0, B
+end
+# The classification fit at one λ taken from the path's tolerance to full convergence (a numeric
+# response is fitted that far all along the path, which costs little)
+function _enet_polish(Z, y, K, alpha, path, b0, B, l)
+    K == 0 && return b0, B
+    q = K == 2 ? 1 : K
+    a = b0[:, l]
+    b = vec(B[l])
+    E = vec(Z * B[l] .+ a')
+    # nothing to polish where the path stopped at an almost perfect fit
+    l > 1 && B[l] == B[l - 1] && any(!=(0), b) && return b0, B
+    _enet_class!(b, a, E, Z, y, q, path[l], alpha, 1e-14)
+    b0[:, l] = a
+    B[l] = reshape(b, size(Z, 2), q)
+    b0, B
+end
+function _enet_score(Z, b0, B, K)
+    F = Z * B .+ b0'
+    K == 0 && return F
+    K == 2 || return _softmax_rows(F)
+    p = logistic.(F[:, 1])
+    hcat(1 .- p, p)
+end
+
+function ml_train(m::ElasticNet, X, y, K, rng)
+    0 <= m.alpha <= 1 || throw(ArgumentError("ElasticNet: alpha must be between 0 and 1"))
+    n, p = size(X)
+    sc = _ml_scale(X)
+    Z = _ml_standard(X, sc)
+    top = _enet_lmax(Z, y, K, m.alpha)
+    top = top > 0 ? top : 1.0
+    ratio = n > p ? 1e-4 : 1e-2
+    path = [top * ratio^((i - 1) / max(m.nlambda - 1, 1)) for i in 1:m.nlambda]
+    if m.lambda !== nothing
+        m.lambda >= 0 || throw(ArgumentError("ElasticNet: lambda must not be negative"))
+        path = Float64[path[path .> m.lambda]; m.lambda]
+        b0, B = _enet_path(Z, y, K, m.alpha, path, K == 0 ? 1e-14 : 1e-7)
+        b0, B = _enet_polish(Z, y, K, m.alpha, path, b0, B, length(path))
+        return _EnetState(sc, path, b0, B, Float64[], Float64[], length(path))
+    end
+    b0, B = _enet_path(Z, y, K, m.alpha, path, K == 0 ? 1e-14 : 1e-7)
+    folds = min(m.folds, n)
+    f = _ml_folds(y, K, folds, rng)
+    L = zeros(folds, length(path))
+    for k in 1:folds
+        tr = findall(!=(k), f)
+        te = findall(==(k), f)
+        s = _ml_scale(X[tr, :])
+        K > 0 && length(unique(y[tr])) < K && throw(ArgumentError("ElasticNet: a class has too few rows for $folds folds; use fewer, or give lambda"))
+        c0, C = _enet_path(_ml_standard(X[tr, :], s), y[tr], K, m.alpha, path, K == 0 ? 1e-9 : 1e-7)
+        Zt = _ml_standard(X[te, :], s)
+        for l in eachindex(path)
+            S = _enet_score(Zt, c0[:, l], C[l], K)
+            L[k, l] = K == 0 ? sum(abs2, S[:, 1] .- y[te]) / length(te) : _class_losses(S, y[te])[1]
+        end
+    end
+    cv = [sum(L[:, l]) / folds for l in eachindex(path)]
+    se = [std(L[:, l]) / sqrt(folds) for l in eachindex(path)]
+    b0, B = _enet_polish(Z, y, K, m.alpha, path, b0, B, argmin(cv))
+    _EnetState(sc, path, b0, B, cv, se, argmin(cv))
+end
+ml_score(m::ElasticNet, s, X, K) = _enet_score(_ml_standard(X, s.scale), s.b0[:, s.best], s.B[s.best], K)
+
+"""
+    coef(m), coefnames(m)
+
+Coefficients of a fitted `ElasticNet` in the units of the data, the intercept first: a vector, or
+a matrix with one column per class for more than two classes.
+"""
+function coef(m::MLFit)
+    m.model isa ElasticNet || throw(ArgumentError("coef: a $(lowercase(_ml_name(m.model))) has no coefficients (see `importance`)"))
+    s = m.state
+    B = s.B[s.best] ./ s.scale[2]
+    A = vcat((s.b0[:, s.best] .- B' * s.scale[1])', B)
+    size(A, 2) == 1 ? A[:, 1] : A
+end
+coefnames(m::MLFit) = ["(Intercept)"; m.coding.names]
+
+# ------------------------------------------------------------- nearest neighbours, baseline
+
+# the k nearest columns of A for each column of Q: (indices, distances), k per query
+function _knn_search(A::Matrix{Float64}, Q::Matrix{Float64}, k::Int)
+    p, n = size(A)
+    m = size(Q, 2)
+    idx = zeros(Int, k * m)
+    dist = fill(Inf, k * m)
+    for q in 1:m
+        o = (q - 1) * k
+        for i in 1:n
+            d = 0.0
+            for j in 1:p
+                u = A[j, i] - Q[j, q]
+                d += u * u
+            end
+            if d < dist[o + k]
+                t = k
+                while t > 1 && dist[o + t - 1] > d
+                    dist[o + t] = dist[o + t - 1]
+                    idx[o + t] = idx[o + t - 1]
+                    t -= 1
+                end
+                dist[o + t] = d
+                idx[o + t] = i
+            end
+        end
+    end
+    (idx, sqrt.(dist))
+end
+function _knn_average(idx::Vector{Int}, dist::Vector{Float64}, k::Int, y::Vector{Float64}, K::Int, weighted::Bool)
+    m = div(length(idx), k)
+    S = zeros(m, max(K, 1))
+    for q in 1:m
+        o = (q - 1) * k
+        sw = 0.0
+        exact = dist[o + 1] == 0.0        # with distance weights, exact matches decide alone
+        for t in 1:k
+            w = 1.0
+            if weighted
+                w = exact ? (dist[o + t] == 0.0 ? 1.0 : 0.0) : 1.0 / dist[o + t]
+            end
+            sw += w
+            if K == 0
+                S[q, 1] += w * y[idx[o + t]]
+            else
+                S[q, floor(Int, y[idx[o + t]])] += w
+            end
+        end
+        for c in 1:max(K, 1)
+            S[q, c] /= sw
+        end
+    end
+    S
+end
+function ml_train(m::KNN, X, y, K, rng)
+    1 <= m.k <= length(y) || throw(ArgumentError("KNN: k must be between 1 and the number of rows ($(length(y)))"))
+    m.weights in (:uniform, :distance) || throw(ArgumentError("KNN: weights must be :uniform or :distance"))
+    sc = _ml_scale(X)
+    (sc, permutedims(_ml_standard(X, sc)), y)
+end
+function ml_score(m::KNN, s, X, K)
+    idx, d = _knn_search(s[2], permutedims(_ml_standard(X, s[1])), m.k)
+    _knn_average(idx, d, m.k, s[3], K, m.weights === :distance)
+end
+
+ml_train(::Baseline, X, y, K, rng) = K == 0 ? [sum(y) / length(y)] : [count(==(Float64(k)), y) / length(y) for k in 1:K]
+ml_score(::Baseline, s, X, K) = _same_rows(s, size(X, 1))
+# n rows, each equal to v
+_same_rows(v, n) = ones(n) * v'
+
+# ------------------------------------------------------------------ clusters and components
+
+# k-means++ starting centres (Arthur & Vassilvitskii 2007); u: k uniform random numbers
+function _km_seed(A::Matrix{Float64}, k::Int, u::Vector{Float64})
+    p, n = size(A)
+    C = zeros(p, k)
+    d = fill(Inf, n)
+    pick = min(n, 1 + floor(Int, u[1] * n))
+    for c in 1:k
+        if c > 1
+            s = 0.0
+            for i in 1:n
+                s += d[i]
+            end
+            t = u[c] * s
+            pick = n
+            s = 0.0
+            for i in 1:n
+                s += d[i]
+                if s >= t && d[i] > 0.0
+                    pick = i
+                    break
+                end
+            end
+        end
+        for j in 1:p
+            C[j, c] = A[j, pick]
+        end
+        for i in 1:n
+            s = 0.0
+            for j in 1:p
+                s += (A[j, i] - C[j, c]) * (A[j, i] - C[j, c])
+            end
+            d[i] = min(d[i], s)
+        end
+    end
+    C
+end
+# Lloyd's algorithm: (centres, cluster of each column of A, within-cluster sum of squares).
+# maxit = 0 only assigns.
+function _km_lloyd(A::Matrix{Float64}, C0::Matrix{Float64}, maxit::Int)
+    C = copy(C0)
+    p, n = size(A)
+    k = size(C, 2)
+    z = zeros(Int, n)
+    m = zeros(k)
+    wss = 0.0
+    it = 0
+    while true
+        changed = false
+        wss = 0.0
+        for i in 1:n
+            best = Inf
+            b = 1
+            for c in 1:k
+                s = 0.0
+                for j in 1:p
+                    s += (A[j, i] - C[j, c]) * (A[j, i] - C[j, c])
+                end
+                if s < best
+                    best = s
+                    b = c
+                end
+            end
+            wss += best
+            if z[i] != b
+                z[i] = b
+                changed = true
+            end
+        end
+        if !changed || it >= maxit
+            break
+        end
+        it += 1
+        for c in 1:k
+            m[c] = 0.0
+        end
+        for i in 1:n
+            m[z[i]] += 1.0
+        end
+        for c in 1:k
+            if m[c] > 0.0             # an empty cluster keeps its centre
+                for j in 1:p
+                    C[j, c] = 0.0
+                end
+            end
+        end
+        for i in 1:n
+            for j in 1:p
+                C[j, z[i]] += A[j, i] / m[z[i]]
+            end
+        end
+    end
+    (C, z, wss)
+end
+
+struct _KMeansState
+    scale
+    centres::Matrix{Float64}    # features × clusters, standardised
+    cluster::Vector{Int}
+    within::Float64
+    total::Float64
+end
+_unit_scale(p) = (zeros(p), ones(p))
+function ml_train(m::KMeans, X, y, K, rng)
+    n, p = size(X)
+    1 <= m.k <= n || throw(ArgumentError("KMeans: k must be between 1 and the number of rows ($n)"))
+    sc = m.standardize ? _ml_scale(X) : _unit_scale(p)
+    A = permutedims(_ml_standard(X, sc))
+    best = nothing
+    for r in 1:max(m.restarts, 1)
+        t = _km_lloyd(A, _km_seed(A, m.k, rand(rng, m.k)), m.maxiter)
+        (best === nothing || t[3] < best[3]) && (best = t)
+    end
+    # clusters numbered from the largest to the smallest
+    o = sortperm([-count(==(c), best[2]) for c in 1:m.k])
+    C = best[1][:, o]
+    _KMeansState(sc, C, _km_lloyd(A, C, 0)[2], best[3], sum(abs2, A .- sum(A; dims = 2) ./ n))
+end
+ml_score(m::KMeans, s, X, K) = _km_lloyd(permutedims(_ml_standard(X, s.scale)), s.centres, 0)[2]
+
+struct _PCAState
+    scale
+    loadings::Matrix{Float64}   # columns × k
+    variance::Vector{Float64}   # of every component
+end
+function ml_train(m::PCA, X, y, K, rng)
+    n, p = size(X)
+    1 <= m.k <= min(n - 1, p) || throw(ArgumentError("PCA: k must be between 1 and $(min(n - 1, p)) here"))
+    sc = _ml_scale(X)
+    m.standardize || (sc = (sc[1], ones(p)))
+    s = svd(_ml_standard(X, sc))
+    V = s.V[:, 1:m.k]
+    for j in 1:m.k
+        # the largest loading is positive
+        V[argmax(abs.(V[:, j])), j] < 0 && (V[:, j] = -V[:, j])
+    end
+    _PCAState(sc, V, s.S .^ 2 ./ (n - 1))
+end
+ml_score(m::PCA, s, X, K) = _ml_standard(X, s.scale) * s.loadings
+
+# --------------------------------------------------------------------------------- importance
+
+"""
+    importance(m)
+    importance(m, df; repeats = 5, rng), m |> importance(df)
+
+How much each predictor contributes, as a data frame, largest first. Without data: for trees,
+forests and boosting, the share of the total improvement of the splits on it (indicator columns of
+a text column together); for the elastic net, the share of the absolute standardised coefficients.
+With data, for any model: how much worse the predictions get (RMSE, or log loss) when the values
+of that predictor are shuffled.
+"""
+importance(m::MLFit) = _importance(m)
+function _importance(m::MLFit)
+    v = _ml_raw_importance(m.model, m)
+    g = zeros(length(m.coding.labels))
+    for j in eachindex(v)
+        g[m.coding.groups[j]] += v[j]
+    end
+    s = sum(g)
+    s > 0 && (g = g ./ s)
+    o = sortperm(-g)
+    DataFrame(variable = m.coding.labels[o], importance = g[o])
+end
+_ml_raw_importance(::Union{DecisionTree, RandomForest, GradientBoosting}, m) = _trees_gain(m.state.trees, size(m.X, 2))
+_ml_raw_importance(::ElasticNet, m) = vec(sum(abs.(m.state.B[m.state.best]); dims = 2))
+_ml_raw_importance(model, m) = throw(ArgumentError("importance: a $(lowercase(_ml_name(model))) has no built-in importance. Give data to measure it by shuffling: `m |> importance(test)`"))
+function importance(m::MLFit, df::DataFrame; repeats = 5, rng = default_rng())
+    X, y = _ml_evaldata(m, df)
+    K = _ml_K(m)
+    loss = X -> (S = ml_score(m.model, m.state, X, K); K == 0 ? _rmse(S[:, 1], y) : _class_losses(S, y)[1])
+    base = loss(X)
+    n = length(y)
+    g = zeros(length(m.coding.labels))
+    se = zeros(length(g))
+    for t in eachindex(g)
+        cols = findall(==(t), m.coding.groups)
+        d = Float64[]
+        for r in 1:repeats
+            Z = X
+            Z[:, cols] = X[randperm(rng, n), cols]
+            push!(d, loss(Z) - base)
+        end
+        g[t] = sum(d) / repeats
+        se[t] = repeats > 1 ? std(d) / sqrt(repeats) : NaN
+    end
+    o = sortperm(-g)
+    DataFrame(variable = m.coding.labels[o], importance = g[o], se = se[o])
+end
+importance(df::DataFrame; kw...) = m -> importance(m, df; kw...)
+
+# ------------------------------------------------------------------------------------ display
+
+_ml_task(m::MLFit) = m.y === nothing ? "" : m.classes === nothing ? "regression" : "classification, $(length(m.classes)) classes"
+
+_metric_items(ui, r) = String[_sty(ui, string(k) * " "; color = _UI_KEY) * _fixed(r[k], 3) for k in keys(r)]
+
+# (heading, items) describing the fit, by model
+_ml_facts(model, m, ui) = nothing
+function _ml_facts(::RandomForest, m, ui)
+    S, seen = m.state.oob
+    isempty(seen) && return nothing
+    ("Out-of-bag performance", _metric_items(ui, _ml_metrics(S[seen, :], m.y[seen], _ml_K(m))))
+end
+function _ml_facts(::GradientBoosting, m, ui)
+    s = m.state
+    it = [_sty(ui, "rounds "; color = _UI_KEY) * string(s.rounds)]
+    nm = m.classes === nothing ? "rmse" : "logloss"
+    s.rounds > 0 && push!(it, _sty(ui, "training $nm "; color = _UI_KEY) * _sig(s.train[s.rounds], 3))
+    isempty(s.valid) || push!(it, _sty(ui, "validation $nm "; color = _UI_KEY) * _sig(s.valid[s.rounds], 3))
+    ("Training", it)
+end
+function _ml_facts(::NeuralNet, m, ui)
+    s = m.state
+    it = [_sty(ui, "weights "; color = _UI_KEY) * string(length(s.w)), _sty(ui, "epochs "; color = _UI_KEY) * string(s.epoch)]
+    s.epoch > 0 && push!(it, _sty(ui, "training loss "; color = _UI_KEY) * _sig(s.train[s.epoch], 3))
+    isempty(s.valid) || push!(it, _sty(ui, "validation loss "; color = _UI_KEY) * _sig(s.valid[s.epoch], 3))
+    ("Training", it)
+end
+_ml_facts(::DecisionTree, m, ui) = ("Tree", [_sty(ui, "leaves "; color = _UI_KEY) * string(count(==(0), m.state.trees.feat))])
+function _ml_facts(::ElasticNet, m, ui)
+    s = m.state
+    B = s.B[s.best]
+    nz = count([any(!=(0), B[j, :]) for j in 1:size(B, 1)])
+    ("Penalty", [_sty(ui, "λ "; color = _UI_KEY) * _sig(s.lambdas[s.best], 3) * (isempty(s.cv) ? "" : " (cross-validated)"),
+                 _sty(ui, "nonzero coefficients "; color = _UI_KEY) * "$nz of $(size(B, 1))"])
+end
+function _ml_facts(::KMeans, m, ui)
+    s = m.state
+    ("Clusters", [_sty(ui, "sizes "; color = _UI_KEY) * join([string(count(==(c), s.cluster)) for c in 1:m.model.k], ", "),
+                  _sty(ui, "between / total "; color = _UI_KEY) * _fixed(1 - s.within / s.total, 3)])
+end
+function _ml_facts(::PCA, m, ui)
+    v = m.state.variance ./ sum(m.state.variance)
+    ("Share of variance", [_sty(ui, "PC$j "; color = _UI_KEY) * _fixed(v[j], 3) for j in 1:m.model.k])
+end
+
+function _mlfit_text(ui::_UI, m::MLFit)
+    b = IOBuffer()
+    t = _ml_task(m)
+    println(b, _sty(ui, _ml_name(m.model); bold = true, color = _UI_HEAD), t == "" ? "" : _sty(ui, " · " * t; color = _UI_KEY))
+    f = m.coding.formula
+    f === nothing || f.lhs === nothing || println(b, _ui_key(ui, "Formula"), _ml_label(f.lhs), " ~ ", _clip(join(m.coding.labels, " + "), 90))
+    print(b, _ui_key(ui, "Data"), size(m.X, 1), " rows, ", size(m.X, 2), size(m.X, 2) == 1 ? " input column" : " input columns")
+    st = _ml_settings(m.model)
+    isempty(st) || print(b, "\n", _ui_key(ui, "Settings"), join(st, ", "))
+    if m.tuning !== nothing
+        u = m.tuning
+        print(b, "\n", _ui_key(ui, "Tuned"), join(["$k = $(u.combos[u.best][k])" for k in u.params], ", "), ", from ", length(u.combos), " by ", u.metric)
+    end
+    x = _ml_facts(m.model, m, ui)
+    if x !== nothing
+        print(b, "\n", _section(ui, x[1], 60), "\n", _ui_items(ui, x[2], 76))
+    end
+    String(take!(b))
+end
+_clip(s, n) = length(s) <= n ? s : first(s, n - 1) * "…"
+Base.show(io::IO, m::MLFit) = print(io, _mlfit_text(_ui_plain(), m))
+_show_plain(io, m::MLFit) = print(io, _mlfit_text(_ui_display(), m))
+
+function _comparison_text(ui::_UI, c::ModelComparison)
+    o = _ml_order(c)
+    cols = [String[_fixed(_fmean(c.values[i][:, j]), 3) * _sty(ui, " ± " * _fixed(_fse(c.values[i][:, j]), 3); color = _UI_KEY) for i in o] for j in 1:length(c.metrics)]
+    folds = size(c.values[1], 1)
+    _sty(ui, "$folds-fold cross-validation"; bold = true, color = _UI_HEAD) * _sty(ui, " · mean ± standard error over folds"; color = _UI_KEY) * "\n" *
+        _table(ui, c.names[o], [String[string(k) for k in c.metrics]], cols, fill(:r, length(c.metrics)))
+end
+Base.show(io::IO, c::ModelComparison) = print(io, _comparison_text(_ui_plain(), c))
+_show_plain(io, c::ModelComparison) = print(io, _comparison_text(_ui_display(), c))
+
+function _confusion_text(ui::_UI, c::ConfusionMatrix)
+    k = length(c.classes)
+    nm = String[string(x) for x in c.classes]
+    cols = [String[(s = string(Int(c.counts[i, j])); i == j ? _sty(ui, s; bold = true, color = _UI_GOOD) : c.counts[i, j] > 0 ? _sty(ui, s; color = _UI_WARN) : s) for i in 1:k] for j in 1:k]
+    _sty(ui, "Confusion matrix"; bold = true, color = _UI_HEAD) * _sty(ui, " · truth in rows, prediction in columns"; color = _UI_KEY) * "\n" *
+        _table(ui, nm, [nm], cols, fill(:r, k))
+end
+Base.show(io::IO, c::ConfusionMatrix) = print(io, _confusion_text(_ui_plain(), c))
+_show_plain(io, c::ConfusionMatrix) = print(io, _confusion_text(_ui_display(), c))
+
+function Base.show(io::IO, t::TuningResult)
+    print(io, "Tuning of ", nameof(typeof(t.model)), " over ", length(t.combos), " settings by ", t.metric, ": best ",
+          join(["$k = $(t.combos[t.best][k])" for k in t.params], ", "), " (", _fixed(t.means[t.best], 3), " ± ", _fixed(t.ses[t.best], 3), ")")
+end
+
+# -------------------------------------------------------------------------------------- plots
+
+"""
+    plot(m), m |> plot
+    plot(m, df)
+
+What a fitted model has to show: the tree (`DecisionTree`), importance (`RandomForest`), the loss
+by round or epoch (`GradientBoosting`, `NeuralNet`), coefficient paths (`ElasticNet`), clusters on
+the first two principal components (`KMeans`), scores (`PCA`). With data, predictions against
+the truth: a scatter for regression, the confusion matrix for classification.
+"""
+plot(m::MLFit; kw...) = _ml_plot(m.model, m; kw...)
+function plot(m::MLFit, df::DataFrame; kw...)
+    m.classes === nothing || return _confusion_plot(_confusion_of(m, df); kw...)
+    X, y = _ml_evaldata(m, df)
+    f = ml_score(m.model, m.state, X, 0)[:, 1]
+    lo, hi = min(minimum(y), minimum(f)), max(maximum(y), maximum(f))
+    p = _lines(_EMPTY_PLOT, [lo, hi], [lo, hi]; color = _PLOT_MUTED, linestyle = :dash, linewidth = 1.2)
+    _scatter(p, f, y; color = 1, alpha = 0.6, (; title = _ml_name(m.model), xlabel = "predicted", ylabel = _ml_label(m.coding.formula.lhs), legend = false, kw...)...)
+end
+
+_ml_plot(model, m; kw...) = throw(ArgumentError("plot: a $(lowercase(_ml_name(model))) has nothing to draw by itself. Give data to see its predictions: `plot(m, df)`"))
+_ml_plot(::RandomForest, m; kw...) = _importance_plot(_importance(m); (; title = "Importance", kw...)...)
+
+"""
+    importanceplot(m), importanceplot(importance(m, df)); top = 20
+
+The predictors by importance, largest at the top.
+"""
+importanceplot(m::MLFit; kw...) = _importance_plot(_importance(m); (; title = "Importance", kw...)...)
+importanceplot(df::DataFrame; kw...) = _importance_plot(df; kw...)
+function _importance_plot(d::DataFrame; top = 20, color = 1, kw...)
+    k = min(top, nrow(d))
+    v = Float64.(d.importance[1:k])
+    y = Float64[k - i + 1 for i in 1:k]
+    p = _layer(_EMPTY_PLOT, [_series(:rect, min.(v, 0.0), y .- 0.36; x2 = max.(v, 0.0), y2 = y .+ 0.36, color = color, width = 1)])
+    if hasproperty(d, :se) && !any(isnan, d.se[1:k])
+        s = d.se[1:k]
+        p = _layer(p, [_series(:segments, v .- s, y; x2 = v .+ s, y2 = y, color = _PLOT_INK, width = 1.5)])
+    end
+    _layer(p, []; (; yticks = reverse(d.variable[1:k]), ylims = (0.4, k + 0.6), xlabel = hasproperty(d, :se) ? "loss added by shuffling" : "importance", height = 120 + 26 * k, legend = false, kw...)...)
+end
+
+function _history_plot(train, valid, kept, xlabel, ylabel; kw...)
+    p = _lines(_EMPTY_PLOT, 1:length(train), train; color = 1, label = "training")
+    if !isempty(valid)
+        p = _lines(p, 1:length(valid), valid; color = 2, label = "validation")
+        p = _vline(p, kept)
+    end
+    _layer(p, []; (; xlabel = xlabel, ylabel = ylabel, legend = !isempty(valid), kw...)...)
+end
+_ml_plot(::GradientBoosting, m; kw...) = _history_plot(m.state.train, m.state.valid, m.state.rounds, "round", m.classes === nothing ? "RMSE" : "log loss"; (; title = "Boosting", kw...)...)
+_ml_plot(::NeuralNet, m; kw...) = _history_plot(m.state.train, m.state.valid, m.state.epoch, "epoch", m.classes === nothing ? "half squared error (standardised)" : "log loss"; (; title = "Learning curve", kw...)...)
+
+function _ml_plot(::ElasticNet, m; class = nothing, kw...)
+    s = m.state
+    k = class === nothing ? 1 : findfirst(==(class), m.classes)
+    k === nothing && throw(ArgumentError("plot: $(repr(class)) is not one of the classes $(repr(m.classes))"))
+    k = size(s.B[1], 2) == 1 ? 1 : k
+    use = findall(s.lambdas .> 0)
+    x = log10.(s.lambdas[use])
+    P = [s.B[l][j, k] for l in use, j in 1:length(m.coding.names)]
+    last = P[end, :]
+    # the largest coefficients at the end of the path get a colour and a label
+    named = sortperm(-abs.(last))[1:min(6, length(last))]
+    p = _EMPTY_PLOT
+    for j in 1:length(last)
+        j in named || any(!=(0), P[:, j]) && (p = _lines(p, x, P[:, j]; color = _PLOT_MUTED, linewidth = 1, alpha = 0.6))
+    end
+    for (i, j) in enumerate(named)
+        p = _lines(p, x, P[:, j]; color = i, label = m.coding.names[j])
+    end
+    s.lambdas[s.best] > 0 && (p = _vline(p, log10(s.lambdas[s.best])))
+    t = "Coefficient paths" * (size(s.B[1], 2) > 1 ? ", class $(m.classes[k])" : "")
+    _layer(p, []; (; title = t, xlabel = "log10(λ)", ylabel = "coefficient (standardised)", kw...)...)
+end
+
+# points coloured by group, with a legend
+function _group_scatter(p, x, y, g; alpha = 0.75)
+    lv = sort(unique(g))
+    for (k, l) in enumerate(lv)
+        i = findall(==(l), g)
+        p = _scatter(p, x[i], y[i]; color = k, alpha = alpha, label = string(l))
+    end
+    p
+end
+function _pc_labels(v)
+    r = round.(Int, 100 .* v ./ sum(v))
+    "PC1 ($(r[1])%)", length(v) > 1 ? "PC2 ($(r[2])%)" : ""
+end
+function _ml_plot(::KMeans, m; kw...)
+    s = m.state
+    size(m.X, 2) > 1 || throw(ArgumentError("plot: clusters are drawn on two principal components, which need two columns"))
+    q = ml_train(PCA(2; standardize = m.model.standardize), m.X, nothing, 0, nothing)
+    S = _ml_standard(m.X, q.scale) * q.loadings
+    a, b = _pc_labels(q.variance)
+    C = s.centres' * q.loadings
+    m.model.standardize || (C = (s.centres' .- q.scale[1]') * q.loadings)
+    p = _group_scatter(_EMPTY_PLOT, S[:, 1], S[:, 2], ["cluster $c" for c in s.cluster]; alpha = 0.6)
+    p = _scatter(p, C[:, 1], C[:, 2]; color = _PLOT_INK, markersize = 6, alpha = 1.0, label = "centres")
+    _layer(p, []; (; title = "Clusters", xlabel = a, ylabel = b, kw...)...)
+end
+function _ml_plot(::PCA, m; groups = nothing, kw...)
+    m.model.k > 1 || throw(ArgumentError("plot: PCA scores are drawn for two components; fit PCA(2)"))
+    s = m.state
+    S = _ml_standard(m.X, s.scale) * s.loadings
+    a, b = _pc_labels(s.variance)
+    if groups !== nothing
+        length(groups) == size(S, 1) || throw(DimensionMismatch("plot: groups must have one value per row used in the fit ($(size(S, 1)))"))
+    end
+    p = groups === nothing ? _scatter(_EMPTY_PLOT, S[:, 1], S[:, 2]; color = 1, alpha = 0.6) : _group_scatter(_EMPTY_PLOT, S[:, 1], S[:, 2], groups; alpha = 0.6)
+    # loadings, scaled to the scores
+    V = s.loadings
+    r = 0.9 * minimum([maximum(abs.(S[:, j])) / maximum(abs.(V[:, j])) for j in 1:2])
+    k = size(V, 1)
+    if k <= 12
+        p = _layer(p, [_series(:segments, zeros(k), zeros(k); x2 = r .* V[:, 1], y2 = r .* V[:, 2], color = _PLOT_INK, width = 1.5)])
+        p = _text(p, r .* V[:, 1], r .* V[:, 2], m.coding.names; color = _PLOT_INK)
+    end
+    _layer(p, []; (; title = "Principal components", xlabel = a, ylabel = b, kw...)...)
+end
+
+function _ml_plot(::DecisionTree, m; kw...)
+    t = m.state.trees
+    n = length(t.feat)
+    xs = zeros(n)
+    ys = zeros(n)
+    leaf = 0
+    # depth first, leaves from left to right; a node sits midway between its children
+    todo = [1]
+    order = Int[]
+    while !isempty(todo)
+        q = pop!(todo)
+        push!(order, q)
+        if t.feat[q] > 0
+            ys[t.left[q]] = ys[q] - 1
+            ys[t.right[q]] = ys[q] - 1
+            push!(todo, t.right[q])
+            push!(todo, t.left[q])
+        else
+            leaf += 1
+            xs[q] = leaf
+        end
+    end
+    for q in reverse(order)
+        t.feat[q] > 0 && (xs[q] = (xs[t.left[q]] + xs[t.right[q]]) / 2)
+    end
+    p = _EMPTY_PLOT
+    inner = findall(t.feat .> 0)
+    if !isempty(inner)
+        l = t.left[inner]
+        r = t.right[inner]
+        # (a line down to another split stops above its label)
+        ends = [ys[q] + (t.feat[q] > 0 ? 0.26 : 0.0) for q in vcat(l, r)]
+        p = _layer(p, [_series(:segments, vcat(xs[l], xs[l], xs[r]), vcat(ys[inner], ys[inner], ys[inner]);
+                               x2 = vcat(xs[r], xs[l], xs[r]), y2 = vcat(ys[inner], ends), color = _PLOT_MUTED, width = 1.5)])
+        two = Dict(fac.key * ": " * string(fac.levels[2]) => fac.key * " = " * string(fac.levels[1]) for facs in (m.coding.terms === nothing ? [] : m.coding.terms) for fac in facs if length(facs) == 1 && fac.levels !== nothing && !fac.full)
+        lab = String[]
+        for q in inner
+            nm = m.coding.names[t.feat[q]]
+            # an indicator column is 0 on the left
+            push!(lab, haskey(two, nm) ? two[nm] : occursin(": ", nm) ? replace(nm, ": " => " ≠ ") : nm * " ≤ " * _sig(t.thr[q], 3))
+        end
+        p = _layer(p, [_series(:label, xs[inner], ys[inner] .+ 0.13; text = lab, color = _PLOT_INK, width = 11)])
+    end
+    ends = findall(t.feat .== 0)
+    K = _ml_K(m)
+    val = K == 0 ? [_sig(t.val[q] + m.state.base, 3) for q in ends] : [string(m.classes[argmax(t.val[((q - 1) * K + 1):(q * K)])]) for q in ends]
+    if K == 0
+        p = _layer(p, [_series(:scatter, xs[ends], ys[ends]; color = 1, width = 5)])
+    else
+        for k in 1:K
+            i = [q for q in ends if argmax(t.val[((q - 1) * K + 1):(q * K)]) == k]
+            isempty(i) || (p = _layer(p, [_series(:scatter, xs[i], ys[i]; color = k, width = 5)]))
+        end
+    end
+    p = _layer(p, [_series(:label, xs[ends], ys[ends] .- 0.17; text = val, color = _PLOT_INK, width = 11),
+                   _series(:label, xs[ends], ys[ends] .- 0.33; text = ["n = $(t.count[q])" for q in ends], color = _PLOT_TEXT, width = 9)])
+    d = -minimum(ys)
+    _layer(p, []; (; title = "Decision tree (left: the condition holds)", xaxis = false, yaxis = false, xlims = (0.4, max(leaf, 1) + 0.6), ylims = (-d - 0.5, 0.35),
+                   legend = false, width = max(640, 90 * leaf), height = max(260, 95 * (Int(d) + 1)), kw...)...)
+end
+
+plot(c::ConfusionMatrix; kw...) = _confusion_plot(c; kw...)
+function _confusion_plot(c::ConfusionMatrix; color = 1, kw...)
+    k = length(c.classes)
+    p = _EMPTY_PLOT
+    for i in 1:k
+        total = sum(c.counts[i, :])
+        for j in 1:k
+            a = total > 0 ? c.counts[i, j] / total : 0.0
+            p = _layer(p, [_series(:rect, [j - 0.5], [k - i + 0.5]; x2 = [j + 0.5], y2 = [k - i + 1.5], color = color, alpha = 0.04 + 0.7 * a, width = 1)])
+        end
+    end
+    xs = Float64[j for i in 1:k for j in 1:k]
+    ys = Float64[k - i + 1 for i in 1:k for j in 1:k]
+    p = _layer(p, [_series(:label, xs, ys; text = [string(Int(c.counts[i, j])) for i in 1:k for j in 1:k], color = _PLOT_INK, width = 14)])
+    nm = String[string(x) for x in c.classes]
+    _layer(p, []; (; title = "Confusion matrix", xlabel = "predicted", ylabel = "truth", xticks = nm, yticks = reverse(nm), xlims = (0.5, k + 0.5),
+                   ylims = (0.5, k + 0.5), legend = false, width = 200 + 90 * k, height = 130 + 70 * k, kw...)...)
+end
+
+plot(r::ROC; kw...) = plot(_lines(_EMPTY_PLOT, [0, 1], [0, 1]; color = _PLOT_MUTED, linestyle = :dash, linewidth = 1.2), r;
+                           (; color = 1, title = "ROC curve", xlabel = "false positive rate", ylabel = "true positive rate", width = 460, height = 440, kw...)...)
+plot(p::Plot, r::ROC; label = "", kw...) = _lines(p, r.fpr, r.tpr; label = (label == "" ? "" : label * ", ") * "AUC " * _fixed(r.auc, 3), kw...)
+
+# mean ± standard error of one metric (default: the first), with the folds as points
+function plot(c::ModelComparison; metric = c.metrics[1], kw...)
+    j = findfirst(==(metric), collect(c.metrics))
+    j === nothing && throw(ArgumentError("plot: metric must be one of $(join([string(m) for m in c.metrics], ", "))"))
+    a = [_fmean(v[:, j]) for v in c.values]
+    o = sortperm(_ml_higher(metric) ? a : -a)           # best at the top
+    k = length(o)
+    xs = Float64[]
+    ys = Float64[]
+    for (r, i) in enumerate(o)
+        append!(xs, c.values[i][:, j])
+        append!(ys, fill(Float64(r), size(c.values[i], 1)))
+    end
+    s = [_fse(c.values[i][:, j]) for i in o]
+    p = _scatter(_EMPTY_PLOT, xs, ys; color = _PLOT_MUTED, alpha = 0.5, markersize = 3, label = "fold")
+    p = _layer(p, [_series(:segments, a[o] .- s, 1:k; x2 = a[o] .+ s, y2 = 1:k, color = 1, width = 3)])
+    p = _scatter(p, a[o], 1:k; color = 1, alpha = 1.0, markersize = 5.5, label = "mean ± standard error")
+    _layer(p, []; (; title = "$(size(c.values[1], 1))-fold cross-validation", xlabel = string(metric), yticks = c.names[o], ylims = (0.4, k + 0.6),
+                   height = 150 + 36 * k, kw...)...)
+end
+
+# one setting: its curve; two: a curve for each value of the second
+function plot(t::TuningResult; kw...)
+    a = t.params[1]
+    all(c -> c[a] isa Real, t.combos) || throw(ArgumentError("plot: the first setting tuned must be a number to be the x axis"))
+    length(t.params) <= 2 || throw(ArgumentError("plot: at most two settings can be drawn; use DataFrame(tuning(m))"))
+    p = _EMPTY_PLOT
+    groups = length(t.params) == 2 ? unique([c[t.params[2]] for c in t.combos]) : [nothing]
+    for (k, g) in enumerate(groups)
+        i = g === nothing ? collect(eachindex(t.combos)) : findall(c -> c[t.params[2]] == g, t.combos)
+        x = Float64[t.combos[q][a] for q in i]
+        i = i[sortperm(x)]
+        x = sort(x)
+        g === nothing && (p = band(p, x, t.means[i] .- t.ses[i], t.means[i] .+ t.ses[i]; color = k, alpha = 0.15))
+        p = _lines(p, x, t.means[i]; color = k, label = g === nothing ? "" : "$(t.params[2]) = $g")
+        p = _scatter(p, x, t.means[i]; color = k)
+    end
+    b = t.combos[t.best]
+    p = _scatter(p, [b[a]], [t.means[t.best]]; color = _PLOT_INK, markersize = 6, alpha = 1.0, label = "chosen")
+    _layer(p, []; (; title = "Tuning by cross-validation", xlabel = string(a), ylabel = string(t.metric), kw...)...)
+end
+
+"""
+    partialplot(m, df, :x; class, points = 40), m |> partialplot(df, :x)
+
+Partial dependence: the mean prediction over the rows of `df` with column `x` set to each value of
+a grid (for classification, the mean probability of `class`, default every class or, of two, the
+second). At most 500 rows are used, evenly spaced through `df`.
+"""
+function partialplot(m::MLFit, df::DataFrame, s::Symbol; class = nothing, points = 40, kw...)
+    c = m.coding
+    c.formula === nothing && throw(ArgumentError("partialplot: the model was fitted to a matrix"))
+    s in _rhs_syms(c.formula) || throw(ArgumentError("partialplot: $s is not a predictor of the model"))
+    d = df[_mf_rows(df, _rhs_syms(c.formula), "partialplot"), :]
+    n = nrow(d)
+    n > 500 && (d = d[[1 + div((i - 1) * n, 500) for i in 1:500], :])
+    v = d[!, s]
+    num = _isnumeric(v) && !(v[1] isa Bool)
+    grid = num ? (lo = Float64(minimum(v)); hi = Float64(maximum(v)); [lo + (hi - lo) * (i - 1) / (points - 1) for i in 1:points]) : sort(unique(v))
+    K = _ml_K(m)
+    M = zeros(length(grid), max(K, 1))
+    for i in eachindex(grid)
+        d[!, s] = fill(grid[i], nrow(d))
+        S = ml_score(m.model, m.state, _ml_newX(c, d), K)
+        M[i, :] = vec(sum(S; dims = 1)) ./ nrow(d)
+    end
+    ks = K == 0 ? [1] : class !== nothing ? [findfirst(==(class), m.classes)] : K == 2 ? [2] : collect(1:K)
+    ks[1] === nothing && throw(ArgumentError("partialplot: $(repr(class)) is not one of the classes $(repr(m.classes))"))
+    p = _EMPTY_PLOT
+    for k in ks
+        lab = K > 2 && length(ks) > 1 ? string(m.classes[k]) : ""
+        p = num ? _lines(p, grid, M[:, k]; color = length(ks) > 1 ? k : 1, label = lab) : _scatter(p, 1:length(grid), M[:, k]; color = length(ks) > 1 ? k : 1, label = lab, markersize = 5.5)
+    end
+    yl = K == 0 ? _ml_label(c.formula.lhs) : length(ks) == 1 ? "P($(m.classes[ks[1]]))" : "probability"
+    num || (p = _layer(p, []; xticks = [string(g) for g in grid], xlims = (0.5, length(grid) + 0.5)))
+    _layer(p, []; (; title = "Partial dependence", xlabel = string(s), ylabel = yl, kw...)...)
+end
+partialplot(df::DataFrame, s::Symbol; kw...) = m -> partialplot(m, df, s; kw...)
+
+"""
+    boundaryplot(m, df; grid = 80), m |> boundaryplot(df)
+
+The regions a classifier with two numeric predictors gives to each class, with the rows of `df`.
+"""
+function boundaryplot(m::MLFit, df::DataFrame; grid = 80, kw...)
+    c = m.coding
+    ok = m.classes !== nothing && c.formula !== nothing && length(c.labels) == 2 && all(t -> length(t) == 1 && t[1].levels === nothing && t[1].src isa Symbol, c.terms)
+    ok || throw(ArgumentError("boundaryplot: needs a classifier with exactly two numeric predictors"))
+    X, y = _ml_evaldata(m, df)
+    a, b = c.formula.rhs
+    x1, x2 = extrema(X[:, 1])
+    y1, y2 = extrema(X[:, 2])
+    dx = 0.05 * (x2 - x1)
+    dy = 0.05 * (y2 - y1)
+    x1, x2, y1, y2 = x1 - dx, x2 + dx, y1 - dy, y2 + dy
+    hx = (x2 - x1) / grid
+    hy = (y2 - y1) / grid
+    G = zeros(grid * grid, 2)
+    for j in 1:grid
+        G[((j - 1) * grid + 1):(j * grid), 1] = [x1 + (i - 0.5) * hx for i in 1:grid]
+        G[((j - 1) * grid + 1):(j * grid), 2] = fill(y1 + (j - 0.5) * hy, grid)
+    end
+    z = _row_argmax(ml_score(m.model, m.state, G, _ml_K(m)))
+    p = _EMPTY_PLOT
+    for k in eachindex(m.classes)
+        # runs of cells of one class along each row, as one rectangle each
+        l = Float64[]
+        r = Float64[]
+        q = Float64[]
+        for j in 1:grid
+            i = 1
+            while i <= grid
+                e = i
+                if z[(j - 1) * grid + i] == k
+                    while e < grid && z[(j - 1) * grid + e + 1] == k
+                        e += 1
+                    end
+                    push!(l, x1 + (i - 1) * hx)
+                    push!(r, x1 + e * hx)
+                    push!(q, y1 + (j - 1) * hy)
+                end
+                i = e + 1
+            end
+        end
+        isempty(l) || (p = _layer(p, [_series(:rect, l, q; x2 = r, y2 = q .+ hy, color = k, alpha = 0.18, width = 0)]))
+    end
+    for k in eachindex(m.classes)
+        i = findall(==(Float64(k)), y)
+        isempty(i) || (p = _scatter(p, X[i, 1], X[i, 2]; color = k, label = string(m.classes[k])))
+    end
+    _layer(p, []; (; title = _ml_name(m.model), xlabel = string(a), ylabel = string(b), xlims = (x1, x2), ylims = (y1, y2), kw...)...)
+end
+boundaryplot(df::DataFrame; kw...) = m -> boundaryplot(m, df; kw...)

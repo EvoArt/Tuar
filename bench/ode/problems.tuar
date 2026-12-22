@@ -1,0 +1,62 @@
+# The problems and the timing loop, shared by run.tuar and run.jl.
+lotka(u, p, t) = SA[u[1] * (p[1] - p[2] * u[2]), u[2] * (p[3] * u[1] - p[4])]
+lorenz(u, p, t) = SA[p[1] * (u[2] - u[1]), u[1] * (p[2] - u[3]) - u[2], u[1] * u[2] - p[3] * u[3]]
+function seir(u, p, t)
+    inf = p[1] * u[1] * u[3]
+    SA[-inf, inf - p[2] * u[2], p[2] * u[2] - p[3] * u[3], p[3] * u[3]]
+end
+# 40 variables in an ordinary vector (Lorenz 96)
+function lorenz96(u, p, t)
+    n = length(u)
+    du = zeros(n)
+    for i in 1:n
+        a = i == n ? 1 : i + 1
+        b = i == 1 ? n : i - 1
+        c = i <= 2 ? n + i - 2 : i - 2
+        du[i] = (u[a] - u[c]) * u[b] - u[i] + p[1]
+    end
+    du
+end
+
+final_lotka(p, tol) = solve(ODEProblem(lotka, SA[30.0, 4.0], (0.0, 20.0), p), Tsit5(); saveat = 1.0, reltol = tol, abstol = tol)[1, 21]
+final_lorenz(p, tol) = solve(ODEProblem(lorenz, SA[1.0, 0.0, 0.0], (0.0, 10.0), p), Tsit5(); saveat = 0.1, reltol = tol, abstol = tol)[1, 101]
+final_seir(p, tol) = solve(ODEProblem(seir, SA[0.99, 0.0, 0.01, 0.0], (0.0, 100.0), p), Tsit5(); saveat = 1.0, reltol = tol, abstol = tol)[4, 101]
+start96() = [i == 20 ? 8.01 : 8.0 for i in 1:40]
+final_l96(p, tol) = solve(ODEProblem(lorenz96, start96(), (0.0, 5.0), p), Tsit5(); saveat = 0.5, reltol = tol, abstol = tol)[1, 11]
+
+function lotka_loss(p)
+    s = states(solve(ODEProblem(lotka, SA[30.0, 4.0], (0.0, 20.0), p), Tsit5(); saveat = 1.0, reltol = 1e-6, abstol = 1e-6))
+    sum((log(s[1, k]) - 3)^2 + (log(s[2, k]) - 2)^2 for k in 1:21)
+end
+
+function repeated(f, a, b, n)
+    x = f(a, b)
+    for _ in 2:n
+        x = f(a, b)
+    end
+    x
+end
+# best of 7 batches of about 0.2 s
+function report(lib, task, f, a, b)
+    t = time()
+    x = f(a, b)
+    first = time() - t
+    repeated(f, a, b, 20)
+    t = time()
+    repeated(f, a, b, 20)
+    n = max(1, ceil(Int, 0.2 / ((time() - t) / 20 + 1e-9)))
+    best = Inf
+    for _ in 1:7
+        t = time()
+        x = repeated(f, a, b, n)
+        best = min(best, (time() - t) / n)
+    end
+    println(join([lib, task, round(first; digits = 4), round(1e6 * best; digits = 2), x], ","))
+end
+function report_all(lib)
+    report(lib, "lotka_1e-6", final_lotka, [0.55, 0.028, 0.024, 0.8], 1e-6)
+    report(lib, "lotka_1e-10", final_lotka, [0.55, 0.028, 0.024, 0.8], 1e-10)
+    report(lib, "seir_1e-6", final_seir, [0.5, 0.2, 0.1], 1e-6)
+    report(lib, "lorenz_1e-8", final_lorenz, [10.0, 28.0, 8 / 3], 1e-8)
+    report(lib, "lorenz96_40_1e-6", final_l96, [8.0], 1e-6)
+end

@@ -314,7 +314,12 @@ impl<'a> Rc_<'a> {
         }
         // insert, last first so indices stay valid
         sites.sort_by(|x, y| y.cmp(x));
-        for (b, k, pos) in sites {
+        let mut last = None;
+        let mut before = 0; // copies already put in front of this instruction
+        for (b, at, pos) in sites {
+            before = if last == Some((b, at)) { before + 1 } else { 0 };
+            last = Some((b, at));
+            let k = at + before;
             let (a, line, x0) = {
                 let inst = &self.f.blocks[b as usize].insts[k];
                 (inst.op.operands()[pos], inst.line, inst.x0)

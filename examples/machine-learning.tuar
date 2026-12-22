@@ -1,0 +1,197 @@
+# %% [markdown]
+# Machine learning in Tuar
+
+Every model here is used the same way. A model is a value holding its settings, such as `RandomForest(trees = 300)`. `fit` takes a model and a formula, and the fit goes to `predict`, `evaluate`, `importance` or `plot`. All of them work in a pipe, so an analysis reads from left to right.
+
+# %% [markdown]
+## Which penguin is it?
+
+The Palmer penguins: three species, measured on three islands. Rows with missing values are dropped, and a quarter of the birds are held out, with the same mix of species as the rest.
+
+# %%
+penguins = CSV.read(joinpath(@__DIR__, "data", "penguins.csv"), DataFrame) |>
+    dropmissing |>
+    select(Not(:year))
+
+# %%
+train, test = penguins |>
+    train_test_split(test = 0.25, strata = :species, rng = Xoshiro(1));
+
+# %% [markdown]
+A single decision tree is the easiest model to read. `everything()` stands for all the other columns. The response is text, so this is classification.
+
+# %%
+tree = train |> fit(DecisionTree(), species ~ everything())
+tree |> plot
+
+# %% [markdown]
+How well does it do on the birds it has not seen?
+
+# %%
+DataFrame([tree |> evaluate(test)])
+
+# %%
+tree |> confusion(test) |> plot
+
+# %% [markdown]
+Changing the model changes one word. With only the two bill measurements as predictors, the regions each model gives to each species can be drawn. The tree cuts the plane into boxes, and the forest averages many such trees. Nearest neighbours follows the local points, and the neural network draws smooth curves.
+
+# %%
+bills = species ~ bill_len + bill_dep
+four = (DecisionTree(), RandomForest(), KNN(9), NeuralNet(Dense(16, tanh)))
+draw(model) = train |>
+    fit(model, bills; rng = Xoshiro(2)) |>
+    boundaryplot(train; legend = false)
+plot(draw.(four)...; cols = 2)
+
+# %% [markdown]
+One split of so few birds says little about which model is best. `compare` cross-validates them all on the same folds. The baseline predicts the proportion of each species, whatever the bird.
+
+# %%
+contest = penguins |>
+    compare([Baseline(), DecisionTree(), RandomForest(), GradientBoosting(rounds = 100),
+             KNN(9), Lasso(), NeuralNet(Dense(16, relu))],
+            species ~ everything(); folds = 5, rng = Xoshiro(3))
+
+# %%
+plot(contest; metric = :brier)
+
+# %% [markdown]
+## What is a diamond worth?
+
+A sample of 3,000 diamonds, with their weight in carats, their quality grades and their dimensions. Prices span nearly two orders of magnitude, so the models predict the logarithm of the price. The response is now a number, which makes this regression. Nothing else changes.
+
+# %%
+diamonds = CSV.read(joinpath(@__DIR__, "data", "diamonds.csv"), DataFrame)
+
+# %%
+gems, gems_test = diamonds |> train_test_split(test = 0.25, rng = Xoshiro(4));
+
+# %% [markdown]
+Gradient boosting builds its trees one after another, each correcting those before it. With `validation = 0.2` a fifth of the training rows is set aside, and boosting stops when their error no longer improves.
+
+# %%
+boost = gems |> fit(GradientBoosting(rounds = 500, validation = 0.2),
+                    log(price) ~ everything(); rng = Xoshiro(5))
+
+# %%
+boost |> plot
+
+# %% [markdown]
+A neural network takes a list of layers. The output layer is added to suit the response, and inputs are standardised inside the model.
+
+# %%
+net = gems |> fit(NeuralNet(Dense(32, relu), Dropout(0.05), Dense(16, relu);
+                            epochs = 100, validation = 0.2),
+                  log(price) ~ everything(); rng = Xoshiro(6))
+
+# %%
+forest = gems |> fit(RandomForest(trees = 200, mtry = 8),
+                     log(price) ~ everything(); rng = Xoshiro(7))
+
+# %%
+lasso = gems |> fit(Lasso(), log(price) ~ everything(); rng = Xoshiro(8))
+lasso |> plot
+
+# %% [markdown]
+All four on the diamonds held out:
+
+# %%
+gem_models = (; boosting = boost, network = net, forest, lasso)
+gem_scores = [m |> evaluate(gems_test) for m in values(gem_models)]
+DataFrame(model = [string(k) for k in keys(gem_models)],
+          rmse = [s.rmse for s in gem_scores],
+          r2 = [s.r2 for s in gem_scores])
+
+# %%
+plot(boost, gems_test; title = "Boosting on new diamonds",
+     xlabel = "predicted log price", ylabel = "log price")
+
+# %% [markdown]
+What drives the predictions? Shuffling one column of the test data and measuring how much worse the predictions become works for any model. Weight and the three dimensions carry much the same information. The trees lean on the dimensions, so `carat` gets little credit here, although it says almost as much about the price.
+
+# %%
+boost |> importance(gems_test; rng = Xoshiro(9)) |> importanceplot
+
+# %% [markdown]
+Partial dependence shows the average prediction as one column changes and the others stay as they are.
+
+# %%
+plot(boost |> partialplot(gems, :carat; title = "Weight"),
+     boost |> partialplot(gems, :clarity; title = "Clarity"); cols = 2)
+
+# %% [markdown]
+### Choosing settings
+
+`Tuned` wraps a model and tries every combination of the values given, by cross-validation. The result is a model like any other.
+
+# %%
+tuned = gems |> fit(Tuned(KNN(weights = :distance); k = [1, 2, 3, 5, 8, 12, 20]),
+                    log(price) ~ everything(); rng = Xoshiro(10))
+tuning(tuned) |> plot
+
+# %% [markdown]
+## Without a response
+
+Principal components and k-means need no formula. They use the numeric columns.
+
+# %%
+pca = penguins |> fit(PCA(2))
+plot(pca; groups = penguins.species)
+
+# %%
+clusters = penguins |> fit(KMeans(3); rng = Xoshiro(11))
+found = penguins |> augment(clusters)
+kinds = unique(found.species)
+in_cluster(k) = [count((found.species .== s) .& (found.cluster .== k)) for s in kinds]
+DataFrame(species = kinds, cluster_1 = in_cluster(1), cluster_2 = in_cluster(2),
+          cluster_3 = in_cluster(3))
+
+# %% [markdown]
+## A Bayesian neural network
+
+The networks above give one answer, with no sign of how sure they are. A network can also be a part of a probabilistic model. `Chain` makes a network without weights: `curve(X, w)` runs the rows of `X` through it with the weights in the vector `w`. Give `w` a prior, and NUTS samples every weight.
+
+The data have a gap in the middle, where the model should admit that it does not know.
+
+# %%
+noise = Xoshiro(5)
+wave_x = sort(vcat(-3 .+ 2 .* rand(noise, 25), 0.5 .+ 2.5 .* rand(noise, 25)))
+wave_y = sin.(1.5 .* wave_x) .+ 0.3 .* wave_x .+ 0.15 .* randn(noise, 50);
+
+# %%
+using PPL
+@model function bayesian_net(X, y, net)
+    σ ~ Exponential(1)
+    w ~ filldist(Normal(0, 1), nparams(net))
+    f = net(X, w)
+    for i in eachindex(y)
+        y[i] ~ Normal(f[i, 1], σ)
+    end
+end
+
+# %%
+curve = Chain(Dense(1 => 8, tanh), Dense(1))
+
+# %%
+wave_model = bayesian_net(reshape(wave_x, 50, 1), wave_y, curve)
+posterior = sample(Xoshiro(12), wave_model, NUTS(0.8; max_depth = 7), 300; n_adapts = 300);
+
+# %% [markdown]
+Each draw of the weights is one curve. The band holds 90% of them at each `x`. It is narrow where there are data, and wide in the gap and beyond the ends. The single weights mean nothing by themselves, because swapping two hidden units gives the same curve. Look at the curves instead.
+
+# %%
+grid_x = collect(-4:0.1:4)
+grid = reshape(grid_x, length(grid_x), 1)
+curves = hcat([curve(grid, w)[:, 1] for w in vec(posterior[:w])]...)
+curve_quantile(p) = [quantile(curves[i, :], p) for i in eachindex(grid_x)]
+point_net = fit(NeuralNet(Dense(8, tanh); epochs = 2000, learning_rate = 0.01),
+                reshape(wave_x, 50, 1), wave_y; rng = Xoshiro(13))
+
+p = band(grid_x, curve_quantile(0.05), curve_quantile(0.95); color = 1,
+         label = "90% of the posterior curves")
+p = lines(p, grid_x, curve_quantile(0.5); color = 1, label = "posterior median")
+p = lines(p, grid_x, predict(point_net, grid); color = 2, linestyle = :dash,
+          label = "one trained network")
+scatter(p, wave_x, wave_y; color = "#1d2b34", label = "data",
+        title = "A Bayesian neural network", xlabel = "x", ylabel = "y")
