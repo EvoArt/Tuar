@@ -927,6 +927,16 @@ impl<'a, 'b> Gen<'a, 'b> {
                 self.raise_if(z, "jit_raise_step0", &[]);
                 vec![]
             }
+            Op::Check(Check::FixedIndex(k), i) => {
+                let i = self.val(*i);
+                let n = k.elts().map_or(0, |e| e.len()) as i64;
+                let i0 = self.b.ins().iadd_imm_s(i, -1);
+                let bad = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, i0, n);
+                let Kind::SArr(id) = *k else { unreachable!("a fixed-size array") };
+                let id = self.b.ins().iconst(types::I64, id as i64);
+                self.raise_if(bad, "jit_raise_fixed", &[id, i]);
+                vec![]
+            }
             Op::Check(Check::BroadcastLen, s) => {
                 let s = self.val(*s);
                 let z = self.b.ins().icmp_imm(IntCC::Equal, s, 0);

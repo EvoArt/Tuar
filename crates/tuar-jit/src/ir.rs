@@ -50,6 +50,8 @@ pub enum Check {
     StepNonzero,
     /// `DimensionMismatch` if the operand (a Bool: do a broadcast's lengths agree?) is false.
     BroadcastLen,
+    /// The bounds error of a fixed-size array of this kind if the operand (an Int) is no index of it.
+    FixedIndex(tuar_vm::tier::Kind),
 }
 
 #[derive(Clone)]

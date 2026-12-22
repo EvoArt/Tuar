@@ -46,6 +46,17 @@ pub extern "C" fn jit_raise_domain(c: *mut JitCtx, site: u64, f: i64, x: f64) {
     ctx(c).raise(site as u32, format!("DomainError with {}:\n{name} was called with an argument outside its real domain.", fmt_float(x)));
 }
 
+/// The error of `v[i]` for a fixed-size array of kind `k` (as `tuar_vm::index::getindex`'s).
+pub fn fixed_bounds_msg(k: Kind, i: &str) -> String {
+    let reg = tuar_vm::value::TypeRegistry::default();
+    let ts: Vec<String> = k.elts().map_or(Vec::new(), |e| e.iter().map(|k| reg.type_name(&k.jtype())).collect());
+    format!("BoundsError: attempt to access Tuple{{{}}} at index [{i}]", ts.join(", "))
+}
+
+pub extern "C" fn jit_raise_fixed(c: *mut JitCtx, site: u64, id: i64, i: i64) {
+    ctx(c).raise(site as u32, fixed_bounds_msg(Kind::SArr(id as u32), &i.to_string()));
+}
+
 /// Out-of-bounds `a[i]` / `a[i, j]` (`n` indices).
 pub extern "C" fn jit_raise_bounds(c: *mut JitCtx, site: u64, a: *const Array, n: i64, i: i64, j: i64) {
     // SAFETY: `a` is the array's `Rc` pointer, kept alive by the interpreter during the call.
@@ -395,6 +406,7 @@ pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
         ("jit_raise_bcast", jit_raise_bcast as *const u8, "ii", ""),
         ("jit_raise_dim", jit_raise_dim as *const u8, "ii", ""),
         ("jit_raise_domain", jit_raise_domain as *const u8, "iiif", ""),
+        ("jit_raise_fixed", jit_raise_fixed as *const u8, "iiii", ""),
         ("jit_raise_bounds", jit_raise_bounds as *const u8, "iiiiii", ""),
         ("jit_powi", jit_powi as *const u8, "iiii", "i"),
         ("jit_powf", jit_powf as *const u8, "iiff", "f"),

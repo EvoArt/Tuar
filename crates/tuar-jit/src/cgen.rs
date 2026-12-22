@@ -1068,6 +1068,12 @@ impl<'a> Em<'a> {
             Op::Unique(a) => self.set(dst, &format!("jrt_unique(v{a})")),
             Op::Push(_) | Op::Pop(_) => self.unsupported("derivative code (`gradient` and friends) is not compiled ahead of time yet"),
             Op::Check(Check::StepNonzero, s) => self.raise_msg(&format!("v{s} == 0"), "ArgumentError: step cannot be zero"),
+            Op::Check(Check::FixedIndex(k), i) => {
+                let n = k.elts().map_or(0, |e| e.len());
+                let msg = c_str(&crate::rt::fixed_bounds_msg(*k, "%lld"));
+                let r = format!("jrt_raise(c, {}, {msg}, (long long)v{i})", self.loc());
+                self.raise_if(&format!("v{i} < 1 || v{i} > {n}"), &r);
+            }
             Op::Check(Check::BroadcastLen, s) => self.raise_msg(&format!("!v{s}"), crate::rt::BCAST_LEN_MSG),
         }
     }
