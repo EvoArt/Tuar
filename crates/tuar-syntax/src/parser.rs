@@ -431,14 +431,11 @@ impl Parser {
             Tok::Op(o) if t.prec == Some(Prec::Arrow) || o == "->" => o.clone(),
             _ => return Ok(lhs),
         };
+        if op == "->" {
+            return self.parse_lambda(lhs);
+        }
         self.next();
         self.skip_newlines();
-        if op == "->" {
-            let line = self.line();
-            let body = self.parse_eq_star()?;
-            let body = if body.is_head("block") { body } else { Expr::node("block", vec![Expr::Line(line), body]) };
-            return Ok(Expr::node("->", vec![lhs, body]));
-        }
         let rhs = self.parse_arrow()?;
         Ok(Expr::Node("call".into(), vec![Expr::Sym(op), lhs, rhs]))
     }
@@ -842,14 +839,25 @@ impl Parser {
         self.parse_annotations(e)
     }
 
-    /// `e::T`, `e::T::U`
+    /// `e::T`, `e::T::U`; then `-> body`, which binds tighter on its left than any binary or
+    /// unary operator: `x |> p -> f(p)` is `x |> (p -> f(p))`
     fn parse_annotations(&mut self, mut e: Expr) -> PResult<Expr> {
         while self.is_op("::") {
             self.next();
             let t = self.parse_type_after_colons()?;
             e = Expr::node("::", vec![e, t]);
         }
-        Ok(e)
+        if self.is_op("->") { self.parse_lambda(e) } else { Ok(e) }
+    }
+
+    /// `-> body` after the parameters of an anonymous function.
+    fn parse_lambda(&mut self, params: Expr) -> PResult<Expr> {
+        self.next();
+        self.skip_newlines();
+        let line = self.line();
+        let body = self.parse_eq_star()?;
+        let body = if body.is_head("block") { body } else { Expr::node("block", vec![Expr::Line(line), body]) };
+        Ok(Expr::node("->", vec![params, body]))
     }
 
     // ---------------------------------------------------------------- postfix

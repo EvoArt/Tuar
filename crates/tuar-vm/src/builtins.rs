@@ -3461,7 +3461,7 @@ fn b_sum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         let v = dims_input(it, a)?;
         return reduce_dims(it, &v, d, &|_, x| Ok(pairwise_sum(&x)));
     }
-    if a.len() == 1 {
+    if a.len() == 1 && kwarg(kw, "init").is_none() {
         if let Value::Arr(x) = &a[0] {
             match &x.data {
                 ArrData::F64(d) => return Ok(Value::Float(pairwise_sum(d))),
@@ -3480,6 +3480,17 @@ fn b_sum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
             }
         }
     }
+    // `sum(abs2, x)` and `sum(abs, x)` of floats, without a call per element
+    if let ([Value::Func(f), Value::Arr(x)], None) = (&a[..], kwarg(kw, "init")) {
+        if let (ArrData::F64(d), false) = (&x.data, x.len() == 0) {
+            if Some(*f) == it.builtin_id("abs2") {
+                return Ok(Value::Float(pairwise_sum(&d.iter().map(|v| v * v).collect::<Vec<_>>())));
+            }
+            if Some(*f) == it.builtin_id("abs") {
+                return Ok(Value::Float(pairwise_sum(&d.iter().map(|v| v.abs()).collect::<Vec<_>>())));
+            }
+        }
+    }
     let (vals, _) = mapped(it, a, "sum")?;
     if vals.is_empty() {
         return match kwarg(kw, "init") {
@@ -3489,7 +3500,10 @@ fn b_sum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     }
     if vals.iter().all(|v| matches!(v, Value::Float(_))) {
         let xs: Vec<f64> = vals.iter().map(|v| v.as_f64().unwrap()).collect();
-        return Ok(Value::Float(pairwise_sum(&xs)));
+        let s = Value::Float(pairwise_sum(&xs));
+        let Some(init) = kwarg(kw, "init") else { return Ok(s) };
+        let fid = it.builtin_fid("+");
+        return it.binop(BinOp::Add, fid, init.clone(), s);
     }
     let fid = it.builtin_fid("+");
     let mut acc = match kwarg(kw, "init") {
@@ -5660,6 +5674,14 @@ pub fn register(it: &mut Interp) {
         ("logdet", crate::linalg::b_logdet),
         ("logabsdet", crate::linalg::b_logabsdet),
         ("_chol", crate::linalg::b_chol),
+        ("_ml_pack", crate::mlkern::b_ml_pack),
+        ("_tree_grow", crate::mlkern::b_tree_grow),
+        ("_tree_bag", crate::mlkern::b_tree_bag),
+        ("_tree_boost", crate::mlkern::b_tree_boost),
+        ("_nn_grad", crate::mlkern::b_nn_grad),
+        ("_nn_epoch", crate::mlkern::b_nn_epoch),
+        ("_enet_gauss", crate::mlkern::b_enet_gauss),
+        ("_enet_class", crate::mlkern::b_enet_class),
         ("_lu", crate::linalg::b_lu),
         ("_qr", crate::linalg::b_qr),
         ("_eigen", crate::linalg::b_eigen),

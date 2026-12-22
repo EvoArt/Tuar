@@ -437,6 +437,10 @@ impl Eval<'_> {
                 Lit::Int(0) => return None,
                 _ => Cv::L(Lit::Nothing),
             },
+            Op::Check(Check::FixedIndex(k), a) => match lit(a)? {
+                Lit::Int(i) if i >= 1 && i as usize <= k.elts()?.len() => Cv::L(Lit::Nothing),
+                _ => return None,
+            },
             Op::Check(Check::BroadcastLen, a) => match lit(a)? {
                 Lit::Bool(true) => Cv::L(Lit::Nothing),
                 _ => return None,
@@ -1059,7 +1063,12 @@ impl Spec<'_> {
                 };
                 match j {
                     Some(j) if (1..=n).contains(&j) => Op::Part(*a, (j - 1) as u32),
-                    _ if matches!(at.op, Op::Elt(..)) => {
+                    // (two indices that may be out of bounds: the runtime's error names both)
+                    _ if matches!(at.op, Op::Elt(..)) || n > 0 && idx.len() == 1 && self.kind(idx[0]) == Some(Kind::Int) => {
+                        if matches!(at.op, Op::Index(..)) {
+                            let k = self.kind(*a).expect("inferred");
+                            self.emit(out, at, Op::Check(Check::FixedIndex(k), idx[0]), Kind::Nothing);
+                        }
                         // in bounds: compare the linear index with 1, ..., n - 1
                         let lin = match &idx[..] {
                             [i] => *i,

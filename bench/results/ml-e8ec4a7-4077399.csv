@@ -1,0 +1,16 @@
+library,task,first_s,best_s,test_error
+tuar,forest_reg,4.1669,3.98,1.6881
+tuar,forest_class,3.5736,3.4353,0.4573
+tuar,boost_reg,1.235,1.2271,1.1166
+tuar,boost_class,1.3336,1.3273,0.4239
+tuar,lasso_reg_cv,1.0218,1.0036,2.6038
+tuar,lasso_class_cv,7.5013,7.4795,0.4948
+tuar,network_reg,2.7578,2.6322,1.2558
+ranger,forest_reg,8.5280,8.1460,1.6767
+ranger,forest_class,12.1250,12.5610,0.4558
+xgboost,boost_reg,0.3070,0.2240,1.1150
+xgboost,boost_class,0.2650,0.2600,0.4226
+glmnet,lasso_reg_cv,0.1990,0.1220,2.6038
+glmnet,lasso_class_cv,1.2680,1.2560,0.4948
+SimpleChains Float64,network_reg,17.2628,0.1854,1.195
+SimpleChains Float32,network_reg,10.7359,0.088,1.1963

@@ -29,6 +29,18 @@ unsafe impl GlobalAlloc for Counting {
     #[inline]
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         bump(l.size());
+        // glibc's calloc passes over its cache of small freed blocks: zeroing one of those is
+        // several times faster
+        if l.size() <= 1024 {
+            unsafe {
+                // (`black_box`: LLVM would make this a calloc again)
+                let p = std::hint::black_box(System.alloc(l));
+                if !p.is_null() {
+                    p.write_bytes(0, l.size());
+                }
+                return p;
+            }
+        }
         unsafe { System.alloc_zeroed(l) }
     }
     #[inline]

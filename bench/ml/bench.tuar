@@ -1,0 +1,27 @@
+# Times fits in Tuar: the first call (compilation included) and the best of three more.
+dir = ARGS[1]
+train = CSV.read(joinpath(dir, "train.csv"), DataFrame)
+test = CSV.read(joinpath(dir, "test.csv"), DataFrame)
+function report(task, model, f)
+    first = 0.0
+    best = Inf
+    m = nothing
+    for i in 0:3
+        t = time()
+        m = fit(model, f, train; rng = Xoshiro(i))
+        t = time() - t
+        i == 0 ? (first = t) : (best = min(best, t))
+    end
+    t = time()
+    e = evaluate(m, test)
+    println(join(["tuar", task, round(first; digits = 4), round(best; digits = 4), round(m.classes === nothing ? e.rmse : e.logloss; digits = 4)], ","))
+end
+reg = y ~ everything() - s
+cls = s ~ everything() - y
+report("forest_reg", RandomForest(trees = 200, mtry = 6, min_leaf = 5), reg)
+report("forest_class", RandomForest(trees = 200, mtry = 4, min_leaf = 5), cls)
+report("boost_reg", GradientBoosting(rounds = 200, max_depth = 4), reg)
+report("boost_class", GradientBoosting(rounds = 200, max_depth = 4), cls)
+report("lasso_reg_cv", Lasso(), reg)
+report("lasso_class_cv", Lasso(), cls)
+report("network_reg", NeuralNet(Dense(64, relu), Dense(32, relu); epochs = 20, learning_rate = 0.001), reg)

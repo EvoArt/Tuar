@@ -536,7 +536,7 @@ pub static BASELINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn has_avx2_fma() -> bool {
+pub(crate) fn has_avx2_fma() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
     static S: AtomicU8 = AtomicU8::new(0);
     match S.load(Ordering::Relaxed) {

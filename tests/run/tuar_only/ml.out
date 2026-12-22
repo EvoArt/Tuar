@@ -1,0 +1,41 @@
+["a", "b", "g: u", "g: v", "g: w"] ["a", "b", "g"] nothing
+["b", "a"] ["a", "b", "g", "y", "k"] ["a", "b", "g", "y", "s", "k", "id"]
+ArgumentError: fit: column id has a different value in every row, so it cannot help prediction. Leave it out with `everything() - id`
+ArgumentError: fit: KNN needs a formula naming the response, e.g. `df |> fit(KNN(), y ~ everything())`
+ArgumentError: KNN has no setting `kk` (it has k, weights)
+ok   tree: best first split
+ok   tree: gains add up to the fall of the residual sum of squares
+ok   tree: leaf sizes
+ok   boosting: leaf values
+ok   boosting: training loss falls
+ok   boosting: probabilities
+ok   elastic net: optimal
+ok   lasso, λ = 0: glm
+ok   ridge, λ = 0: lm
+Chain(Dense(3 => 8, relu), Dropout(0.2), Dense(8 => 1))  # 41 parameters
+ArgumentError: Chain: the number of inputs is not known. Give it in the first layer, `Dense(inputs => units)`, or first, `Chain(inputs, ...)`
+ok   1 nearest neighbour repeats the training data
+ok   3 nearest
+180 60 Bool[1, 1, 1]
+ok   Baseline
+ok   Decision tree
+ok   Random forest
+ok   Gradient boosting
+ok   Neural network
+ok   Lasso
+ok   k nearest neighbours
+ok   k nearest neighbours, tuned
+ok   the same rng, the same forest
+ok   importance finds the signal
+ok   own model
+0.75 0.5 0.5 1.4142135623730951 1.0
+Confusion matrix · truth in rows, prediction in columns
+╭───┬──────╮
+│   │ a  b │
+├───┼──────┤
+│ a │ 1  1 │
+│ b │ 0  1 │
+╰───┴──────╯
+true
+ok   components: uncorrelated scores with the components' variances
+ok   plots

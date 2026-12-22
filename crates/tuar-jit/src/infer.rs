@@ -1515,7 +1515,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             (Ty::K(k), None) if it.types.subtype(&k.jtype(), want) => Ty::K(k),
             (Ty::K(k), _) => return bail(format!("{} where {want:?} is required", k.name())),
         },
-        Op::Check(Check::StepNonzero | Check::BroadcastLen, _) => Ty::K(Kind::Nothing),
+        Op::Check(Check::StepNonzero | Check::BroadcastLen | Check::FixedIndex(_), _) => Ty::K(Kind::Nothing),
     })
 }
 

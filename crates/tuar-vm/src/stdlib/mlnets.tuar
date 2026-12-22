@@ -1,0 +1,281 @@
+# Neural networks of the machine learning library (ml.tuar): fully connected layers with dropout.
+#
+# As in SimpleChains.jl, a network holds no weights: `net(X, w)` runs the rows of X through it with
+# its weights in one flat vector w of length `nparams(net)`. So the same network can be trained by
+# `fit(NeuralNet(...), ...)`, differentiated by `gradient(w -> loss(net(X, w)), w)`, or given a
+# prior in a `@model` (`w ~ filldist(Normal(0, 1), nparams(net))`).
+#
+# Layer l has sizes[l] inputs and sizes[l + 1] outputs, and its weights lie in w after those of the
+# layers before: for each output its input weights, then the biases of all outputs.
+#
+# There are two implementations of the same function. `_nn_forward` is written for the AD (one
+# variable per layer; activations applied to numbers, since whole-array activations chosen by a
+# branch make the reverse sweep copy arrays for every element). Training uses
+# backpropagation written by hand, in mlkern.rs; tests check it against `gradient`.
+
+"""
+    Dense(units, activation = identity)
+    Dense(inputs => units, activation = identity)
+
+A fully connected layer. `activation` is one of `identity`, `tanh`, `relu`, `sigmoid` (or
+`logistic`), `softplus` (or `log1pexp`), `gelu` and `swish`. The number of inputs is needed only
+in the first layer of a `Chain` used directly; `NeuralNet` works it out from the data.
+"""
+struct Dense
+    inputs::Int       # 0: whatever the layer before gives
+    units::Int
+    act::Int
+    function Dense(inputs::Int, units::Int, act::Int)
+        inputs >= 0 && units > 0 || throw(ArgumentError("Dense: the numbers of inputs and units must be positive"))
+        new(inputs, units, act)
+    end
+end
+Dense(units::Int, activation = identity) = Dense(0, units, _act_code(activation))
+Dense(p::Pair, activation = identity) = Dense(p[1], p[2], _act_code(activation))
+
+"""
+    Dropout(rate)
+
+During training, sets each output of the layer before it (or each input) to zero with
+probability `rate` and divides the others by `1 - rate`. It does nothing at prediction.
+"""
+struct Dropout
+    rate::Float64
+    function Dropout(rate::Real)
+        0 <= rate < 1 || throw(ArgumentError("Dropout: the rate must be in [0, 1)"))
+        new(Float64(rate))
+    end
+end
+
+relu(x) = max(x, zero(x))
+sigmoid(x) = logistic(x)
+softplus(x) = log1pexp(x)
+gelu(x) = x * 0.5 * erfc(-0.7071067811865476 * x)
+swish(x) = x * logistic(x)
+
+const _ACT_NAMES = ["identity", "tanh", "relu", "sigmoid", "softplus", "gelu", "swish"]
+function _act_code(f)
+    s = string(nameof(f))
+    s = s == "logistic" ? "sigmoid" : s == "log1pexp" ? "softplus" : s
+    i = findfirst(==(s), _ACT_NAMES)
+    i === nothing && throw(ArgumentError("Dense: activation `$s` is not supported (use $(join(_ACT_NAMES, ", ", " or ")))"))
+    i - 1
+end
+_act(z, a) = a == 0 ? z : a == 1 ? tanh(z) : a == 2 ? max(z, 0.0) : a == 3 ? logistic(z) : a == 4 ? log1pexp(z) :
+             a == 5 ? z * 0.5 * erfc(-0.7071067811865476 * z) : z * logistic(z)
+
+Base.show(io::IO, d::Dense) = print(io, "Dense(", d.inputs == 0 ? "" : string(d.inputs, " => "), d.units, d.act == 0 ? "" : ", " * _ACT_NAMES[d.act + 1], ")")
+Base.show(io::IO, d::Dropout) = print(io, "Dropout(", d.rate, ")")
+
+"""
+    Chain(Dense(4 => 16, tanh), Dropout(0.1), Dense(16 => 1))
+    Chain(4, Dense(16, tanh), Dense(1))
+
+A network: `net(X, w)` maps the rows of the matrix `X` to a matrix with one row each, using the
+weights `w`, a vector of length `nparams(net)`. `initial_weights(net; rng)` draws starting
+weights.
+"""
+abstract type Network end
+struct Network1 <: Network
+    sizes::Vector{Int}
+    acts::Vector{Int}
+    drops::Vector{Float64}     # drops[l]: dropout applied to the inputs of layer l
+    offs::Vector{Int}          # offs[l]: where layer l's weights start in w (after this many)
+end
+struct Network2 <: Network
+    sizes::Vector{Int}
+    acts::Vector{Int}
+    drops::Vector{Float64}
+    offs::Vector{Int}
+end
+struct Network3 <: Network
+    sizes::Vector{Int}
+    acts::Vector{Int}
+    drops::Vector{Float64}
+    offs::Vector{Int}
+end
+struct Network4 <: Network
+    sizes::Vector{Int}
+    acts::Vector{Int}
+    drops::Vector{Float64}
+    offs::Vector{Int}
+end
+struct Network5 <: Network
+    sizes::Vector{Int}
+    acts::Vector{Int}
+    drops::Vector{Float64}
+    offs::Vector{Int}
+end
+struct Network6 <: Network
+    sizes::Vector{Int}
+    acts::Vector{Int}
+    drops::Vector{Float64}
+    offs::Vector{Int}
+end
+
+Chain(layers...) = !isempty(layers) && layers[1] isa Integer ? _chain(Int(layers[1]), layers[2:end]) : _chain(0, layers)
+function _chain(inputs, layers)
+    sizes = Int[inputs]
+    acts = Int[]
+    drops = Float64[]
+    rate = 0.0
+    for d in layers
+        d isa Dense || d isa Dropout || throw(ArgumentError("a network is made of Dense and Dropout layers, not $(typeof(d))"))
+        if d isa Dropout
+            rate = rate == 0 ? d.rate : 1 - (1 - rate) * (1 - d.rate)
+            continue
+        end
+        given = d.inputs
+        if given > 0
+            if isempty(acts) && sizes[1] == 0
+                sizes[1] = given
+            elseif sizes[end] != given
+                throw(DimensionMismatch("Chain: $d follows a layer with $(sizes[end]) outputs"))
+            end
+        end
+        push!(sizes, d.units)
+        push!(acts, d.act)
+        push!(drops, rate)
+        rate = 0.0
+    end
+    isempty(acts) && throw(ArgumentError("Chain: at least one Dense layer is needed"))
+    sizes[1] > 0 || throw(ArgumentError("Chain: the number of inputs is not known. Give it in the first layer, `Dense(inputs => units)`, or first, `Chain(inputs, ...)`"))
+    rate > 0 && throw(ArgumentError("Chain: Dropout after the last Dense layer would drop outputs"))
+    _network(sizes, acts, drops)
+end
+function _network(sizes, acts, drops)
+    L = length(acts)
+    o = zeros(Int, L)
+    for l in 2:L
+        o[l] = o[l - 1] + (sizes[l - 1] + 1) * sizes[l]
+    end
+    L == 1 ? Network1(sizes, acts, drops, o) : L == 2 ? Network2(sizes, acts, drops, o) : L == 3 ? Network3(sizes, acts, drops, o) :
+    L == 4 ? Network4(sizes, acts, drops, o) : L == 5 ? Network5(sizes, acts, drops, o) : L == 6 ? Network6(sizes, acts, drops, o) :
+    throw(ArgumentError("Chain: at most 6 Dense layers are supported"))
+end
+
+"The number of weights and biases of a network."
+nparams(net::Network) = sum([(net.sizes[l] + 1) * net.sizes[l + 1] for l in 1:length(net.acts)])
+
+function Base.show(io::IO, net::Network)
+    print(io, "Chain(")
+    for l in 1:length(net.acts)
+        l > 1 && print(io, ", ")
+        net.drops[l] > 0 && print(io, "Dropout(", net.drops[l], "), ")
+        print(io, "Dense(", net.sizes[l], " => ", net.sizes[l + 1], net.acts[l] == 0 ? "" : ", " * _ACT_NAMES[net.acts[l] + 1], ")")
+    end
+    print(io, ")  # ", nparams(net), " parameters")
+end
+
+"""
+    initial_weights(net; rng)
+
+Random starting weights: normal with variance 2 / inputs before `relu`, `gelu` and `swish` (He),
+2 / (inputs + outputs) otherwise (Glorot); zero biases.
+"""
+function initial_weights(net::Network; rng = default_rng())
+    w = zeros(nparams(net))
+    off = 0
+    for l in 1:length(net.acts)
+        p = net.sizes[l]
+        q = net.sizes[l + 1]
+        s = sqrt(2 / (net.acts[l] in (2, 5, 6) ? p : p + q))
+        w[(off + 1):(off + p * q)] = s .* randn(rng, p * q)
+        off += (p + 1) * q
+    end
+    w
+end
+
+# ------------------------------------------------------------------- forward, for the AD
+
+function _nn_layer(H, w, off, p, q, a)
+    n = size(H, 1)
+    A = zeros(n, q)
+    for j in 1:q
+        o = off + (j - 1) * p
+        b = w[off + p * q + j]
+        for i in 1:n
+            z = b
+            for k in 1:p
+                z += w[o + k] * H[i, k]
+            end
+            A[i, j] = _act(z, a)
+        end
+    end
+    A
+end
+
+_nn1(X, w, s, a, o) = _nn_layer(X, w, 0, s[1], s[2], a[1])
+_nn2(X, w, s, a, o) = _nn_layer(_nn1(X, w, s, a, o), w, o[2], s[2], s[3], a[2])
+_nn3(X, w, s, a, o) = _nn_layer(_nn2(X, w, s, a, o), w, o[3], s[3], s[4], a[3])
+_nn4(X, w, s, a, o) = _nn_layer(_nn3(X, w, s, a, o), w, o[4], s[4], s[5], a[4])
+_nn5(X, w, s, a, o) = _nn_layer(_nn4(X, w, s, a, o), w, o[5], s[5], s[6], a[5])
+_nn6(X, w, s, a, o) = _nn_layer(_nn5(X, w, s, a, o), w, o[6], s[6], s[7], a[6])
+# One type and method per depth, so that the AD compiles only the layers there are. (Not a type
+# parameter: Tuar does not tell methods apart by a number as a type parameter yet.)
+(net::Network1)(X::Matrix{Float64}, w) = _nn1(X, w, net.sizes, net.acts, net.offs)
+(net::Network2)(X::Matrix{Float64}, w) = _nn2(X, w, net.sizes, net.acts, net.offs)
+(net::Network3)(X::Matrix{Float64}, w) = _nn3(X, w, net.sizes, net.acts, net.offs)
+(net::Network4)(X::Matrix{Float64}, w) = _nn4(X, w, net.sizes, net.acts, net.offs)
+(net::Network5)(X::Matrix{Float64}, w) = _nn5(X, w, net.sizes, net.acts, net.offs)
+(net::Network6)(X::Matrix{Float64}, w) = _nn6(X, w, net.sizes, net.acts, net.offs)
+
+# ------------------------------------------------------------------------------- training
+
+# (backpropagation and Adam are `_nn_grad` and `_nn_epoch` in mlkern.rs)
+
+# mean loss of the outputs F (observations × outputs) against Y (outputs × observations)
+function _nn_loss(F::Matrix{Float64}, Y::Matrix{Float64}, loss::Int)
+    n, q = size(F)
+    total = 0.0
+    for i in 1:n
+        if loss == 1
+            m = F[i, 1]
+            for j in 2:q
+                m = max(m, F[i, j])
+            end
+            e = 0.0
+            for j in 1:q
+                e += exp(F[i, j] - m)
+            end
+            for j in 1:q
+                total -= Y[j, i] * (F[i, j] - m - log(e))
+            end
+        else
+            for j in 1:q
+                total += 0.5 * (F[i, j] - Y[j, i]) * (F[i, j] - Y[j, i])
+            end
+        end
+    end
+    total / n
+end
+function _softmax_rows(F::Matrix{Float64})
+    n, q = size(F)
+    P = zeros(n, q)
+    for i in 1:n
+        m = F[i, 1]
+        for j in 2:q
+            m = max(m, F[i, j])
+        end
+        e = 0.0
+        for j in 1:q
+            e += exp(F[i, j] - m)
+        end
+        for j in 1:q
+            P[i, j] = exp(F[i, j] - m) / e
+        end
+    end
+    P
+end
+# 1 for weights, 0 for biases
+function _nn_isweight(net::Network)
+    out = zeros(nparams(net))
+    off = 0
+    for l in 1:length(net.acts)
+        p = net.sizes[l]
+        q = net.sizes[l + 1]
+        out[(off + 1):(off + p * q)] .= 1.0
+        off += (p + 1) * q
+    end
+    out
+end

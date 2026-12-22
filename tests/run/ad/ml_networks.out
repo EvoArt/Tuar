@@ -1,0 +1,5 @@
+ok   network gradient, tanh and relu
+ok   network gradient, sigmoid and softplus
+ok   network gradient, gelu and swish
+ok   network in a log posterior
+ok   posterior mean curve follows the data

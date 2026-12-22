@@ -14,3 +14,9 @@ true
 [1.0, 2.5, 3.5]
 [1, 2, 3]
 ([2, 4], [0.5, 1.0], [3, 6], [0, 0])
+17.0 5.0 3 1.5
+BoundsError: attempt to access Tuple{Float64, Float64, Float64} at index [4]
+BoundsError: attempt to access Tuple{Float64, Float64, Float64} at index [0]
+BoundsError: attempt to access Tuple{Int64, Int64, Int64} at index [-2]
+BoundsError: attempt to access Tuple{Float64, Float64, Float64} at index [4]
+true

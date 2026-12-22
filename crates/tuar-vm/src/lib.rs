@@ -24,6 +24,7 @@ pub mod linalg;
 mod measure;
 pub mod lower;
 pub mod meta;
+pub mod mlkern;
 pub mod modules;
 mod paths;
 pub mod pkg;

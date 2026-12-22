@@ -262,6 +262,37 @@ end
 Base.show(io::IO, df::DataFrame) = print(io, _df_show(df._names, df._cols, df._miss))
 _show_plain(io, df::DataFrame) = print(io, _df_show(df._names, df._cols, df._miss))
 
+# Column selection for pipes: `df |> select(:a, :b)`, `df |> select(Not(:id))`.
+struct Not
+    cols
+    Not(cols...) = new(length(cols) == 1 && cols[1] isa AbstractVector ? cols[1] : collect(cols))
+end
+"""
+    select(df, :a, :b), df |> select(:a, :b), df |> select(Not(:id))
+
+The table with only these columns, in this order, or with all but those in `Not(...)`.
+"""
+function select(df::DataFrame, cols...)
+    out = Int[]
+    for c in cols
+        ix = if c isa Not
+            for x in c.cols
+                _df_index(df, x)
+            end
+            [i for i in 1:ncol(df) if !(df._names[i] in [x isa Integer ? df._names[x] : Symbol(x) for x in c.cols])]
+        else
+            c isa AbstractVector ? [_df_index(df, x) for x in c] : [_df_index(df, c)]
+        end
+        for i in ix
+            i in out || push!(out, i)
+        end
+    end
+    _df_take(df, :, out)
+end
+select(c::Symbol, cols...) = df -> select(df, c, cols...)
+select(c::String, cols...) = df -> select(df, c, cols...)
+select(c::Not, cols...) = df -> select(df, c, cols...)
+
 # --------------------------------------------------------------------------- CSV
 
 # `CSV.read(source, DataFrame; delim = ',', missingstring = "", header = true)`

@@ -102,3 +102,36 @@ function mixed(v)
     return v * 2, v / 2, 3 * v, v - v
 end
 println(mixed(SVector(1, 2)))
+
+# an index the compiler cannot prove in bounds: checked, with no array made
+function first_n(v, n)
+    s = 0.0
+    for i in 1:n
+        s += v[i] * i
+    end
+    s
+end
+at(v, i) = v[i]
+let v = SA[1.5, 2.5, 3.5], w = SA[1, 2, 3]
+    for _ in 1:200
+        first_n(v, 3)
+        at(w, 2)
+    end
+    println(first_n(v, 3), " ", first_n(w, 2), " ", at(w, 3), " ", at(v, 1))
+    for (x, i) in ((v, 4), (v, 0), (w, -2))
+        try
+            println(at(x, i))
+        catch e
+            showerror(stdout, e)
+            println()
+        end
+    end
+    try
+        println(first_n(v, 5))
+    catch e
+        showerror(stdout, e)
+        println()
+    end
+    used = @allocated first_n(v, 3)
+    println(used < 200)
+end
