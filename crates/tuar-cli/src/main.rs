@@ -26,6 +26,7 @@ static ALLOC: tuar_vm::alloc::Counting = tuar_vm::alloc::Counting;
 
 
 fn main() {
+    tuar_vm::alloc::tune();
     if let Some(code) = install::refresh() {
         std::process::exit(code);
     }
@@ -202,6 +203,8 @@ fn run(src: &str, file: &str, show_last: bool, profile: bool, display: PlotDispl
         let passes = it.jit.as_ref().map(|j| j.pass_times()).unwrap_or_default();
         eprint!("{}", p.report(&passes));
     }
+    tuar_vm::ffi::run_finalizers(&mut it, true);
+    it.flush_out();
     drop(it);
     tuar_interop::shutdown();
     code
@@ -229,6 +232,8 @@ fn repl(display: PlotDisplay) -> i32 {
             // a Windows console or mintty passes Ctrl-D / Ctrl-Z on its own line as a character
             let Some(Ok(line)) = lines.next().filter(|l| !matches!(l, Ok(l) if l.trim() == "\u{4}" || l.trim() == "\u{1a}")) else {
                 println!();
+                tuar_vm::ffi::run_finalizers(&mut it, true);
+                it.flush_out();
                 drop(it);
                 tuar_interop::shutdown();
                 return 0;

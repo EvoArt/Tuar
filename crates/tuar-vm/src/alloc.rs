@@ -47,3 +47,22 @@ unsafe impl GlobalAlloc for Counting {
 pub fn counts() -> (u64, u64) {
     (ALLOCS.load(Relaxed), BYTES.load(Relaxed))
 }
+
+/// Call first thing in `main`. The interpreter runs on a thread of its own (for its stack), and
+/// glibc gives such a thread a heap that grows by one page per system call: loading a large
+/// package took thousands of them, and more time than parsing it. One heap that grows in
+/// megabytes avoids that.
+pub fn tune() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        unsafe extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
+        const M_TOP_PAD: std::ffi::c_int = -2;
+        const M_ARENA_MAX: std::ffi::c_int = -8;
+        mallopt(M_ARENA_MAX, 1);
+        mallopt(M_TOP_PAD, 4 << 20);
+        mallopt(M_TRIM_THRESHOLD, 64 << 20);
+    }
+}

@@ -1,5 +1,5 @@
 //! Tokeniser for Tuar (Julia syntax subset).
-use crate::ops_table::{SYM_OPS, WORD_OPS};
+use crate::ops_table::{Prec, SYM_OPS, WORD_OPS};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StrPart {
@@ -22,6 +22,8 @@ pub enum Tok {
     Str(Vec<StrPart>),
     Char(char),
     Ident(String),
+    /// `var"end"`: a keyword's spelling used as a name
+    VarIdent(String),
     /// Operator spelling, including a leading `.` for dotted operators (`.+`).
     Op(String),
     /// Postfix adjoint `'`
@@ -49,6 +51,8 @@ pub struct Token {
     pub ws: bool,
     pub start: usize,
     pub end: usize,
+    /// Precedence group, if it is an operator (`parser::op_prec`).
+    pub prec: Option<Prec>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +67,9 @@ pub fn is_word_op(s: &str) -> bool {
 }
 
 fn is_ident_start(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphabetic() || c == '_';
+    }
     c.is_alphabetic() || c == '_' || (c as u32 > 0x7f && is_unicode_ident_extra(c))
 }
 
@@ -85,6 +92,9 @@ fn is_combining(c: char) -> bool {
 }
 
 fn is_ident_char(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || c == '_' || c == '!';
+    }
     c.is_alphanumeric()
         || c == '_'
         || c == '!'
@@ -98,7 +108,7 @@ fn is_ident_char(c: char) -> bool {
 
 pub struct Lexer<'a> {
     src: &'a str,
-    chars: Vec<(usize, char)>,
+    /// byte position in `src`, always at a character
     i: usize,
     line: u32,
     toks: Vec<Token>,
@@ -106,14 +116,32 @@ pub struct Lexer<'a> {
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str, first_line: u32) -> Self {
-        Lexer { src, chars: src.char_indices().collect(), i: 0, line: first_line, toks: Vec::new() }
+        Lexer { src, i: 0, line: first_line, toks: Vec::with_capacity(src.len() / 5 + 4) }
     }
 
+    /// The character `k` characters ahead.
+    #[inline]
     fn peekc(&self, k: usize) -> Option<char> {
-        self.chars.get(self.i + k).map(|x| x.1)
+        match self.src.as_bytes().get(self.i..self.i + k + 1) {
+            Some(b) if b.is_ascii() => Some(b[k] as char),
+            _ => self.src.get(self.i..)?.chars().nth(k),
+        }
+    }
+    /// Skip `c`, the character at the cursor.
+    #[inline]
+    fn skip(&mut self, c: char) {
+        self.i += c.len_utf8();
     }
     fn pos(&self) -> usize {
-        self.chars.get(self.i).map(|x| x.0).unwrap_or(self.src.len())
+        self.i
+    }
+    /// Advance to the next byte for which `stop` holds (or the end), and return the text passed.
+    /// `stop` must hold only for ASCII bytes.
+    fn run_until(&mut self, stop: impl Fn(u8) -> bool) -> &'a str {
+        let rest = &self.src[self.i..];
+        let n = rest.bytes().position(stop).unwrap_or(rest.len());
+        self.i += n;
+        &rest[..n]
     }
     fn err<T>(&self, msg: impl Into<String>, incomplete: bool) -> Result<T, LexError> {
         Err(LexError { msg: msg.into(), line: self.line, incomplete })
@@ -136,12 +164,7 @@ impl<'a> Lexer<'a> {
                         if self.peekc(1) == Some('=') {
                             self.block_comment()?;
                         } else {
-                            while let Some(c) = self.peekc(0) {
-                                if c == '\n' {
-                                    break;
-                                }
-                                self.i += 1;
-                            }
+                            self.run_until(|b| b == b'\n');
                         }
                         ws = true;
                     }
@@ -208,7 +231,8 @@ impl<'a> Lexer<'a> {
                                 .collect::<String>(),
                             _ => String::new(),
                         };
-                        self.toks.push(Token { tok: Tok::Ident(name), end: self.i, ..prev });
+                        let tok = if crate::parser::is_reserved(&name) || is_word_op(&name) { Tok::VarIdent(name) } else { Tok::Ident(name) };
+                        self.toks.push(Token { tok, end: self.i, ..prev });
                         continue;
                     }
                     if raw { self.raw_string()? } else { self.string()? }
@@ -228,7 +252,7 @@ impl<'a> Lexer<'a> {
                                     self.line += 1;
                                 }
                                 s.push(c);
-                                self.i += 1;
+                                self.skip(c);
                             }
                         }
                     }
@@ -270,13 +294,14 @@ impl<'a> Lexer<'a> {
 
     fn push(&mut self, tok: Tok, line: u32, ws: bool, start: usize) {
         let end = self.pos();
-        self.toks.push(Token { tok, line, ws, start, end });
+        let prec = if let Tok::Op(o) = &tok { crate::parser::op_prec(o) } else { None };
+        self.toks.push(Token { tok, line, ws, start, end, prec });
     }
 
     fn prev_is_value(&self) -> bool {
         matches!(
             self.toks.last().map(|t| &t.tok),
-            Some(Tok::Ident(_) | Tok::Int(_) | Tok::UInt(..) | Tok::BigLit(..) | Tok::Float(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Prime | Tok::Str(_))
+            Some(Tok::Ident(_) | Tok::VarIdent(_) | Tok::Int(_) | Tok::UInt(..) | Tok::BigLit(..) | Tok::Float(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Prime | Tok::Str(_))
         )
     }
 
@@ -286,7 +311,7 @@ impl<'a> Lexer<'a> {
         }
         match self.toks.last().map(|t| &t.tok) {
             Some(Tok::Ident(s)) => !crate::parser::is_reserved(s) || s == "end",
-            Some(Tok::Int(_) | Tok::UInt(..) | Tok::BigLit(..) | Tok::Float(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Prime) => true,
+            Some(Tok::VarIdent(_) | Tok::Int(_) | Tok::UInt(..) | Tok::BigLit(..) | Tok::Float(_) | Tok::RParen | Tok::RBracket | Tok::RBrace | Tok::Prime) => true,
             _ => false,
         }
     }
@@ -310,16 +335,16 @@ impl<'a> Lexer<'a> {
                     self.line += 1;
                     self.i += 1;
                 }
-                _ => self.i += 1,
+                Some(c) => self.skip(c),
             }
         }
         Ok(())
     }
 
     fn ident_str(&mut self) -> String {
-        let mut s = String::new();
+        let start = self.i;
         while let Some(c) = self.peekc(0) {
-            if s.is_empty() && !is_ident_start(c) {
+            if self.i == start && !is_ident_start(c) {
                 break;
             }
             if !is_ident_char(c) {
@@ -329,10 +354,9 @@ impl<'a> Lexer<'a> {
             if c == '!' && self.peekc(1) == Some('=') {
                 break;
             }
-            s.push(c);
-            self.i += 1;
+            self.skip(c);
         }
-        s
+        self.src[start..self.i].to_string()
     }
 
     fn number(&mut self) -> Result<Tok, LexError> {
@@ -443,7 +467,7 @@ impl<'a> Lexer<'a> {
     fn escape(&mut self) -> Result<char, LexError> {
         // after backslash
         let Some(c) = self.peekc(0) else { return self.err("unterminated escape", true) };
-        self.i += 1;
+        self.skip(c);
         Ok(match c {
             'n' => '\n',
             't' => '\t',
@@ -493,6 +517,7 @@ impl<'a> Lexer<'a> {
         let mut parts: Vec<StrPart> = Vec::new();
         let mut lit = String::new();
         loop {
+            lit.push_str(self.run_until(|b| matches!(b, b'"' | b'\\' | b'$' | b'\n')));
             let Some(c) = self.peekc(0) else { return self.err("unterminated string", true) };
             if c == '"' {
                 if !triple {
@@ -537,9 +562,11 @@ impl<'a> Lexer<'a> {
                                 }
                                 _ => {}
                             }
-                            self.i += 1;
+                            let c = self.peekc(0).unwrap();
+                            self.skip(c);
                         }
-                        let s1 = self.chars[self.i - 1].0;
+                        // (before the closing parenthesis)
+                        let s1 = self.i - 1;
                         if !lit.is_empty() {
                             parts.push(StrPart::Lit(std::mem::take(&mut lit)));
                         }
@@ -577,6 +604,7 @@ impl<'a> Lexer<'a> {
         self.i += if triple { 3 } else { 1 };
         let mut lit = String::new();
         loop {
+            lit.push_str(self.run_until(|b| matches!(b, b'"' | b'\\' | b'\n')));
             let Some(c) = self.peekc(0) else { return self.err("unterminated string", true) };
             if c == '"' {
                 if !triple {
@@ -615,7 +643,7 @@ impl<'a> Lexer<'a> {
                 self.escape()?
             }
             Some(c) => {
-                self.i += 1;
+                self.skip(c);
                 c
             }
         };
@@ -633,7 +661,7 @@ impl<'a> Lexer<'a> {
             if !after.starts_with('.') {
                 if let Some((op, prec, dottable)) = longest_op(after) {
                     if dottable && op != "." {
-                        let n = 1 + op.chars().count();
+                        let n = 1 + op.len();
                         self.i += n;
                         let suffix = self.op_suffix(op, prec);
                         return Ok(Tok::Op(format!(".{op}{suffix}")));
@@ -643,7 +671,7 @@ impl<'a> Lexer<'a> {
         }
         match longest_op(rest) {
             Some((op, prec, _)) => {
-                self.i += op.chars().count();
+                self.i += op.len();
                 let suffix = self.op_suffix(op, prec);
                 Ok(Tok::Op(format!("{op}{suffix}")))
             }
@@ -667,7 +695,7 @@ impl Lexer<'_> {
             match self.peekc(0) {
                 Some(c) if is_op_suffix(c) => {
                     s.push(c);
-                    self.i += 1;
+                    self.skip(c);
                 }
                 _ => break,
             }
@@ -689,16 +717,29 @@ fn longest_op(s: &str) -> Option<(&'static str, crate::ops_table::Prec, bool)> {
     use std::sync::OnceLock;
     type Entry = (&'static str, crate::ops_table::Prec, bool);
     // operators by first character, longest first (SYM_OPS is sorted longest-first)
-    static BY_FIRST: OnceLock<HashMap<char, Vec<Entry>>> = OnceLock::new();
-    let table = BY_FIRST.get_or_init(|| {
-        let mut m: HashMap<char, Vec<Entry>> = HashMap::new();
-        for e in SYM_OPS {
-            m.entry(e.0.chars().next().unwrap()).or_default().push(*e);
-        }
-        m
-    });
+    static ASCII: OnceLock<Vec<Vec<Entry>>> = OnceLock::new();
+    static OTHER: OnceLock<HashMap<char, Vec<Entry>>> = OnceLock::new();
     let c = s.chars().next()?;
-    table.get(&c)?.iter().find(|(op, _, _)| s.starts_with(op)).copied()
+    let ops = if c.is_ascii() {
+        let table = ASCII.get_or_init(|| {
+            let mut t = vec![Vec::new(); 128];
+            for e in SYM_OPS.iter().filter(|e| e.0.as_bytes()[0] < 128) {
+                t[e.0.as_bytes()[0] as usize].push(*e);
+            }
+            t
+        });
+        &table[c as usize]
+    } else {
+        let table = OTHER.get_or_init(|| {
+            let mut m: HashMap<char, Vec<Entry>> = HashMap::new();
+            for e in SYM_OPS.iter().filter(|e| e.0.as_bytes()[0] >= 128) {
+                m.entry(e.0.chars().next().unwrap()).or_default().push(*e);
+            }
+            m
+        });
+        table.get(&c)?
+    };
+    ops.iter().find(|(op, _, _)| s.starts_with(op)).copied()
 }
 
 /// Julia's triple-quoted string rules: drop a leading newline, remove common indentation.

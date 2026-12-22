@@ -61,6 +61,11 @@ pub fn display(it: &mut Interp, v: &Value, mode: DisplayMode) -> Result<String, 
     {
         return Ok(s);
     }
+    if mode == DisplayMode::Svg
+        && let Ok(Some(s)) = crate::builtins::show_svg(it, v)
+    {
+        return Ok(s);
+    }
     Err(crate::builtins::display_string(it, v).unwrap_or_else(|_| it.types.show(v)))
 }
 

@@ -154,29 +154,41 @@ function dropdims(A; dims)
 end
 
 __precompile__(x = true) = nothing
-function joinpath(parts...)
-    out = ""
-    for p in parts
-        p = string(p)
-        if startswith(p, "/") || out == ""
-            out = p
-        else
-            out = endswith(out, "/") ? out * p : out * "/" * p
-        end
-    end
-    out
-end
-
 catch_backtrace() = []
 
-# paths
-basename(p::String) = split(p, "/")[end]
-dirname(p::String) = join(split(p, "/")[1:end-1], "/")
-function splitext(p::String)
-    k = findlast('.', p)
-    (k === nothing || k == 1) && return (p, "")
-    (p[1:k-1], p[k:end])
+# paths (paths.rs)
+joinpath(parts...) = _path(:join, map(string, parts)...)
+basename(p::AbstractString) = _path(:basename, p)
+dirname(p::AbstractString) = _path(:dirname, p)
+splitdir(p::AbstractString) = _path(:splitdir, p)
+splitext(p::AbstractString) = _path(:splitext, p)
+normpath(p::AbstractString) = _path(:norm, p)
+isabspath(p::AbstractString) = _path(:isabs, p)
+isdir(p::AbstractString) = _path(:isdir, p)
+ispath(p::AbstractString) = isfile(p) || isdir(p)
+mkpath(p::AbstractString) = _path(:mkpath, p)
+mktempdir() = mkpath(tempname())
+function mktempdir(f::Function)
+    d = mktempdir()
+    try
+        f(d)
+    finally
+        _path(:rmtree, d)
+    end
 end
+
+codepoint(c::Char) = UInt32(c)
+# in degrees, exact at the multiples of 30 and 90 where Julia's are
+function sind(x::Real)
+    r = rem(float(x), 360.0)
+    r % 180 == 0 && return copysign(0.0, x)
+    abs(r) == 90 ? sign(r) : abs(r) == 270 ? -sign(r) : abs(r) in (30, 150) ? 0.5 * sign(r) : abs(r) in (210, 330) ? -0.5 * sign(r) : sin(deg2rad(r))
+end
+function cosd(x::Real)
+    r = abs(rem(float(x), 360.0))
+    r == 0 ? 1.0 : r == 180 ? -1.0 : r in (90, 270) ? 0.0 : r in (60, 300) ? 0.5 : r in (120, 240) ? -0.5 : cos(deg2rad(r))
+end
+tand(x::Real) = sind(x) / cosd(x)
 
 # `Base.Iterators`: vectors, except for the endless ones
 function _iter_take(xs, n)
@@ -473,3 +485,24 @@ Generator(f, iter) = (f(x) for x in iter)
 
 # GlobalRef(M, :f) in generated code: the qualified name `M.f` (modules are named by symbols in Tuar)
 GlobalRef(m::Symbol, s::Symbol) = Expr(:., m, QuoteNode(s))
+
+# Locks: Tuar runs one thread, so a lock is always free.
+struct ReentrantLock
+end
+struct SpinLock
+end
+lock(f::Function, l) = f()
+lock(l) = nothing
+unlock(l) = nothing
+trylock(l) = true
+islocked(l) = false
+
+# `Libdl.dlopen(name, flags)` takes Julia's flags (and ignores them)
+const RTLD_LOCAL = 0x00000001
+const RTLD_GLOBAL = 0x00000002
+const RTLD_LAZY = 0x00000004
+const RTLD_NOW = 0x00000008
+const RTLD_NODELETE = 0x00000010
+const RTLD_NOLOAD = 0x00000020
+const RTLD_DEEPBIND = 0x00000040
+const RTLD_FIRST = 0x00000080

@@ -1,0 +1,293 @@
+# Julia's `Dates`: `Date`, `DateTime`, periods, parsing and formatting. Not here: `Time`, time zones,
+# compound periods, rounding, and locales other than English.
+#
+# (No signature names both `Date` and `DateTime`: loading one type loads the methods that mention
+# it, which would need the other half-way. Methods on the two together take `TimeType`.)
+
+abstract type TimeType end
+abstract type Period end
+
+struct _DateInstant
+    v::Int
+end
+# days since 0000-12-31, as Julia counts them
+struct Date <: TimeType
+    instant::_DateInstant
+    Date(x::_DateInstant) = new(x)
+end
+# milliseconds on the same scale
+struct DateTime <: TimeType
+    instant::_DateInstant
+    DateTime(x::_DateInstant) = new(x)
+end
+struct UTC end
+
+struct Year <: Period
+    value::Int
+end
+struct Month <: Period
+    value::Int
+end
+struct Week <: Period
+    value::Int
+end
+struct Day <: Period
+    value::Int
+end
+struct Hour <: Period
+    value::Int
+end
+struct Minute <: Period
+    value::Int
+end
+struct Second <: Period
+    value::Int
+end
+struct Millisecond <: Period
+    value::Int
+end
+
+_Dates_value(x::TimeType) = x.instant.v
+_Dates_value(p::Period) = p.value
+
+isleapyear(y::Int) = (mod(y, 4) == 0 && mod(y, 100) != 0) || mod(y, 400) == 0
+isleapyear(d::TimeType) = isleapyear(year(d))
+daysinmonth(y::Int, m::Int) = m == 2 ? (isleapyear(y) ? 29 : 28) : (m in (4, 6, 9, 11) ? 30 : 31)
+daysinmonth(d::TimeType) = daysinmonth(year(d), month(d))
+
+function _dates_days(y::Int, m::Int, d::Int)
+    1 <= m <= 12 || throw(ArgumentError("Month: $m out of range (1:12)"))
+    1 <= d <= daysinmonth(y, m) || throw(ArgumentError("Day: $d out of range (1:$(daysinmonth(y, m)))"))
+    z = m < 3 ? y - 1 : y
+    d + (306, 337, 0, 31, 61, 92, 122, 153, 184, 214, 245, 275)[m] + 365z + fld(z, 4) - fld(z, 100) + fld(z, 400) - 306
+end
+function _dates_ymd(days::Int)
+    z = days + 306
+    h = 100z - 25
+    a = fld(h, 3652425)
+    b = a - fld(a, 4)
+    y = fld(100b + h, 36525)
+    c = b + z - 365y - fld(y, 4)
+    m = div(5c + 456, 153)
+    d = c - div(153m - 457, 5)
+    m > 12 ? (y + 1, m - 12, d) : (y, m, d)
+end
+_dates_date(days::Int) = Date(_DateInstant(days))
+_dates_datetime(ms::Int) = DateTime(_DateInstant(ms))
+
+Date(y::Int) = Date(y, 1, 1)
+Date(y::Int, m::Int) = Date(y, m, 1)
+Date(y::Int, m::Int, d::Int) = _dates_date(_dates_days(y, m, d))
+_dates_isdate(d::TimeType) = nameof(typeof(d)) == :Date
+# as days and as milliseconds, whichever type it is
+_dates_d(d::TimeType) = _dates_isdate(d) ? d.instant.v : fld(d.instant.v, 86400000)
+_dates_t(d::TimeType) = _dates_isdate(d) ? 86400000 * d.instant.v : d.instant.v
+# (without a type: a method on `TimeType` would load before the type it constructs)
+Date(d) = _dates_date(_dates_d(d))
+DateTime(y::Int) = DateTime(y, 1, 1, 0, 0, 0, 0)
+DateTime(y::Int, m::Int) = DateTime(y, m, 1, 0, 0, 0, 0)
+DateTime(y::Int, m::Int, d::Int) = DateTime(y, m, d, 0, 0, 0, 0)
+DateTime(y::Int, m::Int, d::Int, h::Int) = DateTime(y, m, d, h, 0, 0, 0)
+DateTime(y::Int, m::Int, d::Int, h::Int, mi::Int) = DateTime(y, m, d, h, mi, 0, 0)
+DateTime(y::Int, m::Int, d::Int, h::Int, mi::Int, s::Int) = DateTime(y, m, d, h, mi, s, 0)
+function DateTime(y::Int, m::Int, d::Int, h::Int, mi::Int, s::Int, ms::Int)
+    0 <= h <= 23 || throw(ArgumentError("Hour: $h out of range (0:23)"))
+    0 <= mi <= 59 || throw(ArgumentError("Minute: $mi out of range (0:59)"))
+    0 <= s <= 59 || throw(ArgumentError("Second: $s out of range (0:59)"))
+    0 <= ms <= 999 || throw(ArgumentError("Millisecond: $ms out of range (0:999)"))
+    _dates_datetime(ms + 1000 * (s + 60mi + 3600h + 86400 * _dates_days(y, m, d)))
+end
+DateTime(d) = _dates_datetime(_dates_t(d))
+
+yearmonthday(d::TimeType) = _dates_ymd(_dates_d(d))
+yearmonth(d::TimeType) = yearmonthday(d)[1:2]
+year(d::TimeType) = yearmonthday(d)[1]
+month(d::TimeType) = yearmonthday(d)[2]
+day(d::TimeType) = yearmonthday(d)[3]
+dayofmonth(d::TimeType) = day(d)
+hour(d::TimeType) = mod(fld(_dates_t(d), 3600000), 24)
+minute(d::TimeType) = mod(fld(_dates_t(d), 60000), 60)
+second(d::TimeType) = mod(fld(_dates_t(d), 1000), 60)
+millisecond(d::TimeType) = mod(_dates_t(d), 1000)
+dayofweek(d::TimeType) = mod1(_dates_d(d), 7)
+dayofyear(d::TimeType) = _dates_d(d) - _dates_days(year(d), 1, 1) + 1
+quarterofyear(d::TimeType) = fld(month(d) - 1, 3) + 1
+daysinyear(d::TimeType) = isleapyear(d) ? 366 : 365
+# ISO week
+function week(d::TimeType)
+    thursday = _dates_d(d) - dayofweek(d) + 4
+    y = _dates_ymd(thursday)[1]
+    div(thursday - _dates_days(y, 1, 1), 7) + 1
+end
+firstdayofmonth(d::Date) = Date(year(d), month(d), 1)
+lastdayofmonth(d::Date) = Date(year(d), month(d), daysinmonth(d))
+firstdayofyear(d::Date) = Date(year(d), 1, 1)
+lastdayofyear(d::Date) = Date(year(d), 12, 31)
+firstdayofweek(d::Date) = _dates_date(d.instant.v - dayofweek(d) + 1)
+
+const _MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
+const _DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+monthname(m::Int) = _MONTHS[m]
+monthname(d::TimeType) = _MONTHS[month(d)]
+monthabbr(m::Int) = _MONTHS[m][1:3]
+monthabbr(d::TimeType) = monthabbr(month(d))
+dayname(k::Int) = _DAYS[k]
+dayname(d::TimeType) = _DAYS[dayofweek(d)]
+dayabbr(k::Int) = _DAYS[k][1:3]
+dayabbr(d::TimeType) = dayabbr(dayofweek(d))
+
+datetime2unix(d::DateTime) = (d.instant.v - 62135683200000) / 1000
+unix2datetime(t::Real) = _dates_datetime(62135683200000 + round(Int, 1000 * t))
+now(::Type{UTC}) = _dates_datetime(62135683200000 + floor(Int, 1000 * time()))
+# local time, from the C library
+function now()
+    t = time()
+    tm = fill(Cint(0), 16)
+    secs = Ref{Int64}(floor(Int, t))
+    if Sys.iswindows()
+        ccall(:_localtime64_s, Cint, (Ptr{Cint}, Ref{Int64}), tm, secs)
+    else
+        ccall(:localtime_r, Ptr{Cvoid}, (Ref{Int64}, Ptr{Cint}), secs, tm)
+    end
+    DateTime(Int(tm[6]) + 1900, Int(tm[5]) + 1, Int(tm[4]), Int(tm[3]), Int(tm[2]), min(Int(tm[1]), 59), floor(Int, 1000 * (t - floor(t))))
+end
+today() = Date(now())
+
+isless(a::TimeType, b::TimeType) = _dates_t(a) < _dates_t(b)
+<(a::TimeType, b::TimeType) = _dates_t(a) < _dates_t(b)
+>(a::TimeType, b::TimeType) = _dates_t(a) > _dates_t(b)
+<=(a::TimeType, b::TimeType) = _dates_t(a) <= _dates_t(b)
+>=(a::TimeType, b::TimeType) = _dates_t(a) >= _dates_t(b)
+==(a::TimeType, b::TimeType) = _dates_t(a) == _dates_t(b)
+
+# periods of fixed length, in milliseconds
+_dates_ms(p::Week) = 604800000 * p.value
+_dates_ms(p::Day) = 86400000 * p.value
+_dates_ms(p::Hour) = 3600000 * p.value
+_dates_ms(p::Minute) = 60000 * p.value
+_dates_ms(p::Second) = 1000 * p.value
+_dates_ms(p::Millisecond) = p.value
+
+function _dates_addmonths(d::TimeType, n::Int)
+    y, m, dd = yearmonthday(d)
+    k = 12y + m - 1 + n
+    y, m = fld(k, 12), mod(k, 12) + 1
+    days = _dates_days(y, m, min(dd, daysinmonth(y, m)))
+    _dates_isdate(d) ? _dates_date(days) : _dates_datetime(86400000 * days + mod(d.instant.v, 86400000))
+end
+function +(d::TimeType, p::Period)
+    u = nameof(typeof(p))
+    u == :Year && return _dates_addmonths(d, 12 * p.value)
+    u == :Month && return _dates_addmonths(d, p.value)
+    _dates_isdate(d) || return _dates_datetime(d.instant.v + _dates_ms(p))
+    u == :Day && return _dates_date(d.instant.v + p.value)
+    u == :Week && return _dates_date(d.instant.v + 7 * p.value)
+    throw(ArgumentError("cannot add $u to a Date: use a DateTime"))
+end
++(p::Period, d::TimeType) = d + p
+-(d::TimeType, p::Period) = d + (-p)
+-(a::TimeType, b::TimeType) = _dates_isdate(a) && _dates_isdate(b) ? Day(a.instant.v - b.instant.v) : Millisecond(_dates_t(a) - _dates_t(b))
+-(p::Period) = typeof(p)(-p.value)
+function +(a::Period, b::Period)
+    typeof(a) == typeof(b) || throw(ArgumentError("periods of different units cannot be added in Tuar"))
+    typeof(a)(a.value + b.value)
+end
+-(a::Period, b::Period) = a + (-b)
+*(p::Period, n::Integer) = typeof(p)(p.value * n)
+*(n::Integer, p::Period) = p * n
+isless(a::Period, b::Period) = _dates_ms(a) < _dates_ms(b)
+<(a::Period, b::Period) = isless(a, b)
+>(a::Period, b::Period) = isless(b, a)
+
+_dates_pad(x::Int, n::Int) = lpad(string(x), n, '0')
+_dates_ymdstring(d::TimeType) = (t = yearmonthday(d); string(_dates_pad(t[1], 4), "-", _dates_pad(t[2], 2), "-", _dates_pad(t[3], 2)))
+function string(d::TimeType)
+    _dates_isdate(d) && return _dates_ymdstring(d)
+    ms = millisecond(d)
+    string(_dates_ymdstring(d), "T", _dates_pad(hour(d), 2), ":", _dates_pad(minute(d), 2), ":", _dates_pad(second(d), 2), ms == 0 ? "" : string(".", _dates_pad(ms, 3)))
+end
+print(io::IO, d::TimeType) = print(io, string(d))
+show(io::IO, d::TimeType) = print(io, string(nameof(typeof(d))), "(\"", string(d), "\")")
+_dates_unit(p::Period) = string(lowercase(string(typeof(p))), p.value == 1 ? "" : "s")
+string(p::Period) = string(p.value, " ", _dates_unit(p))
+print(io::IO, p::Period) = print(io, string(p))
+show(io::IO, p::Period) = print(io, string(typeof(p)), "(", p.value, ")")
+
+# the runs of equal letters of a format, and the characters between them
+function _dates_fields(f::AbstractString)
+    out = Tuple{Char, Int}[]
+    for c in f
+        if !isempty(out) && out[end][1] == c && isletter(c)
+            out[end] = (c, out[end][2] + 1)
+        else
+            push!(out, (c, 1))
+        end
+    end
+    out
+end
+
+function _Dates_format(d::TimeType, f::AbstractString)
+    out = ""
+    for (c, n) in _dates_fields(f)
+        out *= c == 'y' ? (n <= 2 ? _dates_pad(mod(year(d), 100), 2) : _dates_pad(year(d), n)) :
+            c == 'm' ? _dates_pad(month(d), n) :
+            c == 'd' ? _dates_pad(day(d), n) :
+            c == 'H' ? _dates_pad(hour(d), n) :
+            c == 'M' ? _dates_pad(minute(d), n) :
+            c == 'S' ? _dates_pad(second(d), n) :
+            c == 's' ? rstrip(_dates_pad(millisecond(d), 3), '0') :
+            c == 'u' ? monthabbr(d) :
+            c == 'U' ? monthname(d) :
+            c == 'e' ? dayabbr(d) :
+            c == 'E' ? dayname(d) : string(c)
+    end
+    out
+end
+
+# numbers of `s` in the order year, month, day, hour, minute, second, millisecond
+function _dates_parse(s::AbstractString, f::AbstractString)
+    cs = collect(s)
+    bad() = throw(ArgumentError("Unable to parse date time \"$s\" using format \"$f\""))
+    out = [1, 1, 1, 0, 0, 0, 0]
+    i = 1
+    fields = _dates_fields(f)
+    for (k, (c, n)) in enumerate(fields)
+        i > length(cs) && k > 1 && break
+        slot = c == 'y' ? 1 : c == 'm' ? 2 : c == 'd' ? 3 : c == 'H' ? 4 : c == 'M' ? 5 : c == 'S' ? 6 : c == 's' ? 7 : 0
+        if slot > 0
+            # (as wide as the format says only if another number follows directly)
+            fixed = k < length(fields) && isletter(fields[k + 1][1])
+            j = i
+            while j <= length(cs) && isdigit(cs[j]) && !(fixed && j - i >= n)
+                j += 1
+            end
+            j == i && bad()
+            digits = join(cs[i:j-1])
+            out[slot] = slot == 7 ? parse(Int, rpad(digits[1:min(3, length(digits))], 3, '0')) : parse(Int, digits)
+            i = j
+        elseif c == 'u' || c == 'U'
+            j = i
+            while j <= length(cs) && isletter(cs[j])
+                j += 1
+            end
+            w = lowercase(join(cs[i:j-1]))
+            m = findfirst(x -> lowercase(c == 'u' ? x[1:3] : x) == w, collect(_MONTHS))
+            m === nothing && bad()
+            out[2] = m
+            i = j
+        else
+            (i <= length(cs) && cs[i] == c) || bad()
+            i += 1
+        end
+    end
+    i > length(cs) || bad()
+    out
+end
+function Date(s::AbstractString, f::AbstractString = "yyyy-mm-dd")
+    p = _dates_parse(s, f)
+    Date(p[1], p[2], p[3])
+end
+function DateTime(s::AbstractString, f::AbstractString = "yyyy-mm-ddTHH:MM:SS.s")
+    p = _dates_parse(s, f)
+    DateTime(p[1], p[2], p[3], p[4], p[5], p[6], p[7])
+end

@@ -104,6 +104,8 @@ pub enum Value {
     Pair(Rc<(Value, Value)>),
     /// `Dict` or `Set` (`dict.rs`): a value, as arrays are.
     Dict(Rc<crate::dict::Dict>),
+    /// `Ptr{T}`, `Cstring` (`ffi.rs`)
+    Ptr(Rc<crate::ffi::PtrVal>),
     /// `Ref(x)`: a shared cell.
     Cell(Rc<crate::dict::CellVal>),
     Struct(Rc<StructVal>),
@@ -526,6 +528,10 @@ pub enum Gen {
     Dict,
     Set,
     Ref,
+    /// (`ffi.rs`)
+    Ptr,
+    /// (`ffi.rs`; no parameters)
+    Cstring,
 }
 
 impl Gen {
@@ -535,6 +541,8 @@ impl Gen {
             Gen::Dict => "Dict",
             Gen::Set => "Set",
             Gen::Ref => "Base.RefValue",
+            Gen::Ptr => "Ptr",
+            Gen::Cstring => "Cstring",
         }
     }
 }
@@ -716,6 +724,7 @@ pub fn type_of_simple(v: &Value) -> Type {
         Value::Pair(p) => Type::Param(Gen::Pair, vec![Some(type_of_simple(&p.0)), Some(type_of_simple(&p.1))]),
         Value::Dict(d) => d.ty(),
         Value::Cell(c) => Type::Param(Gen::Ref, vec![Some(c.t.clone())]),
+        Value::Ptr(p) => p.t.clone(),
         Value::Bool(_) => Type::Bool,
         Value::Int(_) => Type::Int64,
         Value::Float(_) => Type::Float64,
@@ -753,6 +762,8 @@ pub struct TypeRegistry {
     /// Built-in abstract supertypes of user types (`struct S <: AbstractString`,
     /// `abstract type A <: Real`), by (is a struct, id).
     pub builtin_super: std::collections::HashMap<(bool, u32), Type>,
+    /// The function `:`, whose type is called `Colon`.
+    pub colon: Option<u32>,
 }
 
 /// The identity of an object in `TypeRegistry::custom`.
@@ -836,6 +847,7 @@ impl TypeRegistry {
             Type::DataType => "DataType".into(),
             Type::TypeOf(t) => format!("Type{{{}}}", self.type_name(t)),
             Type::TypeSub(t) => format!("Type{{<:{}}}", self.type_name(t)),
+            Type::FnOf(f) if self.colon == Some(*f) => "Colon".into(),
             Type::FnOf(_) => "Function".into(),
             Type::Struct(i) => self.structs[*i as usize].name.to_string(),
             Type::StructP(i, ps) => {
@@ -1085,6 +1097,9 @@ impl TypeRegistry {
                 out.push('(');
                 self.show_ctx(&c.v.borrow(), Some(&c.t), out);
                 out.push(')');
+            }
+            Value::Ptr(p) => {
+                let _ = write!(out, "{}(0x{:016x})", self.type_name(&p.t), p.addr);
             }
             Value::Undef => out.push_str("#undef"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),

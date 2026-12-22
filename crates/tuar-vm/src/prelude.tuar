@@ -111,9 +111,21 @@ end
 struct _MIMEOther
     _s::String
 end
+struct _MIMESvg
+    _s::String
+end
+struct _MIMEHtml
+    _s::String
+end
+struct _MIMEPng
+    _s::String
+end
 _MIMEText() = _MIMEText("text/plain")
 _MIMEOther() = _MIMEOther("")
-MIME(s) = s == "text/plain" ? _MIMEText(s) : _MIMEOther(s)
+_MIMESvg() = _MIMESvg("image/svg+xml")
+_MIMEHtml() = _MIMEHtml("text/html")
+_MIMEPng() = _MIMEPng("image/png")
+MIME(s) = s == "text/plain" ? _MIMEText(s) : s == "image/svg+xml" ? _MIMESvg(s) : s == "text/html" ? _MIMEHtml(s) : s == "image/png" ? _MIMEPng(s) : _MIMEOther(s)
 
 abstract type Enum end
 

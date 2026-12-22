@@ -7,6 +7,7 @@
 use crate::expr::Expr;
 use crate::lexer::{is_word_op, tokenize, StrPart, Tok, Token};
 use crate::ops_table::{Prec, SYM_OPS, WORD_OPS};
+use std::rc::Rc;
 
 #[derive(Debug, Clone)]
 pub struct ParseError {
@@ -77,15 +78,29 @@ struct Ctx {
     in_bracket: bool,
 }
 
+/// A token by position: cheap to hold while the parser moves on (tokens own their text, and a
+/// docstring's is long).
+struct TokRef {
+    toks: Rc<[Token]>,
+    i: usize,
+}
+
+impl std::ops::Deref for TokRef {
+    type Target = Token;
+    fn deref(&self) -> &Token {
+        &self.toks[self.i]
+    }
+}
+
 pub struct Parser {
-    toks: Vec<Token>,
+    toks: Rc<[Token]>,
     pos: usize,
     ctx: Vec<Ctx>,
 }
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
-        Parser { toks, pos: 0, ctx: vec![Ctx { nl: true, space: false, ternary: false, index: false, no_eq: false, in_bracket: false }] }
+        Parser { toks: toks.into(), pos: 0, ctx: vec![Ctx { nl: true, space: false, ternary: false, index: false, no_eq: false, in_bracket: false }] }
     }
 
     // ---------------------------------------------------------------- token access
@@ -122,9 +137,29 @@ impl Parser {
         let i = (self.pos + 1).min(self.toks.len() - 1);
         &self.toks[i]
     }
-    fn next(&mut self) -> Token {
+    /// The token at `i`, to keep while the parser moves on.
+    fn hold(&self, i: usize) -> TokRef {
+        TokRef { toks: self.toks.clone(), i }
+    }
+    fn hold_peek(&mut self) -> TokRef {
         self.skip_insignificant_nl();
-        let t = self.toks[self.pos].clone();
+        self.hold(self.pos)
+    }
+    fn hold_peek2(&mut self) -> TokRef {
+        self.skip_insignificant_nl();
+        self.hold((self.pos + 1).min(self.toks.len() - 1))
+    }
+    /// The current token is an operator of precedence `p`: its spelling.
+    fn op_of(&mut self, p: Prec) -> Option<&str> {
+        let t = self.peek();
+        match &t.tok {
+            Tok::Op(o) if t.prec == Some(p) => Some(o),
+            _ => None,
+        }
+    }
+    fn next(&mut self) -> TokRef {
+        self.skip_insignificant_nl();
+        let t = self.hold(self.pos);
         if !matches!(t.tok, Tok::Eof) {
             self.pos += 1;
         }
@@ -143,7 +178,7 @@ impl Parser {
     }
 
     fn err<T>(&mut self, msg: impl Into<String>) -> PResult<T> {
-        let t = self.peek().clone();
+        let t = self.hold_peek();
         Err(ParseError { msg: msg.into(), line: t.line, incomplete: matches!(t.tok, Tok::Eof) })
     }
 
@@ -307,17 +342,14 @@ impl Parser {
 
     fn parse_assignment(&mut self, comma: bool) -> PResult<Expr> {
         let lhs = if comma { self.parse_comma()? } else { self.parse_pair()? };
-        let op = match &self.peek().tok {
-            Tok::Op(o) if op_prec(o) == Some(Prec::Assignment) => o.clone(),
-            _ => return Ok(lhs),
-        };
+        let Some(op) = self.op_of(Prec::Assignment).map(str::to_string) else { return Ok(lhs) };
         if self.cx().no_eq && op == "=" {
             return Ok(lhs);
         }
         if self.cx().space && op == "~" {
             // `[a ~b]`: unary ~ in space-sensitive context
-            let t = self.peek().clone();
-            let n = self.peek2().clone();
+            let t = self.hold_peek();
+            let n = self.hold_peek2();
             if t.ws && !n.ws {
                 return Ok(lhs);
             }
@@ -357,7 +389,7 @@ impl Parser {
     }
 
     fn is_assignment_op(&mut self) -> bool {
-        matches!(&self.peek().tok, Tok::Op(o) if op_prec(o) == Some(Prec::Assignment))
+        self.op_of(Prec::Assignment).is_some()
     }
 
     fn parse_pair(&mut self) -> PResult<Expr> {
@@ -394,8 +426,9 @@ impl Parser {
 
     fn parse_arrow(&mut self) -> PResult<Expr> {
         let lhs = self.parse_or()?;
-        let op = match &self.peek().tok {
-            Tok::Op(o) if o == "->" || op_prec(o) == Some(Prec::Arrow) => o.clone(),
+        let t = self.peek();
+        let op = match &t.tok {
+            Tok::Op(o) if t.prec == Some(Prec::Arrow) || o == "->" => o.clone(),
             _ => return Ok(lhs),
         };
         self.next();
@@ -434,8 +467,9 @@ impl Parser {
 
     fn comparison_op(&mut self) -> Option<String> {
         let cx = self.cx();
-        match &self.peek().tok {
-            Tok::Op(o) if op_prec(o) == Some(Prec::Comparison) => Some(o.clone()),
+        let t = self.peek();
+        match &t.tok {
+            Tok::Op(o) if t.prec == Some(Prec::Comparison) => Some(o.clone()),
             Tok::Ident(w) if (w == "in" || w == "isa") && !cx.no_eq => Some(w.clone()),
             _ => None,
         }
@@ -509,7 +543,7 @@ impl Parser {
         let first = self.parse_plus()?;
         let mut parts = vec![first];
         while self.is_op(":") || self.is_op("..") {
-            let t = self.peek().clone();
+            let t = self.hold_peek();
             if self.cx().ternary && t.ws {
                 break;
             }
@@ -549,7 +583,7 @@ impl Parser {
         if !self.cx().space {
             return false;
         }
-        let t = self.peek().clone();
+        let t = self.hold_peek();
         if !t.ws {
             return false;
         }
@@ -565,10 +599,7 @@ impl Parser {
         // operator that built `lhs` in this loop (so parenthesised operands are never merged)
         let mut last_op: Option<String> = None;
         loop {
-            let op = match &self.peek().tok {
-                Tok::Op(o) if op_prec(o) == Some(prec) => o.clone(),
-                _ => break,
-            };
+            let Some(op) = self.op_of(prec).map(str::to_string) else { break };
             if self.space_breaks() {
                 break;
             }
@@ -644,7 +675,7 @@ impl Parser {
         let e = self.parse_unary()?;
         let mut terms = vec![e];
         if matches!(terms[0], Expr::Int(_) | Expr::Float(_)) {
-            let t = self.peek().clone();
+            let t = self.hold_peek();
             let juxt = !t.ws
                 && match &t.tok {
                     Tok::Ident(s) => !is_reserved(s) && !is_word_op(s),
@@ -658,7 +689,7 @@ impl Parser {
         // An identifier right after `)`, `]` or a postfix `'` multiplies: `(a - b)x` is
         // `(a - b) * x`, `f(x)y` is `f(x) * y`, `X'X` is `X' * X`, `2(a)x` is `2 * a * x`
         while self.pos > 0 && matches!(self.toks[self.pos - 1].tok, Tok::Prime | Tok::RParen | Tok::RBracket) {
-            let t = self.peek().clone();
+            let t = self.hold_peek();
             let juxt = !t.ws && matches!(&t.tok, Tok::Ident(s) if !is_reserved(s) && !is_word_op(s));
             if !juxt {
                 break;
@@ -669,7 +700,7 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> PResult<Expr> {
-        let t = self.peek().clone();
+        let t = self.hold_peek();
         let Tok::Op(op) = &t.tok else { return self.parse_factor() };
         let unary_ok = matches!(
             op.as_str(),
@@ -678,7 +709,7 @@ impl Parser {
         if !unary_ok {
             return self.parse_factor();
         }
-        let n = self.peek2().clone();
+        let n = self.hold_peek2();
         // `+(a, b)`: operator used as a function name; but with one parenthesized operand it is
         // the unary operator, binding looser than `^`, postfix and `::` as usual: `-(x)^2` is
         // `-(x ^ 2)`, `-(x)[1]` is `-(x[1])` (Julia), while `-(a, b)^2` and `-(x...)^2` are calls
@@ -691,7 +722,7 @@ impl Parser {
             let arg = self.parse_unary()?;
             let u = Expr::Node("call".into(), vec![Expr::Sym(op.clone()), arg]);
             // `-(x)y` is `-x * y` (juxtaposition, as after a call `f(x)y`)
-            let t = self.peek().clone();
+            let t = self.hold_peek();
             if !t.ws && matches!(&t.tok, Tok::Ident(s) if !is_reserved(s) && !is_word_op(s)) {
                 let rhs = self.parse_unary()?;
                 return Ok(Expr::call("*", vec![u, rhs]));
@@ -712,12 +743,14 @@ impl Parser {
                 self.next();
                 let num = self.next();
                 let neg = op == "-";
-                return Ok(match num.tok {
+                let lit = match num.tok.clone() {
                     Tok::Int(i) => Expr::Int(if neg { i.wrapping_neg() } else { i }),
                     Tok::Float(x) => Expr::Float(if neg { -x } else { x }),
                     Tok::BigLit(m, s) => big_lit(m, &s, neg),
                     _ => unreachable!(),
-                });
+                };
+                // `-5::T` annotates the literal -5 (`-x::T` is `-(x::T)`)
+                return self.parse_annotations(lit);
             }
         }
         self.next();
@@ -760,10 +793,7 @@ impl Parser {
 
     fn parse_factor(&mut self) -> PResult<Expr> {
         let base = self.parse_decl()?;
-        let op = match &self.peek().tok {
-            Tok::Op(o) if op_prec(o) == Some(Prec::Power) => o.clone(),
-            _ => return Ok(base),
-        };
+        let Some(op) = self.op_of(Prec::Power).map(str::to_string) else { return Ok(base) };
         if self.space_breaks() {
             return Ok(base);
         }
@@ -775,14 +805,14 @@ impl Parser {
 
     fn parse_power_rhs(&mut self) -> PResult<Expr> {
         // right-assoc, unary allowed: `2^-1`, `a^b^c`
-        let t = self.peek().clone();
+        let t = self.hold_peek();
         if let Tok::Op(o) = &t.tok {
             if o == "-" || o == "+" {
-                let n = self.peek2().clone();
+                let n = self.hold_peek2();
                 if (matches!(n.tok, Tok::Int(_) | Tok::Float(_)) || is_dec_big(&n.tok)) && !n.ws {
                     self.next();
                     let num = self.next();
-                    let lit = match num.tok {
+                    let lit = match num.tok.clone() {
                         Tok::Int(i) => Expr::Int(if o == "-" { -i } else { i }),
                         Tok::Float(x) => Expr::Float(if o == "-" { -x } else { x }),
                         Tok::BigLit(m, s) => big_lit(m, &s, o == "-"),
@@ -808,7 +838,12 @@ impl Parser {
     }
 
     fn parse_decl(&mut self) -> PResult<Expr> {
-        let mut e = self.parse_call()?;
+        let e = self.parse_call()?;
+        self.parse_annotations(e)
+    }
+
+    /// `e::T`, `e::T::U`
+    fn parse_annotations(&mut self, mut e: Expr) -> PResult<Expr> {
         while self.is_op("::") {
             self.next();
             let t = self.parse_type_after_colons()?;
@@ -827,7 +862,7 @@ impl Parser {
     /// Calls, indexing, `{...}`, field access and string macros after `e`.
     fn parse_postfix(&mut self, mut e: Expr) -> PResult<Expr> {
         loop {
-            let t = self.toks[self.pos].clone();
+            let t = self.hold(self.pos);
             match &t.tok {
                 // `2(x+1)` is juxtaposition, handled by parse_juxtapose
                 Tok::LParen if !t.ws && matches!(e, Expr::Int(_) | Expr::Float(_)) => break,
@@ -882,7 +917,7 @@ impl Parser {
                     e = Expr::node("'", vec![e]);
                 }
                 Tok::Op(o) if o == "." && !t.ws => {
-                    let n = self.toks[self.pos + 1].clone();
+                    let n = self.hold(self.pos + 1);
                     match &n.tok {
                         Tok::LParen => {
                             self.pos += 2;
@@ -894,7 +929,7 @@ impl Parser {
                             v.extend(args);
                             e = Expr::node(".", vec![e, Expr::node("tuple", v)]);
                         }
-                        Tok::Ident(name) => {
+                        Tok::Ident(name) | Tok::VarIdent(name) => {
                             self.pos += 2;
                             e = Expr::node(".", vec![e, Expr::node("inert", vec![Expr::Sym(name.clone())])]);
                         }
@@ -908,12 +943,12 @@ impl Parser {
                             // `Base.:+`, `Base.:(==)`
                             self.pos += 2;
                             let opt = self.next();
-                            let name = match opt.tok {
+                            let name = match opt.tok.clone() {
                                 Tok::Op(o) => o,
                                 Tok::Ident(s) => s,
                                 Tok::LParen => {
                                     let inner = self.next();
-                                    let n = match inner.tok {
+                                    let n = match inner.tok.clone() {
                                         Tok::Op(o) => o,
                                         Tok::Ident(s) => s,
                                         _ => return self.err("expected operator in `.:(op)`"),
@@ -944,7 +979,7 @@ impl Parser {
                     if let Expr::Sym(name) = &e {
                         let name = name.clone();
                         let s = self.next();
-                        let lit = match s.tok {
+                        let lit = match s.tok.clone() {
                             Tok::Str(parts) => raw_concat(&parts),
                             _ => unreachable!(),
                         };
@@ -1095,7 +1130,7 @@ impl Parser {
     // ---------------------------------------------------------------- atoms
 
     fn parse_atom(&mut self) -> PResult<Expr> {
-        let t = self.peek().clone();
+        let t = self.hold_peek();
         match &t.tok {
             Tok::Int(i) => {
                 self.next();
@@ -1146,7 +1181,7 @@ impl Parser {
             }
             Tok::Op(o) if o == ":" => {
                 self.next();
-                let n = self.toks[self.pos].clone();
+                let n = self.hold(self.pos);
                 if !n.ws {
                     match &n.tok {
                         Tok::Ident(s) => {
@@ -1200,7 +1235,7 @@ impl Parser {
             Tok::Op(o) => {
                 // operator as a value / function name: `+(a, b)`, `(+)`, `x = ∗`, `const ∗ₚ = 1`,
                 // `export f, ∗`
-                let n = self.toks[self.pos + 1].clone();
+                let n = self.hold(self.pos + 1);
                 let ends = matches!(n.tok, Tok::RParen | Tok::Comma | Tok::RBracket | Tok::Semi | Tok::Newline | Tok::Eof)
                     || matches!(&n.tok, Tok::Op(e) if e == "=");
                 if (matches!(n.tok, Tok::LParen) && !n.ws) || ends {
@@ -1209,6 +1244,10 @@ impl Parser {
                 }
                 let found = describe(&t.tok);
                 self.err(format!("unexpected {found}"))
+            }
+            Tok::VarIdent(s) => {
+                self.next();
+                Ok(Expr::Sym(s.clone()))
             }
             Tok::Ident(s) => self.parse_ident_or_keyword(s.clone()),
             Tok::Eof => self.err("unexpected end of input"),
@@ -1248,7 +1287,7 @@ impl Parser {
 
     fn parse_macrocall_rest(&mut self, name: String) -> PResult<Expr> {
         let mut args = vec![Expr::Sym(name)];
-        let t = self.toks[self.pos].clone();
+        let t = self.hold(self.pos);
         if matches!(t.tok, Tok::LParen) && !t.ws {
             self.next();
             let (a, params) = self.parse_call_args(Tok::RParen)?;
@@ -1427,8 +1466,8 @@ impl Parser {
         let mut rows: Vec<Vec<Expr>> = vec![vec![first]];
         let mut saw_row_sep = false;
         loop {
-            let t = self.toks[self.pos].clone();
-            match t.tok {
+            let t = self.hold(self.pos);
+            match t.tok.clone() {
                 Tok::RBracket => {
                     self.next();
                     break;
@@ -1616,7 +1655,7 @@ impl Parser {
             }
             "module" | "baremodule" => {
                 self.next();
-                let name = match self.next().tok {
+                let name = match self.next().tok.clone() {
                     Tok::Ident(n) => n,
                     _ => return self.err("expected module name"),
                 };
@@ -1636,7 +1675,7 @@ impl Parser {
                 }
                 let mut names = Vec::new();
                 loop {
-                    match self.next().tok {
+                    match self.next().tok.clone() {
                         Tok::Ident(n) => names.push(Expr::Sym(n)),
                         Tok::Macro(m) => names.push(Expr::Sym(m)),
                         Tok::Op(o) => names.push(Expr::Sym(o)),
@@ -1788,7 +1827,7 @@ impl Parser {
     fn parse_dotted_path(&mut self) -> PResult<Expr> {
         let mut parts = Vec::new();
         loop {
-            match self.next().tok {
+            match self.next().tok.clone() {
                 Tok::Ident(n) => parts.push(Expr::Sym(n)),
                 Tok::Macro(m) => parts.push(Expr::Sym(m)),
                 Tok::Op(o) if o == "." || o == ".." || o == "..." => {
@@ -1816,7 +1855,7 @@ impl Parser {
         let path = Expr::node(".", parts);
         if self.is_ident("as") {
             self.next();
-            let name = match self.next().tok {
+            let name = match self.next().tok.clone() {
                 Tok::Ident(n) => n,
                 Tok::Macro(m) => m,
                 _ => return self.err("expected name after `as`"),
@@ -1853,14 +1892,14 @@ impl Parser {
     }
 }
 
-fn op_string(t: Token) -> String {
-    match t.tok {
+fn op_string(t: TokRef) -> String {
+    match t.tok.clone() {
         Tok::Op(o) => o,
         _ => unreachable!(),
     }
 }
 
-fn lazy_node(op: Token, lhs: Expr, rhs: Expr) -> Expr {
+fn lazy_node(op: TokRef, lhs: Expr, rhs: Expr) -> Expr {
     let o = op_string(op);
     Expr::Node(o, vec![lhs, rhs])
 }
@@ -1918,7 +1957,7 @@ fn describe(t: &Tok) -> String {
         Tok::Float(x) => format!("`{x}`"),
         Tok::Str(_) => "string".into(),
         Tok::Char(c) => format!("`'{c}'`"),
-        Tok::Ident(s) => format!("`{s}`"),
+        Tok::Ident(s) | Tok::VarIdent(s) => format!("`{s}`"),
         Tok::Op(o) => format!("`{o}`"),
         Tok::Prime => "`'`".into(),
         Tok::Macro(m) => format!("`{m}`"),

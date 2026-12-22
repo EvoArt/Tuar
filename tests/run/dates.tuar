@@ -1,0 +1,23 @@
+using Dates
+d = Date(2024, 2, 29)
+println(d, " ", repr(d), " ", d + Day(1), " ", d + Year(1), " ", d - Month(1), " ", d + Week(2))
+println(year(d), " ", month(d), " ", day(d), " ", dayofweek(d), " ", dayofyear(d), " ", week(d), " ", dayname(d), " ", monthname(d), " ", monthabbr(d))
+t = DateTime(2023, 12, 31, 23, 59, 30, 250)
+println(t, " ", repr(t), " ", t + Second(30), " ", t + Hour(1), " ", t - Millisecond(250), " ", hour(t), " ", minute(t), " ", second(t), " ", millisecond(t))
+println(datetime2unix(t), " ", unix2datetime(1.7e9), " ", Date(t), " ", DateTime(d))
+println(Date("2020-01-31"), " ", Date("31/12/1999", "dd/mm/yyyy"), " ", Date("5 Mar 2001", "d u yyyy"), " ", DateTime("2020-01-01T10:20:30.5"), " ", DateTime("2020-01-01T10:20:30"), " ", DateTime("2020-01-01"), " ", Date("20200131", "yyyymmdd"))
+println(Dates.format(t, "yyyy-mm-dd HH:MM:SS"), " ", Dates.format(d, "d U yy"), " ", Dates.format(d, "e, dd u yyyy"))
+println(Date(2020, 3, 1) - Date(2020, 2, 1), " ", t - DateTime(2023, 12, 31), " ", d < Date(2025), " ", d == DateTime(d), " ", max(d, Date(2025)), " ", Dates.value(Day(3)), " ", repr(Day(2)), " ", Day(1) + Day(2), " ", 3 * Hour(2))
+for bad in (() -> Date(2023, 2, 29), () -> Date("2020-13-01"), () -> Date("hello"))
+    try
+        println(bad())
+    catch e
+        println(e isa ArgumentError)
+    end
+end
+for y in (1, 1600, 1999, 2000, 2024), m in (1, 2, 12)
+    dd = Date(y, m, 28)
+    yearmonthday(dd) == (y, m, 28) || println("bad ", y, m)
+end
+println(isleapyear(1900), " ", daysinmonth(d), " ", lastdayofmonth(Date(2023, 2, 1)), " ", firstdayofweek(d))
+println(join(string.(sort([Date(2021), Date(2019), Date(2020)])), " "), " ", d isa Dates.TimeType)

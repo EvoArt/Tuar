@@ -169,6 +169,7 @@ function setproperty!(df::DataFrame, s::Symbol, v)
     df = _df_setcol(df, s, v)
 end
 
+# (`df[!, c]` too: `!` and `:` are functions)
 _df_allrows(r) = r isa Function || r === Symbol(":")
 _df_onecol(c) = (c isa Symbol && c !== Symbol(":")) || c isa AbstractString || c isa Integer
 
@@ -196,7 +197,7 @@ function getindex(df::DataFrame, r, c)
         col = _df_col(df, i)
         return _df_allrows(r) ? col : col[r]
     end
-    idx = c === Symbol(":") ? collect(1:ncol(df)) : [_df_index(df, x) for x in c]
+    idx = _df_allrows(c) ? collect(1:ncol(df)) : [_df_index(df, x) for x in c]
     r isa Integer && throw(ArgumentError("df[i, cols] (a DataFrameRow) is not supported yet; use df[i:i, cols]"))
     _df_take(df, r, idx)
 end

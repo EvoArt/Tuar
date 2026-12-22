@@ -701,3 +701,24 @@ x = [@m f(t) for t in ts]
 x = [@m f(t) for t in ts if t > 1]
 #---
 x = [@m(a) b]
+#---
+f(-5::Int, -x::Int)
+#---
+[-1::T]
+#---
+-2.5::T + 1
+#---
+@ccall lib.f(-5::Cint, x::Ptr{Cdouble}; 1::Cint)::Cint
+#---
+(start = 1, var"end" = 2)
+#---
+x.var"end" + var"if"
+#---
+var"end" = var"in"'
+#---
+s = """
+    é $x
+      ü $(f("a)", b))
+    """
+#---
+α = "naïve $β" * 'é' # ünï

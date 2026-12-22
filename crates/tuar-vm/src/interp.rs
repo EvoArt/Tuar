@@ -170,6 +170,8 @@ pub struct Interp {
     pub gensym: u32,
     /// `@generated` functions (`meta.rs`), by the id their methods pass to `#gencall`.
     pub generated: Vec<crate::meta::Generated>,
+    /// `finalizer(f, x)` (`ffi.rs`)
+    pub finalizers: crate::ffi::Finalizers,
 }
 
 /// Compiled code treats the array of a `const` global as a constant. Its contents may change
@@ -190,6 +192,17 @@ mod stdlib_index {
     include!(concat!(env!("OUT_DIR"), "/stdlib_index.rs"));
 }
 pub use stdlib_index::{STDLIB, STDLIB_STMTS, STDLIB_TYPES};
+
+/// The type that `MIME"s"` stands for (`prelude.tuar`): one for each MIME type Tuar can display.
+pub fn mime_type(s: &str) -> &'static str {
+    match s {
+        "text/plain" => "_MIMEText",
+        "image/svg+xml" => "_MIMESvg",
+        "text/html" => "_MIMEHtml",
+        "image/png" => "_MIMEPng",
+        _ => "_MIMEOther",
+    }
+}
 
 impl Default for Interp {
     fn default() -> Self {
@@ -253,6 +266,7 @@ impl Interp {
             quotes: Vec::new(),
             gensym: 0,
             generated: Vec::new(),
+            finalizers: Default::default(),
         };
         crate::tier::clear_struct_layouts();
         crate::builtins::register(&mut it);
@@ -1222,7 +1236,13 @@ impl Interp {
                             self.load_stdlib_name(s)?;
                         }
                         match self.global_value_in(s) {
-                            Some(Value::Type(t)) => (**t).clone(),
+                            Some(Value::Type(t)) => {
+                                // `::Colon`: dispatch on a function's type, as `::typeof(f)`
+                                if matches!(**t, Type::FnOf(_)) {
+                                    PARAM_DISPATCH.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                (**t).clone()
+                            }
                             _ => return Err(TuarError::new(format!("UndefVarError: type `{s}` not defined"), line)),
                         }
                     }
@@ -1321,6 +1341,7 @@ impl Interp {
                     "Dict" | "AbstractDict" => Type::Param(Gen::Dict, ps),
                     "Set" | "AbstractSet" => Type::Param(Gen::Set, ps),
                     "Ref" | "RefValue" => Type::Param(Gen::Ref, ps),
+                    "Ptr" => Type::Param(Gen::Ptr, ps),
                     "BitArray" => Type::Array(Some(Box::new(Type::Bool)), int_param(1)),
                     "Union" => {
                         let mut ts = Vec::with_capacity(a.len() - 1);
@@ -1397,9 +1418,8 @@ impl Interp {
             }
             // `MIME"text/plain"`
             Expr::Node(h, a) if h == "macrocall" && a[0].as_sym() == Some("@MIME_str") => {
-                let plain = a.iter().any(|x| matches!(x, Expr::Str(s) if s == "text/plain"));
-                let t = Expr::sym(if plain { "_MIMEText" } else { "_MIMEOther" });
-                self.resolve_type_inner(&t, &[], line, false)
+                let t = a.iter().find_map(|x| if let Expr::Str(s) = x { Some(mime_type(s)) } else { None }).unwrap_or("_MIMEOther");
+                self.resolve_type_inner(&Expr::sym(t), &[], line, false)
             }
             Expr::Node(h, a) if h == "." => {
                 // Base.Float64 etc.; `M.T` is module M's T
@@ -2102,7 +2122,7 @@ impl Interp {
         Ok(())
     }
 
-    fn lv_slot(&mut self, lv: LValue) -> &mut Value {
+    pub(crate) fn lv_slot(&mut self, lv: LValue) -> &mut Value {
         match lv {
             LValue::Local(s) => &mut self.stack[self.base + s as usize],
             LValue::Global(g) => {
@@ -2560,6 +2580,7 @@ impl Interp {
         };
         let mut args = vec![std::mem::replace(x, Value::Nothing), v];
         args.extend(idx);
+        self.colon_values(&mut args[2..]);
         let r = self.call_fid(fid, &mut args, &[], None);
         if let Some(y) = args.into_iter().next() {
             *x = y;
@@ -2579,6 +2600,7 @@ impl Interp {
                 let fid = self.builtin_fid("getindex");
                 let mut args = vec![b.clone()];
                 args.extend(iv);
+                self.colon_values(&mut args[1..]);
                 self.call_fid(fid, &mut args, &[], None)
             }
             // `T[a, b]` where `T` is a variable
@@ -2600,6 +2622,16 @@ impl Interp {
                 let mut iv = iv;
                 self.colon_indices(&mut iv);
                 crate::index::getindex(b, &iv).map_err(|m| self.err(m))
+            }
+        }
+    }
+
+    /// The other way: a literal `:` index as methods for a program's own types see it, `(:)`, whose
+    /// type is `Colon`.
+    fn colon_values(&mut self, iv: &mut [Value]) {
+        for v in iv.iter_mut() {
+            if matches!(v, Value::Sym(s) if &**s == ":") {
+                *v = Value::Func(self.builtin_fid(":"));
             }
         }
     }
@@ -2946,7 +2978,7 @@ impl Interp {
     }
 
     /// Move a variable's value out for an in-out call.
-    fn take_place(&mut self, lv: LValue) -> R {
+    pub(crate) fn take_place(&mut self, lv: LValue) -> R {
         let cur = std::mem::replace(self.lv_slot(lv), Value::Nothing);
         if let Value::Undef = cur {
             *self.lv_slot(lv) = cur;
@@ -3266,6 +3298,7 @@ impl Interp {
                 }
                 r
             }
+            Node::CCall(c) => crate::ffi::call(self, c),
             Node::Measure(kind, b) => self.measure(*kind, b),
             Node::Bench { elapsed, body, setup, opts } => self.bench(*elapsed, body, setup.as_deref(), opts),
             Node::CodeIr { native, f, args } => {

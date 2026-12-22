@@ -144,6 +144,8 @@ pub enum Node {
     /// variable. Read, modify, write back, moving each container out of its parent meanwhile (so
     /// that it stays unique and is updated in place).
     SetPath { root: PathRoot, steps: Vec<PathStep>, op: Box<PathOp> },
+    /// `ccall` (`ffi.rs`)
+    CCall(Box<crate::ffi::CCall>),
     /// Evaluate, then clear these (temporary) slots, so that they keep no reference alive.
     Release(Vec<u32>, Box<Node>),
     MakeClosure { lam: Rc<Lambda>, captures: Vec<Node> },
@@ -298,7 +300,7 @@ pub struct Lambda {
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
     "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys", "StaticArrays",
-    "Test", "Docs", "PPL", "PracticalBayes", "Turing", "Tables", "Logging", "PDMats",
+    "Test", "Docs", "GC", "Libdl", "Dates", "PPL", "PracticalBayes", "Turing", "Tables", "Logging", "PDMats",
 ];
 
 thread_local! {
@@ -348,6 +350,10 @@ pub fn qualified_name(module: &str, name: &str) -> Option<&'static str> {
         ("Iterators", "takewhile") => "_iter_takewhile",
         ("Iterators", "dropwhile") => "_iter_dropwhile",
         ("Meta", "parse") => "_meta_parse",
+        ("GC", "gc") => "_gc",
+        ("Libdl", "dlext") => "_dlext",
+        ("Dates", "format") => "_Dates_format",
+        ("Dates", "value") => "_Dates_value",
         // Julia's hook for computed docstrings; its default (`nothing`), as Tuar keeps no docstrings
         ("Docs", "getdoc") => "_docs_getdoc",
         ("Meta", "isexpr") => "_meta_isexpr",
@@ -1547,6 +1553,9 @@ impl<'a> Lowerer<'a> {
         let f = &a[0];
         let args = &a[1..];
         let plain_args = !args.iter().any(|x| x.is_head("parameters") || x.is_head("kw") || x.is_head("..."));
+        if f.as_sym() == Some("ccall") {
+            return self.lower_ccall(args);
+        }
         if let Expr::Sym(name) = f {
             let is_local = self.fns.last().is_some_and(|sc| sc.lookup(name).is_some());
             // `big(π)`, `BigFloat(ℯ)`: the constant to full precision (Tuar's `π` is a `Float64`)
@@ -1812,6 +1821,117 @@ impl<'a> Lowerer<'a> {
             Expr::Node(h, a) if h == "ref" => !self.is_typed_literal(&a[0])?,
             _ => view_of(x).is_some(),
         })
+    }
+
+    /// `ccall(f, Ret, (T1, T2, ...), args...)`
+    fn lower_ccall(&mut self, a: &[Expr]) -> LResult<Node> {
+        let line = self.line;
+        let a: Vec<&Expr> = a.iter().filter(|e| !matches!(e, Expr::Line(_))).collect();
+        // a calling convention may come before the return type; the platform's own is always used
+        let skip = matches!(a.get(1).and_then(|e| e.as_sym()), Some("cdecl" | "stdcall" | "fastcall" | "thiscall")) as usize;
+        let (Some(f), Some(ret), Some(Expr::Node(h, types))) = (a.first(), a.get(1 + skip), a.get(2 + skip)) else {
+            return err(line, "ccall: expected `ccall(function, ReturnType, (ArgumentTypes...,), arguments...)`");
+        };
+        if h != "tuple" {
+            return err(line, "ccall argument types must be a tuple; try `(T,)`");
+        }
+        let args = &a[3 + skip..];
+        // `T...`: any number of arguments of type T, passed as C passes variadic arguments
+        let mut fixed = args.len();
+        let mut tys: Vec<&Expr> = types.iter().collect();
+        if let Some(Expr::Node(h, t)) = types.last() {
+            if h == "..." {
+                fixed = tys.len() - 1;
+                tys.pop();
+                while tys.len() < args.len() {
+                    tys.push(&t[0]);
+                }
+            }
+        }
+        if tys.len() != args.len() {
+            return err(line, format!("ccall: {} argument types but {} arguments", tys.len(), args.len()));
+        }
+        self.build_ccall(f, ret, &tys, args, fixed)
+    }
+
+    /// `@ccall lib.f(x::T, ...; vararg::V, ...)::Ret`
+    fn lower_ccall_macro(&mut self, a: &[Expr]) -> LResult<Node> {
+        let line = self.line;
+        let usage = "@ccall: expected `@ccall f(x::T, ...)::ReturnType`, `@ccall lib.f(...)::T` or `@ccall $pointer(...)::T`";
+        let Some(Expr::Node(h, sig)) = a.iter().rfind(|e| !matches!(e, Expr::Line(_))) else { return err(line, usage) };
+        let (true, Some(Expr::Node(hc, call)), Some(ret)) = (h == "::", sig.first(), sig.get(1)) else { return err(line, usage) };
+        if hc != "call" {
+            return err(line, usage);
+        }
+        let mut plain: Vec<&Expr> = Vec::new();
+        let mut var: Vec<&Expr> = Vec::new();
+        for x in &call[1..] {
+            if x.is_head("parameters") { var.extend(x.args()) } else { plain.push(x) }
+        }
+        let fixed = plain.len();
+        plain.extend(var);
+        let (mut tys, mut args) = (Vec::new(), Vec::new());
+        for x in plain {
+            match x {
+                Expr::Node(h, p) if h == "::" && p.len() == 2 => {
+                    args.push(&p[0]);
+                    tys.push(&p[1]);
+                }
+                _ => return err(line, "@ccall: arguments need type annotations, `x::T`"),
+            }
+        }
+        let quoted = |s: &str| Expr::node("inert", vec![Expr::sym(s)]);
+        let f = match &call[0] {
+            Expr::Sym(s) => quoted(s),
+            Expr::Node(h, p) if h == "$" => p[0].clone(),
+            Expr::Node(h, p) if h == "." && p.len() == 2 => Expr::node("tuple", vec![p[1].clone(), p[0].clone()]),
+            _ => return err(line, usage),
+        };
+        self.build_ccall(&f, ret, &tys, &args, fixed)
+    }
+
+    fn build_ccall(&mut self, f: &Expr, ret: &Expr, tys: &[&Expr], args: &[&Expr], fixed: usize) -> LResult<Node> {
+        use crate::ffi::{CCall, CSig, CTarget, CType};
+        let line = self.line;
+        let quoted = |e: &Expr| -> Option<Sym> {
+            match e {
+                Expr::Str(s) => Some(Rc::from(s.as_str())),
+                Expr::Node(h, n) if (h == "inert" || h == "quote") && n.len() == 1 => n[0].as_sym().map(Rc::from),
+                _ => None,
+            }
+        };
+        let (target, name) = if let Some(s) = quoted(f) {
+            (CTarget::Process(s.clone()), s.to_string())
+        } else if let Expr::Node(h, p) = f
+            && h == "tuple"
+            && p.len() == 2
+        {
+            let Some(s) = quoted(&p[0]) else { return err(line, "ccall: the function's name must be a literal, `(:name, library)`") };
+            (CTarget::Library(s.clone(), self.lower(&p[1])?), s.to_string())
+        } else {
+            (CTarget::Pointer(self.lower(f)?), "a function pointer".to_string())
+        };
+        let mut ctype = |e: &Expr| -> LResult<CType> {
+            // (Tuar has no `Float32` value: C's `float` is passed and returned as a `Float64`)
+            if matches!(e.as_sym(), Some("Cfloat" | "Float32")) {
+                return Ok(CType::F32);
+            }
+            let t = self.it.resolve_type(e, &[], line)?;
+            crate::ffi::ctype(self.it, &t).map_err(|m| TuarError::new(format!("ccall: {m}"), line))
+        };
+        let ret = ctype(ret)?;
+        let types = tys.iter().map(|t| ctype(t)).collect::<LResult<Vec<_>>>()?;
+        let toplevel = self.fns.last().is_none_or(|f| f.toplevel);
+        let (mut nodes, mut places) = (Vec::with_capacity(args.len()), Vec::with_capacity(args.len()));
+        for (x, t) in args.iter().zip(&types) {
+            nodes.push(self.lower(x)?);
+            // a variable: C may write into its array (a global inside a function is read only)
+            places.push(match x {
+                Expr::Sym(s) if matches!(t, CType::Ptr(_)) && !self.is_captured(s) && (toplevel || self.is_local(s)) => Some(self.index_target(s)?),
+                _ => None,
+            });
+        }
+        Ok(Node::CCall(Box::new(CCall { target, sig: CSig { ret, args: types, fixed, name, addr: Cell::new(0) }, args: nodes, places })))
     }
 
     fn lower_callee(&mut self, f: &Expr) -> LResult<Node> {
@@ -2386,6 +2506,7 @@ impl<'a> Lowerer<'a> {
             // exported entry point of a library compiled ahead of time (`tuar build`, tuar-jit cgen.rs);
             // when the file just runs, it is the plain definition
             "@ccallable" => self.lower_block(args),
+            "@ccall" => self.lower_ccall_macro(args),
             "@time" => Ok(Node::Measure(Measure::Time, Box::new(self.lower_block(args)?))),
             "@elapsed" => Ok(Node::Measure(Measure::Elapsed, Box::new(self.lower_block(args)?))),
             "@allocated" => Ok(Node::Measure(Measure::Allocated, Box::new(self.lower_block(args)?))),
@@ -2970,6 +3091,14 @@ fn inout_params(body: &Node, np: u32) -> (u64, u64, Vec<InoutDep>) {
                 }
             }
             Node::CallInout { f, places: ps, .. } => places(ps, f, np, own, deps),
+            // C may write into an array it gets a pointer to
+            Node::CCall(c) => {
+                for (p, t) in c.places.iter().zip(&c.sig.args) {
+                    if let (Some(lv), crate::ffi::CType::Ptr(Type::Param(crate::value::Gen::Ptr, _))) = (p, t) {
+                        *own |= local(lv);
+                    }
+                }
+            }
             _ => {}
         }
         n.for_each_child(&mut |c| walk(c, np, own, reb, deps));

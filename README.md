@@ -53,6 +53,8 @@ and `display(p)`. `--display=auto` selects the environment default.
   information measures and finite Markov chains. Load it with `using PracticalProbability`.
 - **Modules and packages:** `using X` finds packages installed by Julia's package manager. Many
   packages use features Tuar does not have yet.
+- **C libraries:** `ccall`, `@ccall` and Julia's `_jll` packages. [Plotato](https://github.com/cvanelteren/plotato)
+  runs from its Julia source.
 - **Interop:** `interop/TuarCall.jl` (call Tuar from Julia), `interop/R/TuarCall` (call Tuar from
   R), and `jl"..."` (call Julia from Tuar).
 - **R packages:** `tuar build --r` compiles Tuar code to portable C that an R package builds with

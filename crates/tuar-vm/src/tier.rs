@@ -1281,6 +1281,12 @@ impl Node {
                 op.for_each_child(f)
             }
             Release(_, x) => f(x),
+            CCall(c) => {
+                if let crate::ffi::CTarget::Library(_, n) | crate::ffi::CTarget::Pointer(n) = &c.target {
+                    f(n);
+                }
+                c.args.iter().for_each(|n| f(n))
+            }
             MakeClosure { captures, .. } => captures.iter().for_each(|n| f(n)),
             Bench { body, setup, opts, .. } => {
                 f(body);

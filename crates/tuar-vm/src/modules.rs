@@ -166,7 +166,7 @@ impl Interp {
     pub(crate) fn is_tuar_stdlib_name(&self, name: &str) -> bool {
         static NAMES: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
         let names = NAMES.get_or_init(|| crate::interp::STDLIB_STMTS.iter().flat_map(|s| s.4.iter().copied()).collect());
-        names.contains(name) || crate::dict::SOFT.contains(&name)
+        names.contains(name) || crate::dict::SOFT.contains(&name) || crate::ffi_builtins::SOFT.contains(&name)
     }
 
     /// Key for defining global variable or type `name` in the current module: in Main, a
@@ -566,15 +566,22 @@ impl Interp {
         if self.loading_packages.is_empty() {
             self.pkg_start = Some(start_dir(self.project_file()));
         }
+        let times = std::env::var_os("TUAR_STDLIB_TIMES").is_some().then(crate::clock::Instant::now);
         let (entry, src) = if let Some((entry, src)) = embedded_module(name) {
             (entry.to_string(), std::borrow::Cow::Borrowed(src))
         } else {
             let start = self.pkg_start.clone().unwrap_or_else(|| start_dir(self.project_file()));
             let entry = self.package_entry(name, &start).map_err(|msg| TuarError::new(msg, line))?;
-            let src = std::fs::read_to_string(&entry).map_err(|e| TuarError::new(format!("SystemError: opening file \"{}\": {e}", entry.display()), line))?;
+            // a binary library: what its artifact holds, not Julia's code for loading it
+            let src = if name.ends_with("_jll") {
+                crate::jll::module_source(name, &entry, &start).map_err(|msg| TuarError::new(msg, line))?
+            } else {
+                std::fs::read_to_string(&entry).map_err(|e| TuarError::new(format!("SystemError: opening file \"{}\": {e}", entry.display()), line))?
+            };
             (entry.display().to_string(), std::borrow::Cow::Owned(src))
         };
         let ast = tuar_syntax::parse_toplevel(&src).map_err(|e| TuarError::new(format!("syntax: {}\n  in {entry}:{}", e.msg, e.line), line))?;
+        let parsed = times.map(|t| t.elapsed());
         self.loading_packages.push(name.to_string());
         let saved_mod = std::mem::replace(&mut self.cur_module, MAIN);
         let saved_file = std::mem::replace(&mut self.file, entry.clone());
@@ -609,6 +616,10 @@ impl Interp {
             return Err(TuarError::new(format!("package `{name}`: {entry} does not define `module {name}`"), line));
         };
         self.packages.insert(name.to_string(), m);
+        if let (Some(t), Some(p)) = (times, parsed) {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+            eprintln!("loaded package `{name}`: found and parsed in {:.3} ms, ran in {:.3} ms", ms(p), ms(t.elapsed() - p));
+        }
         if Path::new(&entry).is_file() {
             if let Some(root) = Path::new(&entry).parent().and_then(Path::parent) {
                 self.pkg_roots.push((name.to_string(), root.to_path_buf()));

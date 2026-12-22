@@ -324,7 +324,7 @@ pub fn extensions(root: &Path) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-fn read_toml(dir: &Path, names: &[&str]) -> Option<Vec<Section>> {
+pub(crate) fn read_toml(dir: &Path, names: &[&str]) -> Option<Vec<Section>> {
     for n in names {
         if let Ok(s) = std::fs::read_to_string(dir.join(n)) {
             return Some(parse_toml(&s));

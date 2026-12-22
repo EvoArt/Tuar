@@ -266,6 +266,7 @@ pub fn egal(a: &Value, b: &Value) -> bool {
         (Value::Pair(x), Value::Pair(y)) => egal(&x.0, &y.0) && egal(&x.1, &y.1),
         (Value::Dict(x), Value::Dict(y)) => Rc::ptr_eq(x, y),
         (Value::Cell(x), Value::Cell(y)) => Rc::ptr_eq(x, y),
+        (Value::Ptr(x), Value::Ptr(y)) => x.addr == y.addr && x.t == y.t,
         (Value::NamedTuple(x), Value::NamedTuple(y)) => x.0 == y.0 && x.1.iter().zip(&y.1).all(|(p, q)| egal(p, q)),
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Int(x), Value::Int(y)) => x == y,
@@ -327,6 +328,8 @@ fn values_equal(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
             }
             true
         }
+        // (pointers of different types to one address are equal, not identical)
+        (Value::Ptr(x), Value::Ptr(y)) => x.addr == y.addr,
         (Value::Struct(x), Value::Struct(y)) => {
             if x.def != y.def {
                 return Ok(false);
@@ -512,6 +515,7 @@ pub fn convert_to(it: &mut Interp, t: &Type, v: Value) -> R {
             Err(it.err(format!("MethodError: Cannot `convert` an object of type {from} to an object of type {to}")))
         }
         (Type::Param(g @ (Gen::Dict | Gen::Set), ps), Value::Dict(d)) if d.set == (*g == Gen::Set) => crate::dict::convert_dict(it, ps, &d.clone()),
+        (Type::Param(Gen::Ptr | Gen::Cstring, _), Value::Ptr(_)) => crate::ffi::to_ptr(it, t, &v),
         (Type::Param(Gen::Pair, ps), Value::Pair(p)) => {
             let mut args = vec![p.0.clone(), p.1.clone()];
             crate::dict::construct(it, Gen::Pair, ps, &mut args, true)
@@ -668,6 +672,8 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
         Type::String => match args.as_slice() {
             [Value::Str(s)] => Ok(Value::Str(s.clone())),
             [Value::Sym(s)] => Ok(Value::str(s)),
+            // bytes of UTF-8 text
+            [Value::Arr(x)] if x.eltype() == Type::Fix(IW::U8) => Ok(Value::str(&String::from_utf8_lossy(&array_bytes(x)))),
             [v @ Value::Arr(_)] => {
                 let mut s = String::new();
                 for c in values_of(it, v)? {
@@ -1020,6 +1026,10 @@ fn arith(it: &mut Interp, op: BinOp, a: &mut Vec<Value>) -> R {
             BinOp::Ge => Ok(Value::Bool(p >= q)),
             BinOp::Eq => Ok(Value::Bool(p == q)),
             _ => Err(no_method(it, op.name(), &[x, y])),
+        },
+        (Value::Ptr(_), _) | (_, Value::Ptr(_)) if matches!(op, BinOp::Add | BinOp::Sub) => match crate::ffi_builtins::ptr_arith(it, op == BinOp::Add, &x, &y) {
+            Some(r) => r,
+            None => Err(no_method(it, op.name(), &[x, y])),
         },
         (Value::Char(c), Value::Int(i)) if op == BinOp::Add => Ok(Value::Char(char::from_u32((*c as i64 + i) as u32).unwrap_or('?'))),
         (Value::Char(c), Value::Int(i)) if op == BinOp::Sub => Ok(Value::Char(char::from_u32((*c as i64 - i) as u32).unwrap_or('?'))),
@@ -1718,11 +1728,12 @@ fn b_sizeof(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             _ => return None,
         })
     }
+    let c_size = |t: &Type| crate::ffi::pointee_ctype(it, t).ok().map(|c| c.size() as i64);
     let n = match &a[0] {
-        Value::Type(t) => of_type(t),
+        Value::Type(t) => of_type(t).or_else(|| c_size(t)),
         Value::Str(s) => Some(s.len() as i64),
         Value::Arr(x) => of_type(&x.eltype()).map(|e| e * x.len() as i64),
-        v => of_type(&type_of_simple(v)),
+        v => of_type(&type_of_simple(v)).or_else(|| c_size(&type_of_simple(v))),
     };
     match n {
         Some(n) => Ok(Value::Int(n)),
@@ -1847,10 +1858,42 @@ pub fn display_value(it: &mut Interp, v: &Value) -> Result<(), Ctrl> {
         it.write_out(&output);
         return Ok(());
     }
+    // a package's figure (it has an SVG form, but no Unicode, TikZ or CeTZ one)
+    if let Some(display) = it.plot_display
+        && display.mode == crate::docshow::DisplayMode::Svg
+        && let Some(svg) = show_svg(it, v)?
+    {
+        if let Some(viewer) = display.viewer {
+            return viewer(it, &svg);
+        }
+        it.write_out(&svg);
+        return Ok(());
+    }
     let s = display_string(it, v)?;
     it.write_out(&s);
     it.write_out("\n");
     Ok(())
+}
+
+/// `v` as SVG, if its type has a method `show(io, ::MIME"image/svg+xml", x)`.
+pub fn show_svg(it: &mut Interp, v: &Value) -> Result<Option<String>, Ctrl> {
+    show_mime(it, v, "image/svg+xml")
+}
+
+/// What `show(io, MIME"mime"(), v)` writes, if a method for that MIME type and `v` exists.
+fn show_mime(it: &mut Interp, v: &Value, mime: &str) -> Result<Option<String>, Ctrl> {
+    if !matches!(v, Value::Struct(_) | Value::MStruct(_)) {
+        return Ok(None);
+    }
+    let Some(Value::Type(t)) = it.global_value(crate::interp::mime_type(mime)).cloned() else { return Ok(None) };
+    let Type::Struct(def) = *t else { return Ok(None) };
+    if !it.has_method("show", &[Type::Any, Type::Struct(def), type_of_simple(v)]) {
+        return Ok(None);
+    }
+    let io = new_iobuffer(it);
+    let mime = Value::Struct(Rc::new(StructVal { def, fields: vec![Value::str(mime)] }));
+    it.call_global("show", &mut vec![io.clone(), mime, v.clone()])?;
+    Ok(Some(take_iobuffer(&io)))
 }
 
 pub fn display_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
@@ -1861,16 +1904,8 @@ pub fn display_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
         return Ok(take_iobuffer(&io));
     }
     // `show(io, MIME"text/plain"(), x)`
-    if let (Value::Struct(_) | Value::MStruct(_), Some(Value::Type(t))) = (v, it.global_value("_MIMEText").cloned()) {
-        if it.has_method("show", &[Type::Any, (*t).clone(), type_of_simple(v)]) {
-            let io = new_iobuffer(it);
-            let mime = match *t {
-                Type::Struct(def) => Value::Struct(Rc::new(StructVal { def, fields: vec![Value::str("text/plain")] })),
-                _ => Value::Nothing,
-            };
-            it.call_global("show", &mut vec![io.clone(), mime, v.clone()])?;
-            return Ok(take_iobuffer(&io));
-        }
+    if let Some(s) = show_mime(it, v, "text/plain")? {
+        return Ok(s);
     }
     if let Some(s) = crate::meta::show_code(it, v, false) {
         return Ok(s);
@@ -2376,6 +2411,7 @@ fn b_exit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         Some(v) => to_i64(it, v)? as i32,
         None => 0,
     };
+    crate::ffi::run_finalizers(it, true);
     it.flush_out();
     crate::host::exit(code);
     Err(it.err("exit: there is no process to end here"))
@@ -2669,6 +2705,11 @@ fn b_readlines(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 }
 
 /// `write(path, s::String)`: the number of bytes written.
+/// The bytes of a `Vector{UInt8}` (which Tuar stores as values).
+fn array_bytes(x: &Array) -> Vec<u8> {
+    (0..x.len()).map(|i| if let Value::Fix(b, _) = x.get(i) { b.get() as u8 } else { 0 }).collect()
+}
+
 fn b_write(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     match a.as_slice() {
         // `write(io, s)`: text into an IOBuffer or stdout (the number of bytes)
@@ -2676,6 +2717,12 @@ fn b_write(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             let (io, s) = (io.clone(), it.types.print_str(&a[1]));
             io_write(it, &io, &s);
             Ok(Value::Int(s.len() as i64))
+        }
+        // bytes to a file
+        [Value::Str(p), Value::Arr(x)] if x.eltype() == Type::Fix(IW::U8) => {
+            let b = array_bytes(x);
+            std::fs::write(&**p, &b).map_err(|e| io_err(it, "opening file", p, e))?;
+            Ok(Value::Int(b.len() as i64))
         }
         [Value::Str(p), Value::Str(s)] => {
             std::fs::write(&**p, s.as_bytes()).map_err(|e| io_err(it, "opening file", p, e))?;
@@ -3949,6 +3996,20 @@ fn b_supertype(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 }
 
 /// `typejoin(A, B)`, `promote_type(A, B)`
+/// `nonmissingtype(T)`: `T` without `Missing`.
+fn b_nonmissingtype(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "nonmissingtype", a, 1, 1)?;
+    let t = match &a[0] {
+        Value::Type(t) => match &**t {
+            Type::Missing => Type::Union(vec![]),
+            Type::Union(ts) => it.types.union(ts.iter().filter(|t| **t != Type::Missing).cloned().collect()),
+            t => t.clone(),
+        },
+        _ => return Err(no_method(it, "nonmissingtype", a)),
+    };
+    Ok(Value::Type(Rc::new(t)))
+}
+
 fn b_typejoin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     match a.as_slice() {
         [Value::Type(x), Value::Type(y)] => Ok(Value::Type(Rc::new(typejoin(x, y)))),
@@ -4080,6 +4141,7 @@ fn b_apply_type(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         "Dict" | "AbstractDict" => Type::Param(Gen::Dict, ps),
         "Set" | "AbstractSet" => Type::Param(Gen::Set, ps),
         "Ref" => Type::Param(Gen::Ref, ps),
+        "Ptr" => Type::Param(Gen::Ptr, ps),
         "Type" => Type::DataType,
         _ => match it.resolve_type(&tuar_syntax::Expr::sym(&name), &[], it.line)? {
             Type::Struct(id) if struct_params(id).is_some() => Type::StructP(id, ps),
@@ -5301,6 +5363,9 @@ pub fn register(it: &mut Interp) {
     ] {
         it.set_global(name, Value::Type(Rc::new(t)));
     }
+    let colon = it.builtin_fid(":");
+    it.types.colon = Some(colon);
+    it.set_global("Colon", Value::Type(Rc::new(Type::FnOf(colon))));
     it.set_global("nothing", Value::Nothing);
     it.set_global("undef", Value::Sym(Rc::from("undef")));
     it.set_global("stdout", Value::Sym(Rc::from("stdout")));
@@ -5312,6 +5377,8 @@ pub fn register(it: &mut Interp) {
     crate::dict::register(it);
     crate::meta::register(it);
     crate::regex::register(it);
+    crate::ffi_builtins::register(it);
+    crate::paths::register(it);
     // the CLI sets it
     it.set_global("ARGS", Value::arr(Array::from_values(vec![], vec![0])));
     for name in ["pi", "π", "ℯ", "Inf", "NaN", "nothing"] {
@@ -5599,6 +5666,7 @@ pub fn register(it: &mut Interp) {
         ("#typeparam", b_typeparam),
         ("supertype", b_supertype),
         ("typejoin", b_typejoin),
+        ("nonmissingtype", b_nonmissingtype),
         ("promote_type", b_promote_type),
         ("nameof", b_nameof),
         ("hasmethod", b_hasmethod),

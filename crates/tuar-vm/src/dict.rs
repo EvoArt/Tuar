@@ -156,6 +156,7 @@ pub fn hash(v: &Value, h: u64) -> u64 {
         // order-independent
         Value::Dict(d) => d.iter().fold(hash_object(3, h), |acc, (k, v)| acc ^ hash(v, hash(k, 0))),
         Value::Foreign(f) => hash_object(f.id as u64, h),
+        Value::Ptr(p) => hash_object(p.addr as u64, h),
         Value::Undef => h,
     }
 }
@@ -592,6 +593,10 @@ pub fn construct(it: &mut Interp, g: Gen, ps: &[Option<Type>], args: &mut Vec<Va
                 b = convert_to(it, &t, b)?;
             }
             Ok(Value::Pair(Rc::new((a, b))))
+        }
+        Gen::Ptr | Gen::Cstring => {
+            nargs(it, g.name(), args, 1, 1)?;
+            crate::ffi::to_ptr(it, &Type::Param(g, ps.to_vec()), &args[0].clone())
         }
         Gen::Ref => {
             let t = p(0);

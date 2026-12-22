@@ -1518,6 +1518,7 @@ pub fn node_name(n: &Node) -> &'static str {
         SetPath { .. } => "nested assignment",
         Release(..) => "block",
         MakeClosure { .. } => "closure",
+        CCall(_) => "ccall",
         SelfClosure => "recursive local function",
         StrCat(_) => "string interpolation",
         Broadcast { .. } | BroadcastAssign { .. } => "broadcast",

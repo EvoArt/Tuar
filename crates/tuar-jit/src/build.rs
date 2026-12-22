@@ -1585,7 +1585,7 @@ fn scan<'n>(n: &'n Node, s: &mut Scan<'n>) {
             scan(val, s);
         }
         Release(_, x) => scan(x, s),
-        While(..) | ForRange { .. } | ForIter { .. } | Comprehension { .. } | MakeClosure { .. } | Try { .. } | Measure(..) | Bench { .. } | CodeIr { .. } | SetPath { .. } => s.complex = true,
+        While(..) | ForRange { .. } | ForIter { .. } | Comprehension { .. } | MakeClosure { .. } | Try { .. } | Measure(..) | Bench { .. } | CodeIr { .. } | SetPath { .. } | CCall(_) => s.complex = true,
     }
 }
 

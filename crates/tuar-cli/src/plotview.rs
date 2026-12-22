@@ -35,7 +35,7 @@ fn save(svg: &str) -> io::Result<PathBuf> {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:">
 <title>Tuar plot</title>
 <style>svg {{ max-width: 100%; height: auto; }}</style>
 </head>
