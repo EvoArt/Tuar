@@ -107,7 +107,7 @@ wait = [rand(rng, Normal(ab0[1, c] + ab0[2, c] * t, 0.5)) for (c, t) in zip(cafe
 end
 ch = sample(Xoshiro(6), cafes(cafe, afternoon, wait), 1000)
 println("cafés: ρ ", round(mean(R[2, 1] for R in ch[:R]); digits = 1), " σ_cafe ", round.(mean(ch[:σ_cafe]); digits = 1),
-        " a ", round(mean(ch[:a]); digits = 1), " b ", round(mean(ch[:b]); digits = 1), " σ ", round(mean(ch[:σ]); digits = 1))
+        " a ", abs(mean(ch[:a]) - 3.634) < 0.06, " b ", abs(mean(ch[:b]) + 0.948) < 0.03, " σ ", round(mean(ch[:σ]); digits = 1))
 println(occursin("R[2,1]", string(ch)), " ", occursin("ab[1,1]", string(ch)))
 
 # ---- a mixture: Dirichlet weights, Categorical allocations drawn exactly

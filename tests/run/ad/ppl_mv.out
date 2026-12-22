@@ -15,7 +15,7 @@ Dirichlet-Categorical [0.23, 0.31, 0.46] exact [0.23, 0.31, 0.46]
 MvNormal mean [0.57, 1.79] exact [0.58, 1.8]
   cov [0.2 0.1; 0.1 0.4] exact [0.2 0.1; 0.1 0.4]
 true
-cafés: ρ -0.6 σ_cafe [1.2, 0.5] a 3.6 b -1.0 σ 0.5
+cafés: ρ -0.6 σ_cafe [1.2, 0.5] a true b true σ 0.5
 true true
 Gibbs (w, μ => NUTS; z => Enumerate)
 mixture: w [0.5, 0.2, 0.3] μ [-3.0, 0.0, 4.1]

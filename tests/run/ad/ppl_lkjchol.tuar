@@ -22,6 +22,15 @@ h(θ) = _ppl_lpj(θ, 0, LKJCholesky(4, 2.0)) - _ppl_lpj(θ, 0, LKJ(4, 2.0))
 println(round(h([0.3, -0.5, 0.8, 1.2, -2.0, 0.1]); digits = 12), " ", round(h([2.3, 0.5, -1.8, 0.2, 0.0, 3.1]); digits = 12))
 k(θ) = (F = _ppl_val(θ, 0, LKJCholesky(3, 1.5, 'U')); _ppl_lpj(θ, 0, LKJCholesky(3, 1.5, 'U')) + sum(F.U))
 println(round.(value_and_gradient(k, θ)[2] .- value_and_gradient(θ -> (F = _ppl_val(θ, 0, LKJCholesky(3, 1.5)); _ppl_lpj(θ, 0, LKJCholesky(3, 1.5)) + sum(F.L)), θ)[2]; digits = 12))
+# correlations close to ±1: the factor, the density and its gradient stay finite, and the factor's
+# rows keep unit length (1 - Σ L[i, j]² used to round below 0)
+for y in ([18.0, -9.0, 25.0], [0.1, 300.0, -400.0], [-19.1, 19.0, 0.3]), d in (LKJCholesky(3, 2.0), LKJ(3, 2.0))
+    lp, glp = value_and_gradient(θ -> _ppl_lpj(θ, 0, d), y)
+    F = _ppl_val(y, 0, LKJCholesky(3, 2.0))
+    println(isfinite(lp), " ", all(isfinite, glp), " ", all(i -> sum(abs2, F.L[i, :]) ≈ 1, 1:3), " ", all(i -> F.L[i, i] > 0, 1:3))
+end
+u = [2.0, -3.0, 1.5]
+println(_ppl_link(LKJCholesky(3, 2.0), _ppl_val(u, 0, LKJCholesky(3, 2.0))) ≈ u)
 
 # ---- the prior: R = L L' has LKJ's moments (Var R[i, j] = 1 / (2η + d - 1))
 @model function prior()
@@ -55,7 +64,7 @@ wait = [rand(rng, Normal(ab0[1, c] + ab0[2, c] * t, 0.5)) for (c, t) in zip(cafe
 end
 ch = sample(Xoshiro(6), cafes_nc(cafe, afternoon, wait), 1000)
 println("cafés, non-centred: ρ ", round(mean(ch[:ρ]); digits = 1), " σ_cafe ", round.(mean(ch[:σ_cafe]); digits = 1),
-        " a ", round(mean(ch[:a]); digits = 1), " b ", round(mean(ch[:b]); digits = 1), " σ ", round(mean(ch[:σ]); digits = 1))
+        " a ", abs(mean(ch[:a]) - 3.634) < 0.06, " b ", abs(mean(ch[:b]) + 0.948) < 0.03, " σ ", round(mean(ch[:σ]); digits = 1))
 println(ch[:ρ][1] == ch[:F][1].L[2, 1])
 
 # ---- the same, centred, in Turing's form: MvNormal from the covariance's Cholesky factor

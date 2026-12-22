@@ -856,18 +856,22 @@ function _ppl_link(d::Dirichlet, x)
     return u
 end
 
+# Row i of the Cholesky factor is built from partial correlations z = tanh(y), each times what is
+# left of the row's unit length. `lr` is the log of what is left, 1 - Σ L[i, j]², kept as the
+# product of the 1 - z² it equals: the difference itself rounds to 0 or just below when a |z| is
+# near 1, and its square root and logarithm then fail.
 _ppl_ulen(d::LKJ) = (d.d * (d.d - 1)) ÷ 2
 function _ppl_val(θ, k, d::LKJ)
     n = d.d
     L = zeros(n, n)
     for i in 1:n
-        acc = 0.0
+        lr = 0.0
         for j in 1:(i - 1)
-            l = tanh(θ[k + ((i - 1) * (i - 2)) ÷ 2 + j]) * sqrt(1 - acc)
-            L[i, j] = l
-            acc = acc + l * l
+            y = θ[k + ((i - 1) * (i - 2)) ÷ 2 + j]
+            L[i, j] = tanh(y) * exp(lr / 2)
+            lr = lr + _ppl_log1mtanh2(y)
         end
-        L[i, i] = sqrt(1 - acc)
+        L[i, i] = exp(lr / 2)
     end
     R = zeros(n, n)
     for i in 1:n
@@ -889,15 +893,14 @@ function _ppl_lkjθ(d::LKJ, θ, k, jac)
     n = d.d
     s = d.logc0
     for i in 2:n
-        acc = 0.0
+        lr = 0.0
         for j in 1:(i - 1)
-            y = θ[k + ((i - 1) * (i - 2)) ÷ 2 + j]
-            l = tanh(y) * sqrt(1 - acc)
-            acc = acc + l * l
+            t = _ppl_log1mtanh2(θ[k + ((i - 1) * (i - 2)) ÷ 2 + j])
+            lr = lr + t
             # tanh, then the partial correlations' Jacobian (Lewandowski et al. 2009)
-            jac && (s = s + _ppl_log1mtanh2(y) * (1 + (n - j - 1) / 2))
+            jac && (s = s + t * (1 + (n - j - 1) / 2))
         end
-        s = s + (d.η - 1) * log(1 - acc)
+        s = s + (d.η - 1) * lr
     end
     return s
 end
@@ -914,10 +917,11 @@ function _ppl_cpclink(L)
     n = size(L, 1)
     u = zeros((n * (n - 1)) ÷ 2)
     for i in 2:n
-        acc = 0.0
-        for j in 1:(i - 1)
-            u[((i - 1) * (i - 2)) ÷ 2 + j] = atanh(L[i, j] / sqrt(1 - acc))
-            acc = acc + L[i, j]^2
+        # what is left of the unit row from column j on, summed from its end (not 1 minus the rest)
+        left = L[i, i]^2
+        for j in (i - 1):-1:1
+            left = left + L[i, j]^2
+            u[((i - 1) * (i - 2)) ÷ 2 + j] = atanh(L[i, j] / sqrt(left))
         end
     end
     return u
@@ -932,13 +936,13 @@ function _ppl_val(θ, k, d::LKJCholesky)
     n = d.d
     F = zeros(n, n)
     for i in 1:n
-        acc = 0.0
+        lr = 0.0
         for j in 1:(i - 1)
-            l = tanh(θ[k + ((i - 1) * (i - 2)) ÷ 2 + j]) * sqrt(1 - acc)
-            F[ifelse(d.lower, i, j), ifelse(d.lower, j, i)] = l
-            acc = acc + l * l
+            y = θ[k + ((i - 1) * (i - 2)) ÷ 2 + j]
+            F[ifelse(d.lower, i, j), ifelse(d.lower, j, i)] = tanh(y) * exp(lr / 2)
+            lr = lr + _ppl_log1mtanh2(y)
         end
-        F[i, i] = sqrt(1 - acc)
+        F[i, i] = exp(lr / 2)
     end
     return Cholesky(copy(F), d.lower, 0)
 end
@@ -946,15 +950,14 @@ function _ppl_lkjcθ(d::LKJCholesky, θ, k, jac)
     n = d.d
     s = d.logc0
     for i in 2:n
-        acc = 0.0
+        lr = 0.0
         for j in 1:(i - 1)
-            y = θ[k + ((i - 1) * (i - 2)) ÷ 2 + j]
-            jac && (s = s + _ppl_log1mtanh2(y) + log(1 - acc) / 2)
-            l = tanh(y) * sqrt(1 - acc)
-            acc = acc + l * l
+            t = _ppl_log1mtanh2(θ[k + ((i - 1) * (i - 2)) ÷ 2 + j])
+            jac && (s = s + t + lr / 2)
+            lr = lr + t
         end
         # (d - i + 2η - 2) log Lᵢᵢ
-        s = s + (n - i + 2 * d.η - 2) * log(1 - acc) / 2
+        s = s + (n - i + 2 * d.η - 2) * lr / 2
     end
     return s
 end
