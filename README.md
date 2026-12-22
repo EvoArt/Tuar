@@ -42,17 +42,42 @@ opens a browser preview by default, and redirected output uses a text summary. S
 or pass `--display=unicode|browser|svg|tikz|cetz|text` to select an output format for plot results
 and `display(p)`. `--display=auto` selects the environment default.
 
+## Packages
+
+```sh
+tuar add PlotPhyloTree                         # from Julia's General registry
+tuar add https://github.com/EvoArt/OrdinaryDiffEqTuar
+tuar status
+```
+
+or `using Pkg; Pkg.add("...")` in code. Tuar downloads packages itself, compiled libraries
+included, into `~/.tuar`. It reads and writes the same `Project.toml` and `Manifest.toml` as
+Julia, but does not need Julia. Packages written for Julia load if they keep to what Tuar has:
+many do not.
+
+## Notebooks
+
+```sh
+tuar notebook analysis.tuar                    # in the browser
+tuar export analysis.tuar -o pages             # as a web page
+```
+
+A notebook is a plain text file, and changing a cell reruns the cells that depend on it. There are
+notebooks for [Statistical Rethinking](https://evoart.github.io/statistical-rethinking-tuar/) and
+[Bayesian Data Analysis](https://evoart.github.io/bda-tuar/).
+
 ## What is in it
 
 - **Models:** `lm` and `glm` with formulas, and `brm` (Bayesian regression in the style of brms,
-  sampled with NUTS).
+  sampled with NUTS). `@model` and `sample`, as in Turing.jl, for any other Bayesian model, with
+  `loo`, `waic` and `hpdi`.
 - **Distributions and random numbers** following Distributions.jl and Julia's generators.
 - **Automatic differentiation:** `gradient`, `jacobian`, `hessian`, `jvp`, `vjp`.
-- **Data frames, CSV and plots for Unicode terminals and SVG viewers.**
+- **Data frames, CSV and plots** for the terminal and the browser, saved as SVG, PDF, PNG, TikZ or
+  CeTZ.
 - **PracticalProbability:** symbolic probability, causal graphs, discrete Bayesian networks,
   information measures and finite Markov chains. Load it with `using PracticalProbability`.
-- **Modules and packages:** `using X` finds packages installed by Julia's package manager. Many
-  packages use features Tuar does not have yet.
+- **Machine learning:** trees, forests, boosting, neural networks, elastic net and clustering.
 - **C libraries:** `ccall`, `@ccall` and Julia's `_jll` packages. [Plotato](https://github.com/cvanelteren/plotato)
   runs from its Julia source.
 - **Interop:** `interop/TuarCall.jl` (call Tuar from Julia), `interop/R/TuarCall` (call Tuar from
@@ -87,10 +112,10 @@ counterfactuals and transportability remain unported.
 
 - **Arrays are values.** `y = x` is an independent copy (made lazily). A function whose name ends
   in `!` writes its first argument back to the caller's variable.
-- **Closures capture by value.**
+- **Closures capture by value.** A closure cannot assign to a variable outside it, or change an array
+  it captured: use a `Ref`, or return the new value.
 - **Closed dispatch.** You can add methods to standard-library functions only for your own types.
-- **Not there yet:** user macros, `Dict`, `Ref`, a real `missing`, views, and number types other
-  than `Int64`, `Float64` and `Bool`.
+- **Not there yet:** views that share memory with their array, `Float32` and complex numbers.
 
 ## Tests
 

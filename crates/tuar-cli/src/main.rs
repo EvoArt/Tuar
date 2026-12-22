@@ -68,7 +68,8 @@ fn real_main(mut args: Vec<String>) -> i32 {
             println!("usage: tuar [--profile] [file.tuar | -e code] | tuar build ... (compile to C; tuar build --help) | tuar parse file | tuar parse-check cases expected [--summary]");
             println!("       tuar notebook|dashboard file.tuar [--wasm tuar_wasm.wasm]");
             println!("       tuar export file.tuar ... [-o dir]   (notebooks as web pages; tuar export --help)");
-            println!("       tuar latex job.tuarcode | tuar latex --sty   (LaTeX documents; see tuar.sty)");
+            println!("       tuar add|rm|update|status|instantiate|develop ...   (packages: a name, name@version, address or folder)
+       tuar latex job.tuarcode | tuar latex --sty   (LaTeX documents; see tuar.sty)");
             println!("       tuar --display=auto|unicode|browser|tikz|cetz|svg|text [-e code]   (also TUAR_DISPLAY)");
             println!("Automatic plot display uses Unicode in plain terminals, browser previews in VS Code terminals, and text with redirected I/O.");
             println!("environment: TUAR_JIT=off|auto|always, TUAR_JIT_LOG=1|ir, TUAR_COLOR=1|0 (NO_COLOR is honoured)");
