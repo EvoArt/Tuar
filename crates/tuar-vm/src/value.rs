@@ -216,7 +216,7 @@ pub enum Range {
     /// start:step:stop (UnitRange when step == 1); `stop` is normalised to the last element.
     Int { start: i64, step: i64, stop: i64 },
     /// StepRangeLen of Float64
-    Float { start: f64, step: f64, len: usize },
+    Float { start: f64, step: f64, len: u64 },
 }
 
 impl Range {
@@ -233,25 +233,33 @@ impl Range {
     }
     pub fn float(start: f64, step: f64, stop: f64) -> Range {
         let n = ((stop - start) / step + 1e-10).floor();
-        let len = if n < 0.0 { 0 } else { n as usize + 1 };
+        let len = if n < 0.0 { 0 } else { n as u64 + 1 };
         Range::Float { start, step, len }
     }
+    /// How many elements there are, as a size in memory (`count`, or the largest `usize`).
     pub fn len(&self) -> usize {
+        crate::host::uz(self.count())
+    }
+    pub fn count(&self) -> i64 {
         match *self {
             Range::Int { start, step, stop } => {
                 if step == 0 {
                     0
                 } else {
                     let n = (stop - start) / step + 1;
-                    n.max(0) as usize
+                    n.max(0)
                 }
             }
-            Range::Float { len, .. } => len,
+            Range::Float { len, .. } => len as i64,
         }
     }
     pub fn get(&self, i: usize) -> Value {
+        self.at(i as i64)
+    }
+    /// The element at `i`, counted from 0.
+    pub fn at(&self, i: i64) -> Value {
         match *self {
-            Range::Int { start, step, .. } => Value::Int(start + step * i as i64),
+            Range::Int { start, step, .. } => Value::Int(start + step * i),
             Range::Float { start, step, .. } => Value::Float(start + step * i as f64),
         }
     }

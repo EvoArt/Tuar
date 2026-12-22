@@ -9,6 +9,7 @@
 //! Hygiene: in the expansion, variables that the macro's own (not `esc`aped) code assigns get fresh
 //! names, and its other names refer to the globals of the module that defines the macro.
 use crate::builtins::{Kw, nargs, no_method};
+use crate::host::uz;
 use crate::interp::{Ctrl, Interp, R, TuarError};
 use crate::value::*;
 use std::collections::{HashMap, HashSet};
@@ -911,7 +912,7 @@ pub fn define_generated(it: &mut Interp, def: &Expr, line: u32) -> Res<Value> {
 
 /// `#gencall(id, (where variables...), (arguments...))`: run `@generated` function `id`.
 fn b_gencall(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    let id = crate::builtins::to_i64(it, &a[0])? as usize;
+    let id = uz(crate::builtins::to_i64(it, &a[0])?);
     let (Value::Tuple(statics), Value::Tuple(args)) = (&a[1], &a[2]) else { return Err(it.err("internal error: #gencall")) };
     let (statics, args) = (statics.to_vec(), args.to_vec());
     let (nfixed, vararg) = (it.generated[id].nfixed, it.generated[id].vararg);
@@ -959,7 +960,7 @@ fn b_gencall(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 /// `#quote(k, values...)`: the `Expr` of template `k`.
 fn b_quote(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    let k = crate::builtins::to_i64(it, &a[0])? as usize;
+    let k = uz(crate::builtins::to_i64(it, &a[0])?);
     let e = it.quotes[k].clone();
     let vals = a.split_off(1);
     Ok(quote_value(it, &e, vals))
@@ -967,7 +968,7 @@ fn b_quote(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 fn module_arg(it: &Interp, v: &Value) -> Option<usize> {
     match v {
-        Value::Int(m) => Some(*m as usize),
+        Value::Int(m) => Some(uz(*m)),
         Value::Sym(s) => {
             let mut m = crate::modules::MAIN;
             for part in s.split('.').filter(|p| *p != "Main") {

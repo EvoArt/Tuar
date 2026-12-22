@@ -84,7 +84,9 @@ notebooks for [Statistical Rethinking](https://evoart.github.io/statistical-reth
   R), and `jl"..."` (call Julia from Tuar).
 - **R packages:** `tuar build --r` compiles Tuar code to portable C that an R package builds with
   no Tuar or Julia needed to install it (`examples/rpkg/tuarkernels`).
-- **WebAssembly:** the interpreter builds for `wasm32-wasip1` (`crates/tuar-wasm`).
+- **WebAssembly:** the interpreter builds for browsers and as a Typst plugin. `bash tools/wasm/test.sh` builds
+  both and runs the test programs in them (needs Node 22). To run a notebook in the browser itself:
+  `tuar notebook file.tuar --wasm target/wasm32-wasip1/release/tuar_wasm.wasm`.
 
 There are complete scripts in `examples/`.
 

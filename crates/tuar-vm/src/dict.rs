@@ -4,6 +4,7 @@
 //! printing) order is Julia's for numbers, strings, characters, symbols, and tuples, pairs and
 //! arrays of them. (Julia hashes other objects by type or address; any order is as good.)
 use crate::builtins::{Kw, convert_to, kwarg, nargs, no_method, values_of};
+use crate::host::uz;
 use crate::interp::{Ctrl, Interp, R, TuarError};
 use crate::value::*;
 use std::cell::RefCell;
@@ -700,9 +701,9 @@ fn b_haskey(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::Bool(match (&a[0], &a[1]) {
         (Value::Dict(d), k) if !d.set => d.find(k).is_some(),
         (Value::NamedTuple(nt), Value::Sym(s)) => nt.0.contains(s),
-        (Value::NamedTuple(nt), Value::Int(i)) => *i >= 1 && *i as usize <= nt.1.len(),
-        (Value::Arr(x), Value::Int(i)) => *i >= 1 && *i as usize <= x.len(),
-        (Value::Tuple(x), Value::Int(i)) => *i >= 1 && *i as usize <= x.len(),
+        (Value::NamedTuple(nt), Value::Int(i)) => *i >= 1 && uz(*i) <= nt.1.len(),
+        (Value::Arr(x), Value::Int(i)) => *i >= 1 && uz(*i) <= x.len(),
+        (Value::Tuple(x), Value::Int(i)) => *i >= 1 && uz(*i) <= x.len(),
         _ => return Err(no_method(it, "haskey", a)),
     }))
 }
@@ -1202,7 +1203,7 @@ fn b_sizehint(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     if a.len() != 2 {
         return Err(no_method(it, "sizehint!", a));
     }
-    let n = crate::builtins::to_i64(it, &a[1])?.max(0) as usize;
+    let n = uz(crate::builtins::to_i64(it, &a[1])?.max(0));
     a.truncate(1);
     if let Value::Dict(d) = &mut a[0] {
         Rc::make_mut(d).sizehint(n, !matches!(kwarg(kw, "shrink"), Some(Value::Bool(false))));

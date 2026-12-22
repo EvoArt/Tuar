@@ -11,10 +11,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 OUT=${1:-target/typst/tuar}
+source tools/wasm/env.sh
 rustup target add wasm32-unknown-unknown >/dev/null 2>&1 || true
-# no debug info: it would triple the module's size
-CARGO_PROFILE_RELEASE_DEBUG=false CARGO_PROFILE_RELEASE_STRIP=true \
-    cargo build --release -p tuar-typst --target wasm32-unknown-unknown
+cargo build --release -p tuar-typst --target wasm32-unknown-unknown
 mkdir -p "$OUT"
 WASM=target/wasm32-unknown-unknown/release/tuar_typst.wasm
 if [ "${TUAR_TYPST_SNAPSHOT:-1}" != 0 ]; then

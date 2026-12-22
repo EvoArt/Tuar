@@ -10,6 +10,7 @@
 //! arithmetic wraps, as in Julia.
 use crate::bigfloat as bf;
 use crate::builtins::no_method;
+use crate::host::uz;
 use crate::interp::{Ctrl, Interp, R};
 use crate::lower::BinOp;
 use crate::value::*;
@@ -1023,7 +1024,7 @@ pub fn builtin(it: &mut Interp, name: &str, a: &[Value], kw: &[(Sym, Value)]) ->
                 None => 10,
             };
             let pad = match kwarg(kw, "pad") {
-                Some(p) => p.as_i64()? as usize,
+                Some(p) => uz(p.as_i64()?),
                 None => 1,
             };
             if !(2..=36).contains(&base) {

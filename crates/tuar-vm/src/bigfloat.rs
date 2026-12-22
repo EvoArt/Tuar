@@ -2,7 +2,8 @@
 //! pure-Rust `astro-float` crate. The precision is global, 256 bits by default, as in Julia
 //! (`setprecision(BigFloat, n)`); each value remembers the precision it was made with, which sets
 //! how many digits `show` prints. `astro-float` keeps precisions in whole 64-bit words, so a
-//! precision that is not a multiple of 64 computes with a little more than Julia does.
+//! precision that is not a multiple of 64 computes with a little more than Julia does. (On a
+//! 32-bit target its words are 32-bit; `wp` keeps an even number of them, so results are the same.)
 //!
 //! The results are correct to the precision, but are not promised to be bit-identical to Julia's
 //! MPFR for the elementary functions (user's decision, 2026-12-05). `+ - * / sqrt` round
@@ -12,7 +13,7 @@ use crate::builtins::no_method;
 use crate::interp::{Interp, R};
 use crate::lower::BinOp;
 use crate::value::*;
-use astro_float::{BigFloat as AF, Consts, RoundingMode, Sign as AS};
+use astro_float::{BigFloat as AF, Consts, RoundingMode, Sign as AS, WORD_BIT_SIZE, Word};
 use num_bigint::{BigInt, BigUint};
 use num_integer::Integer as _;
 use num_traits::{One, Pow, Signed as _, ToPrimitive, Zero};
@@ -50,6 +51,17 @@ fn wp(p: usize) -> usize {
     p.max(1).div_ceil(64) * 64
 }
 
+/// The integer whose binary digits are a mantissa's words (lowest first).
+fn mantissa(words: &[Word]) -> BigUint {
+    BigUint::new(words.iter().flat_map(|w| (0..WORD_BIT_SIZE / 32).map(move |i| (*w as u64 >> (32 * i)) as u32)).collect())
+}
+
+/// `±0.m × 2^e`, for `m` in 64-bit words (lowest first, the top bit of the last one set or not).
+fn from_words(m: &[u64], s: AS, e: i32) -> AF {
+    let words: Vec<Word> = m.iter().flat_map(|w| (0..64 / WORD_BIT_SIZE).map(move |i| (*w >> (WORD_BIT_SIZE * i)) as Word)).collect();
+    AF::from_words(&words, s, e)
+}
+
 fn cur(x: AF) -> BF {
     let p = precision();
     BF { x: fit(x, p), prec: p }
@@ -62,12 +74,12 @@ fn fit(x: AF, p: usize) -> AF {
         return x;
     }
     let Some((words, _, s, e, _)) = x.as_raw_parts() else { return x };
-    let total = 64 * words.len();
+    let total = WORD_BIT_SIZE * words.len();
     if total <= p {
         return x;
     }
     let drop = total - p;
-    let m = BigUint::new(words.iter().flat_map(|w| [*w as u32, (*w >> 32) as u32]).collect());
+    let m = mantissa(words);
     let mut q = &m >> drop;
     let rem = &m - (&q << drop);
     let half = BigUint::one() << (drop - 1);
@@ -79,7 +91,7 @@ fn fit(x: AF, p: usize) -> AF {
     }
     let q = q << drop;
     let w2 = q.to_u64_digits();
-    AF::from_words(&w2, s, e + (64 * w2.len()) as i32 - total as i32)
+    from_words(&w2, s, e + (64 * w2.len()) as i32 - total as i32)
 }
 
 pub fn value(b: BF) -> Value {
@@ -97,7 +109,7 @@ fn exact_int(b: &BigInt) -> AF {
     }
     let words = b.magnitude().to_u64_digits();
     let s = if b.is_negative() { AS::Neg } else { AS::Pos };
-    AF::from_words(&words, s, (64 * words.len()) as i32)
+    from_words(&words, s, (64 * words.len()) as i32)
 }
 
 /// A number, exactly (for comparisons).
@@ -127,11 +139,11 @@ pub fn of_value(v: &Value) -> Option<BF> {
 /// The sign, integer mantissa and binary exponent of a finite nonzero value: `±m × 2^k`.
 fn parts(x: &AF) -> Option<(bool, BigInt, i64)> {
     let (words, _, s, e, _) = x.as_raw_parts()?;
-    let m = BigInt::from(BigUint::new(words.iter().flat_map(|w| [*w as u32, (*w >> 32) as u32]).collect()));
+    let m = BigInt::from(mantissa(words));
     if m.is_zero() {
         return None;
     }
-    Some((s == AS::Neg, m, e as i64 - 64 * words.len() as i64))
+    Some((s == AS::Neg, m, e as i64 - (WORD_BIT_SIZE * words.len()) as i64))
 }
 
 /// `Float64(x)`, rounded to nearest.
@@ -147,12 +159,17 @@ pub fn to_f64(b: &BF) -> f64 {
         return f64::NEG_INFINITY;
     }
     let Some((words, _, s, e, _)) = x.as_raw_parts() else { return 0.0 };
-    let Some(top) = words.last() else { return 0.0 };
-    if *top == 0 {
+    // the top 64 bits with a sticky bit for the rest round correctly to 53 bits
+    let n = words.len();
+    let k = (64 / WORD_BIT_SIZE).min(n);
+    let mut top = 0u64;
+    for (i, w) in words[n - k..].iter().enumerate() {
+        top |= (*w as u64) << (64 - WORD_BIT_SIZE * (k - i));
+    }
+    if top == 0 {
         return 0.0;
     }
-    // the top word with a sticky bit for the rest rounds correctly to 53 bits
-    let sticky = words[..words.len() - 1].iter().any(|w| *w != 0) as u64;
+    let sticky = words[..n - k].iter().any(|w| *w != 0) as u64;
     let f = ldexp((top | sticky) as f64, e - 64);
     if s == AS::Neg {
         -f

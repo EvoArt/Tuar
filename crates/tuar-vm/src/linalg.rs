@@ -5,6 +5,7 @@
 //!
 //! Results agree with Julia's (OpenBLAS/LAPACK) to rounding, not bit for bit.
 use crate::builtins::{f64s, nargs, no_method, to_f64};
+use crate::host::uz;
 use crate::interp::{Ctrl, Interp, R};
 use crate::value::*;
 use faer::linalg::solvers::{DenseSolveCore, Solve, SolveLstsq};
@@ -540,7 +541,7 @@ pub fn b_diag(it: &mut Interp, a: &mut Vec<Value>, _: &[(Sym, Value)]) -> R {
         ArrData::Bool(_) => ArrData::Bool(vals.iter().map(|v| matches!(v, Value::Bool(true))).collect()),
         ArrData::Any(d) => ArrData::Any(d.with(vals)),
     };
-    Ok(Value::arr(Array { dims: vec![len as usize], data }))
+    Ok(Value::arr(Array { dims: vec![uz(len)], data }))
 }
 
 /// `diagm(v)`: square matrix with v on the diagonal.

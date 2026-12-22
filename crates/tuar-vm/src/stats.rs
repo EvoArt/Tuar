@@ -1,5 +1,6 @@
 //! Statistics, special functions and random numbers (built in, R-style).
 use crate::builtins::{f64s, kwarg, nargs, no_method, pairwise_sum, to_f64, to_i64, Kw};
+use crate::host::uz;
 use crate::interp::{Ctrl, Interp, R};
 use crate::value::*;
 use crate::specfun as sf;
@@ -214,7 +215,7 @@ fn b_mean(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         return Ok(Value::Float(pairwise_sum(&s) / s.len() as f64));
     }
     if let Some(d) = kwarg(kw, "dims") {
-        let d = to_i64(it, d)? as usize;
+        let d = uz(to_i64(it, d)?);
         return by_dims(it, &a[0].clone(), d, |x| pairwise_sum(x) / x.len() as f64);
     }
     let mean = |x: &[f64]| if x.is_empty() { f64::NAN } else { pairwise_sum(x) / x.len() as f64 };
@@ -297,7 +298,7 @@ fn corrected(kw: Kw) -> bool {
 fn b_var(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "var", a, 1, 1)?;
     if let Some(d) = kwarg(kw, "dims") {
-        let d = to_i64(it, d)? as usize;
+        let d = uz(to_i64(it, d)?);
         return by_dims(it, &a[0].clone(), d, |x| variance(x, true));
     }
     if let Some(x) = f64_slice(&a[0]) {
@@ -314,7 +315,7 @@ fn b_var(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
 fn b_std(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "std", a, 1, 1)?;
     if let Some(d) = kwarg(kw, "dims") {
-        let d = to_i64(it, d)? as usize;
+        let d = uz(to_i64(it, d)?);
         return by_dims(it, &a[0].clone(), d, |x| variance(x, true).sqrt());
     }
     if let Some(x) = f64_slice(&a[0]) {
@@ -353,7 +354,7 @@ pub fn quantile_sorted(x: &[f64], p: f64) -> f64 {
 fn b_median(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "median", a, 1, 1)?;
     if let Some(d) = kwarg(kw, "dims") {
-        let d = to_i64(it, d)? as usize;
+        let d = uz(to_i64(it, d)?);
         return by_dims(it, &a[0].clone(), d, |x| median(x.to_vec()));
     }
     let x = f64s(it, &a[0])?;
@@ -591,10 +592,14 @@ fn rand_dims(it: &Interp, a: &[Value]) -> Result<Option<Vec<usize>>, Ctrl> {
 }
 
 fn draw_index(it: &mut Interp, n: usize) -> Result<usize, Ctrl> {
+    Ok(draw_below(it, n as u64)? as usize)
+}
+
+fn draw_below(it: &mut Interp, n: u64) -> Result<u64, Ctrl> {
     if n == 0 {
         return Err(it.err("ArgumentError: collection must be non-empty"));
     }
-    Ok(it.rng.below(n as u64) as usize)
+    Ok(it.rng.below(n))
 }
 
 fn rand_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -639,16 +644,16 @@ fn rand_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         }
         Value::Range(r) => {
             let dims = rand_dims(it, &a[1..])?;
-            let len = r.len();
+            let len = r.count() as u64;
             let pick = |it: &mut Interp| -> R {
                 Ok(match *r {
                     Range::Int { start, step, .. } => {
-                        let k = draw_index(it, len)? as i64;
+                        let k = draw_below(it, len)? as i64;
                         Value::Int(start.wrapping_add(step.wrapping_mul(k)))
                     }
                     _ => {
-                        let k = draw_index(it, len)?;
-                        r.get(k)
+                        let k = draw_below(it, len)? as i64;
+                        r.at(k)
                     }
                 })
             };
@@ -761,7 +766,7 @@ fn randperm_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if n < 0 {
         return Err(it.err(format!("ArgumentError: invalid Array dimensions")));
     }
-    Ok(Value::arr(Array::vec_i64(it.rng.randperm(n as usize))))
+    Ok(Value::arr(Array::vec_i64(it.rng.randperm(uz(n)))))
 }
 
 fn shuffled(it: &mut Interp, v: &Value) -> R {

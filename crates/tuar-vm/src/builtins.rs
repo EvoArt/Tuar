@@ -1,4 +1,5 @@
 //! Built-in functions (the Rust-implemented part of the standard library).
+use crate::host::uz;
 use crate::interp::{Ctrl, Interp, R};
 use crate::lower::BinOp;
 use crate::value::*;
@@ -49,10 +50,13 @@ pub fn to_i64(it: &Interp, v: &Value) -> Result<i64, Ctrl> {
 
 /// Dimensions given as `f(3, 4)` or `f((3, 4))`.
 pub fn dims_from(it: &Interp, a: &[Value]) -> Result<Vec<usize>, Ctrl> {
-    if let [Value::Tuple(t)] = a {
-        return t.iter().map(|x| to_i64(it, x).map(|i| i.max(0) as usize)).collect();
+    let a = if let [Value::Tuple(t)] = a { t } else { a };
+    let dims = a.iter().map(|x| to_i64(it, x).map(|i| uz(i.max(0)))).collect::<Result<Vec<_>, _>>()?;
+    // more 8-byte elements than there are addresses for
+    if dims.iter().try_fold(1usize, |n, d| n.checked_mul(*d)).is_none_or(|n| n > isize::MAX as usize / 8) && !dims.contains(&0) {
+        return Err(it.err(format!("OutOfMemoryError: an array of size {} is too large", dims.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("×"))));
     }
-    a.iter().map(|x| to_i64(it, x).map(|i| i.max(0) as usize)).collect()
+    Ok(dims)
 }
 
 /// All elements of an iterable value.
@@ -308,6 +312,12 @@ fn values_equal(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
             let (da, db) = (dims_of(a), dims_of(b));
             if da != db {
                 return Ok(false);
+            }
+            if let (Value::Range(p), Value::Range(q)) = (a, b) {
+                if let (Range::Int { start, step, .. }, Range::Int { start: start2, step: step2, .. }) = (&**p, &**q) {
+                    let n = p.count();
+                    return Ok(n == q.count() && (n == 0 || start == start2 && (n == 1 || step == step2)));
+                }
             }
             let (va, vb) = (values_of(it, a)?, values_of(it, b)?);
             for (x, y) in va.iter().zip(&vb) {
@@ -1026,7 +1036,7 @@ fn arith(it: &mut Interp, op: BinOp, a: &mut Vec<Value>) -> R {
             let q = it.types.print_str(&y);
             Ok(Value::str(&format!("{p}{q}")))
         }
-        (Value::Str(p), Value::Int(n)) if op == BinOp::Pow => Ok(Value::str(&p.repeat((*n).max(0) as usize))),
+        (Value::Str(p), Value::Int(n)) if op == BinOp::Pow => Ok(Value::str(&p.repeat(uz((*n).max(0))))),
         (Value::Str(p), Value::Str(q)) => match op {
             BinOp::Lt => Ok(Value::Bool(p < q)),
             BinOp::Le => Ok(Value::Bool(p <= q)),
@@ -2466,7 +2476,7 @@ fn b_length(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "length", a, 1, 1)?;
     Ok(Value::Int(match &a[0] {
         Value::Arr(x) => x.len() as i64,
-        Value::Range(r) => r.len() as i64,
+        Value::Range(r) => r.count(),
         Value::Tuple(t) => t.len() as i64,
         Value::NamedTuple(t) => t.0.len() as i64,
         Value::Str(s) => s.chars().count() as i64,
@@ -2581,11 +2591,11 @@ fn str_bounds_err(s: &str, i: i64) -> String {
 /// Julia's `StringIndexError` text for a byte index `i` (1-based) inside a character of `s`.
 pub(crate) fn str_index_err(s: &str, i: i64) -> String {
     let mut m = format!("StringIndexError: invalid index [{i}]");
-    if i >= 1 && i as usize <= s.len() {
+    if i >= 1 && uz(i) <= s.len() {
         let p = str_thisind(s, i).unwrap_or(i);
-        let c = |j: i64| s[j as usize - 1..].chars().next().map(|c| c.escape_debug().to_string()).unwrap_or_default();
+        let c = |j: i64| s[uz(j) - 1..].chars().next().map(|c| c.escape_debug().to_string()).unwrap_or_default();
         let n = str_next(s, p, 1);
-        if n as usize <= s.len() {
+        if uz(n) <= s.len() {
             m += &format!(", valid nearby indices [{p}]=>'{}', [{n}]=>'{}'", c(p), c(n));
         } else {
             m += &format!(", valid nearby index [{p}]=>'{}'", c(p));
@@ -2595,7 +2605,7 @@ pub(crate) fn str_index_err(s: &str, i: i64) -> String {
 }
 
 fn str_isvalid(s: &str, i: i64) -> bool {
-    i >= 1 && i as usize <= s.len() && s.is_char_boundary(i as usize - 1)
+    i >= 1 && uz(i) <= s.len() && s.is_char_boundary(uz(i) - 1)
 }
 
 /// Julia's `thisind(s, i)`: the first byte of the character that byte `i` belongs to.
@@ -2607,7 +2617,7 @@ fn str_thisind(s: &str, i: i64) -> Result<i64, String> {
     if i < 1 || i > z {
         return Err(str_bounds_err(s, i));
     }
-    let mut j = i as usize - 1;
+    let mut j = uz(i) - 1;
     while !s.is_char_boundary(j) {
         j -= 1;
     }
@@ -2779,7 +2789,7 @@ fn io_read_state(io: &Value) -> (String, usize) {
                 _ => String::new(),
             };
             let i = match b.fields.get(1) {
-                Some(Value::Int(i)) => (*i).max(1) as usize,
+                Some(Value::Int(i)) => uz((*i).max(1)),
                 _ => 1,
             };
             (s, i)
@@ -2889,7 +2899,7 @@ fn b_size(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         if k < 1 {
             return Err(it.err("ArgumentError: dimension out of range"));
         }
-        return Ok(Value::Int(d.get(k as usize - 1).copied().unwrap_or(1) as i64));
+        return Ok(Value::Int(d.get(uz(k) - 1).copied().unwrap_or(1) as i64));
     }
     Ok(Value::tuple(d.into_iter().map(|x| Value::Int(x as i64)).collect()))
 }
@@ -2945,7 +2955,7 @@ fn b_axes(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "axes", a, 1, 2)?;
     let d = dims_of(&a[0]);
     if a.len() == 2 {
-        let k = to_i64(it, &a[1])? as usize;
+        let k = uz(to_i64(it, &a[1])?);
         return Ok(Value::Range(Rc::new(Range::int(1, 1, d.get(k - 1).copied().unwrap_or(1) as i64))));
     }
     Ok(Value::tuple(d.into_iter().map(|n| Value::Range(Rc::new(Range::int(1, 1, n as i64)))).collect()))
@@ -3107,7 +3117,7 @@ fn b_reshape(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
                 colon = Some(k);
                 dims.push(1);
             }
-            v => dims.push(to_i64(it, v)? as usize),
+            v => dims.push(uz(to_i64(it, v)?)),
         }
     }
     if let Some(k) = colon {
@@ -3230,7 +3240,7 @@ fn b_popat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let Value::Int(i) = a[1] else { return Err(no_method(it, "popat!", a)) };
     let default = a.get(2).cloned();
     let arr = arr_mut(it, &mut a[0], "popat!")?;
-    if i < 1 || i as usize > arr.len() {
+    if i < 1 || uz(i) > arr.len() {
         return match default {
             Some(d) => Ok(d),
             None => {
@@ -3239,7 +3249,7 @@ fn b_popat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             }
         };
     }
-    let k = i as usize - 1;
+    let k = uz(i) - 1;
     let v = arr.get(k);
     match &mut arr.data {
         ArrData::F64(d) => {
@@ -3298,7 +3308,7 @@ fn b_pushfirst(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn b_insert(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "insert!", a, 3, 3)?;
     let v = a.pop().unwrap();
-    let i = to_i64(it, &a[1])? as usize;
+    let i = uz(to_i64(it, &a[1])?);
     let mut vals = values_of(it, &a[0])?;
     if i < 1 || i > vals.len() + 1 {
         return Err(it.err("BoundsError: insert! index out of range"));
@@ -3315,8 +3325,8 @@ fn b_deleteat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "deleteat!", a, 2, 2)?;
     let mut vals = values_of(it, &a[0])?;
     let mut idx: Vec<usize> = match &a[1] {
-        Value::Int(i) => vec![*i as usize],
-        other => values_of(it, other)?.iter().map(|v| v.as_i64().unwrap_or(0) as usize).collect(),
+        Value::Int(i) => vec![uz(*i)],
+        other => values_of(it, other)?.iter().map(|v| uz(v.as_i64().unwrap_or(0))).collect(),
     };
     idx.sort_unstable();
     idx.dedup();
@@ -3346,7 +3356,7 @@ fn b_empty(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 fn b_resize(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "resize!", a, 2, 2)?;
-    let n = to_i64(it, &a[1])?.max(0) as usize;
+    let n = uz(to_i64(it, &a[1])?.max(0));
     let arr = arr_mut(it, &mut a[0], "resize!")?;
     match &mut arr.data {
         ArrData::F64(d) => d.resize(n, 0.0),
@@ -3411,7 +3421,7 @@ fn mapped(it: &mut Interp, a: &mut Vec<Value>, name: &str) -> Result<(Vec<Value>
 
 fn dims_kw(it: &mut Interp, kw: Kw) -> Result<Option<usize>, Ctrl> {
     match kwarg(kw, "dims") {
-        Some(d) => Ok(Some(to_i64(it, d)? as usize)),
+        Some(d) => Ok(Some(uz(to_i64(it, d)?))),
         None => Ok(None),
     }
 }
@@ -3472,11 +3482,13 @@ fn b_sum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         }
         if let Value::Range(r) = &a[0] {
             if let Range::Int { start, stop, .. } = **r {
-                let n = r.len() as i64;
+                let n = r.count();
                 if n == 0 {
                     return Ok(Value::Int(0));
                 }
-                return Ok(Value::Int((start + stop) * n / 2));
+                // halve the even one of the two factors, so that a sum too large wraps as a loop's does
+                let ends = start.wrapping_add(stop);
+                return Ok(Value::Int(if n % 2 == 0 { ends.wrapping_mul(n / 2) } else { (ends / 2).wrapping_mul(n) }));
             }
         }
     }
@@ -3566,6 +3578,9 @@ fn extreme(it: &mut Interp, a: &mut Vec<Value>, kw: Kw, name: &str, want_max: bo
         let v = dims_input(it, a)?;
         return reduce_dims(it, &v, d, f);
     }
+    if let Some(v) = range_extreme(a, kw, want_max) {
+        return Ok(v);
+    }
     let (mut vals, _) = mapped(it, a, name)?;
     // `init` (Julia: the reduction starts from it, so it is also the result for an empty collection)
     if let Some(init) = kwarg(kw, "init") {
@@ -3594,6 +3609,16 @@ fn b_maximum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
 }
 fn b_minimum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     extreme(it, a, kw, "minimum", false)
+}
+
+/// The largest or smallest element of a range: its last or its first.
+fn range_extreme(a: &[Value], kw: Kw, want_max: bool) -> Option<Value> {
+    let ([Value::Range(r)], true) = (a, kw.is_empty()) else { return None };
+    let up = match **r {
+        Range::Int { step, .. } => step > 0,
+        Range::Float { step, .. } => step > 0.0,
+    };
+    (r.count() > 0).then(|| r.at(if up == want_max { r.count() - 1 } else { 0 }))
 }
 
 fn b_extrema(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
@@ -3974,9 +3999,18 @@ fn b_step(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 fn b_first(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "first", a, 1, 2)?;
+    if let Value::Range(r) = &a[0] {
+        if a.len() == 2 {
+            let n = to_i64(it, &a[1])?.clamp(0, r.count());
+            return Ok(Value::arr(Array::from_values((0..n).map(|i| r.at(i)).collect(), vec![uz(n)])));
+        }
+        if r.count() > 0 {
+            return Ok(r.at(0));
+        }
+    }
     let vals = values_of(it, &a[0])?;
     if a.len() == 2 {
-        let n = (to_i64(it, &a[1])?.max(0) as usize).min(vals.len());
+        let n = uz(to_i64(it, &a[1])?.max(0)).min(vals.len());
         return part_of(it, &a[0].clone(), vals[..n].to_vec());
     }
     vals.first().cloned().ok_or_else(|| it.err("BoundsError: attempt to access empty collection"))
@@ -3997,9 +4031,18 @@ fn part_of(it: &mut Interp, x: &Value, vals: Vec<Value>) -> R {
 
 fn b_last(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "last", a, 1, 2)?;
+    if let Value::Range(r) = &a[0] {
+        if a.len() == 2 {
+            let n = to_i64(it, &a[1])?.clamp(0, r.count());
+            return Ok(Value::arr(Array::from_values((r.count() - n..r.count()).map(|i| r.at(i)).collect(), vec![uz(n)])));
+        }
+        if r.count() > 0 {
+            return Ok(r.at(r.count() - 1));
+        }
+    }
     let vals = values_of(it, &a[0])?;
     if a.len() == 2 {
-        let n = (to_i64(it, &a[1])?.max(0) as usize).min(vals.len());
+        let n = uz(to_i64(it, &a[1])?.max(0)).min(vals.len());
         return part_of(it, &a[0].clone(), vals[vals.len() - n..].to_vec());
     }
     vals.last().cloned().ok_or_else(|| it.err("BoundsError: attempt to access empty collection"))
@@ -4020,7 +4063,7 @@ fn b_unique(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 /// `(a, b..., rest...) = x`: what is left after `n` elements, a tuple or a vector.
 fn b_rest(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    let n = to_i64(it, &a[1])? as usize;
+    let n = uz(to_i64(it, &a[1])?);
     let vals = values_of(it, &a[0])?;
     let rest = vals.get(n..).unwrap_or(&[]).to_vec();
     match &a[0] {
@@ -4148,7 +4191,7 @@ fn b_param_new(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 /// Parameter `i` of a parametric struct's type (`f(p::P{T}) where T`).
 fn b_typeparam(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    let i = to_i64(it, &a[1])? as usize;
+    let i = uz(to_i64(it, &a[1])?);
     // `f(::Val{N}) where N`: the value itself
     if let Value::Val(p) = &a[0] {
         return Ok(p.value());
@@ -4269,10 +4312,10 @@ fn b_iterate(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         None => 1,
     };
     let v = match &a[0] {
-        Value::Arr(x) if i >= 1 && i as usize <= x.len() => Some(x.get(i as usize - 1)),
+        Value::Arr(x) if i >= 1 && uz(i) <= x.len() => Some(x.get(uz(i) - 1)),
         Value::Arr(_) => None,
         Value::Struct(_) | Value::MStruct(_) => return Err(no_method(it, "iterate", a)),
-        x => values_of(it, &x.clone())?.get((i - 1) as usize).cloned(),
+        x => values_of(it, &x.clone())?.get(uz(i - 1)).cloned(),
     };
     Ok(match v {
         Some(v) => Value::tuple(vec![v, Value::Int(i + 1)]),
@@ -4371,7 +4414,7 @@ fn b_kwtuple(_: &mut Interp, _: &mut Vec<Value>, kw: Kw) -> R {
 
 /// A type expression in a function body that could not be resolved when the function was defined.
 fn b_type_expr(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    let k = to_i64(it, &a[0])? as usize;
+    let k = uz(to_i64(it, &a[0])?);
     let e = it.quotes[k].clone();
     let line = it.line;
     Ok(Value::Type(Rc::new(it.resolve_type(&e, &[], line)?)))
@@ -4712,7 +4755,7 @@ fn b_range(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
             let n = to_i64(it, &len)?;
             let (s0, s1) = (to_f64(it, &start)?, to_f64(it, &stop)?);
             let step = if n > 1 { (s1 - s0) / (n - 1) as f64 } else { 0.0 };
-            Ok(Value::Range(Rc::new(Range::Float { start: s0, step, len: n.max(0) as usize })))
+            Ok(Value::Range(Rc::new(Range::Float { start: s0, step, len: n.max(0) as u64 })))
         }
         (Some(stop), None, Some(step)) => {
             let mut args = vec![start, step, stop];
@@ -4732,7 +4775,7 @@ fn b_range(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
                 return Ok(Value::Range(Rc::new(Range::int(*s0, *k, s0 + k * (n - 1)))));
             }
             let (s0, k) = (to_f64(it, &start)?, to_f64(it, &st)?);
-            Ok(Value::Range(Rc::new(Range::Float { start: s0, step: k, len: n.max(0) as usize })))
+            Ok(Value::Range(Rc::new(Range::Float { start: s0, step: k, len: n.max(0) as u64 })))
         }
         _ => Err(it.err("range: specify stop, length or step")),
     }
@@ -4934,7 +4977,7 @@ pub fn static_fast(name: &str, a: &[Value]) -> Option<Value> {
 /// elements in column order (compiled code's matrix literals; T0 evaluates the literal itself).
 fn b_matlit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "#matlit", a, 2, usize::MAX)?;
-    let (m, n) = (to_i64(it, &a[0])? as usize, to_i64(it, &a[1])? as usize);
+    let (m, n) = (uz(to_i64(it, &a[0])?), uz(to_i64(it, &a[1])?));
     if a.len() != 2 + m * n {
         return Err(it.err("#matlit: wrong number of elements"));
     }
@@ -5182,7 +5225,7 @@ fn b_replace(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     }
     nargs(it, "replace", a, 2, 8)?;
     let count = match kwarg(kw, "count") {
-        Some(n) => to_i64(it, n)?.max(0) as usize,
+        Some(n) => uz(to_i64(it, n)?.max(0)),
         None => usize::MAX,
     };
     // `replace(xs, a => b, ...)` of a collection
@@ -5327,7 +5370,7 @@ fn b_chomp(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn pad(it: &mut Interp, a: &mut Vec<Value>, left: bool) -> R {
     nargs(it, if left { "lpad" } else { "rpad" }, a, 2, 3)?;
     let s = print_string(it, &a[0])?;
-    let n = to_i64(it, &a[1])?.max(0) as usize;
+    let n = uz(to_i64(it, &a[1])?.max(0));
     let p = match a.get(2) {
         Some(v) => print_string(it, v)?,
         None => " ".into(),
@@ -5353,8 +5396,8 @@ fn b_repeat(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         let mut outer = 1usize;
         for (k, v) in kw.iter() {
             match &**k {
-                "inner" => inner = to_i64(it, v)?.max(0) as usize,
-                "outer" => outer = to_i64(it, v)?.max(0) as usize,
+                "inner" => inner = uz(to_i64(it, v)?.max(0)),
+                "outer" => outer = uz(to_i64(it, v)?.max(0)),
                 _ => return Err(it.err(format!("MethodError: repeat got an unsupported keyword argument \"{k}\""))),
             }
         }
@@ -5373,12 +5416,12 @@ fn b_repeat(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         return Ok(Value::arr(typed_array(it, &et, out, vec![m])?));
     }
     nargs(it, "repeat", a, 2, 3)?;
-    let n = to_i64(it, &a[1])?.max(0) as usize;
+    let n = uz(to_i64(it, &a[1])?.max(0));
     // `repeat(A, m[, n])` tiles a matrix, or a vector into a matrix
     if let Value::Arr(x) = &a[0] {
         if x.dims.len() == 2 || a.len() == 3 {
             let x = x.clone();
-            let across = if a.len() == 3 { to_i64(it, &a[2])?.max(0) as usize } else { 1 };
+            let across = if a.len() == 3 { uz(to_i64(it, &a[2])?.max(0)) } else { 1 };
             let (rows, cols) = (x.dims[0], x.dims.get(1).copied().unwrap_or(1));
             let mut out = Vec::with_capacity(rows * n * cols * across);
             for j in (0..across).flat_map(|_| 0..cols) {

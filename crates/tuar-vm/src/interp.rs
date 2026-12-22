@@ -1,4 +1,5 @@
 //! T0 tier: tree-walking interpreter over lowered `Node`s.
+use crate::host::uz;
 use crate::lower::{Arg, BinOp, CallCache, InoutPlace, KeyIndex, LValue, Lambda, Lowerer, Node, PathKey, PathOp, PathRoot, PathStep, Pattern};
 use crate::value::*;
 use tuar_syntax::Expr;
@@ -1298,7 +1299,7 @@ impl Interp {
                     let v = a[1].args();
                     return Ok(Some(match (v.get(1), v.get(2)) {
                         (Some(t), Some(Expr::Int(n))) => match self.resolve_type_inner(t, vars, line, true)? {
-                            Some(t) => Type::Tuple(Some(vec![t; (*n).max(0) as usize])),
+                            Some(t) => Type::Tuple(Some(vec![t; uz((*n).max(0))])),
                             None => Type::Tuple(None),
                         },
                         _ => Type::Tuple(None),
@@ -1310,7 +1311,7 @@ impl Interp {
                 // `Dims{N}` = `NTuple{N, Int}`
                 if base == "Dims" && a.len() == 2 {
                     return Ok(Some(Type::Tuple(match a[1] {
-                        Expr::Int(n) => Some(vec![Type::Int64; n.max(0) as usize]),
+                        Expr::Int(n) => Some(vec![Type::Int64; uz(n.max(0))]),
                         _ => None,
                     })));
                 }
@@ -2541,8 +2542,8 @@ impl Interp {
                 let i = self.eval(i)?;
                 let b = &self.stack[self.base + s as usize];
                 if let (Value::Arr(a), Value::Int(k)) = (b, &i) {
-                    if *k >= 1 && (*k as usize) <= a.len() {
-                        return Ok(a.get(*k as usize - 1));
+                    if *k >= 1 && uz(*k) <= a.len() {
+                        return Ok(a.get(uz(*k) - 1));
                     }
                 }
                 return crate::index::getindex(b, std::slice::from_ref(&i)).map_err(|m| self.err(m));
@@ -2890,8 +2891,8 @@ impl Interp {
                     }
                     Value::Tuple(t) => {
                         if let [Value::Int(i)] = idx[..] {
-                            if i >= 1 && (i as usize) <= t.len() {
-                                let i = i as usize - 1;
+                            if i >= 1 && uz(i) <= t.len() {
+                                let i = uz(i) - 1;
                                 let mut child = std::mem::replace(&mut Rc::make_mut(t)[i], Value::Nothing);
                                 let r = self.modify(&mut child, rest, act);
                                 if let Value::Tuple(t) = cur {
@@ -2905,7 +2906,7 @@ impl Interp {
                     Value::NamedTuple(nt) => {
                         let pos = match &idx[..] {
                             [Value::Sym(k)] => nt.0.iter().position(|x| x == k),
-                            [Value::Int(i)] if *i >= 1 && (*i as usize) <= nt.1.len() => Some(*i as usize - 1),
+                            [Value::Int(i)] if *i >= 1 && uz(*i) <= nt.1.len() => Some(uz(*i) - 1),
                             _ => None,
                         };
                         if let Some(i) = pos {

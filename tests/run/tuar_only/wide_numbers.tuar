@@ -1,0 +1,24 @@
+# Indices, sizes and lengths that need more than 32 bits: the same answers on every target, 32-bit
+# wasm included (4294967297 is 2^32 + 1).
+using Random
+fails(f) = try f(); "no error" catch e; first(split(string(typeof(e)), '{')) end
+v = [1, 2, 3]
+println(fails(() -> v[4294967297]))
+println(fails(() -> (w = [1, 2, 3]; w[4294967298] = 9; w)))
+println(fails(() -> [1 2; 3 4][1, 4294967297]))
+println(fails(() -> (1, 2, 3)[4294967297]))
+println(fails(() -> "abc"[4294967297]))
+println(fails(() -> (a = 1, b = 2)[4294967297]))
+println(haskey(v, 4294967297), " ", get(v, 4294967297, 0))
+println(v)
+r = 1:1_000_000_000_000
+println(length(r), " ", last(r), " ", r[5_000_000_000], " ", r[end-1:end], " ", sum(r), " ", reverse(r)[1])
+println(first(r), " ", first(r, 2), " ", last(r, 2), " ", extrema(r), " ", maximum(10^12:-1:1), " ", 7_000_000_000 in r)
+println(r == 1:10^12, " ", r == 1:10^12+1, " ", 1:0 == 5:4, " ", 1:3 == 1:1:3, " ", 1:2:2 == 1:1, " ", 1:3 == 2:4)
+println(sum(1:4), " ", sum(1:5), " ", sum(2:3:11), " ", sum(5:-1:1), " ", extrema(5:-2:1), " ", extrema(0.5:-0.25:0.0))
+println((1:2:10^12)[4_999_999_999], " ", length(0.0:0.5:1e10), " ", (0.0:0.5:1e10)[8_000_000_000])
+println(fails(() -> r[1_000_000_000_001]))
+println(1 << 40, " ", 1 << 4294967297, " ", big(2)^40, " ", hash("abc") == hash("abc"))
+println(fails(() -> zeros(10^10, 10^10)))
+Random.seed!(1)
+println(rand(r), " ", rand(r, 2))

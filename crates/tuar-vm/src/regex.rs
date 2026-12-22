@@ -7,6 +7,7 @@
 //!
 //! `Regex`, `RegexMatch` and `SubstitutionString` are structs in `stdlib/base.tuar`.
 use crate::builtins::{Kw, kwarg, nargs, no_method};
+use crate::host::uz;
 use crate::interp::{Ctrl, Interp, R};
 use crate::value::*;
 use fancy_regex::Regex as Re;
@@ -193,10 +194,10 @@ fn b_match(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         Some(v) => crate::builtins::to_i64(it, v)?,
         None => 1,
     };
-    if i < 1 || i as usize > s.len() + 1 {
+    if i < 1 || uz(i) > s.len() + 1 {
         return Err(it.err(format!("BoundsError: attempt to access {}-codeunit String at index [{i}]", s.len())));
     }
-    match find_at(it, &re, &s, i as usize - 1)? {
+    match find_at(it, &re, &s, uz(i) - 1)? {
         Some(c) => regex_match(it, &a[0], &re, &c),
         None => Ok(Value::Nothing),
     }
@@ -488,7 +489,7 @@ fn replace_call(it: &mut Interp, a: &[Value], kw: Kw) -> R {
     let (pat, f) = regex_of(it, &p.0).unwrap();
     let re = compile(it, &pat, &f)?;
     let count = match kwarg(kw, "count") {
-        Some(n) => crate::builtins::to_i64(it, n)?.max(0) as usize,
+        Some(n) => uz(crate::builtins::to_i64(it, n)?.max(0)),
         None => usize::MAX,
     };
     let repl = p.1.clone();

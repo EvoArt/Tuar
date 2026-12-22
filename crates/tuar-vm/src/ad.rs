@@ -5,6 +5,7 @@
 //! Every function differentiates `f(x, data...)` with respect to its first argument `x` (a
 //! `Float64`, `Vector{Float64}` or `Matrix{Float64}`); the trailing arguments are fixed data.
 //! `f` may be a generic function or a closure (its captured values are data too).
+use crate::host::uz;
 use crate::interp::{Ctrl, Interp, R};
 use crate::lower::Lambda;
 use crate::tier::{AdMode, Kind, NativeEntry};
@@ -374,7 +375,7 @@ fn b_ensure(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let mut dims = Vec::new();
     for d in &a[1..] {
         match d {
-            Value::Int(n) if *n >= 0 => dims.push(*n as usize),
+            Value::Int(n) if *n >= 0 => dims.push(uz(*n)),
             _ => return Err(it.err("internal error: _ensure takes dimensions")),
         }
     }

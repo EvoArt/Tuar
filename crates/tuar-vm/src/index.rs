@@ -1,4 +1,5 @@
 //! Indexing (1-based, column-major) and indexed assignment with copy-on-write.
+use crate::host::uz;
 use crate::value::*;
 use std::rc::Rc;
 
@@ -32,17 +33,17 @@ pub fn bounds_err(a: &Array, idx: &[Value]) -> String {
 fn spec(v: &Value, n: usize) -> Result<Spec, String> {
     match v {
         Value::Int(i) => {
-            if *i < 1 || *i as usize > n {
+            if *i < 1 || uz(*i) > n {
                 return Err(String::new());
             }
-            Ok(Spec::Scalar(*i as usize - 1))
+            Ok(Spec::Scalar(uz(*i) - 1))
         }
         Value::Sym(s) if &**s == ":" => Ok(Spec::List((0..n).collect())),
         Value::Range(r) => {
             let mut out = Vec::with_capacity(r.len());
             for k in 0..r.len() {
                 match r.get(k) {
-                    Value::Int(i) if i >= 1 && (i as usize) <= n => out.push(i as usize - 1),
+                    Value::Int(i) if i >= 1 && uz(i) <= n => out.push(uz(i) - 1),
                     _ => return Err(String::new()),
                 }
             }
@@ -52,10 +53,10 @@ fn spec(v: &Value, n: usize) -> Result<Spec, String> {
             ArrData::I64(v) => {
                 let mut out = Vec::with_capacity(v.len());
                 for &i in v {
-                    if i < 1 || i as usize > n {
+                    if i < 1 || uz(i) > n {
                         return Err(String::new());
                     }
-                    out.push(i as usize - 1);
+                    out.push(uz(i) - 1);
                 }
                 Ok(Spec::List(out))
             }
@@ -178,7 +179,7 @@ pub fn getindex(b: &Value, idx: &[Value]) -> Result<Value, String> {
         // bounds, StaticArrays reports its storage, a tuple
         Value::SArr(a) => {
             if let [Value::Int(i)] = idx {
-                if *i < 1 || *i as usize > a.len() {
+                if *i < 1 || uz(*i) > a.len() {
                     let reg = TypeRegistry::default();
                     let t = reg.type_name(&a.eltype());
                     return Err(format!("BoundsError: attempt to access Tuple{{{}}} at index [{i}]", vec![t; a.len()].join(", ")));
@@ -194,16 +195,16 @@ pub fn getindex(b: &Value, idx: &[Value]) -> Result<Value, String> {
             // fast path: a[i]
             if let [Value::Int(i)] = idx {
                 let i = *i;
-                if i >= 1 && (i as usize) <= a.len() {
-                    return Ok(a.get(i as usize - 1));
+                if i >= 1 && uz(i) <= a.len() {
+                    return Ok(a.get(uz(i) - 1));
                 }
                 return Err(bounds_err(a, idx));
             }
             if let [Value::Int(i), Value::Int(j)] = idx {
                 if a.dims.len() == 2 {
                     let (m, n) = (a.dims[0], a.dims[1]);
-                    if *i >= 1 && (*i as usize) <= m && *j >= 1 && (*j as usize) <= n {
-                        return Ok(a.get((*i as usize - 1) + (*j as usize - 1) * m));
+                    if *i >= 1 && uz(*i) <= m && *j >= 1 && uz(*j) <= n {
+                        return Ok(a.get((uz(*i) - 1) + (uz(*j) - 1) * m));
                     }
                     return Err(bounds_err(a, idx));
                 }
@@ -216,15 +217,15 @@ pub fn getindex(b: &Value, idx: &[Value]) -> Result<Value, String> {
         }
         Value::Range(r) => {
             if let [Value::Int(i)] = idx {
-                if *i >= 1 && (*i as usize) <= r.len() {
-                    return Ok(r.get(*i as usize - 1));
+                if *i >= 1 && *i <= r.count() {
+                    return Ok(r.at(*i - 1));
                 }
-                return Err(format!("BoundsError: attempt to access {}-element range at index [{i}]", r.len()));
+                return Err(format!("BoundsError: attempt to access {}-element range at index [{i}]", r.count()));
             }
             // a range of a range is a range
             if let (Range::Int { start, step, .. }, [Value::Range(q)]) = (&**r, idx) {
                 if let Range::Int { start: qa, step: qs, stop: qb } = **q {
-                    let n = r.len() as i64;
+                    let n = r.count();
                     if q.len() == 0 || (qa >= 1 && qb >= 1 && qa <= n && qb <= n) {
                         return Ok(Value::Range(Rc::new(Range::int(start + step * (qa - 1), step * qs, start + step * (qb - 1)))));
                     }
@@ -234,13 +235,13 @@ pub fn getindex(b: &Value, idx: &[Value]) -> Result<Value, String> {
             getindex(&Value::arr(a), idx)
         }
         Value::Tuple(t) => match idx {
-            [Value::Int(i)] if *i >= 1 && (*i as usize) <= t.len() => Ok(t[*i as usize - 1].clone()),
+            [Value::Int(i)] if *i >= 1 && uz(*i) <= t.len() => Ok(t[uz(*i) - 1].clone()),
             [Value::Int(i)] => Err(format!("BoundsError: attempt to access {}-element tuple at index [{i}]", t.len())),
             [Value::Range(r)] => {
                 let mut out = Vec::new();
                 for k in 0..r.len() {
                     match r.get(k) {
-                        Value::Int(i) if i >= 1 && (i as usize) <= t.len() => out.push(t[i as usize - 1].clone()),
+                        Value::Int(i) if i >= 1 && uz(i) <= t.len() => out.push(t[uz(i) - 1].clone()),
                         _ => return Err("BoundsError: tuple index out of range".into()),
                     }
                 }
@@ -249,13 +250,13 @@ pub fn getindex(b: &Value, idx: &[Value]) -> Result<Value, String> {
             _ => Err("invalid tuple index".into()),
         },
         Value::NamedTuple(nt) => match idx {
-            [Value::Int(i)] if *i >= 1 && (*i as usize) <= nt.1.len() => Ok(nt.1[*i as usize - 1].clone()),
+            [Value::Int(i)] if *i >= 1 && uz(*i) <= nt.1.len() => Ok(nt.1[uz(*i) - 1].clone()),
             [Value::Sym(s)] => nt.0.iter().position(|k| k == s).map(|i| nt.1[i].clone()).ok_or_else(|| format!("type NamedTuple has no field {s}")),
             _ => Err("invalid NamedTuple index".into()),
         },
         Value::Str(s) => match idx {
             [Value::Int(i)] => {
-                let i = *i as usize;
+                let i = uz(*i);
                 if i < 1 || i > s.len() {
                     return Err(format!("BoundsError: attempt to access {}-codeunit String at index [{i}]", s.len()));
                 }
@@ -269,7 +270,7 @@ pub fn getindex(b: &Value, idx: &[Value]) -> Result<Value, String> {
                     return Ok(Value::str(""));
                 }
                 let (Value::Int(a), Value::Int(b)) = (r.get(0), r.get(r.len() - 1)) else { return Err("invalid string range".into()) };
-                let (a, b) = (a as usize, b as usize);
+                let (a, b) = (uz(a), uz(b));
                 if a < 1 || b > s.len() {
                     return Err(format!("BoundsError: attempt to access {}-codeunit String at index [{a}:{b}]", s.len()));
                 }
@@ -347,11 +348,11 @@ pub fn setindex(slot: &mut Value, idx: &[Value], v: Value, broadcast: bool) -> R
     if let [Value::Int(i)] = idx {
         let i = *i;
         let n = rc.len();
-        if i < 1 || i as usize > n {
+        if i < 1 || uz(i) > n {
             return Err(bounds_err(rc, idx));
         }
         let a = Rc::make_mut(rc);
-        return set_elem(&mut a.data, i as usize - 1, v);
+        return set_elem(&mut a.data, uz(i) - 1, v);
     }
     let (pos, shape) = resolve(rc, idx)?;
     let a = Rc::make_mut(rc);
