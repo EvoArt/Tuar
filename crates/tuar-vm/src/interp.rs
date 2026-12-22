@@ -1,5 +1,5 @@
 //! T0 tier: tree-walking interpreter over lowered `Node`s.
-use crate::lower::{Arg, BinOp, CallCache, InoutPlace, LValue, Lambda, Lowerer, Node, PathOp, PathRoot, PathStep, Pattern};
+use crate::lower::{Arg, BinOp, CallCache, InoutPlace, KeyIndex, LValue, Lambda, Lowerer, Node, PathKey, PathOp, PathRoot, PathStep, Pattern};
 use crate::value::*;
 use tuar_syntax::Expr;
 use std::cell::Cell;
@@ -2997,15 +2997,63 @@ impl Interp {
         Ok(cur)
     }
 
-    /// No variable may be in two in-out arguments of one call (Julia would alias them; Tuar's
-    /// in-out arguments are each the caller's own variable).
+    /// Are two parts of one variable certainly different places: elements of an array or `Dict` at
+    /// different integer indices (`axs[1]` and `axs[2]`), or different fields of a struct? A type
+    /// with its own `getindex` or `getproperty` may map both to one place, so there it is not.
+    /// Only asked about calls that would otherwise be an error.
+    fn disjoint_places(&mut self, p: &InoutPlace, q: &InoutPlace) -> bool {
+        let Some(lv) = p.root else { return false };
+        let mut cur = self.lv_slot(lv).clone();
+        for (a, b) in p.path.iter().zip(q.path.iter()) {
+            match (a, b) {
+                (PathKey::Field(x), PathKey::Field(y)) => {
+                    let (def, fields) = match &cur {
+                        Value::Struct(s) => (s.def, s.fields.clone()),
+                        Value::MStruct(s) => (s.borrow().def, s.borrow().fields.clone()),
+                        _ => return false,
+                    };
+                    let pos = |f: &Sym| self.types.structs[def as usize].fields.iter().position(|n| n == f);
+                    let (Some(i), Some(j)) = (pos(x), pos(y)) else { return false };
+                    if self.has_method("getproperty", &[type_of_simple(&cur), Type::Symbol]) {
+                        return false;
+                    }
+                    if i != j {
+                        return true;
+                    }
+                    cur = fields[i].clone();
+                }
+                (PathKey::Index(x), PathKey::Index(y)) if x.len() == y.len() && matches!(cur, Value::Arr(_) | Value::Dict(_)) => {
+                    let int = |k: &KeyIndex| match k {
+                        KeyIndex::Int(i) => Some(*i),
+                        KeyIndex::Var(LValue::Local(s)) => if let Value::Int(i) = self.stack[self.base + *s as usize] { Some(i) } else { None },
+                        KeyIndex::Var(LValue::Global(g)) => if let Value::Int(i) = self.globals[*g as usize] { Some(i) } else { None },
+                        KeyIndex::Unknown => None,
+                    };
+                    let Some(i) = x.iter().map(int).collect::<Option<Vec<i64>>>() else { return false };
+                    let Some(j) = y.iter().map(int).collect::<Option<Vec<i64>>>() else { return false };
+                    if i != j {
+                        return true;
+                    }
+                    match self.getindex_value(&cur, i.into_iter().map(Value::Int).collect()) {
+                        Ok(v) => cur = v,
+                        Err(_) => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// No place may be in two in-out arguments of one call (Julia would alias them; Tuar's in-out
+    /// arguments are each the caller's own).
     fn inout_exclusive(&mut self, f: &Value, places: &[InoutPlace], mask: u64) -> Result<(), Ctrl> {
         if mask & (mask - 1) == 0 {
             return Ok(());
         }
         let ps: Vec<&InoutPlace> = places.iter().filter(|p| p.pos < 64 && mask >> p.pos & 1 != 0 && p.root.is_some()).collect();
         for (i, p) in ps.iter().enumerate() {
-            if let Some(q) = ps[..i].iter().find(|q| q.root == p.root) {
+            if let Some(q) = ps[..i].iter().find(|q| q.root == p.root && !self.disjoint_places(q, p)) {
                 let name = p.name.clone();
                 let fname = match f {
                     Value::Func(fid) => self.fns[*fid as usize].name.to_string(),

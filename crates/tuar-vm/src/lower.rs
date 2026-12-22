@@ -184,6 +184,22 @@ pub struct InoutPlace {
     pub lv: LValue,
     pub root: Option<LValue>,
     pub name: Sym,
+    /// Which part of `root`'s value it is (empty: all of it).
+    pub path: Rc<[PathKey]>,
+}
+
+/// A step of an in-out argument's path, as far as it is known without evaluating anything: enough
+/// to tell `axs[1, 2]` from `axs[1, k]` when `k` is not 2 (`Interp::disjoint_places`).
+pub enum PathKey {
+    Field(Sym),
+    Index(Vec<KeyIndex>),
+    Unknown,
+}
+
+pub enum KeyIndex {
+    Int(i64),
+    Var(LValue),
+    Unknown,
 }
 
 /// The function a parameter is passed to in an in-out call, at a position other than the first:
@@ -1767,7 +1783,7 @@ impl<'a> Lowerer<'a> {
             match x {
                 Expr::Sym(s) if !self.is_captured(s) && (pos == 0 || toplevel || self.is_local(s)) => {
                     let lv = self.index_target(s)?;
-                    places.push(InoutPlace { pos: pos as u32, lv, root: Some(lv), name: Rc::from(s.as_str()) });
+                    places.push(InoutPlace { pos: pos as u32, lv, root: Some(lv), name: Rc::from(s.as_str()), path: Rc::from([]) });
                     rest.push(x.clone());
                 }
                 Expr::Sym(s) if !self.is_captured(s) => rest.push(x.clone()),
@@ -1782,7 +1798,7 @@ impl<'a> Lowerer<'a> {
                         PathRoot::Var(lv) => Some(*lv),
                         PathRoot::Value(..) => None,
                     };
-                    places.push(InoutPlace { pos: pos as u32, lv: LValue::Local(t), root: root_lv, name: Rc::from(place_root_name(x)) });
+                    places.push(InoutPlace { pos: pos as u32, lv: LValue::Local(t), root: root_lv, name: Rc::from(place_root_name(x)), path: self.path_keys(x).into() });
                     after.push((pos as u32, Self::set_path(root, steps, PathOp::Replace { val: Node::Local(t) })));
                     rest.push(Expr::Sym(tname));
                 }
@@ -1793,7 +1809,7 @@ impl<'a> Lowerer<'a> {
             let (rest, kw) = self.lower_args(&rest)?;
             let (root, steps) = self.lower_path(&args[first])?;
             if let PathRoot::Var(lv) = &root {
-                places.insert(0, InoutPlace { pos: 0, lv: *lv, root: Some(*lv), name: Rc::from(place_root_name(&args[first])) });
+                places.insert(0, InoutPlace { pos: 0, lv: *lv, root: Some(*lv), name: Rc::from(place_root_name(&args[first])), path: self.path_keys(&args[first]).into() });
             }
             Self::set_path(root, steps, PathOp::Call { f: fnode, rest, kw, places, after })
         } else {
@@ -1811,6 +1827,33 @@ impl<'a> Lowerer<'a> {
             }
         }
         self.read_var(name)
+    }
+
+    /// The path of place `x` from its variable (`InoutPlace::path`). `x` has been lowered already.
+    fn path_keys(&mut self, x: &Expr) -> Vec<PathKey> {
+        match x {
+            Expr::Sym(_) => vec![],
+            Expr::Node(h, a) if h == "." && a.len() == 2 && a[1].is_head("inert") => {
+                let mut p = self.path_keys(&a[0]);
+                p.push(a[1].args().first().and_then(|n| n.as_sym()).map_or(PathKey::Unknown, |n| PathKey::Field(Rc::from(n))));
+                p
+            }
+            Expr::Node(h, a) if h == "ref" => {
+                let mut p = self.path_keys(&a[0]);
+                let idx = a[1..].iter().map(|i| match i {
+                    Expr::Int(i) => KeyIndex::Int(*i),
+                    Expr::Sym(s) if !matches!(s.as_str(), "end" | "begin" | ":") => match self.read_var(s) {
+                        Ok(Node::Local(v)) => KeyIndex::Var(LValue::Local(v)),
+                        Ok(Node::Global(g)) => KeyIndex::Var(LValue::Global(g)),
+                        _ => KeyIndex::Unknown,
+                    },
+                    _ => KeyIndex::Unknown,
+                });
+                p.push(PathKey::Index(idx.collect()));
+                p
+            }
+            _ => vec![PathKey::Unknown],
+        }
     }
 
     /// Does an in-out call write to argument expression `x`?

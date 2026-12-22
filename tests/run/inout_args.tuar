@@ -131,3 +131,41 @@ for k in (1, 2, 1)
     count!(seen, counts, k)
 end
 println(seen, " ", counts[1], " ", counts[2])
+
+# different elements or fields of one variable
+function both!(a, b)
+    push!(a, 1)
+    b[1] += 10
+    nothing
+end
+vs = [[0], [0], [0]]
+both!(vs[1], vs[2])
+println(vs)
+function each_pair!(vs)
+    for i in 1:2
+        j = i + 1
+        both!(vs[i], vs[j])
+    end
+    vs
+end
+println(each_pair!([[0], [0], [0]]))
+grid = [[10i + j] for i in 1:2, j in 1:2]
+both!(grid[2, 1], grid[2, 2])
+println(grid[1, 1], grid[2, 1], grid[1, 2], grid[2, 2])
+dd = Dict(1 => [0], 2 => [5])
+both!(dd[1], dd[2])
+println(dd[1], dd[2])
+mutable struct Two
+    a::Vector{Int}
+    b::Vector{Int}
+end
+tw = Two([0], [0])
+both!(tw.a, tw.b)
+println(tw.a, tw.b)
+struct Nested
+    parts::Vector{Vector{Int}}
+end
+hs = [Nested([[1], [2]]), Nested([[3], [4]])]
+both!(hs[1].parts[1], hs[1].parts[2])
+both!(hs[1].parts[1], hs[2].parts[1])
+println(hs[1].parts, hs[2].parts)

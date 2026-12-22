@@ -23,17 +23,32 @@ catch e
     println(sprint(showerror, e))
 end
 
-# ... also two places with the same root
-mutable struct M
-    a::Vector{Int}
-    b::Vector{Int}
+# ... also one place given twice, a part and the whole, and places that cannot be told apart
+struct Wrapped
+    x::Vector{Vector{Int}}
 end
-mm = M([0], [0])
-try
-    two!(mm.a, mm.b)
-catch e
-    println(sprint(showerror, e))
+Base.getindex(w::Wrapped, i::Int) = w.x[1]
+Base.setindex!(w::Wrapped, v, i::Int) = (w.x[1] = v; w)
+function refused()
+    vv = [[0], [0]]
+    ww = Wrapped([[0]])
+    i, r = 1, 1:1
+    for f in (() -> (u = copy(vv); two!(u[1], u[1])),
+              () -> (u = copy(vv); two!(u[1], u[i])),
+              () -> (u = copy(vv); two!(u, u[1])),
+              () -> (u = copy(vv); two!(u[1], u[end])),
+              () -> (u = [0, 0, 0]; two!(view(u, 1:2), view(u, 2:3))),
+              () -> (u = [0, 0]; two!(u[r], u[2:2])),
+              () -> (u = ww; two!(u[1], u[2])))
+        try
+            f()
+            println("allowed")
+        catch e
+            println(first(sprint(showerror, e), 42))
+        end
+    end
 end
+refused()
 
 # the same variable where only one argument is in-out: the other gets the value before the call
 first_only!(a, b) = (a[1] = b[1] + 10; nothing)
