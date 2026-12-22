@@ -1957,7 +1957,17 @@ pub fn display_string(it: &mut Interp, v: &Value) -> Result<String, Ctrl> {
     })
 }
 
-fn b_string(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_string(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    // `string(n; base = 16, pad = 2)`
+    if !kw.is_empty() {
+        if let Some(k) = kw.iter().find(|k| !matches!(&*k.0, "base" | "pad")) {
+            return Err(it.err(format!("MethodError: string got an unsupported keyword argument \"{}\"", k.0)));
+        }
+        return match crate::ints::builtin(it, "string", a, kw) {
+            Some(r) => r,
+            None => Err(no_method(it, "string", a)),
+        };
+    }
     Ok(Value::str(&print_args(it, a)?))
 }
 

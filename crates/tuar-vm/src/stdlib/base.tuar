@@ -5,6 +5,7 @@ isnothing(x) = x === nothing
 mod1(x, n) = (m = mod(x, n); m == 0 ? n : m)
 filesize(p::AbstractString) = _filesize(p)
 showable(mime, x) = _showable(mime, x)
+bytes2hex(x) = join([string(b; base = 16, pad = 2) for b in x])
 function only(xs)
     ys = [x for x in xs]
     length(ys) == 1 || throw(ArgumentError(isempty(ys) ? "Collection is empty, must contain exactly 1 element" : "Collection has multiple elements, must contain exactly 1 element"))

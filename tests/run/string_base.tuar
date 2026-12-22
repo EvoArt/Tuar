@@ -1,0 +1,5 @@
+# Integers in other bases; the output is Julia's.
+println(string(255; base = 16), string(UInt8(255); base = 16, pad = 2), string(UInt8(5); base = 16, pad = 2), string(0x1f; base = 2), string(-10; base = 16), string(5; pad = 3))
+f(c) = string("#", string(c; base = 16, pad = 2))
+g(xs...) = "#" * join(string(x; base = 16, pad = 2) for x in xs)
+println(f(UInt8(255)), g(UInt8(1), UInt8(255)), join(string.(UInt8[1, 255]; base = 16, pad = 2)), bytes2hex(UInt8[1, 255]))

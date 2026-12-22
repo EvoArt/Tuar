@@ -912,6 +912,8 @@ pub fn parse(it: &mut Interp, t: &Type, s: &str, base: u32) -> Option<R> {
 pub fn string_base(x: &Value, base: u32, pad: usize) -> Option<String> {
     let b = match x {
         Value::Fix(..) | Value::BigInt(_) => to_big(x)?,
+        Value::Int(i) => num_bigint::BigInt::from(*i),
+        Value::Bool(b) => num_bigint::BigInt::from(*b as i64),
         _ => return None,
     };
     let (neg, digits) = (b.sign() == Sign::Minus, b.abs().to_str_radix(base));
