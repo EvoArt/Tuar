@@ -1,6 +1,7 @@
 //! Running chunks of code for a document (LaTeX, Typst) and showing their values: shared by
 //! `tuar latex` (tuar-cli) and the Typst plugin (tuar-typst).
-use crate::interp::Interp;
+use crate::interp::{Ctrl, Interp};
+use crate::plotdraw::Format;
 use crate::value::Value;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -12,6 +13,13 @@ pub enum DisplayMode {
     Svg,
     Tikz,
     Cetz,
+    Unicode,
+}
+
+#[derive(Clone, Copy)]
+pub struct PlotDisplay {
+    pub mode: DisplayMode,
+    pub viewer: Option<fn(&mut Interp, &str) -> Result<(), Ctrl>>,
 }
 
 impl DisplayMode {
@@ -21,6 +29,7 @@ impl DisplayMode {
             "svg" => DisplayMode::Svg,
             "tikz" => DisplayMode::Tikz,
             "cetz" => DisplayMode::Cetz,
+            "unicode" => DisplayMode::Unicode,
             _ => return None,
         })
     }
@@ -34,18 +43,23 @@ pub fn is_plot(it: &Interp, v: &Value) -> bool {
     matches!(v, Value::Struct(s) if matches!(it.types.structs[s.def as usize].name.as_ref(), "Plot" | "Plot3" | "PlotFigure"))
 }
 
+pub(crate) fn render_plot(it: &mut Interp, v: &Value, mode: DisplayMode) -> Result<String, Ctrl> {
+    let format = match mode {
+        DisplayMode::Text => return crate::builtins::display_string(it, v),
+        DisplayMode::Svg => Format::Svg,
+        DisplayMode::Tikz => Format::Tikz,
+        DisplayMode::Cetz => Format::Cetz,
+        DisplayMode::Unicode => Format::Unicode,
+    };
+    crate::plot::render(it, v, format, None)
+}
+
 /// A value as shown: `Ok(code)` for a plot in a graphics mode, `Err(text)` otherwise.
 pub fn display(it: &mut Interp, v: &Value, mode: DisplayMode) -> Result<String, String> {
-    if is_plot(it, v) && mode != DisplayMode::Text {
-        let mut args = vec![v.clone()];
-        match mode {
-            DisplayMode::Tikz => args.push(Value::Sym(Rc::from("tikz"))),
-            DisplayMode::Cetz => args.push(Value::Sym(Rc::from("cetz"))),
-            _ => {}
-        }
-        if let Ok(Value::Str(s)) = crate::plot::b_svg(it, &mut args, &[]) {
-            return Ok(s.to_string());
-        }
+    if mode != DisplayMode::Text && is_plot(it, v)
+        && let Ok(s) = render_plot(it, v, mode)
+    {
+        return Ok(s);
     }
     Err(crate::builtins::display_string(it, v).unwrap_or_else(|_| it.types.show(v)))
 }

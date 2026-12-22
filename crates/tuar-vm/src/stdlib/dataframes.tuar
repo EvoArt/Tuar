@@ -124,7 +124,7 @@ end
 
 function _df_index(df::DataFrame, s)
     i = _df_find(df, Symbol(s))
-    i == 0 && throw(ArgumentError("column name :$(Symbol(s)) not found in the data frame"))
+    i == 0 && throw(ArgumentError("DataFrame has no column $(repr(string(s))). Available columns: $(repr(names(df)))."))
     i
 end
 
@@ -262,13 +262,17 @@ _show_plain(io, df::DataFrame) = print(io, _df_show(df._names, df._cols, df._mis
 # --------------------------------------------------------------------------- CSV
 
 # `CSV.read(source, DataFrame; delim = ',', missingstring = "", header = true)`
-function _CSV_read(src, sink; kwargs...)
-    sink === DataFrame || throw(ArgumentError("CSV.read: only DataFrame is supported as a sink"))
-    t = _csv_read(src; kwargs...)
+function _CSV_read(src, sink = nothing; kwargs...)
+    sink === DataFrame || throw(ArgumentError("CSV.read expects DataFrame as its second argument. Use CSV.read(source, DataFrame) or CSV.File(source)."))
+    _csv_dataframe(src, "CSV.read"; kwargs...)
+end
+
+function _csv_dataframe(src, caller; kwargs...)
+    t = _csv_read(src, caller; kwargs...)
     DataFrame(t[1], t[2], t[3])
 end
 
-_CSV_File(src; kwargs...) = _CSV_read(src, DataFrame; kwargs...)
+_CSV_File(src; kwargs...) = _csv_dataframe(src, "CSV.File"; kwargs...)
 
 # `CSV.write(path, df; delim = ',')`
 _CSV_write(path, df::DataFrame; kwargs...) = _csv_write(path, df._names, df._cols, df._miss; kwargs...)

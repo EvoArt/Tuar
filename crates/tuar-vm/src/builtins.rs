@@ -234,7 +234,7 @@ fn take_iobuffer(io: &Value) -> String {
     }
 }
 
-fn is_io(it: &Interp, v: &Value) -> bool {
+pub(crate) fn is_io(it: &Interp, v: &Value) -> bool {
     match v {
         Value::MStruct(s) => s.borrow().def == iobuffer_def(it),
         Value::Sym(s) => &**s == "stdout",
@@ -1839,11 +1839,13 @@ fn b_display(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 /// Display to the host's plot viewer when available, or write the text representation.
 pub fn display_value(it: &mut Interp, v: &Value) -> Result<(), Ctrl> {
-    if let Some(viewer) = it.plot_display
-        && crate::docshow::is_plot(it, v)
-        && let Value::Str(svg) = crate::plot::b_svg(it, &mut vec![v.clone()], &[])?
-    {
-        return viewer(it, &svg);
+    if let Some(display) = it.plot_display && crate::docshow::is_plot(it, v) {
+        let output = crate::docshow::render_plot(it, v, display.mode)?;
+        if let Some(viewer) = display.viewer {
+            return viewer(it, &output);
+        }
+        it.write_out(&output);
+        return Ok(());
     }
     let s = display_string(it, v)?;
     it.write_out(&s);
@@ -2521,6 +2523,24 @@ fn io_err(it: &Interp, what: &str, path: &str, e: std::io::Error) -> Ctrl {
     it.err(format!("SystemError: {what} \"{path}\": {e}"))
 }
 
+pub(crate) fn read_text_file(it: &Interp, name: &str, path: &str) -> Result<String, Ctrl> {
+    use std::io::ErrorKind;
+    use std::path::Path;
+
+    std::fs::read_to_string(path).map_err(|e| {
+        let path = Path::new(path);
+        let hint = match e.kind() {
+            ErrorKind::NotFound if path.is_relative() => std::env::current_dir()
+                .map(|cwd| format!(" Relative paths are resolved from {:?}.", cwd.display().to_string()))
+                .unwrap_or_default(),
+            ErrorKind::InvalidData => " The file must contain UTF-8 text.".into(),
+            _ if path.is_dir() => " The path is a directory. Pass the path to a file.".into(),
+            _ => String::new(),
+        };
+        it.err(format!("SystemError: {name} could not read {:?}: {e}.{hint}", path.display().to_string()))
+    })
+}
+
 /// `tempname()`: a fresh path in the temporary directory (the file is not created), as Julia's.
 fn b_tempname(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "tempname", a, 0, 0)?;
@@ -2557,13 +2577,16 @@ fn b_rm(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 /// `read(path, String)` (an IOBuffer has no read position in Tuar: use `String(take!(io))`)
 fn b_read(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     match a.as_slice() {
-        [Value::Str(p), Value::Type(t)] if **t == Type::String => std::fs::read_to_string(&**p).map(|s| Value::str(&s)).map_err(|e| io_err(it, "opening file", p, e)),
+        [Value::Str(p), Value::Type(t)] if **t == Type::String => read_text_file(it, "read", p).map(|s| Value::str(&s)),
         [io @ Value::MStruct(_), Value::Type(t)] if **t == Type::String && is_io(it, io) => {
             let (s, i) = io_read_state(io);
             set_io_ptr(io, s.len() + 1);
             Ok(Value::str(&s[(i - 1).min(s.len())..]))
         }
-        _ => Err(no_method(it, "read", a)),
+        _ => {
+            let types = a.iter().map(|v| it.type_name_of(v)).collect::<Vec<_>>().join(", ");
+            Err(it.err(format!("MethodError: read({types}). Use read(path, String) or read(io, String) for UTF-8 text.")))
+        }
     }
 }
 
@@ -2640,7 +2663,7 @@ fn b_readlines(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         return Ok(Value::arr(Array { dims: vec![lines.len()], data: ArrData::Any(AnyVec::typed(lines, &Type::String)) }));
     }
     let p = path_arg(it, "readlines", a)?;
-    let s = std::fs::read_to_string(&*p).map_err(|e| io_err(it, "opening file", &p, e))?;
+    let s = read_text_file(it, "readlines", &p)?;
     let lines: Vec<Value> = s.lines().map(Value::str).collect();
     Ok(Value::arr(Array { dims: vec![lines.len()], data: ArrData::Any(AnyVec::typed(lines, &Type::String)) }))
 }

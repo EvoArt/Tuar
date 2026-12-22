@@ -12,9 +12,9 @@ const INK_TITLE: &str = "#1b2a33";
 const INK_LABEL: &str = "#2f414c";
 const INK_TICK: &str = "#566873";
 const INK_LEGEND: &str = "#3b4d58";
-const GRID_Y: &str = "#e4e9ec";
-const GRID_X: &str = "#eef2f4";
-const AXIS: &str = "#a3b2ba";
+pub(crate) const GRID_Y: &str = "#e4e9ec";
+pub(crate) const GRID_X: &str = "#eef2f4";
+pub(crate) const AXIS: &str = "#a3b2ba";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -252,7 +252,7 @@ fn extent(p: &Panel) -> ((f64, f64), (f64, f64), bool) {
 }
 /// Axis limits from the data range and the fixed limits (NaN: automatic). Automatic sides are
 /// padded by 4% of the span.
-fn resolve(data: (f64, f64), fixed: [f64; 2], floor0: bool) -> (f64, f64) {
+fn resolve(data: (f64, f64), fixed: [f64; 2], floor0: bool, padding: f64) -> (f64, f64) {
     let (fa, fb) = (fixed[0].is_finite(), fixed[1].is_finite());
     let (mut a, mut b) = if data.0 <= data.1 { data } else { (0.0, 1.0) };
     if fa {
@@ -279,10 +279,10 @@ fn resolve(data: (f64, f64), fixed: [f64; 2], floor0: bool) -> (f64, f64) {
     }
     let span = b - a;
     if !fa && !(floor0 && a == 0.0) {
-        a -= 0.04 * span;
+        a -= padding * span;
     }
     if !fb {
-        b += 0.04 * span;
+        b += padding * span;
     }
     (a, b)
 }
@@ -781,7 +781,7 @@ struct Layout<'a> {
 
 /// The layout of a panel. `fixed` margins (a figure aligning its panels) win over the
 /// panel's own; otherwise margins fit the tick labels, axis labels, title and legend.
-fn layout<'a>(p: &'a Panel, left: f64, top: f64, width: f64, height: f64, fixed: Option<[f64; 4]>) -> Option<Layout<'a>> {
+fn panel_ranges(p: &Panel, padding: f64) -> Option<[(f64, f64); 2]> {
     let (xr, yr, floor0) = extent(p);
     let cat = p.yticks.len();
     let has_data = xr.0 <= xr.1 || yr.0 <= yr.1;
@@ -793,18 +793,21 @@ fn layout<'a>(p: &'a Panel, left: f64, top: f64, width: f64, height: f64, fixed:
         let hi = if p.xlims[1].is_finite() { p.xlims[1] } else { p.xticks.len() as f64 + 0.6 };
         (lo, hi)
     } else {
-        resolve(xr, p.xlims, false)
+        resolve(xr, p.xlims, false, padding)
     };
     let y = if cat > 0 {
         let lo = if p.ylims[0].is_finite() { p.ylims[0] } else { 0.4 };
         let hi = if p.ylims[1].is_finite() { p.ylims[1] } else { cat as f64 + 0.6 };
         (lo, hi)
     } else {
-        resolve(yr, p.ylims, floor0)
+        resolve(yr, p.ylims, floor0, padding)
     };
-    let title_h = if p.title.is_empty() { 0.0 } else { 22.0 };
+    Some([x, y])
+}
+
+fn panel_legend(p: &Panel) -> Vec<&Series> {
     let mut seen: Vec<(&str, &str)> = Vec::new();
-    let legend: Vec<&Series> = p
+    p
         .series
         .iter()
         .filter(|s| {
@@ -815,7 +818,13 @@ fn layout<'a>(p: &'a Panel, left: f64, top: f64, width: f64, height: f64, fixed:
             }
             new
         })
-        .collect();
+        .collect()
+}
+
+fn layout<'a>(p: &'a Panel, left: f64, top: f64, width: f64, height: f64, fixed: Option<[f64; 4]>) -> Option<Layout<'a>> {
+    let [x, y] = panel_ranges(p, 0.04)?;
+    let title_h = if p.title.is_empty() { 0.0 } else { 22.0 };
+    let legend = panel_legend(p);
     let own = fixed.or(p.margins);
     let (ml, mr, mb) = match own {
         Some(m) => (m[0], m[1], m[3]),
@@ -929,9 +938,74 @@ fn render_panel(cv: &mut Canvas, p: &Panel, left: f64, top: f64, width: f64, hei
     if p.yaxis && cat == 0 {
         cv.line(&[(pl, pt), (pl, pb)], stroke(AXIS, 1.0));
     }
+    render_data(cv, p, [(x0, x1), (y0, y1)], [pl, pt, pr, pb], false);
+    if !p.xlabel.is_empty() {
+        cv.text((pl + pr) / 2.0, pb + if p.xaxis { 36.0 } else { 18.0 }, 12.0, INK_LABEL, &p.xlabel).anchor = Anchor::Middle;
+    }
+    if !p.ylabel.is_empty() {
+        let t = cv.text(left + 16.0, (pt + pb) / 2.0, 12.0, INK_LABEL, &p.ylabel);
+        t.anchor = Anchor::Middle;
+        t.vertical = true;
+    }
+}
+
+fn terminal_ticks((a, b): (f64, f64), categories: &[String], show: bool) -> Vec<(f64, String)> {
+    if !show {
+        return Vec::new();
+    }
+    if categories.is_empty() {
+        return vec![(0.0, minus(tick_label(a))), (1.0, minus(tick_label(b)))];
+    }
+    let mut ticks: Vec<_> = categories.iter().enumerate().filter_map(|(i, name)| {
+        let position = ((i + 1) as f64 - a) / (b - a);
+        (0.0..=1.0).contains(&position).then(|| (position, name.clone()))
+    }).collect();
+    ticks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ticks
+}
+
+fn render_terminal_panel(cv: &mut Canvas, p: &Panel, slot: [f64; 4]) {
+    let Some(ranges @ [(x0, x1), (y0, y1)]) = panel_ranges(p, 0.0) else {
+        cv.text(slot[0], slot[1] + slot[3] / 2.0, 13.0, INK_TICK, "No finite data");
+        return;
+    };
+    let legend: Vec<_> = panel_legend(p).into_iter().map(|s| (s.label.as_str(), s.color.as_str())).collect();
+    let frame = crate::plotterm::Frame {
+        title: &p.title,
+        xlabel: &p.xlabel,
+        ylabel: &p.ylabel,
+        xticks: &terminal_ticks((x0, x1), &p.xticks, p.xaxis),
+        yticks: &terminal_ticks((y0, y1), &p.yticks, p.yaxis),
+        legend: &legend,
+    };
+    let Some(bounds @ [pl, pt, pr, pb]) = frame.draw(cv, slot) else { return };
+    // As in UnicodePlots, show the zero axes only when they cross the plot interior.
+    if p.xaxis && p.xticks.is_empty() && x0.min(x1) < 0.0 && x0.max(x1) > 0.0 {
+        let x = pl - x0 / (x1 - x0) * (pr - pl);
+        cv.line(&[(x, pt), (x, pb)], stroke(AXIS, 1.0));
+    }
+    if p.yaxis && p.yticks.is_empty() && y0.min(y1) < 0.0 && y0.max(y1) > 0.0 {
+        let y = pb + y0 / (y1 - y0) * (pb - pt);
+        cv.line(&[(pl, y), (pr, y)], stroke(AXIS, 1.0));
+    }
+    render_data(cv, p, ranges, bounds, true);
+}
+
+fn density_backdrop(band: &Series, line: &Series) -> bool {
+    band.kind == Kind::Band && band.label.is_empty() && line.kind == Kind::Lines
+        && band.color == line.color && band.x == line.x && band.y.iter().all(|&y| y == 0.0)
+        && band.y2.iter().zip(&line.y).all(|(&a, &b)| a == b || (a.is_nan() && !b.is_finite()))
+}
+
+fn render_data(cv: &mut Canvas, p: &Panel, [(x0, x1), (y0, y1)]: [(f64, f64); 2], [pl, pt, pr, pb]: [f64; 4], terminal: bool) {
+    let sx = |x: f64| pl + (x - x0) / (x1 - x0) * (pr - pl);
+    let sy = |y: f64| pb - (y - y0) / (y1 - y0) * (pb - pt);
 
     cv.ops.push(Op::ClipBegin([pl, pt - 2.0, pr - pl, pb - pt + 4.0]));
-    for s in &p.series {
+    for (i, s) in p.series.iter().enumerate() {
+        if terminal && p.series.get(i + 1).is_some_and(|line| density_backdrop(s, line)) {
+            continue;
+        }
         let c = &s.color;
         let n = s.x.len().max(s.y.len());
         let fin = |v: &[f64]| v.iter().all(|v| v.is_finite());
@@ -1020,14 +1094,6 @@ fn render_panel(cv: &mut Canvas, p: &Panel, left: f64, top: f64, width: f64, hei
             }
         }
     }
-    if !p.xlabel.is_empty() {
-        cv.text((pl + pr) / 2.0, pb + if p.xaxis { 36.0 } else { 18.0 }, 12.0, INK_LABEL, &p.xlabel).anchor = Anchor::Middle;
-    }
-    if !p.ylabel.is_empty() {
-        let t = cv.text(left + 16.0, (pt + pb) / 2.0, 12.0, INK_LABEL, &p.ylabel);
-        t.anchor = Anchor::Middle;
-        t.vertical = true;
-    }
 }
 
 /// Relative sizes (empty: equal) scaled to `total`, as offsets and lengths.
@@ -1089,19 +1155,23 @@ pub fn b_svg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         Some(Value::Sym(s)) if &**s == "cetz" => Format::Cetz,
         Some(_) => return Err(it.err("ArgumentError: plot format must be :svg, :tikz or :cetz")),
     };
-    let name = match &a[0] {
+    render(it, &a[0], format, a.get(2)).map(|s| Value::str(&s))
+}
+
+pub(crate) fn render(it: &Interp, value: &Value, format: Format, width: Option<&Value>) -> Result<String, crate::interp::Ctrl> {
+    let name = match value {
         Value::Struct(s) => it.types.structs[s.def as usize].name.to_string(),
-        _ => return Err(no_method(it, "svg", a)),
+        _ => return Err(no_method(it, "svg", std::slice::from_ref(value))),
     };
     let (panels, cols, mut w, mut h, title, colw, rowh) = match name.as_str() {
         "Plot" | "Plot3" => {
             let (n, wi) = if name == "Plot" { (14, 4) } else { (9, 7) };
-            let f = fields(it, &a[0], &name, n)?;
+            let f = fields(it, value, &name, n)?;
             let (w, h) = (number(it, &f[wi])?, number(it, &f[wi + 1])?);
-            (vec![parse_pane(it, &a[0])?], 1, w, h, String::new(), vec![], vec![])
+            (vec![parse_pane(it, value)?], 1, w, h, String::new(), vec![], vec![])
         }
         "PlotFigure" => {
-            let f = fields(it, &a[0], "PlotFigure", 7)?;
+            let f = fields(it, value, "PlotFigure", 7)?;
             let panels = items(it, &f[0], "figure panels")?
                 .iter()
                 .map(|p| parse_pane(it, p))
@@ -1117,12 +1187,12 @@ pub fn b_svg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
                 vector(it, &f[6])?,
             )
         }
-        _ => return Err(no_method(it, "svg", a)),
+        _ => return Err(no_method(it, "svg", std::slice::from_ref(value))),
     };
-    if format != Format::Svg && w > 0.0 {
+    if matches!(format, Format::Tikz | Format::Cetz) && w > 0.0 {
         // a pixel is 0.75 pt; by default at most 12 cm wide
         let default = (w * 0.75).min(if format == Format::Tikz { 341.43 } else { 340.16 });
-        let target = doc_width(it, a.get(2).unwrap_or(&Value::Nothing), format)?.unwrap_or(default);
+        let target = doc_width(it, width.unwrap_or(&Value::Nothing), format)?.unwrap_or(default);
         let scale = target / 0.75 / w;
         (w, h) = (w * scale, h * scale);
     }
@@ -1136,14 +1206,30 @@ pub fn b_svg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }
     let rows = panels.len().div_ceil(cols);
     let head = if title.is_empty() { 0.0 } else { 36.0 };
-    let xs = spans(it, &colw, cols, 0.0, w)?;
-    let ys = spans(it, &rowh, rows, head, h - head)?;
+    let mut xs = spans(it, &colw, cols, 0.0, w)?;
+    let mut ys = spans(it, &rowh, rows, head, h - head)?;
     if xs.iter().any(|s| s.1 < 60.0) || ys.iter().any(|s| s.1 < 50.0) {
         return Err(it.err("ArgumentError: figure panels are too small"));
     }
+    if format == Format::Unicode {
+        let (tw, th) = crate::plotterm::size(w, h, cols, rows);
+        for (left, width) in &mut xs {
+            *left *= tw / w;
+            *width *= tw / w;
+        }
+        for (top, height) in &mut ys {
+            *top *= th / h;
+            *height *= th / h;
+        }
+        (w, h) = (tw, th);
+    }
     let mut cv = Canvas::default();
     if !title.is_empty() {
-        cv.text(16.0, 25.0, 16.0, INK_TITLE, &title).bold = true;
+        if format == Format::Unicode {
+            cv.text(w / 2.0, 11.0, 16.0, INK_TITLE, &title).anchor = Anchor::Middle;
+        } else {
+            cv.text(16.0, 25.0, 16.0, INK_TITLE, &title).bold = true;
+        }
     }
     // align the plot areas of a figure: each row takes its panels' largest top and bottom
     // margins, each column its largest left and right ones
@@ -1151,7 +1237,7 @@ pub fn b_svg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let mut col_m = vec![[0.0f64; 2]; cols];
     for (i, p) in panels.iter().enumerate() {
         let ((left, pw), (top, ph)) = (xs[i % cols], ys[i / cols]);
-        if let Pane::P2(p) = p
+        if format != Format::Unicode && let Pane::P2(p) = p
             && let Some(l) = layout(p, left, top, pw, ph, None)
         {
             let (r, c) = (&mut row_m[i / cols], &mut col_m[i % cols]);
@@ -1164,6 +1250,7 @@ pub fn b_svg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         let (r, c) = (row_m[i / cols], col_m[i % cols]);
         let fixed = (panels.len() > 1).then_some([c[0], c[1], r[0], r[1]]);
         match p {
+            Pane::P2(p) if format == Format::Unicode => render_terminal_panel(&mut cv, p, [left, top, pw, ph]),
             Pane::P2(p) => render_panel(&mut cv, p, left, top, pw, ph, fixed),
             Pane::P3(p) => render_panel3(&mut cv, p, left, top, pw, ph),
             Pane::Empty => {}
@@ -1176,7 +1263,7 @@ pub fn b_svg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         hash: doc_hash(&panels, w, h, &title),
         ops: cv.ops,
     };
-    Ok(Value::str(&plotdraw::write(doc, format)))
+    Ok(plotdraw::write(doc, format))
 }
 
 #[cfg(test)]

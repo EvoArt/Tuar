@@ -110,6 +110,7 @@ function _formula_syms(f::FormulaTerm; lhs::Bool = true)
     out = Symbol[]
     for t in (lhs ? vcat([f.lhs], f.rhs) : f.rhs)
         for g in _factors(t)
+            (g isa Symbol || g isa FunctionTerm) || throw(ArgumentError("Formula term $(_fshow(g)) requires brm(formula, data). lm and glm accept fixed-effect terms."))
             for s in (g isa Symbol ? (g,) : g.syms)
                 s in out || push!(out, s)
             end
@@ -133,21 +134,21 @@ struct _Schema
     names           # coefficient names
 end
 
-function _mf_col(df::DataFrame, s::Symbol)
+function _mf_col(df::DataFrame, s::Symbol, caller = "formula")
     i = _df_find(df, s)
-    i == 0 && throw(ArgumentError("formula: there is no column :$s in the data (columns: $(join(names(df), ", ")))"))
+    i == 0 && throw(ArgumentError("$caller: formula column $(repr(string(s))) is missing from the data. Available columns: $(repr(names(df))). Check the spelling, case, and column names from your data import."))
     return df._cols[i], df._miss[i]
 end
 
 # rows with a value in every column `syms` (StatsModels drops rows with missing values)
-function _mf_rows(df::DataFrame, syms)
+function _mf_rows(df::DataFrame, syms, caller = "formula")
     keep = fill(true, nrow(df))
     for s in syms
-        c, m = _mf_col(df, s)
+        c, m = _mf_col(df, s, caller)
         if m !== nothing
             keep = keep .& .!m
         end
-        if eltype(c) === Any
+        if Nothing <: eltype(c)
             for k in eachindex(keep)
                 c[k] === nothing && (keep[k] = false)
             end
@@ -284,10 +285,20 @@ function _modelmatrix(sch::_Schema, df, rows)
     X
 end
 
-function _response(f::FormulaTerm, df, rows)
+function _response(f::FormulaTerm, df, rows, caller)
     v = _fvals(df, f.lhs, rows)
-    _isnumeric(v) || throw(ArgumentError("the response $(_fshow(f.lhs)) must be numeric (or Bool)"))
+    if !(eltype(v) <: Real)
+        i = findfirst(x -> !(x isa Real || x isa Bool), v)
+        i === nothing || throw(ArgumentError("$caller: response $(_fshow(f.lhs)) must be numeric or Bool. Row $(rows[i]) has $(repr(v[i])). Check how the response column was read or computed."))
+    end
     return Float64.(v)
+end
+
+function _complete_fit_rows(df, syms, caller)
+    rows = _mf_rows(df, syms, caller)
+    isempty(rows) || return rows
+    nrow(df) > 0 || throw(ArgumentError("$caller: the data frame has no rows. Check the input data and any filters."))
+    throw(ArgumentError("$caller: no complete rows remain out of $(nrow(df)). Each fitted row needs a value in $(repr(string.(syms)))."))
 end
 
 function modelmatrix(f::FormulaTerm, df::DataFrame)
@@ -490,7 +501,7 @@ end
 function _wls(X, w, r, piv, rank)
     A, b = _xtwx(X, w, r)
     U, info = _chol_upper(A[piv, piv], rank)
-    info == 0 || throw(PosDefException(info))
+    info == 0 || throw(ArgumentError("glm: the weighted predictor matrix became singular at column $info. Check for redundant predictors, extreme weights, or a predictor that perfectly separates the response."))
     (U, _pred_solve(U, piv, rank, b))
 end
 
@@ -509,11 +520,28 @@ function _hasintercept(X::Matrix{Float64})
     false
 end
 
-function _weightsvec(w, n)
-    w === nothing && return Float64[]
-    length(w) == 0 && return Float64[]
-    length(w) == n || throw(DimensionMismatch("weights have length $(length(w)), but there are $n observations"))
-    Float64.(w)
+function _model_vector(v, n, label, caller; rows = nothing)
+    v === nothing && return Float64[]
+    v isa AbstractVector || throw(ArgumentError("$caller: `$label` must be a vector with one value per data row. Got $(typeof(v))."))
+    isempty(v) && return Float64[]
+    length(v) == n || throw(DimensionMismatch("$caller: `$label` has $(length(v)) values for $n data rows. Supply one value per row before filtering missing observations."))
+    x = rows === nothing ? v : v[rows]
+    if !(eltype(x) <: Real)
+        i = findfirst(a -> !(a isa Real || a isa Bool), x)
+        i === nothing || throw(ArgumentError("$caller: `$label` must be numeric. Data row $(rows === nothing ? i : rows[i]) has $(repr(x[i]))."))
+    end
+    Float64.(x)
+end
+
+function _check_model_rows(X, y, caller)
+    n = size(X, 1)
+    length(y) == n || throw(DimensionMismatch("$caller: the predictor matrix has $n rows and the response has $(length(y)) values. Supply one response per row of X."))
+    n > 0 || throw(ArgumentError("$caller: the predictor matrix has no rows. Supply data with at least one observation."))
+end
+
+function _check_model_rank(rank, p, dropcollinear, caller)
+    (dropcollinear || rank == p) && return nothing
+    throw(ArgumentError("$caller: the model matrix has rank $rank with $p columns. Remove redundant predictors or set `dropcollinear = true`."))
 end
 
 # ------------------------------------------------------------------------------------------ lm
@@ -533,15 +561,13 @@ struct LinearModel
     intercept::Bool
 end
 
-function _lm(sch, X::Matrix{Float64}, y::Vector{Float64}, wts, dropcollinear)
+function _lm(sch, X::Matrix{Float64}, y::Vector{Float64}, wts, dropcollinear; rows = nothing, ndata = size(X, 1))
     n, p = size(X)
-    length(y) == n || throw(DimensionMismatch("number of rows in X and y must match"))
-    w = _weightsvec(wts, n)
+    _check_model_rows(X, y, "lm")
+    w = _model_vector(wts, ndata, "weights", "lm"; rows = rows)
     A, Xty = _xtwx(X, isempty(w) ? ones(n) : w, y)
     U, piv, rank = _pchol(A, -1.0)
-    if !dropcollinear && rank < p
-        throw(PosDefException(rank + 1))
-    end
+    _check_model_rank(rank, p, dropcollinear, "lm")
     # installed into a zero start as GLM.jl does (a dropped column's -0.0 step becomes 0.0)
     beta = zeros(p) .+ _pred_solve(U, piv, rank, Xty)
     mu = X * beta
@@ -554,10 +580,10 @@ function _lm(sch, X::Matrix{Float64}, y::Vector{Float64}, wts, dropcollinear)
 end
 
 function lm(f::FormulaTerm, df::DataFrame; weights = nothing, wts = nothing, dropcollinear::Bool = true)
-    sch, rows = _schema(f, df)
+    rows = _complete_fit_rows(df, _formula_syms(f), "lm")
+    sch, _ = _schema(f, df; rows = rows)
     w = weights === nothing ? wts : weights
-    w = w === nothing ? nothing : Float64.(w)[rows]
-    _lm(sch, _modelmatrix(sch, df, rows), _response(f, df, rows), w, dropcollinear)
+    _lm(sch, _modelmatrix(sch, df, rows), _response(f, df, rows, "lm"), w, dropcollinear; rows = rows, ndata = nrow(df))
 end
 lm(X::AbstractMatrix, y::AbstractVector; weights = nothing, wts = nothing, dropcollinear::Bool = true) =
     _lm(nothing, Float64.(X), Float64.(y), weights === nothing ? wts : weights, dropcollinear)
@@ -783,25 +809,33 @@ _cancancel(::NegativeBinomial, ::NegativeBinomialLink) = true
 _cancancel(::Normal, ::IdentityLink) = true
 _cancancel(::Poisson, ::LogLink) = true
 
-# the index of the first y outside the family's support (0: none); a loop the JIT compiles,
-# with the error raised by the caller
-function _first_bad(d::Binomial, y::Vector{Float64})
-    for i in eachindex(y)
-        0 <= y[i] <= 1 || return i
-    end
-    0
-end
+# GLM binomial responses are proportions, and positive continuous families need y > 0
+# for the deviance computations.
+_glm_valid_response(d, y) = isfinite(y) && insupport(d, y)
+_glm_valid_response(::Binomial, y) = 0 <= y <= 1
+_glm_valid_response(::Bernoulli, y) = y == 0 || y == 1
+_glm_valid_response(::Union{Gamma, InverseGaussian}, y) = isfinite(y) && y > 0
+
+# The first invalid response index (0: none), with the error raised by the caller.
 function _first_bad(d, y::Vector{Float64})
     for i in eachindex(y)
-        insupport(d, y[i]) || return i
+        _glm_valid_response(d, y[i]) || return i
     end
     0
 end
-function _checky(d, y::Vector{Float64})
+_glm_response_range(d) = "a finite value in the support of $(typeof(d))"
+_glm_response_range(::Normal) = "a finite numeric value"
+_glm_response_range(::Binomial) = "a proportion between 0 and 1 (use `weights` for trial totals)"
+_glm_response_range(::Bernoulli) = "0 or 1 (or Bool)"
+_glm_response_range(::Union{Poisson, NegativeBinomial, Geometric}) = "a non-negative integer count"
+_glm_response_range(::Union{Gamma, InverseGaussian}) = "a positive value"
+
+function _checky(d, y::Vector{Float64}, sch, rows)
     i = _first_bad(d, y)
     i == 0 && return nothing
-    d isa Binomial && throw(ArgumentError("$(y[i]) in y is not in [0,1]"))
-    throw(ArgumentError("y must be in the support of D"))
+    row = rows === nothing ? i : rows[i]
+    response = sch === nothing ? "y" : _fshow(sch.formula.lhs)
+    throw(ArgumentError("glm: $(typeof(d)) expects response $response to be $(_glm_response_range(d)). Row $row has $(y[i])."))
 end
 
 # ------------------------------------------------------- IRLS: one observation, then all of them
@@ -956,25 +990,23 @@ end
 function _newX(m::Union{LinearModel, GeneralizedLinearModel}, df::DataFrame)
     m.schema === nothing && throw(ArgumentError("model was fitted without a formula: pass a model matrix"))
     f = m.schema.formula
-    rows = _mf_rows(df, _formula_syms(f; lhs = false))
+    rows = _mf_rows(df, _formula_syms(f; lhs = false), "predict")
     length(rows) == nrow(df) || throw(ArgumentError("predict: the new data have missing values in columns the model uses"))
     _modelmatrix(m.schema, df, rows)
 end
 
-function _irls(sch, X::Matrix{Float64}, y::Vector{Float64}, d, l, wts, off; dropcollinear::Bool = true, maxiter::Integer = 30,
-               minstepfac::Real = 0.001, atol::Real = 1e-6, rtol::Real = 1e-6, start = nothing, verbose::Bool = false)
-    n, p = size(X)
-    length(y) == n || throw(DimensionMismatch("number of rows in X and y must match"))
-    maxiter >= 1 || throw(ArgumentError("maxiter must be positive"))
-    0 < minstepfac < 1 || throw(ArgumentError("minstepfac must be in (0, 1)"))
-    w = _weightsvec(wts, n)
-    o = off === nothing ? Float64[] : Float64.(off)
-    length(o) == 0 || length(o) == n || throw(DimensionMismatch("offset must have length $n or length 0 but was $(length(o))"))
-    _checky(d, y)
+function _irls(sch, X::Matrix{Float64}, y::Vector{Float64}, d, l, wts, off, rows = nothing, ndata = size(X, 1);
+               dropcollinear::Bool = true, maxiter::Integer = 30, minstepfac::Real = 0.001, atol::Real = 1e-6, rtol::Real = 1e-6,
+               start = nothing, verbose::Bool = false)
+    p = size(X, 2)
+    _check_model_rows(X, y, "glm")
+    maxiter >= 1 || throw(ArgumentError("glm: `maxiter` must be positive, got $maxiter."))
+    0 < minstepfac < 1 || throw(ArgumentError("glm: `minstepfac` must be between 0 and 1, got $minstepfac."))
+    w = _model_vector(wts, ndata, "weights", "glm"; rows = rows)
+    o = _model_vector(off, ndata, "offset", "glm"; rows = rows)
+    _checky(d, y, sch, rows)
     _, piv, rank = _pchol(X' * X, -1.0)
-    if !dropcollinear && rank < p
-        throw(PosDefException(rank + 1))
-    end
+    _check_model_rank(rank, p, dropcollinear, "glm")
     st = _glm_state(d, l, y, _initialeta(d, l, y, w, o), w, o)
     if start === nothing || isempty(start)
         z = st.eta .+ st.wrkres
@@ -985,6 +1017,7 @@ function _irls(sch, X::Matrix{Float64}, y::Vector{Float64}, d, l, wts, off; drop
         beta0 = beta0 .+ delbeta .* 1.0
     else
         beta0 = Float64.(start)
+        length(beta0) == p || throw(DimensionMismatch("glm: `start` has $(length(beta0)) values. Supply one starting value for each of the $p model coefficients."))
         U = zeros(rank, rank)
         st = _glm_state(d, l, y, X * beta0, w, o)
     end
@@ -1006,7 +1039,7 @@ function _irls(sch, X::Matrix{Float64}, y::Vector{Float64}, d, l, wts, off; drop
         # step-halving while the deviance does not decrease (rtol*dev allows for rounding)
         while dev > devold + rtol * dev
             f /= 2
-            f > minstepfac || error("step-halving failed at beta0 = $beta0")
+            f > minstepfac || error("glm: could not find a step that reduced deviance in iteration $i. Check the family, link, and predictor scaling.")
             try
                 st = _glm_state(d, l, y, X * muladd.(f, delbeta, beta0), w, o)
                 dev = sum(st.devres)
@@ -1020,21 +1053,20 @@ function _irls(sch, X::Matrix{Float64}, y::Vector{Float64}, d, l, wts, off; drop
             cvg = true
             break
         end
-        isfinite(dev) || error("the deviance is not finite (iteration $i)")
+        isfinite(dev) || error("glm: deviance became non-finite in iteration $i. Check the family, link, and data for non-finite values.")
         devold = dev
     end
-    cvg || error("failure to converge after $maxiter iterations")
+    cvg || error("glm: did not converge after $maxiter iterations. Increase `maxiter` or check the family, link, and predictor scaling.")
     GeneralizedLinearModel(sch, X, y, d, l, w, o, beta0, U, piv, rank, st, iter, _hasintercept(X), maxiter, Float64(minstepfac),
                            Float64(atol), Float64(rtol))
 end
 
 function glm(f::FormulaTerm, df::DataFrame, d::UnivariateDistribution, l::Link = canonicallink(d); weights = nothing, wts = nothing,
              offset = nothing, kwargs...)
-    sch, rows = _schema(f, df)
+    rows = _complete_fit_rows(df, _formula_syms(f), "glm")
+    sch, _ = _schema(f, df; rows = rows)
     w = weights === nothing ? wts : weights
-    w = w === nothing ? nothing : Float64.(w)[rows]
-    o = offset === nothing ? nothing : Float64.(offset)[rows]
-    _irls(sch, _modelmatrix(sch, df, rows), _response(f, df, rows), d, l, w, o; kwargs...)
+    _irls(sch, _modelmatrix(sch, df, rows), _response(f, df, rows, "glm"), d, l, w, offset, rows, nrow(df); kwargs...)
 end
 glm(X::AbstractMatrix, y::AbstractVector, d::UnivariateDistribution, l::Link = canonicallink(d); weights = nothing, wts = nothing,
     offset = nothing, kwargs...) =

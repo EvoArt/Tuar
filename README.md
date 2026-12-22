@@ -37,13 +37,18 @@ cargo build --release
 The build also compiles the common parts of the standard library, so they run natively from the
 first call. `TUAR_NO_AOT=1 cargo build --release` skips that and builds faster.
 
+`plot(Normal())` draws a Unicode plot in a plain interactive terminal. The VS Code terminal
+opens a browser preview by default, and redirected output uses a text summary. Set `TUAR_DISPLAY`
+or pass `--display=unicode|browser|svg|tikz|cetz|text` to select an output format for plot results
+and `display(p)`. `--display=auto` selects the environment default.
+
 ## What is in it
 
 - **Models:** `lm` and `glm` with formulas, and `brm` (Bayesian regression in the style of brms,
   sampled with NUTS).
 - **Distributions and random numbers** following Distributions.jl and Julia's generators.
 - **Automatic differentiation:** `gradient`, `jacobian`, `hessian`, `jvp`, `vjp`.
-- **Data frames, CSV and SVG plots.**
+- **Data frames, CSV and plots for Unicode terminals and SVG viewers.**
 - **PracticalProbability:** symbolic probability, causal graphs, discrete Bayesian networks,
   information measures and finite Markov chains. Load it with `using PracticalProbability`.
 - **Modules and packages:** `using X` finds packages installed by Julia's package manager. Many

@@ -45,15 +45,16 @@ fn real_main(mut args: Vec<String>) -> i32 {
     }
     let mut display = std::env::var("TUAR_DISPLAY").ok().as_deref().and_then(PlotDisplay::parse);
     if let Some(mode) = args.first().and_then(|a| a.strip_prefix("--display=")) {
-        let Some(mode) = PlotDisplay::parse(mode) else {
-            eprintln!("tuar: --display must be browser, tikz, cetz, svg or text");
+        display = PlotDisplay::parse(mode);
+        if display.is_none() && mode != "auto" {
+            eprintln!("tuar: --display must be auto, unicode, browser, tikz, cetz, svg or text");
             return 2;
-        };
-        display = Some(mode);
+        }
         args.remove(0);
     }
+    let display = display.unwrap_or_else(PlotDisplay::automatic);
     let run = |src: &str, file: &str, show_last: bool, rest: &[String]| {
-        run(src, file, show_last, profile, display.unwrap_or(PlotDisplay::TEXT), rest)
+        run(src, file, show_last, profile, display, rest)
     };
     match args.first().map(|s| s.as_str()) {
         None => repl(display),
@@ -65,8 +66,8 @@ fn real_main(mut args: Vec<String>) -> i32 {
             println!("usage: tuar [--profile] [file.tuar | -e code] | tuar build ... (compile to C; tuar build --help) | tuar parse file | tuar parse-check cases expected [--summary]");
             println!("       tuar notebook|dashboard file.tuar [--wasm tuar_wasm.wasm]");
             println!("       tuar latex job.tuarcode | tuar latex --sty   (LaTeX documents; see tuar.sty)");
-            println!("       tuar --display=browser|tikz|cetz|svg|text [-e code]   (plot output; also TUAR_DISPLAY)");
-            println!("The interactive REPL opens plots in the default browser unless a display mode is set.");
+            println!("       tuar --display=auto|unicode|browser|tikz|cetz|svg|text [-e code]   (also TUAR_DISPLAY)");
+            println!("Automatic plot display uses Unicode in plain terminals, browser previews in VS Code terminals, and text with redirected I/O.");
             println!("environment: TUAR_JIT=off|auto|always, TUAR_JIT_LOG=1|ir, TUAR_COLOR=1|0 (NO_COLOR is honoured)");
             0
         }
@@ -134,26 +135,37 @@ impl PlotDisplay {
         }
     }
 
-    fn setup(self, it: &mut Interp) {
-        if matches!(self, Self::Browser) {
-            it.plot_display = Some(plotview::display);
+    fn automatic() -> Self {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()
+            || std::env::var("TERM").as_deref() == Ok("dumb")
+        {
+            Self::TEXT
+        } else if std::env::var("TERM_PROGRAM").as_deref() == Ok("vscode") {
+            Self::Browser
+        } else {
+            Self::Format(docrun::DisplayMode::Unicode)
         }
     }
 
-    fn show(self, it: &mut Interp, value: &Value) {
-        if let Self::Format(mode) = self
-            && mode != docrun::DisplayMode::Text
-            && docrun::is_plot(it, value)
-        {
-            if let Ok(output) = docrun::display(it, value, mode) {
-                it.write_out(&output);
-            }
-        } else if let Err(error) = tuar_vm::builtins::display_value(it, value) {
-            it.flush_out();
-            match error {
-                tuar_vm::interp::Ctrl::Err(error) => eprintln!("{}", it.format_error(&error)),
-                _ => eprintln!("tuar: error displaying value"),
-            }
+    fn setup(self, it: &mut Interp) {
+        use tuar_vm::docshow::{DisplayMode, PlotDisplay};
+        it.plot_display = match self {
+            Self::Browser => Some(PlotDisplay {
+                mode: DisplayMode::Svg,
+                viewer: Some(plotview::display),
+            }),
+            Self::Format(DisplayMode::Text) => None,
+            Self::Format(mode) => Some(PlotDisplay { mode, viewer: None }),
+        };
+    }
+}
+
+fn show_value(it: &mut Interp, value: &Value) {
+    if let Err(error) = tuar_vm::builtins::display_value(it, value) {
+        it.flush_out();
+        match error {
+            tuar_vm::interp::Ctrl::Err(error) => eprintln!("{}", it.format_error(&error)),
+            _ => eprintln!("tuar: error displaying value"),
         }
     }
 }
@@ -174,8 +186,8 @@ fn run(src: &str, file: &str, show_last: bool, profile: bool, display: PlotDispl
     let r = it.run_source(src);
     let code = match r {
         Ok(v) => {
-            if show_last && !matches!(v, Value::Nothing) && !src.trim_end().ends_with(';') {
-                display.show(&mut it, &v);
+            if show_last && !matches!(v, Value::Nothing) && !tuar_vm::docshow::ends_with_semicolon(src) {
+                show_value(&mut it, &v);
             }
             0
         }
@@ -195,15 +207,8 @@ fn run(src: &str, file: &str, show_last: bool, profile: bool, display: PlotDispl
     code
 }
 
-fn repl(display: Option<PlotDisplay>) -> i32 {
+fn repl(display: PlotDisplay) -> i32 {
     let stdin = std::io::stdin();
-    let display = display.unwrap_or_else(|| {
-        if stdin.is_terminal() && std::io::stdout().is_terminal() {
-            PlotDisplay::Browser
-        } else {
-            PlotDisplay::TEXT
-        }
-    });
     let mut it = Interp::new();
     tuar_jit::install(&mut it);
     tuar_interop::install(&mut it);
@@ -250,7 +255,7 @@ fn repl(display: Option<PlotDisplay>) -> i32 {
         match it.run_source(&buf) {
             Ok(v) => {
                 if !matches!(v, Value::Nothing) && !tuar_vm::docshow::ends_with_semicolon(&buf) {
-                    display.show(&mut it, &v);
+                    show_value(&mut it, &v);
                 }
                 it.flush_out();
             }

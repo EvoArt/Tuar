@@ -62,6 +62,7 @@ _linkname(::LogitLink) = "logit"
 _linkname(::ProbitLink) = "probit"
 _linkname(::LogLink) = "log"
 _linkname(::IdentityLink) = "identity"
+_linkname(l) = throw(ArgumentError("brm: invalid link $(repr(l)). Use a link name such as :logit or a link object such as LogitLink()."))
 _fam(name, link, def) = BrmsFamily(name, link === nothing ? def : _linkname(link))
 
 gaussian(; link = nothing) = _fam("gaussian", link, "identity")
@@ -89,6 +90,7 @@ _brms_family(::Gamma, link) = _fam("gamma", link, "log")
 _brms_family(::Weibull, link) = _fam("weibull", link, "log")
 _brms_family(::Beta, link) = _fam("beta", link, "logit")
 _brms_family(::Exponential, link) = _fam("exponential", link, "log")
+_brms_family(f, link) = throw(ArgumentError("brm: unsupported family $(repr(f)). Pass a family such as gaussian(), poisson() or Poisson()."))
 
 function _aux_names(f::BrmsFamily)
     f.name in ("gaussian", "lognormal") && return ["sigma"]
@@ -146,18 +148,26 @@ _prior_vec(d::Beta) = (p = params(d); [8.0, p[1], p[2], 0.0])
 _prior_vec(d::Uniform) = (p = params(d); [9.0, p[1], p[2], 0.0])
 _prior_vec(d::Logistic) = (p = params(d); [10.0, p[1], p[2], 0.0])
 _prior_vec(d::Laplace) = (p = params(d); [11.0, p[1], p[2], 0.0])
+_prior_vec(p) = throw(ArgumentError("brm prior: unsupported value $(repr(p)). Use a distribution such as Normal(0, 1) or a string such as \"normal(0, 1)\"."))
 function _prior_vec(s::String)
     s = strip(s)
     isempty(s) && return [0.0, 0.0, 0.0, 0.0]
     k = findfirst('(', s)
     (k === nothing || s[end] != ')') && throw(ArgumentError("cannot read the prior \"$s\" (write e.g. \"normal(0, 1)\")"))
     name = strip(s[1:(k - 1)])
-    args = [parse(Float64, strip(a)) for a in split(s[(k + 1):(end - 1)], ",")]
-    name == "lkj" && return [-1.0, args[1], 0.0, 0.0]
     i = findfirst(==(name), _PRIOR_NAMES)
-    i === nothing && throw(ArgumentError("prior family \"$name\" is not supported (supported: $(join(_PRIOR_NAMES, ", ")), lkj)"))
-    need = name == "student_t" ? 3 : name == "exponential" ? 1 : 2
-    length(args) == need || throw(ArgumentError("prior \"$s\": $name takes $need arguments"))
+    (i !== nothing || name == "lkj") || throw(ArgumentError("prior family \"$name\" is not supported (supported: $(join(_PRIOR_NAMES, ", ")), lkj)"))
+    argtext = strip(s[(k + 1):(end - 1)])
+    parts = isempty(argtext) ? String[] : split(argtext, ","; keepempty = true)
+    need = name == "student_t" ? 3 : name in ("exponential", "lkj") ? 1 : 2
+    length(parts) == need || throw(ArgumentError("brm prior $(repr(s)): $name expects $need numeric arguments, got $(length(parts))."))
+    args = Float64[]
+    for j in eachindex(parts)
+        a = tryparse(Float64, strip(parts[j]))
+        a !== nothing && isfinite(a) || throw(ArgumentError("brm prior $(repr(s)): argument $j must be a finite number, got $(repr(strip(parts[j])))."))
+        push!(args, a)
+    end
+    name == "lkj" && return [-1.0, args[1], 0.0, 0.0]
     return vcat([Float64(i)], args, zeros(3 - need))
 end
 
@@ -176,7 +186,12 @@ end
 # b_x = "normal(0, 5)", sigma = Exponential(1))`
 _user_priors(::Nothing) = []
 _user_priors(p::BrmsPrior) = [p]
-_user_priors(v::AbstractVector) = [p for p in v]
+function _user_priors(v::AbstractVector)
+    i = findfirst(p -> !(p isa BrmsPrior), v)
+    i === nothing || throw(ArgumentError("brm: `prior` entry $i has type $(typeof(v[i])). Use prior(\"normal(0, 1)\"; class = :b) to specify a prior and its target."))
+    [p for p in v]
+end
+_user_priors(p) = throw(ArgumentError("brm: `prior` must be a prior(...), a vector of priors, or a named tuple such as (b = Normal(0, 1),). Got $(typeof(p))."))
 function _user_priors(nt::NamedTuple)
     out = []
     for k in keys(nt)
@@ -197,13 +212,13 @@ function _user_priors(nt::NamedTuple)
 end
 
 # the most specific user prior for (class, coef, group), else the default
+_prior_matches(p, class, coef, group) = p.class == class && (p.coef == "" || p.coef == coef) && (p.group == "" || p.group == group)
+
 function _pick(user, class, coef, group, default)
     best = nothing
     score = -1
     for p in user
-        p.class == class || continue
-        (p.coef == "" || p.coef == coef) || continue
-        (p.group == "" || p.group == group) || continue
+        _prior_matches(p, class, coef, group) || continue
         s = (p.coef != "" ? 2 : 0) + (p.group != "" ? 1 : 0)
         if s >= score
             best = p
@@ -331,20 +346,42 @@ function _levels_of(df, syms, rows)
     return sort(unique(vals)), vals
 end
 
-function _check_response(fam, y, trials)
+function _check_response(fam, y, trials, term, rows)
     n = fam.name
+    valid = isfinite
+    expected = "a finite numeric value"
     if n == "bernoulli"
-        all(v -> v == 0 || v == 1, y) || throw(ArgumentError("brm: a bernoulli response must be 0/1 (or Bool)"))
+        valid = v -> v == 0 || v == 1
+        expected = "0 or 1 (or Bool)"
     elseif n in ("poisson", "negbinomial")
-        all(v -> v >= 0 && isinteger(v), y) || throw(ArgumentError("brm: a $n response must be counts (non-negative integers)"))
+        valid = v -> v >= 0 && isinteger(v)
+        expected = "a non-negative integer count"
     elseif n == "binomial"
-        all(i -> y[i] >= 0 && y[i] <= trials[i] && isinteger(y[i]), 1:length(y)) ||
-            throw(ArgumentError("brm: a binomial response must be counts between 0 and trials"))
+        i = findfirst(j -> !(0 <= y[j] <= trials[j] && isinteger(y[j])), eachindex(y))
+        i === nothing || throw(ArgumentError("brm: binomial response $(_fshow(term)) must be a whole number between 0 and the trial total. Row $(rows[i]) has $(y[i]) successes in $(trials[i]) trials."))
+        return nothing
     elseif n in ("gamma", "lognormal", "weibull", "exponential")
-        all(v -> v > 0, y) || throw(ArgumentError("brm: a $n response must be positive"))
+        valid = v -> isfinite(v) && v > 0
+        expected = "a finite positive value"
     elseif n == "beta"
-        all(v -> 0 < v && v < 1, y) || throw(ArgumentError("brm: a beta response must lie strictly between 0 and 1"))
+        valid = v -> 0 < v < 1
+        expected = "strictly between 0 and 1"
     end
+    i = findfirst(v -> !valid(v), y)
+    i === nothing || throw(ArgumentError("brm: $n response $(_fshow(term)) must be $expected. Row $(rows[i]) has $(y[i])."))
+end
+
+function _brm_add_values(a, df, rows)
+    a.name in ("trials", "weights") || throw(ArgumentError("brm: unsupported response addition $(_add_text(a)). Supported additions are trials(n) and weights(w)."))
+    length(a.args) == 1 || throw(ArgumentError("brm: $(_add_text(a)) expects one column name or numeric constant."))
+    arg = a.args[1]
+    v = arg isa Symbol ? _fvals(df, arg, rows) : fill(arg, length(rows))
+    i = findfirst(x -> !(x isa Real || x isa Bool) || !isfinite(x) || x < 0 || (a.name == "trials" && !isinteger(x)), v)
+    if i !== nothing
+        expected = a.name == "trials" ? "a non-negative whole number" : "a finite non-negative number"
+        throw(ArgumentError("brm: $(_add_text(a)) expects $expected. Row $(rows[i]) has $(repr(v[i]))."))
+    end
+    Float64.(v)
 end
 
 function _brm_model(f::FormulaTerm, df::DataFrame, fam::BrmsFamily, prior)
@@ -370,32 +407,29 @@ function _brm_model(f::FormulaTerm, df::DataFrame, fam::BrmsFamily, prior)
         end
         append!(syms, collect(g.group))
     end
-    rows = _mf_rows(df, unique(syms))
+    rows = _complete_fit_rows(df, unique(syms), "brm")
     n = length(rows)
-    n > 0 || throw(ArgumentError("brm: no complete rows in the data"))
     fe = FormulaTerm(yterm, fixed, f.intercept)
     sch, _ = _schema(fe, df; rows = rows)
     Xf = _modelmatrix(sch, df, rows)
     names = sch.names
-    y = Float64.(_fvals(df, yterm, rows))
+    y = _response(fe, df, rows, "brm")
     trials = Float64[]
     weights = Float64[]
     for a in adds
-        v = length(a.args) == 1 && a.args[1] isa Symbol ? Float64.(_fvals(df, a.args[1], rows)) :
-            length(a.args) == 1 ? fill(Float64(a.args[1]), n) : throw(ArgumentError("brm: $(_add_text(a)) takes one argument"))
+        v = _brm_add_values(a, df, rows)
         if a.name == "trials"
             trials = v
-        elseif a.name == "weights"
-            weights = v
         else
-            throw(ArgumentError("brm: the addition term $(a.name)() is not supported yet (trials, weights are)"))
+            weights = v
         end
     end
     if fam.name == "binomial" && isempty(trials)
-        all(v -> v == 0 || v == 1, y) || throw(ArgumentError("brm: a binomial model needs the number of trials: y | trials(n) ~ ..."))
+        i = findfirst(v -> !(v == 0 || v == 1), y)
+        i === nothing || throw(ArgumentError("brm: binomial response $(_fshow(yterm)) has $(y[i]) at row $(rows[i]). Specify trial totals in the formula, for example `y | trials(n) ~ x`."))
         trials = ones(n)
     end
-    _check_response(fam, y, isempty(trials) ? ones(n) : trials)
+    _check_response(fam, y, trials, yterm, rows)
     icpt = f.intercept
     keep = icpt ? (2:size(Xf, 2)) : (1:size(Xf, 2))
     X = Xf[:, keep]
@@ -458,6 +492,9 @@ function _brm_model(f::FormulaTerm, df::DataFrame, fam::BrmsFamily, prior)
     for p in user
         known = p.class in ("Intercept", "b", "sd", "cor") || p.class in an
         known || throw(ArgumentError("brm: no parameters of class :$(p.class) in this model (classes: $(join(vcat(["Intercept", "b", "sd", "cor"], an), ", ")))"))
+        any(r -> _prior_matches(p, r[1], r[2], r[3]), rowsP) && continue
+        targets = [(coef = r[2], group = r[3]) for r in rowsP if r[1] == p.class]
+        throw(ArgumentError("brm: no prior target matches class $(repr(p.class)), coef $(repr(p.coef)), group $(repr(p.group)). Targets for this class: $(repr(targets))."))
     end
     used = unique(syms)
     data = DataFrame(Any[_mf_col(df, s)[1][rows] for s in used], used)
@@ -543,13 +580,19 @@ function brm(f::FormulaTerm, data, fam = nothing, link = nothing; family = nothi
              iter::Int = 2000, warmup::Int = iter ÷ 2, thin::Int = 1, seed = nothing, delta = 0.8, max_depth::Int = 10,
              metric = :diag, init = 2.0, cores = nothing, threads::Bool = true, sample_prior = :no)
     t0 = time()
+    (data isa DataFrame || data isa NamedTuple) || throw(ArgumentError("brm: data must be a DataFrame or a named tuple of columns. Got $(typeof(data)). Load CSV files with CSV.read(path, DataFrame)."))
     df = data isa DataFrame ? data : DataFrame(; data...)
     fm = fam !== nothing ? _brms_family(fam, link) : family !== nothing ? _brms_family(family, link) :
          _brms_family(gaussian(), link)
-    iter > warmup || throw(ArgumentError("brm: iter (per chain, warm-up included) must exceed warmup"))
-    metric in (:diag, :dense) || throw(ArgumentError("brm: metric must be :diag or :dense"))
-    m = _brm_model(f, df, fm, prior)
+    chains > 0 || throw(ArgumentError("brm: `chains` must be at least 1, got $chains."))
+    0 <= warmup < iter || throw(ArgumentError("brm: require 0 <= warmup < iter. Got warmup = $warmup and iter = $iter (total iterations per chain)."))
+    thin > 0 || throw(ArgumentError("brm: `thin` must be at least 1, got $thin."))
     nk = (iter - warmup) ÷ thin
+    nk > 0 || throw(ArgumentError("brm: `thin = $thin` leaves no draws from $(iter - warmup) post-warmup iterations. Decrease `thin` or increase `iter`."))
+    0 < delta < 1 || throw(ArgumentError("brm: `delta` must be between 0 and 1, got $delta."))
+    max_depth > 0 || throw(ArgumentError("brm: `max_depth` must be at least 1, got $max_depth."))
+    metric in (:diag, :dense) || throw(ArgumentError("brm: `metric` must be :diag or :dense, got $(repr(metric))."))
+    m = _brm_model(f, df, fm, prior)
     sd = seed === nothing ? rand(1:(2^31)) : Int(seed)
     nc = cores === nothing ? (threads ? min(chains, _cpu_threads()) : 1) : Int(cores)
     spec = _brm_spec(m; chains = chains, iter = nk, warmup = warmup, thin = thin, seed = sd, delta = Float64(delta),

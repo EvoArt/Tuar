@@ -8,7 +8,7 @@ use tuar_vm::Interp;
 
 pub const STY: &str = include_str!("../../../tools/latex/tuar.sty");
 
-pub use tuar_vm::docshow::{DisplayMode, display, is_plot};
+pub use tuar_vm::docshow::DisplayMode;
 use tuar_vm::docshow::{Chunk, Outcome};
 
 /// Runs the chunks in one session with the JIT, as `tuar file.tuar` does.

@@ -9,6 +9,10 @@ Julia (elementary functions, random number generation, float and array printing,
     Copyright (c) 2009-2023: Jeff Bezanson, Stefan Karpinski, Viral B. Shah, and other
     contributors: https://github.com/JuliaLang/julia/contributors
 
+UnicodePlots.jl (terminal plot layout and Braille drawing, crates/tuar-vm/src/plotterm.rs)
+    Copyright (c) 2015: Christof Stocker and contributors.
+    https://github.com/JuliaPlots/UnicodePlots.jl/tree/096a5ec4a8dab40b4ddf8948793dd468812f01a6
+
 SpecialFunctions.jl (crates/tuar-vm/src/specfun.rs)
     Copyright (c) 2017 Jeff Bezanson, Stefan Karpinski, Viral B. Shah, and others:
     https://github.com/JuliaMath/SpecialFunctions.jl/graphs/contributors

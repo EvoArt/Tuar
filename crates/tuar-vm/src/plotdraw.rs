@@ -1,6 +1,5 @@
-//! The drawing list a plot renders to, and its three writers: SVG (the notebook, `svg`), TikZ
-//! (LaTeX, `tikz`) and CeTZ (Typst, `cetz`). Layout happens once, in pixels with y down, in
-//! plot.rs; the writers only translate. In TikZ and CeTZ a pixel is 0.75 pt (the CSS ratio), so
+//! The drawing list and writers for SVG, TikZ, CeTZ and Unicode terminals. Plot layout uses pixels
+//! with y down. In TikZ and CeTZ a pixel is 0.75 pt (the CSS ratio), so
 //! the 11 px tick labels are 8.25 pt, and text is set in the document's own font.
 use std::fmt::Write;
 
@@ -93,6 +92,7 @@ pub(crate) enum Format {
     Svg,
     Tikz,
     Cetz,
+    Unicode,
 }
 
 /// A rendered plot: its size in pixels, the title for SVG's <title>, a hash for SVG clip ids.
@@ -109,6 +109,7 @@ pub(crate) fn write(d: Doc, f: Format) -> String {
         Format::Svg => svg(&d),
         Format::Tikz => tikz(&d),
         Format::Cetz => cetz(Doc { ops: clip_ops(d.ops), ..d }),
+        Format::Unicode => crate::plotterm::write(d),
     }
 }
 
@@ -310,7 +311,7 @@ springgreen 00ff7f steelblue 4682b4 tan d2b48c teal 008080 thistle d8bfd8 tomato
 turquoise 40e0d0 violet ee82ee wheat f5deb3 white ffffff whitesmoke f5f5f5 yellow ffff00 yellowgreen 9acd32";
 
 /// "#rrggbb" or a CSS name as six hex digits; unknown names are black, as in SVG.
-fn hex(c: &str) -> String {
+pub(crate) fn hex(c: &str) -> String {
     if let Some(h) = c.strip_prefix('#') {
         return h.to_ascii_uppercase();
     }
@@ -660,7 +661,7 @@ pub(crate) fn clip_ops(ops: Vec<Op>) -> Vec<Op> {
 }
 
 /// Liang-Barsky: the part of segment a-b inside the rectangle, as parameters t0 <= t1.
-fn clip_segment(a: (f64, f64), b: (f64, f64), r: (f64, f64, f64, f64)) -> Option<(f64, f64)> {
+pub(crate) fn clip_segment(a: (f64, f64), b: (f64, f64), r: (f64, f64, f64, f64)) -> Option<(f64, f64)> {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let (mut t0, mut t1) = (0.0f64, 1.0f64);
     for (p, q) in [(-dx, a.0 - r.0), (dx, r.2 - a.0), (-dy, a.1 - r.1), (dy, r.3 - a.1)] {

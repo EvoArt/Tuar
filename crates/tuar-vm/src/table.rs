@@ -2,7 +2,7 @@
 //! coefficient tables. The `DataFrame` type itself is Tuar code (`stdlib/dataframes.tuar`): column
 //! names, columns (plain vectors) and, per column, `nothing` or a missing mask (a `Vector{Bool}`,
 //! `true` where the value is missing), as Arrow stores a validity bitmap next to the values.
-use crate::builtins::{Kw, kwarg};
+use crate::builtins::{Kw, is_io, kwarg, nargs, read_text_file};
 use crate::interp::{Interp, R};
 use crate::value::*;
 use tuar_syntax::fmt::{fmt_float, fmt_float_compact};
@@ -18,7 +18,7 @@ struct Field {
 
 /// Split CSV text into rows of fields. Quotes (`"`) may enclose delimiters and newlines; `""`
 /// inside quotes is a quote. Empty lines are skipped (as CSV.jl does).
-fn split_csv(src: &str, delim: char) -> Vec<Vec<Field>> {
+fn split_csv(src: &str, delim: char) -> Result<Vec<Vec<Field>>, usize> {
     let mut rows = Vec::new();
     let mut row: Vec<Field> = Vec::new();
     let mut cur = String::new();
@@ -66,11 +66,14 @@ fn split_csv(src: &str, delim: char) -> Vec<Vec<Field>> {
             }
         }
     }
+    if in_q {
+        return Err(rows.len() + 1);
+    }
     if line_has || !cur.is_empty() {
         row.push(Field { text: cur, quoted });
         rows.push(row);
     }
-    rows
+    Ok(rows)
 }
 
 fn parse_int(s: &str) -> Option<i64> {
@@ -114,37 +117,54 @@ enum ColKind {
 }
 
 /// The text a CSV source names: a file path, or an `IOBuffer`'s contents.
-fn csv_source(it: &mut Interp, v: &Value) -> Result<String, crate::interp::Ctrl> {
+fn csv_source(it: &Interp, name: &str, v: &Value) -> Result<(String, String), crate::interp::Ctrl> {
     match v {
-        Value::Str(path) => std::fs::read_to_string(&**path).map_err(|e| it.err(format!("SystemError: opening file \"{path}\": {e}"))),
-        Value::MStruct(s) => match s.borrow().fields.first() {
-            Some(Value::Str(data)) => Ok(data.to_string()),
-            _ => Err(it.err("CSV.read: expected a file name or an IOBuffer")),
-        },
-        _ => Err(it.err("CSV.read: expected a file name or an IOBuffer")),
+        Value::Str(path) => return Ok((read_text_file(it, name, path)?, format!("{path:?}"))),
+        Value::MStruct(s) if is_io(it, v) => {
+            if let Some(Value::Str(data)) = s.borrow().fields.first() {
+                return Ok((data.to_string(), "IOBuffer".into()));
+            }
+        }
+        _ => {}
     }
+    Err(it.err(format!("{name}: expected a file path or IOBuffer, got {}. Wrap inline CSV text in IOBuffer(text).", it.type_name_of(v))))
 }
 
-fn delim_of(it: &mut Interp, kw: Kw) -> Result<char, crate::interp::Ctrl> {
+fn delim_of(it: &Interp, name: &str, kw: Kw) -> Result<char, crate::interp::Ctrl> {
     match kwarg(kw, "delim") {
         None => Ok(','),
         Some(Value::Char(c)) => Ok(*c),
         Some(Value::Str(s)) if s.chars().count() == 1 => Ok(s.chars().next().unwrap()),
-        Some(_) => Err(it.err("CSV: `delim` must be a single character")),
+        Some(_) => Err(it.err(format!("{name}: `delim` must be a single character, for example `delim = ';'`."))),
     }
 }
 
-/// `_csv_read(source; delim = ',', missingstring = "", header = true)`: (names, columns, missing
+/// `_csv_read(source, name; delim = ',', missingstring = "", header = true)`: (names, columns, missing
 /// masks). Column types are inferred as CSV.jl does: Int64, else Float64, else Bool, else String.
 fn b_csv_read(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
-    let src = csv_source(it, &a[0])?;
-    let delim = delim_of(it, kw)?;
-    let missingstring = match kwarg(kw, "missingstring") {
-        Some(Value::Str(s)) => s.to_string(),
-        _ => String::new(),
+    nargs(it, "_csv_read", a, 2, 2)?;
+    let name = match &a[1] {
+        Value::Str(name) => name.as_ref(),
+        _ => "CSV.read",
     };
-    let header = !matches!(kwarg(kw, "header"), Some(Value::Bool(false)));
-    let mut rows = split_csv(&src, delim);
+    if let Some((key, _)) = kw.iter().find(|(key, _)| !matches!(&**key, "delim" | "missingstring" | "header")) {
+        return Err(it.err(format!("{name}: unknown keyword `{key}`. Supported keywords are `delim`, `missingstring`, and `header`.")));
+    }
+    let delim = delim_of(it, name, kw)?;
+    let missingstring = match kwarg(kw, "missingstring") {
+        None => "",
+        Some(Value::Str(s)) => s.as_ref(),
+        Some(v) => return Err(it.err(format!("{name}: `missingstring` must be a string, got {}.", it.type_name_of(v)))),
+    };
+    let header = match kwarg(kw, "header") {
+        None | Some(Value::Int(1)) => true,
+        Some(Value::Bool(header)) => *header,
+        Some(_) => return Err(it.err(format!("{name}: use `header = true` for column names or `header = false` if the file has no header."))),
+    };
+    let (src, source) = csv_source(it, name, &a[0])?;
+    let mut rows = split_csv(&src, delim).map_err(|record| {
+        it.err(format!("{name}: unterminated quoted field in record {record} of {source}. Close the field with a double quote."))
+    })?;
     let names: Vec<String> = if header && !rows.is_empty() {
         rows.remove(0).into_iter().map(|f| f.text).collect()
     } else {
@@ -154,7 +174,9 @@ fn b_csv_read(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     let ncol = names.len();
     for (i, r) in rows.iter().enumerate() {
         if r.len() > ncol {
-            return Err(it.err(format!("CSV: row {} has {} fields, the header has {ncol}", i + 1 + header as usize, r.len())));
+            let record = i + 1 + usize::from(header);
+            let first = if header { "the header" } else { "the first record" };
+            return Err(it.err(format!("{name}: record {record} of {source} has {} fields. Expected {ncol} from {first} with `delim = {delim:?}`. Check the delimiter and quote fields that contain it.", r.len())));
         }
     }
     let nrow = rows.len();
@@ -250,7 +272,7 @@ fn masked(mask: &Value, i: usize) -> bool {
 
 /// `_csv_write(path, names, columns, masks; delim = ',')`: the path.
 fn b_csv_write(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
-    let delim = delim_of(it, kw)?;
+    let delim = delim_of(it, "CSV.write", kw)?;
     let Value::Str(path) = &a[0] else { return Err(it.err("CSV.write: expected a file name")) };
     let path = path.clone();
     let names = items(it, &a[1], "CSV.write")?;

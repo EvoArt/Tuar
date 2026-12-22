@@ -24,6 +24,58 @@ fn tuar_only_programs() {
     check_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/run/tuar_only"));
 }
 
+#[test]
+fn data_loading_errors_include_input_context() {
+    let cases: &[(&str, &[&str])] = &[
+        (r#"read("data-loading-diagnostic-missing.txt", String)"#, &["read could not read", "data-loading-diagnostic-missing.txt", "Relative paths are resolved from"]),
+        (r#"readlines(".")"#, &["readlines could not read", "The path is a directory"]),
+        (r#"CSV.read(IOBuffer("x\n1\n"))"#, &["CSV.read(source, DataFrame)"]),
+        (r#"CSV.File(IOBuffer("x;y\n1;2\n"); delimiter = ';')"#, &["CSV.File", "unknown keyword `delimiter`", "`delim`"]),
+        (r#"CSV.File(IOBuffer("x,y\n1,2\n"); header = 2)"#, &["CSV.File", "header = true", "header = false"]),
+        (r#"CSV.File(IOBuffer("x,y\n1,\"two\nthree"))"#, &["unterminated quoted field", "record 2", "IOBuffer"]),
+        (r#"CSV.read(IOBuffer("1;2\n3;4;5\n"), DataFrame; delim = ';', header = false)"#, &["record 2", "3 fields", "Expected 2 from the first record", "delim = ';'"]),
+    ];
+    for (source, message) in cases {
+        let out = run_capture(source);
+        assert!(out.contains("<Tuar ERROR>"), "{source}\n{out}");
+        for fragment in *message {
+            assert!(out.contains(fragment), "expected {fragment:?} in {source}\n{out}");
+        }
+    }
+}
+
+#[test]
+fn model_errors_include_input_context() {
+    let cases: &[(&str, &[&str])] = &[
+        (r#"lm(@formula(y ~ dose), DataFrame(y = [1, 2], Dose = [3, 4]))"#, &["lm: formula column", "dose", "Available columns", "Dose"]),
+        (r#"lm(@formula(y ~ x), DataFrame(y = [nothing], x = [2]))"#, &["lm: no complete rows remain", "y", "x"]),
+        (r#"lm(ones(3, 2), [1, 2])"#, &["3 rows", "2 values", "one response per row"]),
+        (r#"lm(ones(3, 2), [1, 2, 3]; dropcollinear = false)"#, &["rank 1", "2 columns", "dropcollinear = true"]),
+        (r#"lm(@formula(y ~ x), DataFrame(y = [1, 2], x = [3, 4]); weights = [1])"#, &["`weights` has 1 values for 2 data rows", "before filtering"]),
+        (r#"glm(@formula(y ~ x), DataFrame(y = [nothing, 2, -3], x = [1, 2, 3]), Poisson())"#, &["glm: Poisson", "response y", "non-negative integer count", "Row 3 has -3"]),
+        (r#"glm(ones(2, 1), [0, 0.5], Bernoulli())"#, &["glm: Bernoulli", "0 or 1", "Row 2 has 0.5"]),
+        (r#"glm(@formula(y ~ x), DataFrame(y = [1, 2], x = [3, 4]), Poisson(); offset = [0])"#, &["`offset` has 1 values for 2 data rows"]),
+        (r#"glm(@formula(y ~ x), DataFrame(y = [1, 2], x = [3, 4]), Poisson)"#, &["Pass a distribution instance such as Poisson()"]),
+        (r#"brm(y ~ x, "data.csv")"#, &["data must be a DataFrame or a named tuple", "CSV.read(path, DataFrame)"]),
+        (r#"brm(y ~ x, (y = [1, 2], x = [3, 4]); iter = 10, warmup = 8, thin = 3)"#, &["leaves no draws", "2 post-warmup iterations"]),
+        (r#"brm(y ~ x, (y = ["no", "yes"], x = [3, 4]); family = bernoulli())"#, &["response y must be numeric or Bool", "Row 1 has", "no"]),
+        (r#"brm(y | trials(n) ~ x, (y = [1, 3], x = [3, 4], n = [2, 2]); family = binomialfamily())"#, &["binomial response y", "Row 2 has 3.0 successes in 2.0 trials"]),
+        (r#"prior("normal(z, 1)")"#, &["normal(z, 1)", "argument 1 must be a finite number"]),
+        (r#"prior("lkj()"; class = :cor)"#, &["lkj expects 1 numeric arguments, got 0"]),
+        (r#"brm(y ~ x, (y = [1, 2], x = [3, 4]); prior = prior("normal(0, 1)"; coef = "typo"))"#, &["no prior target matches", "typo", "Targets for this class", "x"]),
+    ];
+    let mut errors = Vec::new();
+    for (source, message) in cases {
+        let out = run_capture(source);
+        for fragment in std::iter::once(&"<Tuar ERROR>").chain(*message) {
+            if !out.contains(fragment) {
+                errors.push(format!("expected {fragment:?} in {source}\n{out}"));
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
 /// `x[i] = v` rebinds `x` (arrays are values), so inside a closure it is an error when `x` is
 /// captured (as `x = v` is), and inside a function a global needs `global x`; never a fresh local.
 #[test]
