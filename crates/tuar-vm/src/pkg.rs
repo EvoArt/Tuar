@@ -1,12 +1,12 @@
 //! Finding a package's source through Julia's own environment files (docs/packages.md).
 //!
-//! Tuar installs nothing: Julia's Pkg does (`] add X`), and Tuar reads what it wrote. An environment is
+//! `tuar add X` (crates/tuar-pkg) or Julia's Pkg installs packages; Tuar reads what they wrote. An environment is
 //! a directory with `Project.toml` and `Manifest.toml` (or `JuliaManifest.toml`). Environments are
 //! searched in this order:
 //!
 //! 1. `TUAR_PROJECT` (a directory or a `Project.toml`), then `JULIA_PROJECT`;
 //! 2. the nearest `Project.toml` above the script (the working directory for `-e` and the REPL);
-//! 3. Julia's default environment, `<depot>/environments/v1.N` (newest first).
+//! 3. Tuar's shared one, `~/.tuar/environment`, then Julia's default environment, `<depot>/environments/v1.N` (newest first).
 //!
 //! In an environment, package `X` is the project itself (`name = "X"`: `src/X.jl`), or a manifest
 //! entry: `path = ...` (a `dev`ed package) or `uuid` + `git-tree-sha1`, installed at
@@ -259,7 +259,25 @@ pub fn version_slug(uuid: &str, tree_sha1: &str) -> Option<String> {
 
 // ---------------------------------------------------------------------------- searching
 
+/// Where `tuar add` puts packages: `TUAR_DEPOT`, else `~/.tuar`.
+pub fn tuar_depot() -> PathBuf {
+    let home = || std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    std::env::var_os("TUAR_DEPOT").filter(|p| !p.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".tuar"))
+}
+
+/// The package manager, for `Pkg.add` and the rest in code: (command, arguments, where from, what
+/// to do with each line it says). Set by the program (crates/tuar-cli).
+pub type Manager = fn(&str, &[String], &Path, &mut dyn FnMut(&str)) -> Result<(), String>;
+pub static MANAGER: std::sync::OnceLock<Manager> = std::sync::OnceLock::new();
+
+/// Tuar's own depot, then Julia's.
 pub fn depots() -> Vec<PathBuf> {
+    let mut v = vec![tuar_depot()];
+    v.extend(julia_depots());
+    v
+}
+
+fn julia_depots() -> Vec<PathBuf> {
     if let Ok(p) = std::env::var("JULIA_DEPOT_PATH") {
         let sep = if cfg!(windows) { ';' } else { ':' };
         let v: Vec<PathBuf> = p.split(sep).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
@@ -292,7 +310,11 @@ pub fn environments(start: &Path) -> Vec<PathBuf> {
         }
         d = dir.parent();
     }
-    for depot in depots() {
+    let shared = tuar_depot().join("environment");
+    if shared.join("Project.toml").is_file() {
+        envs.push(shared);
+    }
+    for depot in julia_depots() {
         let Ok(rd) = std::fs::read_dir(depot.join("environments")) else { continue };
         let mut vs: Vec<(Vec<u32>, PathBuf)> = rd
             .flatten()
@@ -407,7 +429,7 @@ pub fn find_package(name: &str, start: &Path) -> Result<PathBuf, String> {
     }
     let searched: Vec<String> = envs.iter().map(|p| p.display().to_string()).collect();
     Err(format!(
-        "package `{name}` not found. Tuar loads packages that Julia installed: run `julia -e 'using Pkg; Pkg.add(\"{name}\")'` (or `] add {name}`), or set TUAR_PROJECT to its environment. Searched: {}",
+        "package `{name}` not found. Run `tuar add {name}`, or set TUAR_PROJECT to an environment that has it. Searched: {}",
         if searched.is_empty() { "no environments".to_string() } else { searched.join(", ") }
     ))
 }

@@ -15,3 +15,4 @@ tuar-jit = { path = "../tuar-jit" }
 tuar-image = { path = "../tuar-image" }
 tuar-interop = { path = "../tuar-interop" }
 tuar-notebook = { path = "../tuar-notebook" }
+tuar-pkg = { path = "../tuar-pkg" }

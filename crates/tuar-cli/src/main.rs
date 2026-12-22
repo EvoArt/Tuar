@@ -39,6 +39,7 @@ fn main() {
 }
 
 fn real_main(mut args: Vec<String>) -> i32 {
+    let _ = tuar_vm::pkg::MANAGER.set(tuar_pkg::command);
     term::init();
     let profile = args.first().is_some_and(|a| a == "--profile");
     if profile {
@@ -107,6 +108,16 @@ fn real_main(mut args: Vec<String>) -> i32 {
         Some("build") => build(&args[1..]),
         Some("notebook" | "dashboard") => notebook::serve(&args),
         Some("export") => notebook::export(&args[1..]),
+        Some(c @ ("add" | "rm" | "remove" | "update" | "up" | "instantiate" | "status" | "st" | "develop" | "dev")) if !std::path::Path::new(c).is_file() => {
+            let here = std::env::current_dir().unwrap_or_default();
+            match tuar_pkg::command(c, &args[1..], &here, &mut |l| println!("{l}")) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    1
+                }
+            }
+        }
         Some("latex") => docrun::latex(&args[1..]),
         Some(path) => {
             let src = match std::fs::read_to_string(path) {

@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 /// (file, modules accepted by `using`)
-const FILES: &[(&str, &[&str])] = &[("distributions.tuar", &["Distributions", "StatsFuns"]), ("linalg.tuar", &["LinearAlgebra"]), ("dataframes.tuar", &["DataFrames", "CSV", "Tables"]), ("models.tuar", &["GLM", "StatsModels"]), ("display.tuar", &[]), ("brms.tuar", &["PracticalBayesianRegression", "brms"]), ("ppl.tuar", &["PPL", "PracticalBayes", "Turing"]), ("plotting.tuar", &[]), ("base.tuar", &[]), ("dates.tuar", &["Dates"]), ("base64.tuar", &["Base64"]), ("intervals.tuar", &[]), ("splines.tuar", &[]), ("autodiff.tuar", &[]), ("test.tuar", &["Test"])];
+const FILES: &[(&str, &[&str])] = &[("distributions.tuar", &["Distributions", "StatsFuns"]), ("linalg.tuar", &["LinearAlgebra"]), ("dataframes.tuar", &["DataFrames", "CSV", "Tables"]), ("models.tuar", &["GLM", "StatsModels"]), ("display.tuar", &[]), ("brms.tuar", &["PracticalBayesianRegression", "brms"]), ("ppl.tuar", &["PPL", "PracticalBayes", "Turing"]), ("plotting.tuar", &[]), ("base.tuar", &[]), ("dates.tuar", &["Dates"]), ("base64.tuar", &["Base64"]), ("pkg.tuar", &["Pkg"]), ("intervals.tuar", &[]), ("splines.tuar", &[]), ("autodiff.tuar", &[]), ("test.tuar", &["Test"])];
 
 fn sym(e: &Expr) -> Option<&str> {
     match e {

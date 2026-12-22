@@ -349,7 +349,7 @@ impl Lambda {
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
     "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys", "StaticArrays",
-    "Test", "Docs", "GC", "Libdl", "Dates", "Base64", "PPL", "PracticalBayes", "Turing", "Tables", "Logging", "PDMats",
+    "Test", "Docs", "GC", "Libdl", "Dates", "Base64", "Pkg", "PPL", "PracticalBayes", "Turing", "Tables", "Logging", "PDMats",
 ];
 
 thread_local! {
@@ -401,6 +401,12 @@ pub fn qualified_name(module: &str, name: &str) -> Option<&'static str> {
         ("Meta", "parse") => "_meta_parse",
         ("GC", "gc") => "_gc",
         ("Libdl", "dlext") => "_dlext",
+        ("Pkg", "add") => "_Pkg_add",
+        ("Pkg", "develop") => "_Pkg_develop",
+        ("Pkg", "rm") => "_Pkg_rm",
+        ("Pkg", "update") => "_Pkg_update",
+        ("Pkg", "instantiate") => "_Pkg_instantiate",
+        ("Pkg", "status") => "_Pkg_status",
         ("Dates", "format") => "_Dates_format",
         ("Dates", "value") => "_Dates_value",
         // Julia's hook for computed docstrings; its default (`nothing`), as Tuar keeps no docstrings

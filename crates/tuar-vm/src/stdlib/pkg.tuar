@@ -1,0 +1,27 @@
+# Installing packages from code, as Julia's Pkg: `using Pkg; Pkg.add("X")`. The work is done by
+# crates/tuar-pkg; `tuar add X` is the same from the command line.
+
+function _pkg_word(name, version, url, rev, subdir, path)
+    path === nothing || return string(path)
+    if url === nothing
+        return version === nothing ? string(name) : string(name, "@", version)
+    end
+    return string(url, "#", rev === nothing ? "" : rev, subdir === nothing ? "" : ":" * subdir)
+end
+struct PackageSpec
+    word::String
+end
+PackageSpec(; name = nothing, version = nothing, url = nothing, rev = nothing, subdir = nothing, path = nothing) =
+    PackageSpec(_pkg_word(name, version, url, rev, subdir, path))
+_pkg_words(x::AbstractString) = [String(x)]
+_pkg_words(x::PackageSpec) = [x.word]
+_pkg_words(xs::AbstractVector) = reduce(vcat, [_pkg_words(x) for x in xs]; init = String[])
+_Pkg_add(x; version = nothing) = _pkg("add", version === nothing ? _pkg_words(x) : [string(x, "@", version)])
+_Pkg_add(; kw...) = _pkg("add", [PackageSpec(; kw...).word])
+_Pkg_develop(path::AbstractString) = _pkg("develop", [path])
+_Pkg_develop(; path) = _pkg("develop", [path])
+_Pkg_rm(x) = _pkg("rm", _pkg_words(x))
+_Pkg_update() = _pkg("update", String[])
+_Pkg_update(x) = _pkg("update", _pkg_words(x))
+_Pkg_instantiate() = _pkg("instantiate", String[])
+_Pkg_status() = _pkg("status", String[])

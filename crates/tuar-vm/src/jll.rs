@@ -43,6 +43,28 @@ fn pick<'a>(sections: &'a [Section], name: &str) -> Option<&'a Section> {
     best.map(|(_, s)| s)
 }
 
+/// An artifact to install: name, git tree hash, and addresses with the sha256 of what is there.
+pub type Artifact = (String, String, Vec<(String, Option<String>)>);
+
+/// The artifacts that `Artifacts.toml` in `dir` names for this machine, without those fetched only
+/// when asked for.
+pub fn wanted_artifacts(dir: &Path) -> Vec<Artifact> {
+    let Some(s) = crate::pkg::read_toml(dir, &["JuliaArtifacts.toml", "Artifacts.toml"]) else { return vec![] };
+    let mut names: Vec<&String> = s.iter().filter(|x| x.header.len() == 1).map(|x| &x.header[0]).collect();
+    names.dedup();
+    let text = |x: &Section, k: &str| x.get(k).and_then(TomlVal::as_str).map(str::to_string);
+    let mut out = Vec::new();
+    for n in names {
+        let Some(best) = pick(&s, n) else { continue };
+        let lazy = matches!(best.get("lazy"), Some(TomlVal::Other(l)) if l == "true");
+        let (Some(hash), false) = (text(best, "git-tree-sha1"), lazy) else { continue };
+        let at = s.iter().position(|x| std::ptr::eq(x, best)).unwrap_or(0);
+        let urls = s[at + 1..].iter().take_while(|x| x.header.len() == 2 && x.header[1] == "download").filter_map(|x| Some((text(x, "url")?, text(x, "sha256")))).collect();
+        out.push((n.clone(), hash, urls));
+    }
+    out
+}
+
 /// The name of a platform's wrapper file (`Base.BinaryPlatforms.triplet`).
 fn triplet(s: &Section) -> String {
     let get = |k: &str| s.get(k).and_then(TomlVal::as_str);

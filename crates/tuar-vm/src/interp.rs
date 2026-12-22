@@ -4338,3 +4338,8 @@ fn has_static(args: &[Value]) -> bool {
 fn has_foreign(args: &[Value], kw: &[(Sym, Value)]) -> bool {
     args.iter().any(|v| matches!(v, Value::Foreign(_))) || kw.iter().any(|(_, v)| matches!(v, Value::Foreign(_)))
 }
+
+/// Does one of the standard library's files stand for the package `name`?
+pub fn stdlib_provides(name: &str) -> bool {
+    STDLIB.iter().any(|(_, _, ms, _)| ms.contains(&name))
+}

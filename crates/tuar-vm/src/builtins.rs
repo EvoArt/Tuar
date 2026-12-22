@@ -2507,6 +2507,23 @@ fn b_run(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::tuple(vec![Value::Int(done.status.code().unwrap_or(-1) as i64), Value::str(&String::from_utf8_lossy(&done.stdout))]))
 }
 
+/// `_pkg(command, words)`: the package manager.
+fn b_pkg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "Pkg", a, 2, 2)?;
+    let Value::Str(command) = &a[0] else { return Err(no_method(it, "Pkg", a)) };
+    let words: Vec<String> = values_of(it, &a[1])?.iter().map(|w| it.types.print_str(w)).collect();
+    let Some(run) = crate::pkg::MANAGER.get() else { return Err(it.err("packages cannot be installed from here: use the `tuar` program")) };
+    let here = std::env::current_dir().unwrap_or_default();
+    let mut said = Vec::new();
+    it.flush_out();
+    let r = run(command, &words, &here, &mut |l| {
+        eprintln!("{l}");
+        said.push(l.to_string());
+    });
+    r.map_err(|e| it.err(e))?;
+    Ok(Value::Nothing)
+}
+
 fn b_filesize(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "filesize", a, 1, 1)?;
     // (0 for a file that does not exist, as in Julia)
@@ -5740,6 +5757,7 @@ pub fn register(it: &mut Interp) {
         ("isfile", b_isfile),
         ("_abspath", b_abspath),
         ("_filesize", b_filesize),
+        ("_pkg", b_pkg),
         ("_showable", b_showable),
         ("rm", b_rm),
         ("read", b_read),
