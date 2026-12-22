@@ -1,0 +1,38 @@
+# Models with partly missing data, ordered cutpoints and scaled Student's t errors.
+using Turing, Random, Statistics, Distributions
+# partly missing data: against the same model with the missing values split out by hand
+rng = Xoshiro(1); n = 60
+x = randn(rng, n); b = 0.8 .* x .+ 0.6 .* randn(rng, n); k = 1.2 .* b .- 0.5 .* x .+ 0.4 .* randn(rng, n)
+B = Vector{Union{Missing, Float64}}(b); gone = [3, 10, 11, 25, 40, 41, 42, 58]
+for i in gone; B[i] = missing; end
+@model function whole(x, B, k)
+    β ~ Normal(0, 1); γ ~ Normal(0, 1); δ ~ Normal(0, 1); s ~ Exponential(1); σ ~ Exponential(1)
+    B .~ Normal.(β .* x, s)
+    k .~ Normal.(γ .* B .+ δ .* x, σ)
+end
+@model function by_hand(x, seen, unseen, Bs, k)
+    β ~ Normal(0, 1); γ ~ Normal(0, 1); δ ~ Normal(0, 1); s ~ Exponential(1); σ ~ Exponential(1)
+    Bs .~ Normal.(β .* x[seen], s)
+    Bm ~ arraydist(Normal.(β .* x[unseen], s))
+    k[seen] .~ Normal.(γ .* Bs .+ δ .* x[seen], σ)
+    k[unseen] .~ Normal.(γ .* Bm .+ δ .* x[unseen], σ)
+end
+seen = setdiff(1:n, gone)
+a = sample(Xoshiro(2), whole(x, B, k), NUTS(), 8000); c = sample(Xoshiro(3), by_hand(x, seen, gone, b[seen], k), NUTS(), 8000)
+close(p, tol) = abs(mean(a[p]) - mean(c[p])) < tol && abs(std(a[p]) - std(c[p])) < tol
+println([close(p, 0.02) for p in (:β, :γ, :δ, :s, :σ)], " ", size(a[:B_missing][1]), " ", maximum(abs.(mean(a[:B_missing][:]) .- mean(c[:Bm][:]))) < 0.05)
+@model function rating(R)
+    κ ~ ordered(filldist(Normal(0, 1.5), 3))
+    for i in eachindex(R)
+        R[i] ~ OrderedLogistic(0.0, κ)
+    end
+end
+R = rand(rng, OrderedLogistic(0.4, [-1.5, 0.0, 1.0]), 300)
+o = sample(Xoshiro(4), rating(R), NUTS(), 500)
+println(all(issorted, o[:κ][:]), " ", all(abs.(mean(o[:κ][:]) .- [-1.9, -0.4, 0.6]) .< 0.5))
+@model function prior(); κ ~ ordered(filldist(Normal(0, 1), 3)); end
+p = sample(Xoshiro(5), prior(), NUTS(), 20000)
+println(all(abs.(mean(p[:κ][:]) .- [-0.846, 0.0, 0.846]) .< 0.03))
+@model function robust(x, y); α ~ Normal(0, 1); β ~ Normal(0, 1); σ ~ Exponential(1); y .~ (α .+ β .* x) .+ σ .* TDist(2); end
+@model function robust2(x, y); α ~ Normal(0, 1); β ~ Normal(0, 1); σ ~ Exponential(1); for i in eachindex(y); y[i] ~ α + β * x[i] + σ * TDist(2); end; end
+for m in (robust, robust2); println(round(mean(sample(Xoshiro(6), m(x, k), NUTS(), 2000)[:β]); digits = 1)); end

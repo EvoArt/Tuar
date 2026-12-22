@@ -336,6 +336,30 @@ pub struct AdArgs {
     pub layouts: std::collections::HashMap<u32, (Vec<Kind>, Vec<bool>)>,
 }
 
+/// Data for derivative code in a form compiled code takes: a matrix of Int64 or Bool as Float64, a
+/// range as a vector. `None`: as it is.
+pub fn plain_numbers(v: &Value) -> Option<Value> {
+    match v {
+        Value::Arr(a) if a.dims.len() == 2 => {
+            let data = match &a.data {
+                ArrData::I64(x) => x.iter().map(|i| *i as f64).collect(),
+                ArrData::Bool(x) => x.iter().map(|b| *b as u8 as f64).collect(),
+                _ => return None,
+            };
+            Some(Value::arr(Array { dims: a.dims.clone(), data: ArrData::F64(data) }))
+        }
+        Value::Range(r) => {
+            let n = r.len();
+            let data = match **r {
+                Range::Int { .. } => ArrData::I64((0..n).filter_map(|i| r.get(i).as_i64()).collect()),
+                Range::Float { .. } => ArrData::F64((0..n).filter_map(|i| r.get(i).as_f64()).collect()),
+            };
+            Some(Value::arr(Array { dims: vec![n], data }))
+        }
+        _ => None,
+    }
+}
+
 impl AdArgs {
     /// `x` first, as it is; then the data. An empty error: a value compiled code cannot take.
     pub fn of(args: &[Value]) -> Result<AdArgs, String> {
@@ -350,6 +374,8 @@ impl AdArgs {
     fn build(args: &[Value], first_data: usize) -> Result<AdArgs, String> {
         let mut a = AdArgs { args: Vec::new(), values: Vec::new(), kinds: Vec::new(), key: Vec::new(), layouts: std::collections::HashMap::new() };
         for (i, v) in args.iter().enumerate() {
+            let plain = if i >= first_data { plain_numbers(v) } else { None };
+            let v = plain.as_ref().unwrap_or(v);
             if let (Some(k), false) = (Kind::of(v), i >= first_data && matches!(v, Value::NamedTuple(_))) {
                 a.args.push(AdArg::Leaf(k));
                 a.values.push(v.clone());
@@ -381,6 +407,8 @@ impl AdArgs {
             }
             return Ok(AdField::Named(Rc::from(&nt.0[..]), fs));
         }
+        let plain = plain_numbers(v);
+        let v = plain.as_ref().unwrap_or(v);
         if let Some(k) = Kind::of(v) {
             self.values.push(v.clone());
             self.kinds.push(k);

@@ -250,6 +250,13 @@ const RT_NAMES: &[&str] = &[
     "diag",
     "permutedims",
     "#matlit",
+    // (derivative code only: `rt_kind`)
+    "sortperm",
+    "+",
+    "-",
+    "*",
+    "/",
+    "^",
     "unique",
 ];
 
@@ -379,6 +386,12 @@ pub fn bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
         (Int | Float, Int | Float) => Some(if cmp { Bool } else { Float }),
         _ => None,
     }
+}
+
+/// `bin_kind` with Bools counting as 0 and 1 (derivative code: `ad::ad_ops`).
+fn bool_bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
+    let int = |k: Kind| if k == Kind::Bool { Kind::Int } else { k };
+    if matches!(op, BinOp::Egal | BinOp::NotEgal) || (a != Kind::Bool && b != Kind::Bool) { None } else { bin_kind(op, int(a), int(b)) }
 }
 
 /// Result kind of a built-in operator on arrays (computed by the runtime): linear algebra and
@@ -656,6 +669,9 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
                 _ => return bail(format!("{name} of a function returning {}", y.name())),
             }
         }
+        ("sortperm", [VecF | VecI]) => VecI,
+        // an operator passed as a function (`ad::ad_ops`)
+        ("+" | "-" | "*" | "/" | "^", [a, b]) if jit.ad_fusing && BinOp::from_name(name).and_then(|op| bin_kind(op, *a, *b)).is_some() => bin_kind(BinOp::from_name(name).unwrap(), *a, *b).unwrap(),
         ("sort" | "reverse" | "copy" | "cumsum" | "cumprod", [a @ (VecF | VecI)]) => *a,
         ("copy", [MatF]) => MatF,
         ("sort!" | "reverse!", [a @ (VecF | VecI)]) => *a,
@@ -1249,6 +1265,9 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             (Ty::K(x), Ty::K(y)) if comptime::kinds_eq(*op, x, y).is_some() => Ty::K(Kind::Bool),
             (Ty::K(x), Ty::K(y)) => match bin_kind(*op, x, y).or_else(|| arr_bin_kind(*op, x, y)).or_else(|| fixed_bin_kind(*op, x, y)) {
                 Some(k) => Ty::K(k),
+                // (`ad::ad_ops` rewrites these)
+                None if jit.ad_fusing && (matches!(x, Kind::Struct(_)) || matches!(y, Kind::Struct(_))) => Ty::Bottom,
+                None if jit.ad_fusing && bool_bin_kind(*op, x, y).is_some() => Ty::K(bool_bin_kind(*op, x, y).unwrap()),
                 None => {
                     return bail(format!("operator {} on {} and {}", op.name(), x.name(), y.name()));
                 }
@@ -1259,6 +1278,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             Ty::K(k @ (Kind::Int | Kind::Float)) => Ty::K(k),
             Ty::K(k) if fixed(k).is_some_and(|(_, e)| matches!(e, Kind::Int | Kind::Float)) => Ty::K(k),
             Ty::Bottom => Ty::Bottom,
+            Ty::K(k @ (Kind::VecF | Kind::VecI | Kind::MatF)) if jit.ad_fusing => Ty::K(k),
+            Ty::K(Kind::Struct(_)) if jit.ad_fusing => Ty::Bottom,
             Ty::K(k) => return bail(format!("negation of {}", k.name())),
         },
         Op::Not(a) => {
@@ -1438,17 +1459,20 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
         },
         // `v[g]` with an Int vector `g`, while flattening for AD only: `ad::expand_gathers` turns
         // it into a loop of scalar reads (compiled code without AD leaves it to the runtime)
-        Op::Index(a, idx) if jit.ad_fusing && idx.len() == 1 && ty(&idx[0]) == Ty::K(Kind::VecI) && matches!(ty(a), Ty::K(Kind::VecF | Kind::VecI | Kind::VecB)) => ty(a),
+        // (an index not yet typed may still turn out to be a vector)
+        Op::Index(_, idx) if jit.ad_fusing && idx.iter().any(|i| ty(i) == Ty::Bottom) => Ty::Bottom,
+        Op::Index(a, idx) if jit.ad_fusing && idx.len() == 1 && matches!(ty(&idx[0]), Ty::K(Kind::VecI | Kind::VecB)) && matches!(ty(a), Ty::K(Kind::VecF | Kind::VecI | Kind::VecB)) => ty(a),
         Op::Index(a, idx)
             if jit.ad_fusing
                 && idx.len() == 2
                 && ty(a) == Ty::K(Kind::MatF)
-                && matches!((ty(&idx[0]), ty(&idx[1])), (Ty::K(Kind::VecI), Ty::K(Kind::Int)) | (Ty::K(Kind::Int), Ty::K(Kind::VecI))) =>
+                && matches!((ty(&idx[0]), ty(&idx[1])), (Ty::K(Kind::VecI | Kind::VecB), Ty::K(Kind::Int)) | (Ty::K(Kind::Int), Ty::K(Kind::VecI | Kind::VecB))) =>
         {
             Ty::K(Kind::VecF)
         }
         // (while flattening, an array not yet typed may still turn out to be gathered from)
-        Op::Index(a, _) if jit.ad_fusing && ty(a) == Ty::Bottom => Ty::Bottom,
+        // (a struct's `getindex` method: `ad::ad_ops`)
+        Op::Index(a, _) if jit.ad_fusing && matches!(ty(a), Ty::Bottom | Ty::K(Kind::Struct(_))) => Ty::Bottom,
         Op::Index(a, idx) | Op::Elt(a, idx) => {
             ints(idx)?;
             match (ty(a), idx.len()) {

@@ -1,0 +1,28 @@
+# Everyday expressions in differentiated code, each gradient against central differences.
+using LinearAlgebra, Statistics, Distributions, LogExpFunctions
+b = [true, false, true]; x = [1.0, 2.0, 3.0]; M = [1.0 2.0; 3.0 4.0]; Mb = M .> 1.5; id = [1, 2, 2]; Mi = [1 2; 3 4]
+tests = [
+ "Bool * scalar" => θ -> sum([θ[1] * b[i] for i in 1:3]), "Bool .* vector" => θ -> sum(θ[1] .* b .* x), "Bool + " => θ -> θ[1] * (b[1] + 2.0),
+ "comparison * θ" => θ -> θ[1] * (x[2] > 1), "-matrix" => θ -> sum(exp.(-M .* θ[1])), "-(θ matrix)" => θ -> sum(-(θ[1] .* M)), "-vector" => θ -> sum(-(θ[1] .* x)),
+ "Bool matrix global" => θ -> sum(θ[1] .* Mb), "Int matrix" => θ -> sum(θ[1] .* Mi), "[0.0; cumsum]" => θ -> sum(abs2, [0.0; cumsum(θ)]), "vcat(0.0, v)" => θ -> sum(abs2, vcat(0.0, θ)),
+ "[θ1, θ2]" => θ -> sum(abs2, [θ[1], 2θ[2]]), "vcat vectors" => θ -> sum(abs2, vcat(θ, x)), "cumsum" => θ -> sum(abs2, cumsum(θ)), "Bool == Bool" => θ -> b[1] == b[2] ? θ[1] : θ[2]^2,
+ "hcat" => θ -> sum(abs2, hcat(θ, x)), "θ[2:end]" => θ -> sum(abs2, θ[2:end]), "θ[end]" => θ -> θ[end]^2, "diff" => θ -> sum(abs2, diff(θ)), "sort" => θ -> sort(θ)[1]^2,
+ "softmax" => θ -> softmax(θ)[1], "logsumexp" => θ -> logsumexp(θ), "maximum" => θ -> maximum(θ)^2, "ifelse" => θ -> sum(ifelse.(b, θ[1], θ[2])), "push!" => θ -> (v = Float64[]; for i in 1:3 push!(v, θ[i]^2) end; sum(v)),
+ "sum gen" => θ -> sum(θ[i] * x[i] for i in 1:3), "sum gen if" => θ -> sum(θ[i] * x[i] for i in 1:3 if b[i]), "2 iterators" => θ -> sum([θ[i] * M[j, 1] for i in 1:2, j in 1:2]), "zip" => θ -> sum(a * c for (a, c) in zip(θ, x)),
+ "enumerate loop" => θ -> (s = 0.0; for (i, a) in enumerate(x) s += θ[i] * a end; s), "tuple destruct" => θ -> ((p, q) = (θ[1], θ[2]); p * q^2), "view" => θ -> sum(abs2, @view θ[1:2]), "M*θ" => θ -> sum(abs2, M * θ[1:2]), "M\\θ" => θ -> sum(M \ θ[1:2]),
+ "dot" => θ -> dot(θ, x), "θ'x" => θ -> θ' * x, "mean" => θ -> mean(θ)^2, "std" => θ -> std(θ), "prod" => θ -> prod(θ), "norm" => θ -> norm(θ), "map" => θ -> sum(map(t -> t^2, θ)), "reduce" => θ -> reduce(+, θ .^ 2), "sum(f,x)" => θ -> sum(t -> t^3, θ),
+ "clamp" => θ -> clamp(θ[1], 0.0, 0.5) + θ[2], "fill" => θ -> sum(fill(θ[1], 3) .* x), "ones" => θ -> sum(ones(3) .* θ), "matrix lit" => θ -> sum(abs2, [θ[1] 0; 0 θ[2]] * M), "kw call" => θ -> logpdf(truncated(Normal(θ[1], 1); lower = 0), 0.7),
+ "[a[c]]" => θ -> sum(abs2, θ[id]), "reshape" => θ -> sum(abs2, reshape(vcat(θ, 1.0), 2, 2) * M), "x[b]" => θ -> sum(θ[b]), "broadcast fn" => θ -> sum(logistic.(θ .+ x)), "^ int" => θ -> θ[1]^3 + θ[2]^-2, "while" => θ -> (s = θ[1]; k = 0; while k < 3 s = s * θ[2]; k += 1 end; s),
+ "accumulate" => θ -> sum(accumulate(+, θ)), "eachcol" => θ -> sum(sum(c) * θ[1] for c in eachcol(M)), "extrema/min" => θ -> min(θ[1], θ[2])^2, "1:length" => θ -> sum(θ[k] for k in 1:length(θ)), "nested fn" => θ -> (g(t) = t * θ[2]; g(θ[1])), "log1pexp" => θ -> log1pexp(θ[1]),
+ "LocScale" => θ -> logpdf(θ[1] + exp(θ[2]) * TDist(3), 0.4), "Matrix(I)" => θ -> sum(θ[1] .* M .+ 0.1 * Matrix(I, 2, 2)), "M + aI" => θ -> sum((θ[1] .* M + 0.1I) * M), "@." => θ -> sum(@. θ * x + 1), "quad" => θ -> θ' * diagm(x) * θ, "repeat" => θ -> sum(repeat(θ, 2) .^ 2), "zeros setindex" => θ -> (v = zeros(3); v[2] = θ[1]; v[1:1] .= θ[2]; sum(abs2, v)),
+]
+fd(f, θ) = [(f(θ .+ 1.0e-6 .* (1:3 .== i)) - f(θ .- 1.0e-6 .* (1:3 .== i))) / 2.0e-6 for i in 1:3]
+function run_all()
+    θ = [0.3, 0.8, 1.7]; ok = 0
+    for (n, f) in tests
+        r = try g = value_and_gradient(f, θ)[2]; maximum(abs.(g .- fd(f, θ))) < 1.0e-4 ? "" : "WRONG $(g) $(fd(f, θ))" catch e; "FAIL " * replace(string(e), "value_and_gradient: cannot differentiate " => "") end
+        r == "" ? (ok += 1) : println(rpad(n, 20), first(r, 170))
+    end
+    println(ok, " of ", length(tests), " fine")
+end
+run_all()

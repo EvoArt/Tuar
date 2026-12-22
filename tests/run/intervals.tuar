@@ -1,0 +1,25 @@
+# Posterior summaries: hpdi, eti, loo, waic and compare. The numbers for loo and waic are those of
+# R's loo 2.x on the same log likelihoods.
+using DataFrames, Distributions
+x = quantile.(Gamma(2, 1), ((1:2000) .- 0.5) ./ 2000)
+println(round.(hpdi(x); digits = 6), " ", round.(eti(x; prob = 0.5); digits = 6))
+println(hpdi([3.0 1; 1 5; 2 9], 0.5), " ", hpdi([1.0, NaN]))
+for p in (0, 1.5)
+    println(try hpdi([1.0, 2.0], p) catch e; e.msg end)
+end
+
+S = 400
+y = [0.2, -1.1, 1.9, 2.4, 0.9, 8.5, 1.3, -0.4]
+μ = 1 .+ 0.5 .* quantile.(Normal(), mod.((1:S) .* 0.6180339887, 1))
+s = 1.5 .+ 0.2 .* quantile.(Normal(), mod.((1:S) .* 0.4142135624, 1))
+ll(shift) = [logpdf(Normal(μ[i] + shift, s[i]), z) for i in 1:S, z in y]
+r(v) = round.(v; sigdigits = 6)
+l, w = loo(ll(0.0)), waic(ll(0.0))
+println(r([l.elpd, l.se, l.p]))
+println(r(l.k))
+println(r([w.elpd, w.se, w.p]))
+println(l)
+println(w)
+c = compare("a" => l, "shifted" => loo(ll(0.5)))
+println(c.model, " ", c.elpd_diff, " ", c.se_diff, " ", c.weight)
+println(try compare("a" => l, "b" => w) catch e; e.msg end)

@@ -309,14 +309,47 @@ pub struct Lambda {
     /// return: if one holds an immutable struct or NamedTuple, the caller will not see the write,
     /// which is warned about when it happens (`warn::lost_field_write`).
     pub field_suspects: Vec<u32>,
+    /// This stands for a call of another function with these keyword arguments, whose values come
+    /// after the others (derivative code only: `Lambda::with_keywords`).
+    pub with: Option<(Rc<Lambda>, Vec<Sym>)>,
     /// Tier state per argument-type key (see `tier.rs`).
     pub tier: std::cell::RefCell<Vec<crate::tier::TierSlot>>,
+}
+
+impl Lambda {
+    /// `lam` as a function that also takes the keyword arguments `names`, in that order, after its
+    /// own; `None` if it does not have them all.
+    pub fn with_keywords(lam: &Rc<Lambda>, names: &[Sym]) -> Option<Lambda> {
+        let slots: Option<Vec<u32>> = names.iter().map(|n| lam.kwparams.iter().find(|p| p.name == *n).map(|p| p.slot)).collect();
+        let slots = slots.filter(|_| lam.kwrest.is_none() && !lam.vararg && !lam.inout)?;
+        Some(Lambda {
+            name: lam.name.clone(),
+            nparams: lam.nparams,
+            vararg: false,
+            capture_slots: slots,
+            kwparams: Vec::new(),
+            kwrest: None,
+            nslots: lam.nslots,
+            body: Node::Const(Value::Nothing),
+            inout: false,
+            inout_own: 0,
+            inout_deps: Vec::new(),
+            inout_rebound: 0,
+            slot_names: lam.slot_names.clone(),
+            line: lam.line,
+            file: lam.file.clone(),
+            self_ref: false,
+            field_suspects: Vec::new(),
+            with: Some((lam.clone(), names.to_vec())),
+            tier: Default::default(),
+        })
+    }
 }
 
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
     "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys", "StaticArrays",
-    "Test", "Docs", "GC", "Libdl", "Dates", "PPL", "PracticalBayes", "Turing", "Tables", "Logging", "PDMats",
+    "Test", "Docs", "GC", "Libdl", "Dates", "Base64", "PPL", "PracticalBayes", "Turing", "Tables", "Logging", "PDMats",
 ];
 
 thread_local! {
@@ -597,6 +630,7 @@ impl<'a> Lowerer<'a> {
             file: self.it.file_sym(),
             self_ref: false,
             field_suspects: Vec::new(),
+            with: None,
             tier: Default::default(),
         })
     }
@@ -731,6 +765,7 @@ impl<'a> Lowerer<'a> {
             file: self.it.file_sym(),
             self_ref: sc.self_used,
             field_suspects,
+            with: None,
             tier: Default::default(),
         };
         Ok((lam, cap_nodes))
@@ -1150,6 +1185,14 @@ impl<'a> Lowerer<'a> {
                 kw.push((Rc::from(name), self.lower(&p[1])?));
             }
             Expr::Sym(s) => kw.push((Rc::from(s.as_str()), self.read_var(s)?)),
+            // `f(; p.width)` is `f(; width = p.width)`
+            Expr::Node(h, p) if h == "." && p.len() == 2 => match &p[1] {
+                Expr::Node(q, name) if q == "quote" || q == "inert" => match name[0].as_sym() {
+                    Some(s) => kw.push((Rc::from(s), self.lower(k)?)),
+                    None => return err(self.line, "invalid keyword argument syntax"),
+                },
+                _ => return err(self.line, "invalid keyword argument syntax"),
+            },
             _ => return err(self.line, "invalid keyword argument syntax"),
         }
         Ok(())
@@ -2962,6 +3005,10 @@ fn scan_assigned(e: &Expr, out: &mut Vec<String>, globals: &mut HashSet<Sym>) {
             }
         }
         "let" => scan_assigned(&a[1], out, globals),
+        // `(mean = mean(x), n = 3)`: field names, not variables
+        "tuple" if !a.is_empty() && a.iter().all(|x| x.is_head("=") && x.args().len() == 2) => {
+            a.iter().for_each(|x| scan_assigned(&x.args()[1], out, globals));
+        }
         "comprehension" | "generator" => {}
         "try" => {
             scan_assigned(&a[0], out, globals);

@@ -1,7 +1,10 @@
 //! Shared cell analysis and execution for native and WebAssembly Tuar notebooks.
 mod analysis;
 mod display;
+pub mod export;
 mod graph;
+mod html;
+mod math;
 mod protocol;
 mod source;
 
@@ -51,6 +54,8 @@ pub struct Notebook {
 
 impl Notebook {
     pub fn new(source: &str, file: &str, new_interp: fn() -> Interp) -> Self {
+        // long vectors are shortened to 24 lines, as in the REPL
+        tuar_vm::value::DISPLAY_LIMIT.store(true, std::sync::atomic::Ordering::Relaxed);
         let cells: Vec<_> = split_cells(source).into_iter().map(Cell::parse).collect();
         let graph = Graph::new(&cells);
         let outputs = cells.iter().map(|_| Output::default()).collect();
@@ -278,7 +283,7 @@ fn execute_cell(cell: &Cell, interp: &mut Interp, printed: &RefCell<Vec<u8>>) ->
     let mut output = match value {
         Ok(value) => Output {
             status: Status::Ready,
-            display: if cell.slider.is_none() && !cell.source.source.trim_end().ends_with(';') {
+            display: if cell.slider.is_none() && !tuar_vm::docshow::ends_with_semicolon(&cell.source.source) {
                 display::render(interp, &value)
             } else {
                 None

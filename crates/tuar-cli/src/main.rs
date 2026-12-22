@@ -66,6 +66,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
         Some("-h") | Some("--help") => {
             println!("usage: tuar [--profile] [file.tuar | -e code] | tuar build ... (compile to C; tuar build --help) | tuar parse file | tuar parse-check cases expected [--summary]");
             println!("       tuar notebook|dashboard file.tuar [--wasm tuar_wasm.wasm]");
+            println!("       tuar export file.tuar ... [-o dir]   (notebooks as web pages; tuar export --help)");
             println!("       tuar latex job.tuarcode | tuar latex --sty   (LaTeX documents; see tuar.sty)");
             println!("       tuar --display=auto|unicode|browser|tikz|cetz|svg|text [-e code]   (also TUAR_DISPLAY)");
             println!("Automatic plot display uses Unicode in plain terminals, browser previews in VS Code terminals, and text with redirected I/O.");
@@ -105,6 +106,7 @@ fn real_main(mut args: Vec<String>) -> i32 {
         Some("parse-check") => parse_check(&args[1..]),
         Some("build") => build(&args[1..]),
         Some("notebook" | "dashboard") => notebook::serve(&args),
+        Some("export") => notebook::export(&args[1..]),
         Some("latex") => docrun::latex(&args[1..]),
         Some(path) => {
             let src = match std::fs::read_to_string(path) {

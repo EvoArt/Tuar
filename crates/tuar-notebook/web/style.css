@@ -79,6 +79,8 @@ textarea {
 .output { display: grid; gap: .6rem; min-width: 0; overflow-wrap: anywhere; }
 .output:not(:empty) { margin-top: .65rem; }
 pre { margin: 0; font: .875rem/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* tables printed as text need their columns */
+pre.text { white-space: pre; overflow-x: auto; }
 .plot { display: block; max-width: 100%; height: auto; margin-inline: auto; }
 .scalar { font: 1.15rem var(--mono); }
 .dashboard .scalar { font-size: clamp(1.4rem, 3.4vw, 2.25rem); font-weight: 600; color: var(--accent); }
@@ -89,6 +91,23 @@ pre { margin: 0; font: .875rem/1.55 var(--mono); white-space: pre-wrap; overflow
 .markdown h1 { font-size: clamp(1.9rem, 4vw, 2.7rem); }
 .markdown code { background: #eeefe8; border-radius: 3px; padding: .12rem .24rem; font-family: var(--mono); }
 .markdown pre { padding: .65rem; background: #eeefe8; border-radius: 4px; }
+.cell > .code { background: #f3f4ed; border-radius: 5px; padding: .75rem; white-space: pre; overflow-x: auto; cursor: text; }
+.cell.markdown { background: none; border-color: transparent; padding-block: .25rem; }
+.cell.markdown:hover, .cell.markdown:focus-within { border-color: var(--line); }
+.cell.markdown .cell-head { opacity: 0; margin-bottom: 0; }
+.cell.markdown:hover .cell-head, .cell.markdown:focus-within .cell-head { opacity: 1; }
+.cell > .markdown { cursor: text; }
+.k { color: #7d2f86; } .f { color: #00578a; } .s { color: #8a4a0b; } .n { color: #00604a; }
+.c { color: #68756d; font-style: italic; } .m { color: #a03d00; }
+.markdown table { width: auto; }
+.num { text-align: right; }
+.formula { overflow-x: auto; margin: 1rem 0; }
+.aligned mtd { padding: .16em 0; text-align: left; }
+.aligned mtd:nth-child(odd) { text-align: right; padding-right: .3em; }
+.cases mtd { text-align: left; padding: .12em .6em .12em .2em; }
+.matrix mtd { padding: .1em .4em; }
+.bold { font-weight: bold; }
+blockquote { margin: 1rem 0; padding-left: 1rem; border-left: 3px solid var(--line); color: var(--muted); }
 .slider { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: .4rem .75rem; }
 .slider label { font-weight: 600; }
 .slider output, .bounds { color: var(--muted); font: .82rem var(--mono); }

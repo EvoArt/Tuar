@@ -120,6 +120,15 @@ fn function_locals(expr: &Expr, locals: &mut Names, globals: &mut Names) {
                 function_locals(&arg.args()[1], locals, globals);
             }
         }
+        // in a `@model`, `x ~ d`, `x .~ d` and `x := v` define x
+        "call" if args.len() == 3 && args[0].as_sym() == Some("~") => {
+            binding_names(&args[1], locals);
+            function_locals(&args[2], locals, globals);
+        }
+        ".~" | ":=" if args.len() == 2 => {
+            binding_names(&args[0], locals);
+            function_locals(&args[1], locals, globals);
+        }
         h if assignment(h) && !h.starts_with('.') && args.len() == 2 => {
             binding_names(&args[0], locals);
             function_locals(&args[1], locals, globals);
@@ -182,6 +191,12 @@ impl Analyzer {
     }
 
     fn parameter(&mut self, expr: &Expr, scope: &mut Scope) {
+        // `let f(x) = ...`: a function of the block's own
+        if expr.is_head("=") && expr.args().len() == 2 && callable(&expr.args()[0]).is_head("call") {
+            binding_names(callable(&expr.args()[0]).args().first().unwrap_or(&Expr::Nothing), &mut scope.locals);
+            self.function(&expr.args()[0], &expr.args()[1], scope, true);
+            return;
+        }
         match expr.head() {
             Some("parameters" | "tuple") => {
                 for arg in expr.args() {
@@ -297,6 +312,8 @@ impl Analyzer {
                 for spec in &args[1..] {
                     self.iteration(spec, &mut inner);
                 }
+                // (as `let`: what the body assigns is its own)
+                function_locals(&args[0], &mut inner.locals, &mut inner.globals);
                 self.visit(&args[0], &inner);
             }
             "let" => {
@@ -308,6 +325,8 @@ impl Analyzer {
                 } else {
                     self.parameter(&args[0], &mut inner);
                 }
+                // names the body assigns are the block's own, as a function's are
+                function_locals(&args[1], &mut inner.locals, &mut inner.globals);
                 self.visit(&args[1], &inner);
             }
             "struct" | "abstract" => {

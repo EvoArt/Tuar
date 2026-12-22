@@ -152,7 +152,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         let t = infer::infer(it, jit, &f, kinds);
         jit.ad_fusing = false;
         let t = t?;
-        if ad_defs(it, &mut f, Some(&t))? {
+        if ad_defs(it, &mut f, Some(&t))? || ad_ops(it, &mut f, &t)? {
             continue;
         }
         // direct calls of functions and closures, known values, unreachable code
@@ -256,7 +256,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             let g = match cache.get(&Rc::as_ptr(&clam)) {
                 Some(g) => g.clone(),
                 None => {
-                    let g = Rc::new(build::build(it, &clam).map_err(|e| infer::Bail(format!("{}: {}", clam.name, e.0)))?);
+                    let g = Rc::new(build::build_for(it, &clam, false, true).map_err(|e| infer::Bail(format!("{}: {}", clam.name, e.0)))?);
                     cache.insert(Rc::as_ptr(&clam), g.clone());
                     g
                 }
@@ -379,6 +379,120 @@ fn ad_defs(it: &Interp, f: &mut Func, t: Option<&Typed>) -> IResult<bool> {
             any = true;
         }
     }
+    Ok(any)
+}
+
+/// Operations that inference accepts in derivative code only, rewritten once their types are
+/// known: Bools in arithmetic as 0 and 1, the negation of an array, a Bool vector as an index,
+/// operators that are methods of a struct (`μ + σ * TDist(ν)`, `A + λ * I`), and `push!` and
+/// `append!`, which become new vectors.
+fn ad_ops(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
+    let kind = |v: V| match t.tys.get(v as usize) {
+        Some(Ty::K(k)) => Some(*k),
+        _ => None,
+    };
+    let global = |name: &str| match it.global_value(name) {
+        Some(g @ Value::Func(_)) => Ok(g.clone()),
+        _ => bail(format!("derivative code needs the global `{name}`")),
+    };
+    let scalar = |k: Kind| matches!(k, Kind::Bool | Kind::Int | Kind::Float);
+    let array = |k: Kind| matches!(k, Kind::VecF | Kind::VecI | Kind::MatF);
+    let mut any = false;
+    let mut finals = HashMap::new();
+    let mut grown = HashSet::new();
+    for b in f.rpo.clone() {
+        if !t.reach[b as usize] {
+            continue;
+        }
+        let insts = std::mem::take(&mut f.blocks[b as usize].insts);
+        let mut out = Vec::with_capacity(insts.len());
+        for mut inst in insts {
+            let line = inst.line;
+            let mut new = |f: &mut Func, out: &mut Vec<Inst>, op: Op| {
+                let v = f.new_val(None);
+                out.push(Inst::new(v, op, line));
+                v
+            };
+            let call = |f: &mut Func, g: Value, name: &str, args: Vec<V>| {
+                let site = f.ncalls;
+                f.ncalls += 1;
+                Op::Call { f: g, name: Rc::from(name), args, site, inout: false }
+            };
+            let op = match &inst.op {
+                Op::Bin(op, x, y) => match (kind(*x), kind(*y)) {
+                    (Some(p), Some(q)) if matches!(p, Kind::Struct(_)) || matches!(q, Kind::Struct(_)) => {
+                        if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Egal | BinOp::NotEgal) {
+                            None
+                        } else {
+                            Some(call(f, global(op.name())?, op.name(), vec![*x, *y]))
+                        }
+                    }
+                    (Some(p), Some(q)) if scalar(p) && scalar(q) && (p == Kind::Bool || q == Kind::Bool) && !matches!(op, BinOp::Egal | BinOp::NotEgal) => {
+                        let mut int = |f: &mut Func, v: V, k: Kind| {
+                            if k != Kind::Bool {
+                                return v;
+                            }
+                            let (one, zero) = (new(f, &mut out, Op::Const(Lit::Int(1))), new(f, &mut out, Op::Const(Lit::Int(0))));
+                            new(f, &mut out, Op::Select(v, one, zero))
+                        };
+                        let (x, y, op) = (*x, *y, *op);
+                        let (x, y) = (int(f, x, p), int(f, y, q));
+                        Some(Op::Bin(op, x, y))
+                    }
+                    _ => None,
+                },
+                Op::Neg(x) => match kind(*x) {
+                    Some(k) if array(k) => {
+                        let minus = new(f, &mut out, Op::Const(Lit::Int(-1)));
+                        Some(Op::Bcast { f: global("*")?, op: Some(BinOp::Mul), args: vec![minus, *x] })
+                    }
+                    Some(Kind::Struct(_)) => Some(call(f, global("-")?, "-", vec![*x])),
+                    _ => None,
+                },
+                Op::Index(a, idx) if matches!(kind(*a), Some(Kind::Struct(_))) => {
+                    let xs = std::iter::once(*a).chain(idx.iter().copied()).collect();
+                    Some(call(f, global("getindex")?, "getindex", xs))
+                }
+                Op::Index(a, idx) if idx.iter().any(|i| kind(*i) == Some(Kind::VecB)) => {
+                    let g = global("_ad_findall")?;
+                    let mut at = Vec::new();
+                    for i in idx {
+                        at.push(if kind(*i) == Some(Kind::VecB) {
+                            let c = call(f, g.clone(), "_ad_findall", vec![*i]);
+                            new(f, &mut out, c)
+                        } else {
+                            *i
+                        });
+                    }
+                    Some(Op::Index(*a, at))
+                }
+                // `reduce(+, x)`: an operator called as a function
+                Op::Call { f: Value::Func(fid), name, args, site, inout: false } if args.len() == 2 && matches!(t.targets.get(*site as usize), Some(Some(Target::Rt(g))) if g == fid) => {
+                    match (BinOp::from_name(name), kind(args[0]), kind(args[1])) {
+                        (Some(op), Some(p), Some(q)) if matches!(&**name, "+" | "-" | "*" | "/" | "^") && matches!((p, q), (Kind::Int | Kind::Float, Kind::Int | Kind::Float)) => Some(Op::Bin(op, args[0], args[1])),
+                        _ => None,
+                    }
+                }
+                Op::Call { name, args, inout: true, .. } if matches!(&**name, "push!" | "append!") && args.len() == 2 => {
+                    grown.insert(inst.dst);
+                    let def = if &**name == "push!" { "_ad_push" } else { "_ad_append" };
+                    Some(call(f, global(def)?, def, args.clone()))
+                }
+                Op::Final(c) if grown.contains(c) => {
+                    finals.insert(inst.dst, *c);
+                    continue;
+                }
+                _ => None,
+            };
+            if let Some(op) = op {
+                inst.op = op;
+                any = true;
+            }
+            out.push(inst);
+        }
+        f.blocks[b as usize].insts = out;
+    }
+    apply_subst(f, &finals);
     Ok(any)
 }
 

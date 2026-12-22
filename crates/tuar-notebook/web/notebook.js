@@ -147,69 +147,11 @@ function sliderInput(slider, index) {
   return group;
 }
 
-function inlineMarkdown(parent, text) {
-  const token = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g;
-  let cursor = 0;
-  for (const item of text.matchAll(token)) {
-    parent.append(text.slice(cursor, item.index));
-    const mark = item[0];
-    if (mark.startsWith("[")) {
-      const boundary = mark.indexOf("](");
-      const link = element("a", "", mark.slice(1, boundary));
-      link.href = mark.slice(boundary + 2, -1);
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      parent.append(link);
-    } else if (mark.startsWith("**")) {
-      parent.append(element("strong", "", mark.slice(2, -2)));
-    } else {
-      parent.append(element(mark.startsWith("`") ? "code" : "em", "", mark.slice(1, -1)));
-    }
-    cursor = item.index + mark.length;
-  }
-  parent.append(text.slice(cursor));
-}
-
-function markdown(source) {
-  const view = element("div", "markdown");
-  const lines = source.trim().split(/\r?\n/);
-  for (let i = 0; i < lines.length;) {
-    const line = lines[i++];
-    if (!line.trim()) continue;
-    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
-    const unordered = /^\s*[-*+]\s+(.+)$/;
-    const ordered = /^\s*\d+\.\s+(.+)$/;
-    if (heading) {
-      const head = element("h" + heading[1].length);
-      inlineMarkdown(head, heading[2]);
-      view.append(head);
-    } else if (line.startsWith("```")) {
-      const block = [];
-      while (i < lines.length && !lines[i].startsWith("```")) block.push(lines[i++]);
-      if (i < lines.length) i++;
-      view.append(element("pre", "", block.join("\n")));
-    } else if (unordered.test(line) || ordered.test(line)) {
-      const pattern = unordered.test(line) ? unordered : ordered;
-      const list = element(pattern === unordered ? "ul" : "ol");
-      let entry = pattern.exec(line);
-      while (entry) {
-        const item = element("li");
-        inlineMarkdown(item, entry[1]);
-        list.append(item);
-        entry = pattern.exec(lines[i] || "");
-        if (entry) i++;
-      }
-      view.append(list);
-    } else {
-      const paragraph = element("p");
-      let text = line;
-      while (i < lines.length && lines[i].trim() && !/^(#|```)/.test(lines[i])
-          && !unordered.test(lines[i]) && !ordered.test(lines[i])) text += " " + lines[i++];
-      inlineMarkdown(paragraph, text);
-      view.append(paragraph);
-    }
-  }
-  return view;
+// HTML that Tuar made from a cell's source (html.rs): the source's own text in it is escaped.
+function rendered(tag, className, html) {
+  const node = element(tag, className);
+  node.innerHTML = html;
+  return node;
 }
 
 function draw(display) {
@@ -220,7 +162,6 @@ function draw(display) {
     images.push(image.src);
     return image;
   }
-  if (display.kind === "markdown") return markdown(display.text);
   if (display.kind === "scalar") return element("div", "scalar", display.text);
   if (display.kind === "table") {
     const wrapper = element("div", "table-scroll");
@@ -243,7 +184,7 @@ function draw(display) {
     wrapper.append(table);
     return wrapper;
   }
-  return element("pre", "", display.text);
+  return element("pre", "text", display.text);
 }
 
 function cellCard(cell, i) {
@@ -267,25 +208,60 @@ function cellCard(cell, i) {
     editor.setAttribute("aria-label", type + " source");
     editor.spellcheck = false;
     editor.value = drafts.get(i) ?? cell.source;
-    editor.rows = Math.min(14, Math.max(2, editor.value.trimEnd().split("\n").length));
+    editor.rows = Math.min(40, Math.max(2, editor.value.trimEnd().split("\n").length));
     editor.addEventListener("input", () => {
       if (editor.value === cell.source) drafts.delete(i); else drafts.set(i, editor.value);
+      editor.rows = Math.min(40, Math.max(2, editor.value.split("\n").length));
       label.textContent = type + hint();
     });
-    editor.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+    // the cell as it reads; a click or Enter opens it for editing
+    const view = cell.kind === "markdown" ? rendered("div", "markdown", cell.html) : rendered("pre", "code", cell.html);
+    view.tabIndex = 0;
+    view.setAttribute("role", "button");
+    view.setAttribute("aria-label", "Edit " + type.toLowerCase());
+    const edit = () => {
+      if (busy) return;
+      view.hidden = true;
+      editor.hidden = false;
+      editor.focus();
+    };
+    view.addEventListener("click", (event) => {
+      if (!event.target.closest("a") && !String(getSelection())) edit();
+    });
+    view.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && event.target === view) {
         event.preventDefault();
-        runCell(i);
+        edit();
       }
     });
-    card.append(header, editor);
+    editor.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey || event.shiftKey)) {
+        event.preventDefault();
+        runCell(i);
+      } else if (event.key === "Escape" && !drafts.has(i)) {
+        editor.hidden = true;
+        view.hidden = false;
+        view.focus();
+      } else if (event.key === "Tab" && !event.shiftKey) {
+        event.preventDefault();
+        editor.setRangeText("    ", editor.selectionStart, editor.selectionEnd, "end");
+        editor.dispatchEvent(new Event("input"));
+      }
+    });
+    const editing = drafts.has(i) || !cell.source.trim();
+    view.hidden = editing;
+    editor.hidden = !editing;
+    card.classList.add(cell.kind);
+    card.append(header, view, editor);
   }
   const output = element("div", "output");
   if (dashboard && cell.status === "stale") output.append(element("p", "cell-label", "Stale"));
   if (cell.slider && !dashboard) output.append(sliderInput(cell.slider, i));
-  if (cell.printed) output.append(element("pre", "", cell.printed));
+  if (cell.printed) output.append(element("pre", "text", cell.printed));
   if (cell.error) output.append(element("pre", "error", cell.error));
-  if (cell.display) {
+  if (cell.display?.kind === "markdown") {
+    if (dashboard) output.append(rendered("div", "markdown", cell.html));
+  } else if (cell.display) {
     if (dashboard && cell.display.kind === "scalar") {
       const name = /(?:^|\n)\s*([\p{L}_][\p{L}\p{N}_]*)\s*(?:=[^=\n].*|\n*)$/u.exec(cell.source.trimEnd());
       if (name) output.append(element("span", "cell-label", name[1].replaceAll("_", " ")));

@@ -80,3 +80,188 @@ function _ad_softmax(v)
     e = exp.(v .- m)
     e ./ sum(e)
 end
+
+# Joining, cutting and rearranging arrays. A call of the built-in is replaced by name, whatever
+# its arguments are (`AD_BUILD` in crates/tuar-jit/src/build.rs), so these cover integers too:
+# an index vector stays one.
+_ad_buffer(::Vector{Int}, ::Vector{Int}, n) = zeros(Int, n)
+_ad_buffer(a, b, n) = zeros(n)
+_ad_column(x::Real) = [x]
+_ad_column(x::AbstractVector) = x
+_ad_vcat(a) = _ad_column(a)
+_ad_vcat(a::AbstractMatrix) = a
+_ad_vcat(a, b) = _ad_join(_ad_column(a), _ad_column(b))
+function _ad_vcat(a::AbstractMatrix, b::AbstractMatrix)
+    m = size(a, 1)
+    y = zeros(m + size(b, 1), size(a, 2))
+    for j in 1:size(a, 2)
+        for i in 1:m
+            y[i, j] = a[i, j]
+        end
+        for i in 1:size(b, 1)
+            y[m + i, j] = b[i, j]
+        end
+    end
+    y
+end
+_ad_vcat(a, b, c) = _ad_vcat(_ad_vcat(a, b), c)
+_ad_vcat(a, b, c, d) = _ad_vcat(_ad_vcat(a, b), _ad_vcat(c, d))
+_ad_vcat(a, b, c, d, e) = _ad_vcat(_ad_vcat(a, b, c, d), e)
+_ad_vcat(a, b, c, d, e, f) = _ad_vcat(_ad_vcat(a, b, c, d), _ad_vcat(e, f))
+_ad_vcat(a, b, c, d, e, f, g) = _ad_vcat(_ad_vcat(a, b, c, d), _ad_vcat(e, f, g))
+_ad_vcat(a, b, c, d, e, f, g, h) = _ad_vcat(_ad_vcat(a, b, c, d), _ad_vcat(e, f, g, h))
+function _ad_join(a::AbstractVector, b::AbstractVector)
+    m = length(a)
+    y = _ad_buffer(a, b, m + length(b))
+    for i in 1:m
+        y[i] = a[i]
+    end
+    for i in 1:length(b)
+        y[m + i] = b[i]
+    end
+    y
+end
+
+_ad_grid(x::Real) = fill(float(x), 1, 1)
+function _ad_grid(x::AbstractVector)
+    y = zeros(length(x), 1)
+    for i in 1:length(x)
+        y[i, 1] = x[i]
+    end
+    y
+end
+_ad_grid(x::AbstractMatrix) = x
+_ad_hcat(a) = _ad_grid(a)
+function _ad_hcat(a, b)
+    p = _ad_grid(a)
+    q = _ad_grid(b)
+    m = size(p, 1)
+    n = size(p, 2)
+    y = zeros(m, n + size(q, 2))
+    for j in 1:n, i in 1:m
+        y[i, j] = p[i, j]
+    end
+    for j in 1:size(q, 2), i in 1:m
+        y[i, n + j] = q[i, j]
+    end
+    y
+end
+_ad_hcat(a, b, c) = _ad_hcat(_ad_hcat(a, b), c)
+_ad_hcat(a, b, c, d) = _ad_hcat(_ad_hcat(a, b), _ad_hcat(c, d))
+_ad_hcat(a, b, c, d, e) = _ad_hcat(_ad_hcat(a, b, c, d), e)
+_ad_hcat(a, b, c, d, e, f) = _ad_hcat(_ad_hcat(a, b, c, d), _ad_hcat(e, f))
+
+_ad_colon(a, b) = [k for k in a:b]
+_ad_colon(a, s, b) = [a + (k - 1) * s for k in 1:max(0, div(b - a, s) + 1)]
+_ad_head(v, n) = v[_ad_colon(1, n)]
+_ad_diff(v::AbstractVector) = [v[i + 1] - v[i] for i in 1:(length(v) - 1)]
+_ad_reverse(v::AbstractVector) = v[_ad_colon(length(v), -1, 1)]
+_ad_sort(v::AbstractVector) = v[sortperm(v)]
+_ad_repeat(v::AbstractVector, k) = v[[(i - 1) % length(v) + 1 for i in 1:(k * length(v))]]
+_ad_repeat(v::AbstractMatrix, k) = _ad_repeat(v, k, 1)
+function _ad_repeat(v, k, l)
+    p = _ad_grid(v)
+    m = size(p, 1)
+    n = size(p, 2)
+    y = zeros(m * k, n * l)
+    for j in 1:(n * l), i in 1:(m * k)
+        y[i, j] = p[(i - 1) % m + 1, (j - 1) % n + 1]
+    end
+    y
+end
+function _ad_reshape(v, m, n)
+    y = zeros(m, n)
+    for j in 1:n, i in 1:m
+        y[i, j] = v[i + (j - 1) * m]
+    end
+    y
+end
+_ad_reshape(v, n) = [v[i] for i in 1:n]
+_ad_push(v, x) = _ad_join(v, [x])
+_ad_append(v, x) = _ad_join(v, _ad_column(x))
+function _ad_findall(b)
+    n = 0
+    for i in 1:length(b)
+        if b[i]
+            n += 1
+        end
+    end
+    y = zeros(Int, n)
+    k = 0
+    for i in 1:length(b)
+        if b[i]
+            k += 1
+            y[k] = i
+        end
+    end
+    y
+end
+# `v[at] .= x`
+function _ad_setat(v, at, x::Real)
+    y = copy(v)
+    for k in 1:length(at)
+        y[at[k]] = x
+    end
+    y
+end
+function _ad_setat(v, at, x::AbstractVector)
+    y = copy(v)
+    for k in 1:length(at)
+        y[at[k]] = x[k]
+    end
+    y
+end
+
+# `I` (LinearAlgebra's takes a Bool or a number of any type, which compiled code does not)
+struct _AdScaling
+    λ::Float64
+end
+const _ad_I = _AdScaling(1.0)
+*(x::Real, J::_AdScaling) = _AdScaling(x * J.λ)
+*(J::_AdScaling, x::Real) = _AdScaling(x * J.λ)
+*(A::AbstractMatrix, J::_AdScaling) = A .* J.λ
+*(J::_AdScaling, A::AbstractMatrix) = A .* J.λ
+/(J::_AdScaling, x::Real) = _AdScaling(J.λ / x)
+-(J::_AdScaling) = _AdScaling(-J.λ)
++(A::AbstractMatrix, J::_AdScaling) = _ad_diagonal(A, 1.0, J.λ)
++(J::_AdScaling, A::AbstractMatrix) = _ad_diagonal(A, 1.0, J.λ)
+-(A::AbstractMatrix, J::_AdScaling) = _ad_diagonal(A, 1.0, -J.λ)
+-(J::_AdScaling, A::AbstractMatrix) = _ad_diagonal(A, -1.0, J.λ)
+function _ad_diagonal(A, s, λ)
+    m = size(A, 1)
+    y = zeros(m, m)
+    for j in 1:m, i in 1:m
+        y[i, j] = s * A[i, j]
+    end
+    for i in 1:m
+        y[i, i] += λ
+    end
+    y
+end
+_ad_eye(n) = _ad_eye(n, n)
+function _ad_eye(m, n)
+    y = zeros(m, n)
+    for i in 1:min(m, n)
+        y[i, i] = 1.0
+    end
+    y
+end
+_ad_map(f, v) = [f(x) for x in v]
+_ad_map(f, u, v) = [f(u[i], v[i]) for i in 1:min(length(u), length(v))]
+function _ad_reduce(f, v)
+    s = v[1]
+    for i in 2:length(v)
+        s = f(s, v[i])
+    end
+    s
+end
+function _ad_accumulate(f, v)
+    y = zeros(length(v))
+    s = float(v[1])
+    y[1] = s
+    for i in 2:length(v)
+        s = f(s, v[i])
+        y[i] = s
+    end
+    y
+end

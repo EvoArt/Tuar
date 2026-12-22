@@ -93,6 +93,9 @@ pub(crate) enum Format {
     Tikz,
     Cetz,
     Unicode,
+    /// written by `plotraster`, as bytes
+    Pdf,
+    Png,
 }
 
 /// A rendered plot: its size in pixels, the title for SVG's <title>, a hash for SVG clip ids.
@@ -110,6 +113,7 @@ pub(crate) fn write(d: Doc, f: Format) -> String {
         Format::Tikz => tikz(&d),
         Format::Cetz => cetz(Doc { ops: clip_ops(d.ops), ..d }),
         Format::Unicode => crate::plotterm::write(d),
+        Format::Pdf | Format::Png => unreachable!("not a text format"),
     }
 }
 

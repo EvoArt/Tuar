@@ -169,3 +169,38 @@ fn sliders_can_include_zero_and_negative_values() {
     notebook.set_slider(0, 0).unwrap();
     assert_eq!(scalar(&notebook, 1), Some("0"));
 }
+
+#[test]
+fn let_blocks_and_models_keep_their_names_to_themselves() {
+    let tree = parse_toplevel("let p = plot(x), q = 2\n  for i in 1:3\n    p = lines(p, y)\n  end\n  g(t) = t + q\n  p\nend\n@model function m(w)\n  a ~ Normal(0, s)\n  b .~ Normal.(a, 1)\n  c := a + offset\nend\n(mean = 1, total = z)\n").unwrap();
+    let names = analyze(&tree);
+    assert_eq!(names.writes.iter().map(String::as_str).collect::<Vec<_>>(), ["m"]);
+    for name in ["x", "y", "s", "offset", "z"] {
+        assert!(names.reads.contains(name), "missing read: {name}");
+    }
+    for name in ["p", "q", "i", "t", "g", "a", "b", "c", "w"] {
+        assert!(!names.reads.contains(name), "local leaked: {name}");
+    }
+}
+
+#[test]
+fn trailing_comment_after_a_semicolon_hides_the_value() {
+    let mut notebook = open("# %%\nx = 41;    # the answer, nearly\n# %%\nx + 1\n");
+    notebook.run_all();
+    assert!(notebook.cells().next().unwrap().2.display.is_none());
+    assert_eq!(scalar(&notebook, 1), Some("42"));
+}
+
+#[test]
+fn exports_a_page_with_maths_tables_and_folded_code() {
+    use tuar_notebook::export::{Site, notebook_page};
+    let source = "# %% [markdown]\n# A & B\n\n$\\alpha_i \\sim \\text{Normal}(0, 1)$ and <b>.\n# %%\n#| fold: Data\nx = 1 < 2;\n# %%\n#| echo: false\nx\n";
+    let mut notebook = open(source);
+    notebook.run_all();
+    let page = notebook_page(&notebook, "a.html", "a.tuar");
+    assert!(page.errors.is_empty());
+    let html = Site { title: "A".into(), repository: None }.html(&[page], 0);
+    for part in ["<math", "A &amp; B", "&lt;b&gt;", "<details", "Data"] {
+        assert!(html.contains(part), "missing {part}");
+    }
+}

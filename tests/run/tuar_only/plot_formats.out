@@ -5,5 +5,5 @@ true true true
 svg true
 tex true
 typ true
-ArgumentError: savefig: the file name must end in .svg, .tex or .typ
+ArgumentError: savefig: the file name must end in .svg, .pdf, .png, .tex or .typ
 ArgumentError: width must be a number of points or a length such as "12cm"

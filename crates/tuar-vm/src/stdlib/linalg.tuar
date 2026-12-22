@@ -15,6 +15,7 @@ end
 const I = UniformScaling(true)
 Base.show(io::IO, J::UniformScaling) = print(io, "UniformScaling{", typeof(J.λ), "}(", J.λ, ")")
 _show_plain(io, J::UniformScaling) = print(io, "UniformScaling{", typeof(J.λ), "}\n", J.λ, "*I")
+(J::UniformScaling)(n::Integer) = Diagonal(fill(J.λ, n))
 getindex(J::UniformScaling, i::Integer, j::Integer) = i == j ? J.λ : zero(J.λ)
 
 *(x::Number, J::UniformScaling) = UniformScaling(x * J.λ)
@@ -82,15 +83,12 @@ function cholesky(A::AbstractMatrix)
 end
 cholesky(C::Cholesky) = C
 # The lower (`lower`) or upper factor, from factors stored in the lower (`stored_lower`) or the
-# upper triangle. Plain loops with index arithmetic only, which the AD follows.
+# upper triangle.
 function _chol_factor(A, stored_lower::Bool, lower::Bool)
-    n = size(A, 1)
-    T = zeros(n, n)
-    for j in 1:n, i in j:n
-        # entry (i, j) of L is L's own (i, j) or U's (j, i)
-        T[ifelse(lower, i, j), ifelse(lower, j, i)] = A[ifelse(stored_lower, i, j), ifelse(stored_lower, j, i)]
+    if stored_lower
+        return lower ? tril(A) : permutedims(tril(A))
     end
-    return copy(T)
+    return lower ? permutedims(triu(A)) : triu(A)
 end
 function getproperty(C::Cholesky, d::Symbol)
     if d === :U

@@ -754,7 +754,18 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
                 };
             }
             if args.len() == 1 {
-                let v = args.pop().unwrap();
+                let mut v = args.pop().unwrap();
+                // a method `Array(x::MyType)`
+                if let (Value::Struct(_), Some(f)) = (&v, it.builtin_id("#toarray")) {
+                    if it.dispatch_types(f, &[type_of_simple(&v)]).is_some() {
+                        return it.call_value(&Value::Func(f), &mut vec![v], &[]);
+                    }
+                }
+                // `Matrix(df)`: a data frame's columns side by side
+                if matches!(&v, Value::Struct(st) if &*it.types.structs[st.def as usize].name == "DataFrame") && matches!(nd, None | Some(2)) {
+                    it.load_stdlib_name("_df_matrix").map_err(|e| Ctrl::Err(Box::new(e)))?;
+                    v = it.call_global("_df_matrix", &mut vec![v])?;
+                }
                 return match e {
                     Some(e) => convert_to(it, &Type::Array(Some(e.clone()), *nd), v),
                     None => collect(it, &mut vec![v], &[]),
@@ -1138,6 +1149,22 @@ fn b_colon(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             return Err(it.err("ArgumentError: step cannot be zero"));
         }
         return Ok(Value::Range(Rc::new(Range::int(start.as_i64().unwrap(), s, stop.as_i64().unwrap()))));
+    }
+    // characters: a vector, as Tuar's ranges hold numbers only
+    if let (Value::Char(from), Value::Char(to)) = (start, stop) {
+        let by = match step {
+            Some(s) => to_i64(it, s)?,
+            None => 1,
+        };
+        if by == 0 {
+            return Err(it.err("ArgumentError: step cannot be zero"));
+        }
+        let codes = Range::int(*from as i64, by, *to as i64);
+        let chars: Vec<Value> = (0..codes.len())
+            .filter_map(|i| codes.get(i).as_i64().and_then(|c| char::from_u32(c as u32)).map(Value::Char))
+            .collect();
+        let n = chars.len();
+        return Ok(Value::arr(typed_array(it, &Type::Char, chars, vec![n])?));
     }
     let a0 = to_f64(it, start)?;
     let b0 = to_f64(it, stop)?;
@@ -2434,6 +2461,14 @@ fn b_length(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }))
 }
 
+fn b_codeunits(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "codeunits", a, 1, 1)?;
+    let Value::Str(s) = &a[0] else { return Err(no_method(it, "codeunits", a)) };
+    let bytes: Vec<Value> = s.bytes().map(|b| Value::Fix(Bits::new(b as u128), IW::U8)).collect();
+    let n = bytes.len();
+    Ok(Value::arr(typed_array(it, &Type::Fix(IW::U8), bytes, vec![n])?))
+}
+
 fn b_ncodeunits(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     match a.as_slice() {
         [Value::Str(s)] => Ok(Value::Int(s.len() as i64)),
@@ -3623,6 +3658,15 @@ fn b_reduce(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         return Ok(Value::arr(Array::from_values(out, dims)));
     }
     let vals = values_of(it, &a[1])?;
+    // `reduce(hcat, xs)` and `reduce(vcat, xs)` join arrays in one go, as in Julia: pairwise, each
+    // step would copy everything joined so far
+    if let (Value::Func(fid), true) = (&f, kw.is_empty() && !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Arr(_)))) {
+        match &*it.fns[*fid as usize].name {
+            "hcat" => return hcat_values(it, vals),
+            "vcat" => return vcat_values(it, vals),
+            _ => {}
+        }
+    }
     let mut acc = kwarg(kw, "init").cloned();
     for v in vals {
         acc = Some(match acc {
@@ -3780,6 +3824,20 @@ fn b_isempty(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     match b_length(it, a, &[])? {
         Value::Int(n) => Ok(Value::Bool(n == 0)),
         _ => Ok(Value::Bool(false)),
+    }
+}
+
+fn b_step(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "step", a, 1, 1)?;
+    match &a[0] {
+        Value::Range(r) => Ok(match **r {
+            Range::Int { step, .. } => Value::Int(step),
+            Range::Float { step, .. } => Value::Float(step),
+        }),
+        x => {
+            let t = it.types.type_name(&type_of_simple(x));
+            Err(it.err(format!("MethodError: no method matching step(::{t})")))
+        }
     }
 }
 
@@ -5180,8 +5238,24 @@ fn b_repeat(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         let m = out.len();
         return Ok(Value::arr(typed_array(it, &et, out, vec![m])?));
     }
-    nargs(it, "repeat", a, 2, 2)?;
+    nargs(it, "repeat", a, 2, 3)?;
     let n = to_i64(it, &a[1])?.max(0) as usize;
+    // `repeat(A, m[, n])` tiles a matrix, or a vector into a matrix
+    if let Value::Arr(x) = &a[0] {
+        if x.dims.len() == 2 || a.len() == 3 {
+            let x = x.clone();
+            let across = if a.len() == 3 { to_i64(it, &a[2])?.max(0) as usize } else { 1 };
+            let (rows, cols) = (x.dims[0], x.dims.get(1).copied().unwrap_or(1));
+            let mut out = Vec::with_capacity(rows * n * cols * across);
+            for j in (0..across).flat_map(|_| 0..cols) {
+                for i in (0..n).flat_map(|_| 0..rows) {
+                    out.push(x.get(i + j * rows));
+                }
+            }
+            return Ok(Value::arr(typed_array(it, &x.eltype(), out, vec![rows * n, cols * across])?));
+        }
+    }
+    nargs(it, "repeat", a, 2, 2)?;
     match &a[0] {
         Value::Str(s) => Ok(Value::str(&s.repeat(n))),
         Value::Char(c) => Ok(Value::str(&c.to_string().repeat(n))),
@@ -5515,6 +5589,7 @@ pub fn register(it: &mut Interp) {
         ("show", b_show),
         ("display", b_display),
         ("_plot_svg", crate::plot::b_svg),
+        ("_plot_file", crate::plot::b_plot_file),
         ("string", b_string),
         ("repr", b_repr),
         ("take!", b_take),
@@ -5553,6 +5628,7 @@ pub fn register(it: &mut Interp) {
         ("exit", b_exit),
         ("length", b_length),
         ("ncodeunits", b_ncodeunits),
+        ("_codeunits", b_codeunits),
         ("nextind", b_nextind),
         ("prevind", b_prevind),
         ("thisind", b_thisind),
@@ -5633,6 +5709,7 @@ pub fn register(it: &mut Interp) {
         ("∈", b_in),
         ("isempty", b_isempty),
         ("first", b_first),
+        ("_rangestep", b_step),
         ("last", b_last),
         ("unique", b_unique),
         ("_levelcodes", b_levelcodes),

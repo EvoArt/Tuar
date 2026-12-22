@@ -34,6 +34,10 @@ pub(crate) fn render(interp: &mut Interp, value: &Value) -> Option<Display> {
         },
         _ => {}
     }
+    // a package's figure
+    if let Ok(Some(svg)) = tuar_vm::builtins::show_svg(interp, value) {
+        return Some(Display::Svg(svg));
+    }
     let text = tuar_vm::builtins::display_string(interp, value)
         .unwrap_or_else(|_| interp.types.show(value));
     if matches!(value, Value::Int(_) | Value::Float(_) | Value::Bool(_)) {
@@ -76,6 +80,8 @@ fn table(interp: &Interp, fields: &[Value]) -> Option<Display> {
             }
             match column.get(row) {
                 Value::Str(text) => text.chars().take(500).collect(),
+                // 6 significant digits, as Julia prints data frames
+                Value::Float(x) => tuar_syntax::fmt::fmt_float_compact(x),
                 value => interp.types.show(&value).chars().take(500).collect(),
             }
         }).collect()

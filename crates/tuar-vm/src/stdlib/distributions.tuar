@@ -583,6 +583,141 @@ ccdf(d::Cauchy, x::Real) = _invπ * atan(d.μ - x, d.σ) + 0.5
 quantile(d::Cauchy, p::Real) = d.μ + d.σ * tan(π * (p - 0.5))
 cquantile(d::Cauchy, p::Real) = d.μ + d.σ * tan(π * (0.5 - p))
 
+# The half-Cauchy, and any other Cauchy cut off below
+struct TruncatedCauchy <: ContinuousUnivariateDistribution
+    μ::Float64
+    σ::Float64
+    lower::Float64
+    logmass::Float64
+end
+
+"""
+    truncated(d::Cauchy; lower)
+
+The Cauchy distribution conditioned on a draw being at least `lower`. `truncated(Cauchy(0, s); lower = 0)`
+is the half-Cauchy.
+"""
+truncated(d::Cauchy; lower::Real) = truncated(d, lower)
+function truncated(d::Cauchy, lower::Real)
+    _check_dom(isfinite(lower), "truncated Cauchy", float(lower), "lower must be finite")
+    return TruncatedCauchy(d.μ, d.σ, lower, log(_invπ * atan(d.μ - lower, d.σ) + 0.5))
+end
+Base.show(io::IO, d::TruncatedCauchy) = print(io, "Truncated(Cauchy{Float64}(μ=", d.μ, ", σ=", d.σ, "); lower=", d.lower, ")")
+minimum(d::TruncatedCauchy) = d.lower
+maximum(d::TruncatedCauchy) = Inf
+mode(d::TruncatedCauchy) = max(d.μ, d.lower)
+mean(d::TruncatedCauchy) = Inf
+median(d::TruncatedCauchy) = quantile(d, 0.5)
+logpdf(d::TruncatedCauchy, x::Real) = x < d.lower ? -Inf : -(_log1psq((x - d.μ) / d.σ) + _logπ + log(d.σ)) - d.logmass
+pdf(d::TruncatedCauchy, x::Real) = exp(logpdf(d, x))
+ccdf(d::TruncatedCauchy, x::Real) = x <= d.lower ? 1.0 : (_invπ * atan(d.μ - x, d.σ) + 0.5) * exp(-d.logmass)
+cdf(d::TruncatedCauchy, x::Real) = 1 - ccdf(d, x)
+quantile(d::TruncatedCauchy, p::Real) = max(d.lower, d.μ + d.σ * tan(π * (0.5 - (1 - p) * exp(d.logmass))))
+rand(rng::AbstractRNG, d::TruncatedCauchy) = quantile(d, rand(rng))
+
+# ------------------------------------------------------------------ truncated on either side
+
+# Any of these distributions between two bounds. One struct of numbers for all of them, so that
+# compiled and derivative code can hold it: `kind` says which, `a`, `b` and `c` are its parameters.
+struct Truncated <: ContinuousUnivariateDistribution
+    kind::Int
+    a::Float64
+    b::Float64
+    c::Float64
+    lower::Float64
+    upper::Float64
+    lcdf::Float64
+    logmass::Float64
+end
+_trunc_parts(d::Normal) = (1, d.μ, d.σ, 0.0)
+_trunc_parts(d::Cauchy) = (2, d.μ, d.σ, 0.0)
+_trunc_parts(d::TDist) = (3, 0.0, 1.0, d.ν)
+_trunc_parts(d::LocationScale) = (3, d.μ, d.σ, d.ν)
+_trunc_parts(d::Exponential) = (4, d.θ, 0.0, 0.0)
+_trunc_parts(d::Gamma) = (5, d.α, d.θ, 0.0)
+_trunc_parts(d::LogNormal) = (6, d.μ, d.σ, 0.0)
+_trunc_parts(d) = throw(ArgumentError("truncated is not available for " * string(typeof(d))))
+
+"""
+    truncated(d; lower, upper), truncated(d, lower, upper)
+
+The distribution `d` conditioned on a draw lying between `lower` and `upper`; leave either out (or
+give `nothing`) for no bound on that side.
+"""
+function truncated(d::ContinuousUnivariateDistribution, lower, upper)
+    l = lower === nothing ? -Inf : float(lower)
+    u = upper === nothing ? Inf : float(upper)
+    _check_dom(l < u, "truncated", l, "lower < upper")
+    kind, a, b, c = _trunc_parts(d)
+    # differences of tail probabilities are exact in the tail they are taken in
+    mass = cdf(d, l) > 0.5 ? ccdf(d, l) - ccdf(d, u) : cdf(d, u) - cdf(d, l)
+    return Truncated(kind, a, b, c, l, u, cdf(d, l), log(mass))
+end
+truncated(d::ContinuousUnivariateDistribution, lower::Real) = truncated(d, lower, nothing)
+truncated(d::ContinuousUnivariateDistribution; lower = nothing, upper = nothing) = truncated(d, lower, upper)
+_trunc_whole(d::Truncated) = d.kind == 1 ? Normal(d.a, d.b) : d.kind == 2 ? Cauchy(d.a, d.b) : d.kind == 3 ? LocationScale(d.a, d.b, d.c) :
+                             d.kind == 4 ? Exponential(d.a) : d.kind == 5 ? Gamma(d.a, d.b) : LogNormal(d.a, d.b)
+function Base.show(io::IO, d::Truncated)
+    print(io, "Truncated(", _trunc_whole(d))
+    print(io, d.lower == -Inf ? "; " : "; lower=" * string(d.lower), d.lower > -Inf && d.upper < Inf ? ", " : "")
+    print(io, d.upper == Inf ? "" : "upper=" * string(d.upper), ")")
+end
+minimum(d::Truncated) = d.kind >= 4 ? max(0.0, d.lower) : d.lower
+maximum(d::Truncated) = d.upper
+insupport(d::Truncated, x::Real) = minimum(d) <= x <= d.upper
+function _trunc_logpdf(d::Truncated, x::Real)
+    d.kind == 1 && return normlogpdf(d.a, d.b, x)
+    d.kind == 2 && return -(_log1psq((x - d.a) / d.b) + _logπ + log(d.b))
+    d.kind == 3 && return tdistlogpdf(d.c, (x - d.a) / d.b) - log(d.b)
+    d.kind == 4 && return -x / d.a - log(d.a)
+    d.kind == 5 && return gammalogpdf(d.a, d.b, x)
+    return normlogpdf(d.a, d.b, log(x)) - log(x)
+end
+logpdf(d::Truncated, x::Real) = d.lower <= x <= d.upper ? _trunc_logpdf(d, x) - d.logmass : -Inf
+pdf(d::Truncated, x::Real) = exp(logpdf(d, x))
+cdf(d::Truncated, x::Real) = x <= d.lower ? 0.0 : x >= d.upper ? 1.0 : (cdf(_trunc_whole(d), x) - d.lcdf) * exp(-d.logmass)
+ccdf(d::Truncated, x::Real) = 1 - cdf(d, x)
+quantile(d::Truncated, p::Real) = clamp(quantile(_trunc_whole(d), d.lcdf + p * exp(d.logmass)), d.lower, d.upper)
+median(d::Truncated) = quantile(d, 0.5)
+rand(rng::AbstractRNG, d::Truncated) = quantile(d, rand(rng))
+
+# ------------------------------------------------------------------------------- ordered logit
+
+"""
+    OrderedLogistic(η, cutpoints)
+
+Ratings `1:K` for `K - 1` increasing cutpoints: `log(P(k or below) / P(above k)) = cutpoints[k] - η`.
+"""
+struct OrderedLogistic <: DiscreteUnivariateDistribution
+    η::Float64
+    cutpoints::Vector{Float64}
+end
+Base.show(io::IO, d::OrderedLogistic) = print(io, "OrderedLogistic(η=", d.η, ", cutpoints=", d.cutpoints, ")")
+params(d::OrderedLogistic) = (d.η, d.cutpoints)
+minimum(d::OrderedLogistic) = 1
+maximum(d::OrderedLogistic) = length(d.cutpoints) + 1
+insupport(d::OrderedLogistic, x::Real) = isinteger(x) && 1 <= x <= length(d.cutpoints) + 1
+function logpdf(d::OrderedLogistic, k::Integer)
+    n = length(d.cutpoints)
+    (k < 1 || k > n + 1) && return -Inf
+    k == 1 && return -log1pexp(d.η - d.cutpoints[1])
+    k == n + 1 && return -log1pexp(d.cutpoints[n] - d.η)
+    # log(σ(b) - σ(a)) with a < b: no difference of numbers close to each other
+    a, b = d.cutpoints[k - 1] - d.η, d.cutpoints[k] - d.η
+    return b + log(-expm1(a - b)) - log1pexp(a) - log1pexp(b)
+end
+logpdf(d::OrderedLogistic, k::Real) = insupport(d, k) ? logpdf(d, Int(k)) : -Inf
+pdf(d::OrderedLogistic, k::Real) = exp(logpdf(d, k))
+cdf(d::OrderedLogistic, k::Real) = k < 1 ? 0.0 : k > length(d.cutpoints) ? 1.0 : logistic(d.cutpoints[floor(Int, k)] - d.η)
+function quantile(d::OrderedLogistic, p::Real)
+    for k in eachindex(d.cutpoints)
+        p <= cdf(d, k) && return k
+    end
+    return length(d.cutpoints) + 1
+end
+mean(d::OrderedLogistic) = sum(k * pdf(d, k) for k in 1:maximum(d))
+rand(rng::AbstractRNG, d::OrderedLogistic) = quantile(d, rand(rng))
+
 # -------------------------------------------------------------------------------------- Chisq
 
 struct Chisq <: ContinuousUnivariateDistribution
@@ -610,6 +745,55 @@ logccdf(d::Chisq, x::Real) = gammalogccdf(d.ν / 2, 2.0, x)
 quantile(d::Chisq, p::Real) = gammainvcdf(d.ν / 2, 2.0, p)
 cquantile(d::Chisq, p::Real) = gammainvccdf(d.ν / 2, 2.0, p)
 rand(rng::AbstractRNG, d::Chisq) = _rand_gamma(rng, d.ν / 2, 2.0)
+
+# --------------------------------------------------------------- shifted and scaled Student's t
+
+"""
+    LocationScale(μ, σ, TDist(ν)), μ + σ * TDist(ν)
+
+Student's t with location `μ` and scale `σ`.
+"""
+struct LocationScale <: ContinuousUnivariateDistribution
+    μ::Float64
+    σ::Float64
+    ν::Float64
+    function LocationScale(μ::Real, σ::Real, ν::Real)
+        _check_dom(σ > 0, "LocationScale", float(σ), "σ > zero(σ)")
+        new(μ, σ, ν)
+    end
+end
+LocationScale(μ::Real, σ::Real, d::TDist) = LocationScale(μ, σ, d.ν)
+LocationScale(μ::Real, σ::Real, d::Normal) = Normal(μ + σ * d.μ, σ * d.σ)
+LocationScale(μ::Real, σ::Real, d::Cauchy) = Cauchy(μ + σ * d.μ, σ * d.σ)
+*(σ::Real, d::TDist) = LocationScale(0.0, abs(σ), d.ν)
+*(d::TDist, σ::Real) = LocationScale(0.0, abs(σ), d.ν)
++(μ::Real, d::TDist) = LocationScale(μ, 1.0, d.ν)
++(d::TDist, μ::Real) = LocationScale(μ, 1.0, d.ν)
+*(σ::Real, d::LocationScale) = LocationScale(σ * d.μ, abs(σ) * d.σ, d.ν)
++(μ::Real, d::LocationScale) = LocationScale(μ + d.μ, d.σ, d.ν)
++(d::LocationScale, μ::Real) = LocationScale(μ + d.μ, d.σ, d.ν)
+*(σ::Real, d::Normal) = Normal(σ * d.μ, abs(σ) * d.σ)
++(μ::Real, d::Normal) = Normal(μ + d.μ, d.σ)
++(d::Normal, μ::Real) = Normal(μ + d.μ, d.σ)
+*(σ::Real, d::Cauchy) = Cauchy(σ * d.μ, abs(σ) * d.σ)
++(μ::Real, d::Cauchy) = Cauchy(μ + d.μ, d.σ)
++(d::Cauchy, μ::Real) = Cauchy(μ + d.μ, d.σ)
+Base.show(io::IO, d::LocationScale) = print(io, "LocationScale(μ=", d.μ, ", σ=", d.σ, ", TDist{Float64}(ν=", d.ν, "))")
+params(d::LocationScale) = (d.μ, d.σ, TDist(d.ν))
+location(d::LocationScale) = d.μ
+scale(d::LocationScale) = d.σ
+mean(d::LocationScale) = d.ν > 1 ? d.μ : NaN
+median(d::LocationScale) = d.μ
+mode(d::LocationScale) = d.μ
+var(d::LocationScale) = d.σ^2 * var(TDist(d.ν))
+minimum(d::LocationScale) = -Inf
+maximum(d::LocationScale) = Inf
+logpdf(d::LocationScale, x::Real) = tdistlogpdf(d.ν, (x - d.μ) / d.σ) - log(d.σ)
+pdf(d::LocationScale, x::Real) = exp(logpdf(d, x))
+cdf(d::LocationScale, x::Real) = cdf(TDist(d.ν), (x - d.μ) / d.σ)
+ccdf(d::LocationScale, x::Real) = ccdf(TDist(d.ν), (x - d.μ) / d.σ)
+quantile(d::LocationScale, p::Real) = d.μ + d.σ * quantile(TDist(d.ν), p)
+rand(rng::AbstractRNG, d::LocationScale) = d.μ + d.σ * rand(rng, TDist(d.ν))
 
 # -------------------------------------------------------------------------------------- TDist
 
@@ -1916,3 +2100,9 @@ function quantile(d::Categorical, q::Real)
     return length(d.p)
 end
 rand(rng::AbstractRNG, d::Categorical) = quantile(d, rand(rng))
+# the same draws, by binary search in the running sum
+function rand(rng::AbstractRNG, d::Categorical, n::Integer)
+    s = cumsum(d.p)
+    k = length(s)
+    return [min(k, searchsortedfirst(s, rand(rng))) for _ in 1:n]
+end

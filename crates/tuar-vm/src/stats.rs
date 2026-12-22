@@ -350,14 +350,22 @@ pub fn quantile_sorted(x: &[f64], p: f64) -> f64 {
     if a.is_finite() && b.is_finite() && close { a + g * (b - a) } else { (1.0 - g) * a + g * b }
 }
 
-fn b_median(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_median(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "median", a, 1, 1)?;
-    let mut x = f64s(it, &a[0])?;
+    if let Some(d) = kwarg(kw, "dims") {
+        let d = to_i64(it, d)? as usize;
+        return by_dims(it, &a[0].clone(), d, |x| median(x.to_vec()));
+    }
+    let x = f64s(it, &a[0])?;
     if x.is_empty() {
         return Err(it.err("ArgumentError: median of an empty array is undefined"));
     }
-    if x.iter().any(|v| v.is_nan()) {
-        return Ok(Value::Float(f64::NAN));
+    Ok(Value::Float(median(x)))
+}
+
+fn median(mut x: Vec<f64>) -> f64 {
+    if x.is_empty() || x.iter().any(|v| v.is_nan()) {
+        return f64::NAN;
     }
     // the two middle order statistics by selection (O(n)), then `quantile_sorted`'s formula
     let n = x.len();
@@ -365,7 +373,7 @@ fn b_median(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let lo = h.floor() as usize;
     let (_, &mut xlo, right) = x.select_nth_unstable_by(lo, crate::builtins::isless_f64);
     let xhi = right.iter().copied().min_by(crate::builtins::isless_f64).unwrap_or(xlo);
-    Ok(Value::Float(xlo + (h - lo as f64) * (xhi - xlo)))
+    xlo + (h - lo as f64) * (xhi - xlo)
 }
 
 fn b_quantile(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {

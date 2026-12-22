@@ -1,0 +1,14 @@
+# Base64, ranges of characters, codeunits, `let` over several lines; the output is Julia's.
+using Base64
+for s in ("", "a", "ab", "abc", "Hello, wörld!")
+    e = base64encode(s); println(e, " ", String(base64decode(e)) == s)
+end
+println(base64encode(UInt8[0, 255, 16, 32]))
+println(collect('a':'e'), ' ', length('0':'9'), ' ', 'c' in 'a':'e', ' ', collect('a':2:'i'))
+println(Int.(codeunits("é!")))
+let a = 1,
+    b = 2,
+    c = a + b
+
+    println(c)
+end

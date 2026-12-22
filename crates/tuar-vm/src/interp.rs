@@ -729,6 +729,16 @@ impl Interp {
                         fid
                     }
                 }),
+                // `Array(x::MyType) = ...`: a function that `construct` asks for a struct
+                Type::Array(None, _) => Ok(match self.fn_by_name.get("#toarray") {
+                    Some(f) => *f,
+                    None => {
+                        let fid = self.fns.len() as u32;
+                        self.fns.push(Function::new(Rc::from("#toarray"), false));
+                        self.fn_by_name.insert(Rc::from("#toarray"), fid);
+                        fid
+                    }
+                }),
                 _ => Err(TuarError::new(format!("cannot add methods to type `{name}`"), line)),
             },
             Some(_) => Err(TuarError::new(format!("cannot define function `{name}`: it is already a variable"), line)),
@@ -1049,6 +1059,7 @@ impl Interp {
             file: self.file_sym(),
             self_ref: false,
             field_suspects: Vec::new(),
+            with: None,
             tier: Default::default(),
         };
         // With inner constructors there is no default constructor: `new(...)` in their bodies
@@ -3440,12 +3451,19 @@ impl Interp {
     }
 
     fn eval_kw(&mut self, kw: &[(Sym, Node)]) -> Result<Vec<(Sym, Value)>, Ctrl> {
-        let mut out = Vec::with_capacity(kw.len());
+        let mut out: Vec<(Sym, Value)> = Vec::with_capacity(kw.len());
+        // `f(; a = 1, kw...)`: a name given again later takes the later value
+        let set = |out: &mut Vec<(Sym, Value)>, k: Sym, v: Value| match out.iter_mut().find(|(n, _)| *n == k) {
+            Some(x) => x.1 = v,
+            None => out.push((k, v)),
+        };
+        let mut splat = false;
         for (k, n) in kw {
             if &**k == "..." {
+                splat = true;
                 // `f(; kw...)`: the pairs of a named tuple
                 match self.eval(n)? {
-                    Value::NamedTuple(nt) => out.extend(nt.0.iter().cloned().zip(nt.1.iter().cloned())),
+                    Value::NamedTuple(nt) => nt.0.iter().zip(&nt.1).for_each(|(k, v)| set(&mut out, k.clone(), v.clone())),
                     other => {
                         let t = self.type_name_of(&other);
                         return Err(self.err(format!("cannot splat a value of type {t} as keyword arguments")));
@@ -3453,7 +3471,8 @@ impl Interp {
                 }
                 continue;
             }
-            out.push((k.clone(), self.eval(n)?));
+            let v = self.eval(n)?;
+            if splat { set(&mut out, k.clone(), v) } else { out.push((k.clone(), v)) }
         }
         Ok(out)
     }

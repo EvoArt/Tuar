@@ -1,0 +1,41 @@
+# What the Statistical Rethinking and BDA notebooks ask of models: truncated scale priors written
+# with keywords, and covariance matrices that stop being positive definite during warm-up.
+using Turing, Random, Statistics, LinearAlgebra
+
+@model function scales()
+    a ~ truncated(Normal(0, 1); lower = 0)
+    b ~ truncated(Cauchy(0, 1); lower = 0)
+    c ~ truncated(Cauchy(0, 1), 0, Inf)
+    d ~ filldist(truncated(Cauchy(0, 1); lower = 1), 2)
+end
+ch = sample(Xoshiro(1), scales(), NUTS(), 8000)
+q(x, m) = abs(mean(x .< m) - 0.5) < 0.03
+println(q(ch[:a], 0.6745), " ", q(ch[:b], 1.0), " ", q(ch[:c], 1.0), " ", q(first.(ch[:d]), 1 + sqrt(2)), " ", all(x -> minimum(x) >= 1, ch[:d]))
+println(try truncated(Normal(), 0, 1) catch e; e.msg end)
+
+# a failed Cholesky factorisation in the model rejects the step
+D = [abs(i - j) / 3 for i in 1:8, j in 1:8]
+nugget = 1.0e-4 .* Matrix(1.0I, 8, 8)
+@model function gp(D, y)
+    η ~ Exponential(1)
+    ρ ~ Exponential(1)
+    z ~ filldist(Normal(), 8)
+    f = cholesky(Symmetric(η .* exp.(-ρ .* D .^ 2) .+ nugget)).L * z
+    y .~ Normal.(f, 0.3)
+end
+ch = sample(Xoshiro(2), gp(D, sin.(1:8)), NUTS(), 500)
+println(size(ch[:η], 1), " ", all(isfinite, ch[:η]))
+# but not one that is no covariance at all
+@model function skew()
+    x ~ Normal()
+    y = cholesky([1.0 x; 0.0 1.0]).L
+    @addlogprob! y[1, 1]
+end
+println(try sample(Xoshiro(3), skew(), NUTS(), 10) catch e; typeof(e) end)
+
+# distributions
+using Distributions
+d = truncated(Cauchy(1.0, 2.0); lower = 0.5)
+println(round.((logpdf(d, 3.0), cdf(d, 3.0), quantile(d, 0.3), median(d), ccdf(d, 1e6)); sigdigits = 9), " ", logpdf(d, 0.4))
+c = Categorical([0.2, 0.3, 0.5])
+println(rand(Xoshiro(1), c, 6) == (r = Xoshiro(1); [rand(r, c) for _ in 1:6]))

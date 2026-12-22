@@ -3,6 +3,23 @@
 ismissing(x) = x === missing
 isnothing(x) = x === nothing
 mod1(x, n) = (m = mod(x, n); m == 0 ? n : m)
+# (defined here so that programs may have their own functions of these names)
+step(r::AbstractRange) = _rangestep(r)
+codeunits(s::AbstractString) = _codeunits(s)
+fld1(x, n) = fld(x - mod1(x, n), n) + 1
+fldmod1(x, n) = (fld1(x, n), mod1(x, n))
+diff(v::AbstractVector) = [v[i + 1] - v[i] for i in 1:(length(v) - 1)]
+diff(A::AbstractMatrix; dims) = dims == 1 ? A[2:end, :] .- A[1:(end - 1), :] : A[:, 2:end] .- A[:, 1:(end - 1)]
+function accumulate(op, v; init = nothing)
+    isempty(v) && return copy(v)
+    s = init === nothing ? v[1] : op(init, v[1])
+    y = [s]
+    for i in 2:length(v)
+        s = op(s, v[i])
+        push!(y, s)
+    end
+    y
+end
 allunique(xs) = length(unique(xs)) == length(xs)
 # Tuar's numbers have no units: `oneunit` is `one`
 oneunit(x) = one(x)

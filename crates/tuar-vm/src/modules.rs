@@ -58,6 +58,7 @@ fn embedded_include(path: &Path) -> Option<&'static str> {
         "information.tuar" => include_str!("stdlib/practical_probability/information.tuar"),
         "search.tuar" => include_str!("stdlib/practical_probability/search.tuar"),
         "diagrams.tuar" => include_str!("stdlib/practical_probability/diagrams.tuar"),
+        "dagdraw.tuar" => include_str!("stdlib/practical_probability/dagdraw.tuar"),
         "markovplot.tuar" => include_str!("stdlib/practical_probability/markovplot.tuar"),
         "adjustment.tuar" => include_str!("stdlib/practical_probability/adjustment.tuar"),
         "experiments.tuar" => include_str!("stdlib/practical_probability/experiments.tuar"),

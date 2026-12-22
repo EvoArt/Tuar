@@ -31,6 +31,7 @@ pub mod prof;
 pub mod regex;
 pub mod plot;
 pub(crate) mod plotdraw;
+mod plotraster;
 mod plotterm;
 pub mod rng;
 pub mod specfun;

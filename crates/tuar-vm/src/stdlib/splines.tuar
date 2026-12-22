@@ -1,0 +1,46 @@
+# Spline bases for regression.
+
+"""
+    bs(x; knots, degree = 3, boundary = extrema(x), intercept = false)
+
+B-spline basis functions evaluated at `x`, one column each, as R's `splines::bs`: piecewise
+polynomials of the given degree that join smoothly at the interior `knots`. There are
+`length(knots) + degree` of them, and one more with `intercept = true`, when each row sums to 1.
+"""
+function bs(x::AbstractVector; knots = Float64[], degree::Integer = 3, boundary = extrema(x), intercept::Bool = false)
+    lo, hi = float(boundary[1]), float(boundary[2])
+    inner = sort(Float64[k for k in knots])
+    all(k -> lo < k < hi, inner) || throw(ArgumentError("bs: the knots must lie inside the boundary"))
+    all(v -> lo <= v <= hi, x) || throw(ArgumentError("bs: some of x lies outside the boundary"))
+    B = _bs_basis(Float64[v for v in x], vcat(fill(lo, degree + 1), inner, fill(hi, degree + 1)), Int(degree))
+    return intercept ? B : B[:, 2:end]
+end
+
+# Cox and de Boor's recursion on the full knot sequence `t`
+function _bs_basis(x::Vector{Float64}, t::Vector{Float64}, degree::Int)
+    n = length(t) - degree - 1
+    B = zeros(length(x), n)
+    N = zeros(length(t) - 1)
+    for i in 1:length(x)
+        v = x[i]
+        # the interval holding v; the last one is closed on the right
+        s = degree + 1
+        while s < n && v >= t[s + 1]
+            s += 1
+        end
+        for j in 1:length(N)
+            N[j] = j == s ? 1.0 : 0.0
+        end
+        for d in 1:degree
+            for j in 1:(length(t) - 1 - d)
+                a = t[j + d] > t[j] ? (v - t[j]) / (t[j + d] - t[j]) * N[j] : 0.0
+                b = t[j + d + 1] > t[j + 1] ? (t[j + d + 1] - v) / (t[j + d + 1] - t[j + 1]) * N[j + 1] : 0.0
+                N[j] = a + b
+            end
+        end
+        for j in 1:n
+            B[i, j] = N[j]
+        end
+    end
+    return B
+end

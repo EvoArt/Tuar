@@ -12,6 +12,10 @@ fancy-regex = "0.20"
 num-bigint = "0.4"
 num-traits = "0.2"
 num-integer = "0.1"
+# PDF and PNG plots
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd", "png-format"] }
+miniz_oxide = "0.8"
 astro-float = { version = "0.9", default-features = false, features = ["std"] }
 
 [build-dependencies]

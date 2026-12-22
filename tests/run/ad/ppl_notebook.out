@@ -1,0 +1,6 @@
+true true true true true
+Truncated(Normal{Float64}(μ=0.0, σ=1.0); lower=0.0, upper=1.0)
+500 true
+PosDefException
+(-1.98280673, 0.567458431, 1.6181331, 2.56155281, 1.10145916e-6) -Inf
+true

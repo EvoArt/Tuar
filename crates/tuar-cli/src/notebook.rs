@@ -5,7 +5,8 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
-use tuar_notebook::Document;
+use tuar_notebook::export::{Page, Site, markdown_page, notebook_page};
+use tuar_notebook::{Document, Notebook};
 use tuar_vm::Interp;
 
 const HTML: &str = include_str!("../../tuar-notebook/web/index.html");
@@ -42,6 +43,103 @@ pub fn serve(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+const EXPORT: &str = "usage: tuar export [-o dir] [--title name] [--repo address] files...
+
+Runs notebooks and writes what they show as web pages, one HTML file each, readable without Tuar.
+Files are .tuar notebooks or .md pages. Several files make a site: they link to each other in the
+order given, the first is the front page (index.html), and --title names the site.
+
+  -o dir          where to write (default: beside a single file, or `site`)
+  --title name    the site's name (default: the first page's title)
+  --repo address  the repository, for a link from each page to its source
+
+Lines at the top of a code cell set how its page shows it: `#| echo: false` (no code),
+`#| fold: label` (code behind a button) and `#| caption: text`.";
+
+/// `tuar export`: notebooks as static pages.
+pub fn export(args: &[String]) -> i32 {
+    let (mut out, mut title, mut repository, mut files) = (None, None, None, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-h" | "--help" => {
+                println!("{EXPORT}");
+                return 0;
+            }
+            "-o" | "--title" | "--repo" => {
+                let Some(v) = it.next().cloned() else {
+                    eprintln!("tuar export: {a} needs a value");
+                    return 2;
+                };
+                *match a.as_str() {
+                    "-o" => &mut out,
+                    "--title" => &mut title,
+                    _ => &mut repository,
+                } = Some(v);
+            }
+            f => files.push(f.to_string()),
+        }
+    }
+    if files.is_empty() {
+        eprintln!("{EXPORT}");
+        return 2;
+    }
+    let several = files.len() > 1;
+    let dir = match (&out, several) {
+        (Some(d), _) => std::path::PathBuf::from(d),
+        (None, true) => "site".into(),
+        (None, false) => Path::new(&files[0]).parent().unwrap_or(Path::new("")).to_path_buf(),
+    };
+    let mut pages: Vec<Page> = Vec::new();
+    let mut failed = false;
+    for (i, f) in files.iter().enumerate() {
+        let path = Path::new(f);
+        let source = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("tuar export: cannot read {f}: {e}");
+                return 1;
+            }
+        };
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let href = if several && i == 0 { "index.html".to_string() } else { format!("{stem}.html") };
+        if pages.iter().any(|p| p.href == href) {
+            eprintln!("tuar export: two pages would be {href}");
+            return 1;
+        }
+        let place = f.replace('\\', "/");
+        let place = place.trim_start_matches("./");
+        let page = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+            markdown_page(&source, &href, place)
+        } else {
+            let start = std::time::Instant::now();
+            let mut notebook = Notebook::new(&source, f, native_interp);
+            notebook.run_all();
+            println!("{f}: {:.1} s", start.elapsed().as_secs_f64());
+            notebook_page(&notebook, &href, place)
+        };
+        for (line, e) in &page.errors {
+            failed = true;
+            eprintln!("{f}: the cell at line {line} failed:\n{e}\n");
+        }
+        pages.push(page);
+    }
+    let site = Site { title: title.unwrap_or_else(|| pages[0].title.clone()), repository };
+    if let Err(e) = std::fs::create_dir_all(if dir.as_os_str().is_empty() { Path::new(".") } else { &dir }) {
+        eprintln!("tuar export: cannot create {}: {e}", dir.display());
+        return 1;
+    }
+    for i in 0..pages.len() {
+        let to = dir.join(&pages[i].href);
+        if let Err(e) = std::fs::write(&to, site.html(&pages, i)) {
+            eprintln!("tuar export: cannot write {}: {e}", to.display());
+            return 1;
+        }
+        println!("wrote {}", to.display());
+    }
+    failed as i32
 }
 
 fn listen(file: &Path, wasm_file: Option<&Path>, view: &str) -> io::Result<()> {

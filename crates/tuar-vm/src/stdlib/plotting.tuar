@@ -10,6 +10,8 @@
 #   :segments          one line from (x, y) to (x2, y2) per element
 #   :hline, :vline     reference lines at y (or x) across the panel
 #   :text              text[i] next to (x[i], y[i]); width is the font size
+#   :label             text[i] centred on (x[i], y[i])
+#   :polygon           the filled shape with corners (x, y)
 struct PlotSeries
     kind::Symbol
     x::Vector{Float64}
@@ -189,6 +191,65 @@ function band(p::Plot, x, lo, hi; color = nothing, label = "", alpha = 0.25, kw.
 end
 
 """
+    contour(x, y, z; levels = 7, color, linewidth = 1.5, label, ...), contour(p, x, y, z; ...)
+
+Contour lines of the matrix `z`, where `z[i, j]` is the height at `(x[i], y[j])`. `levels` is the
+heights to draw, or how many to space evenly between the smallest and the largest `z`.
+"""
+contour(x, y, z; kw...) = contour(_EMPTY_PLOT, x, y, z; kw...)
+function contour(p::Plot, x, y, z; levels = 7, color = nothing, linewidth = 1.5, label = "", alpha = 1.0, kw...)
+    xx, yy = _pf64(x), _pf64(y)
+    size(z) == (length(xx), length(yy)) || throw(DimensionMismatch("contour: z must be length(x) × length(y)"))
+    lo, hi = extrema(z)
+    at = levels isa Integer ? [lo + (hi - lo) * k / (levels + 1) for k in 1:levels] : _pf64(levels)
+    x1, y1, x2, y2 = _contour_segments(xx, yy, Float64.(z), at)
+    _layer(p, [_series(:segments, x1, y1; x2, y2, color, alpha, width = linewidth, label)]; kw...)
+end
+
+# Marching squares: each cell the level crosses gets a line between its edges (2 at a saddle).
+function _contour_segments(x::Vector{Float64}, y::Vector{Float64}, z::Matrix{Float64}, levels::Vector{Float64})
+    out = (Float64[], Float64[], Float64[], Float64[])
+    ax, ay, bx, by = out
+    px, py = zeros(4), zeros(4)
+    for h in levels, j in 1:length(y)-1, i in 1:length(x)-1
+        a, b, c, d = z[i, j], z[i + 1, j], z[i + 1, j + 1], z[i, j + 1]
+        n = 0
+        # crossings of the 4 edges, in order round the cell
+        if (a > h) != (b > h)
+            n += 1
+            px[n] = x[i] + (x[i + 1] - x[i]) * (h - a) / (b - a)
+            py[n] = y[j]
+        end
+        if (b > h) != (c > h)
+            n += 1
+            px[n] = x[i + 1]
+            py[n] = y[j] + (y[j + 1] - y[j]) * (h - b) / (c - b)
+        end
+        if (c > h) != (d > h)
+            n += 1
+            px[n] = x[i] + (x[i + 1] - x[i]) * (h - d) / (c - d)
+            py[n] = y[j + 1]
+        end
+        if (d > h) != (a > h)
+            n += 1
+            px[n] = x[i]
+            py[n] = y[j] + (y[j + 1] - y[j]) * (h - a) / (d - a)
+        end
+        # at a saddle the centre says which corners are joined
+        shift = n == 4 && ((a + b + c + d) / 4 > h) != (a > h) ? 1 : 0
+        for k in 1:2:n
+            s = n == 4 && shift == 0 ? (k == 1 ? 4 : 2) : k
+            e = s % n + 1
+            push!(ax, px[s])
+            push!(ay, py[s])
+            push!(bx, px[e])
+            push!(by, py[e])
+        end
+    end
+    return (ax, ay, bx, by)
+end
+
+"""
     hline(p, y; color, linestyle = :dash, linewidth = 1.2, label), vline(p, x; ...)
 
 Reference lines across the panel at each value of `y` (or `x`).
@@ -213,6 +274,9 @@ _text(p::Plot, x, y, labels; fontsize = 10, color = _PLOT_TEXT, kw...) =
                        text = labels isa AbstractString ? [labels] : labels, color = color, width = fontsize)]; kw...)
 
 # plot draws lines, as Plots.jl does; scatter is explicit.
+# `plot(; xlabel = ...)`: empty, to add layers to; `plot(p; title = ...)`: p with these changed
+plot(; kwargs...) = _layer(_EMPTY_PLOT, []; kwargs...)
+plot(p::Plot; kwargs...) = _layer(p, []; kwargs...)
 plot(x, y; kwargs...) = _lines(_EMPTY_PLOT, x, y; kwargs...)
 plot(y; kwargs...) = _lines(_EMPTY_PLOT, 1:length(y), y; kwargs...)
 plot(p::Plot, x, y; kwargs...) = _lines(p, x, y; kwargs...)
@@ -600,16 +664,18 @@ svg(p::Union{Plot, Plot3, PlotFigure}) = _plot_svg(p)
 tikz(p::Union{Plot, Plot3, PlotFigure}; width = nothing) = _plot_svg(p, :tikz, width)
 cetz(p::Union{Plot, Plot3, PlotFigure}; width = nothing) = _plot_svg(p, :cetz, width)
 
-# The format follows the extension: .svg, .tex (TikZ) or .typ (CeTZ).
-function savefig(path::String, p::Union{Plot, Plot3, PlotFigure}; width = nothing)
+# The format follows the extension: .svg, .pdf, .png, .tex (TikZ) or .typ (CeTZ). dpi is for .png.
+function savefig(path::String, p::Union{Plot, Plot3, PlotFigure}; width = nothing, dpi = 300)
+    endswith(path, ".pdf") && return _plot_file(p, :pdf, width, dpi, path)
+    endswith(path, ".png") && return _plot_file(p, :png, width, dpi, path)
     s = endswith(path, ".tex") ? tikz(p; width = width) :
         endswith(path, ".typ") ? cetz(p; width = width) :
         endswith(path, ".svg") ? svg(p) :
-        throw(ArgumentError("savefig: the file name must end in .svg, .tex or .typ"))
+        throw(ArgumentError("savefig: the file name must end in .svg, .pdf, .png, .tex or .typ"))
     write(path, s)
     path
 end
-savefig(p::Union{Plot, Plot3, PlotFigure}, path::String; width = nothing) = savefig(path, p; width = width)
+savefig(p::Union{Plot, Plot3, PlotFigure}, path::String; width = nothing, dpi = 300) = savefig(path, p; width = width, dpi = dpi)
 
 Base.show(io::IO, p::Plot) = print(io, "Plot(", length(p.series), " series, ", p.width, "×", p.height, ")")
 Base.show(io::IO, p::Plot3) = print(io, "Plot3(", length(p.series), " series, ", p.width, "×", p.height, ")")

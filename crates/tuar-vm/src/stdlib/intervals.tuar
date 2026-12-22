@@ -1,0 +1,167 @@
+# Summaries of posterior draws: intervals, WAIC and PSIS-LOO.
+
+"""
+    hpdi(x, prob = 0.89)
+    hpdi(x; prob = 0.89)
+
+Highest posterior density interval of the draws `x`: the narrowest interval that holds `prob` of
+them, as a tuple `(lo, hi)`. For a matrix, one interval per column. (It is a single interval, so
+for a posterior with separate modes it also covers what lies between them.)
+"""
+hpdi(x::AbstractVector; prob = 0.89) = hpdi(x, prob)
+hpdi(x::AbstractMatrix; prob = 0.89) = hpdi(x, prob)
+hpdi(x::AbstractMatrix, prob) = [hpdi(x[:, j], prob) for j in 1:size(x, 2)]
+function hpdi(x::AbstractVector, prob)
+    0 < prob < 1 || throw(ArgumentError("hpdi: prob must be between 0 and 1"))
+    isempty(x) && throw(ArgumentError("hpdi: there are no draws"))
+    s = sort(vec(float.(x)))
+    n = length(s)
+    isnan(s[end]) && return (NaN, NaN)
+    n == 1 && return (s[1], s[1])
+    k = clamp(round(Int, prob * n), 1, n - 1)          # spacings between draws, as coda and ArviZ count
+    best = 1
+    for i in 2:(n - k)
+        s[i + k] - s[i] < s[best + k] - s[best] && (best = i)
+    end
+    return (s[best], s[best + k])
+end
+
+"""
+    eti(x, prob = 0.89)
+
+Equal-tailed interval of the draws `x`: the quantiles that leave `(1 - prob) / 2` on each side,
+as a tuple `(lo, hi)`. For a matrix, one interval per column.
+"""
+eti(x::AbstractVector; prob = 0.89) = eti(x, prob)
+eti(x::AbstractMatrix; prob = 0.89) = eti(x, prob)
+eti(x::AbstractMatrix, prob) = [eti(x[:, j], prob) for j in 1:size(x, 2)]
+function eti(x::AbstractVector, prob)
+    0 < prob < 1 || throw(ArgumentError("eti: prob must be between 0 and 1"))
+    return (quantile(x, (1 - prob) / 2), quantile(x, (1 + prob) / 2))
+end
+
+# ------------------------------------------------------------------- predictive accuracy
+
+_lse(v) = (m = maximum(v); isfinite(m) ? m + log(sum(exp.(v .- m))) : m)
+
+# The generalised Pareto distribution's shape and scale fitted to the exceedances x (sorted, > 0):
+# Zhang & Stephens (2009), with the weak prior on the shape of Vehtari et al. (2024).
+function _gpd_fit(x)
+    n = length(x)
+    m = 30 + floor(Int, sqrt(n))
+    q1 = x[floor(Int, n / 4 + 0.5)]
+    θ = [1 / x[n] + (1 - sqrt(m / (j - 0.5))) / (3 * q1) for j in 1:m]
+    k = [mean(log1p.(-t .* x)) for t in θ]
+    ll = [n * (log(-θ[j] / k[j]) - k[j] - 1) for j in 1:m]
+    w = [1 / sum(exp.(ll .- ll[j])) for j in 1:m]
+    t = sum(θ .* w)
+    kh = mean(log1p.(-t .* x))
+    σ = -kh / t
+    return ((kh * n + 0.5 * 10) / (n + 10), σ)
+end
+
+# Pareto-smoothed importance weights from log ratios: (normalised log weights, k̂).
+function _psis(lr, reff)
+    S = length(lr)
+    lw = lr .- maximum(lr)
+    M = ceil(Int, min(0.2 * S, 3 * sqrt(S / reff)))
+    k = Inf
+    if M >= 5
+        ord = sortperm(lw)
+        tail = ord[(S - M + 1):S]
+        cut = max(lw[ord[S - M]], log(floatmin(Float64)))
+        x = exp.(lw[tail]) .- exp(cut)
+        if x[end] > x[1] && x[1] >= 0
+            k, σ = _gpd_fit(max.(x, 1.0e-300))
+            if isfinite(k)
+                for (z, i) in enumerate(tail)
+                    p = (z - 0.5) / M
+                    q = abs(k) < 1.0e-12 ? -σ * log1p(-p) : σ * expm1(-k * log1p(-p)) / k
+                    lw[i] = min(log(q + exp(cut)), 0.0)
+                end
+            end
+        end
+    end
+    return (lw .- _lse(lw), k)
+end
+
+"""
+Expected log predictive density of a model, by `loo` or `waic`: `elpd` and its standard error
+`se`, the effective number of parameters `p`, and the pointwise values; for `loo`, also the Pareto
+`k` of each observation.
+"""
+struct ELPD
+    method::String
+    elpd::Float64
+    se::Float64
+    p::Float64
+    pointwise::Vector{Float64}
+    k::Vector{Float64}
+end
+
+"""
+    loo(loglik; reff = 1.0)
+
+Leave-one-out predictive accuracy from the log likelihoods of `loglik` (draws × observations),
+by Pareto-smoothed importance sampling (Vehtari, Gelman & Gabry 2017). `reff` is the relative
+effective sample size of the draws. Observations with `k > 0.7` are too influential for the
+approximation: it says how many there are.
+"""
+function loo(ll::AbstractMatrix; reff = 1.0)
+    S, n = size(ll)
+    pw = zeros(n)
+    k = zeros(n)
+    lppd = 0.0
+    for i in 1:n
+        l = ll[:, i]
+        lw, k[i] = _psis(-l, reff)
+        pw[i] = _lse(lw .+ l)
+        lppd += _lse(l) - log(S)
+    end
+    return ELPD("PSIS-LOO", sum(pw), sqrt(n * var(pw)), lppd - sum(pw), pw, k)
+end
+
+"""
+    waic(loglik)
+
+Widely applicable information criterion from the log likelihoods of `loglik` (draws ×
+observations), as an expected log predictive density: WAIC on the deviance scale is `-2elpd`.
+"""
+function waic(ll::AbstractMatrix)
+    S, n = size(ll)
+    p = [var(ll[:, i]) for i in 1:n]
+    pw = [_lse(ll[:, i]) - log(S) - p[i] for i in 1:n]
+    return ELPD("WAIC", sum(pw), sqrt(n * var(pw)), sum(p), pw, Float64[])
+end
+
+function show(io::IO, e::ELPD)
+    r(x) = round(x; digits = 1)
+    print(io, e.method, ": elpd ", r(e.elpd), " (se ", r(e.se), "), p ", r(e.p), ", deviance scale ", r(-2 * e.elpd))
+    bad = count(k -> k > 0.7, e.k)
+    bad > 0 && print(io, "\n", bad, bad == 1 ? " observation has" : " observations have", " Pareto k > 0.7: the estimate is unreliable for them")
+    e.method == "WAIC" && return nothing
+    isempty(e.k) || bad > 0 || print(io, ", all Pareto k ≤ 0.7")
+    nothing
+end
+
+"""
+    compare("name" => loo(ll1), "other" => loo(ll2), ...)
+
+A table of models from best to worst expected log predictive density, with the difference from the
+best, the standard error of that difference (from the pointwise values) and pseudo-Bayes weights:
+`exp(elpd)`, normalised.
+"""
+function compare(models::Pair...)
+    es = [m[2] for m in models]
+    all(e -> length(e.pointwise) == length(es[1].pointwise), es) || throw(ArgumentError("compare: the models have different numbers of observations"))
+    all(e -> e.method == es[1].method, es) || throw(ArgumentError("compare: use the same method for every model"))
+    ord = sortperm([-e.elpd for e in es])
+    top = es[ord[1]]
+    d = [e.elpd - top.elpd for e in es[ord]]
+    n = length(top.pointwise)
+    se = [i == 1 ? 0.0 : sqrt(n * var(es[ord[i]].pointwise .- top.pointwise)) for i in eachindex(ord)]
+    w = exp.(d) ./ sum(exp.(d))
+    r(x) = round.(x; digits = 1)
+    return DataFrame(model = [string(models[i][1]) for i in ord], elpd = r([es[i].elpd for i in ord]), elpd_diff = r(d), se_diff = r(se),
+                     p = r([es[i].p for i in ord]), weight = round.(w; digits = 2))
+end

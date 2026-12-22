@@ -75,6 +75,9 @@ impl Document {
             )
             .unwrap();
             string(&mut json, &cell.source);
+            // (made here, from escaped text, for the page to insert as it is)
+            json.push_str(",\"html\":");
+            string(&mut json, &if cell.kind == CellKind::Code { crate::html::highlight(&cell.source) } else { crate::html::markdown(&cell.source) });
             if !output.printed.is_empty() {
                 json.push_str(",\"printed\":");
                 string(&mut json, &output.printed);

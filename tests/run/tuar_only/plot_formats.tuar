@@ -18,7 +18,7 @@ for ext in ("svg", "tex", "typ")
     rm(f)
 end
 try
-    savefig(tempname() * ".png", p)
+    savefig(tempname() * ".jpg", p)
 catch e
     println(sprint(showerror, e))
 end

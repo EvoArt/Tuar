@@ -312,16 +312,16 @@ copy: rev ok, fwd ok, hess ok
 gather θ[g]: rev ok, fwd ok, hess ok
 X[:, 1]: rev error: value_and_gradient: cannot differentiate the anonymous function: non-integer index, fwd error: jvp: cannot differentiate the anonymous function: non-integer index, hess error: hessian: cannot differentiate the anonymous function: non-integer index
 X[2, :]: rev error: value_and_gradient: cannot differentiate the anonymous function: non-integer index, fwd error: jvp: cannot differentiate the anonymous function: non-integer index, hess error: hessian: cannot differentiate the anonymous function: non-integer index
-θ[2:3]: rev error: value_and_gradient: cannot differentiate the anonymous function: builtin :, fwd error: jvp: cannot differentiate the anonymous function: builtin :, hess error: hessian: cannot differentiate the anonymous function: builtin :
+θ[2:3]: rev ok, fwd ok, hess ok
 vec(X): rev ok, fwd ok, hess ok
-reshape(θ): rev error: value_and_gradient: cannot differentiate the anonymous function: unsupported construct array literal, fwd error: jvp: cannot differentiate the anonymous function: unsupported construct array literal, hess error: hessian: cannot differentiate the anonymous function: unsupported construct array literal
+reshape(θ): rev ok, fwd ok, hess ok
 cumsum: rev ok, fwd ok, hess ok
 prod: rev ok, fwd ok, hess ok
 maximum: rev ok, fwd ok, hess ok
 minimum: rev ok, fwd ok, hess ok
 var: rev ok, fwd ok, hess ok
 std: rev ok, fwd ok, hess ok
-sort: rev error: value_and_gradient: cannot differentiate the anonymous function: no derivative rule for `sort` returning an array, fwd error: jvp: cannot differentiate the anonymous function: no derivative rule for `sort` (with 1 argument(s)), hess error: hessian: cannot differentiate the anonymous function: no derivative rule for `sort` (with 1 argument(s))
+sort: rev ok, fwd ok, hess ok
 sum(abs2, θ): rev ok, fwd ok, hess ok
 sum(X; dims = 1): rev error: value_and_gradient: cannot differentiate the anonymous function: keyword arguments, fwd error: jvp: cannot differentiate the anonymous function: keyword arguments, hess error: hessian: cannot differentiate the anonymous function: keyword arguments
 sum(X; dims = 2): rev error: value_and_gradient: cannot differentiate the anonymous function: keyword arguments, fwd error: jvp: cannot differentiate the anonymous function: keyword arguments, hess error: hessian: cannot differentiate the anonymous function: keyword arguments

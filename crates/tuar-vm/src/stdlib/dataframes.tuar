@@ -109,6 +109,8 @@ ncol(df::DataFrame) = length(df._names)
 size(df::DataFrame) = (nrow(df), ncol(df))
 size(df::DataFrame, d::Integer) = d == 1 ? nrow(df) : d == 2 ? ncol(df) : 1
 length(df::DataFrame) = ncol(df)
+# the columns side by side
+_df_matrix(df) = reduce(hcat, [df[!, n] for n in names(df)])
 names(df::DataFrame) = String[string(n) for n in df._names]
 propertynames(df::DataFrame) = Symbol[n for n in df._names]
 columnindex(df::DataFrame, s::Symbol) = _df_find(df, s)

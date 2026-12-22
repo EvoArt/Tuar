@@ -60,8 +60,11 @@ impl Slider {
         let [_, Expr::Sym(name), widget] = stmt.args() else {
             return None;
         };
-        let [Expr::Sym(slider), range] = widget.args() else {
-            return None;
+        // `Slider(1:10)` or `Slider(1:10, 5)`, starting at 5
+        let (slider, range, start) = match widget.args() {
+            [Expr::Sym(slider), range] => (slider, range, None),
+            [Expr::Sym(slider), range, Expr::Int(start)] => (slider, range, Some(*start)),
+            _ => return None,
         };
         if !widget.is_head("call") || slider != "Slider" {
             return None;
@@ -76,6 +79,7 @@ impl Slider {
             || min > max
             || *min < -max_safe
             || *max > max_safe
+            || start.is_some_and(|s| !(*min..=*max).contains(&s))
         {
             return None;
         }
@@ -83,7 +87,7 @@ impl Slider {
             name: name.clone(),
             min: *min,
             max: *max,
-            value: *min,
+            value: start.unwrap_or(*min),
         })
     }
 

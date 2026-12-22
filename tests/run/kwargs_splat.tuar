@@ -1,0 +1,7 @@
+# keywords given twice through a splat: the later one counts, as in Julia
+f(; a = 1, b = 0) = (a, b)
+g(; kw...) = f(; a = 2, kw...)
+h(; kw...) = f(; kw..., a = 2)
+println(g(a = 3), g(b = 5), g(), h(a = 3, b = 4))
+nt = (a = 7, b = 8)
+println(f(; nt..., b = 9), f(; b = 9, nt...))

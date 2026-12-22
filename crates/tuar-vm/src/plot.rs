@@ -26,6 +26,10 @@ enum Kind {
     HLine,
     VLine,
     Text,
+    /// text centred on its point
+    Label,
+    /// a filled shape
+    Polygon,
 }
 
 struct Series {
@@ -137,6 +141,8 @@ fn parse_series(it: &Interp, item: &Value) -> Result<Series, Ctrl> {
             "hline" => Kind::HLine,
             "vline" => Kind::VLine,
             "text" => Kind::Text,
+            "label" => Kind::Label,
+            "polygon" => Kind::Polygon,
             _ => return Err(it.err("ArgumentError: unsupported plot kind")),
         },
         _ => return Err(it.err("ArgumentError: plot kind must be a symbol")),
@@ -145,11 +151,11 @@ fn parse_series(it: &Interp, item: &Value) -> Result<Series, Ctrl> {
     let text = strings(it, &s[5])?;
     let n = x.len();
     let ok = match kind {
-        Kind::Lines | Kind::Scatter => n == y.len(),
+        Kind::Lines | Kind::Scatter | Kind::Polygon => n == y.len(),
         Kind::Band => n == y.len() && n == y2.len(),
         Kind::Rect | Kind::Segments => n == y.len() && n == x2.len() && n == y2.len(),
         Kind::HLine | Kind::VLine => true,
-        Kind::Text => n == y.len() && n == text.len(),
+        Kind::Text | Kind::Label => n == y.len() && n == text.len(),
     };
     if !ok {
         return Err(it.err("DimensionMismatch: plot coordinates must have the same length"));
@@ -225,7 +231,7 @@ fn extent(p: &Panel) -> ((f64, f64), (f64, f64), bool) {
     for s in &p.series {
         for i in 0..s.x.len().max(s.y.len()) {
             match s.kind {
-                Kind::Lines | Kind::Scatter | Kind::Text if fin(&[s.x[i], s.y[i]]) => {
+                Kind::Lines | Kind::Scatter | Kind::Text | Kind::Label | Kind::Polygon if fin(&[s.x[i], s.y[i]]) => {
                     grow(&mut xr, s.x[i]);
                     grow(&mut yr, s.y[i]);
                 }
@@ -893,7 +899,7 @@ fn x_ticks(p: &Panel, x: (f64, f64), w: f64) -> (Vec<f64>, Vec<String>) {
 
 #[allow(clippy::too_many_arguments)]
 fn render_panel(cv: &mut Canvas, p: &Panel, left: f64, top: f64, width: f64, height: f64, fixed: Option<[f64; 4]>) {
-    let Some(Layout { x: (x0, x1), y: (y0, y1), m: [ml, mr, mt, mb], legend, place }) = layout(p, left, top, width, height, fixed) else {
+    let Some(Layout { x: (mut x0, mut x1), y: (mut y0, mut y1), m: [ml, mr, mt, mb], legend, place }) = layout(p, left, top, width, height, fixed) else {
         cv.text(left + 20.0, top + height / 2.0, 13.0, INK_TICK, "No finite data");
         return;
     };
@@ -902,6 +908,13 @@ fn render_panel(cv: &mut Canvas, p: &Panel, left: f64, top: f64, width: f64, hei
     let pr = (left + width - mr).max(pl + 20.0);
     let pt = top + mt;
     let pb = (top + height - mb).max(pt + 20.0);
+    // a diagram of nodes and arrows (`_diagram_plot`) has no scales, and its circles stay round
+    let diagram = !p.xaxis && !p.yaxis && p.series.iter().any(|s| s.kind == Kind::Polygon);
+    if diagram {
+        let unit = ((x1 - x0) / (pr - pl)).max((y1 - y0) / (pb - pt));
+        let (dx, dy) = ((unit * (pr - pl) - (x1 - x0)) / 2.0, (unit * (pb - pt) - (y1 - y0)) / 2.0);
+        (x0, x1, y0, y1) = (x0 - dx, x1 + dx, y0 - dy, y1 + dy);
+    }
     let sx = |x: f64| pl + (x - x0) / (x1 - x0) * (pr - pl);
     let sy = |y: f64| pb - (y - y0) / (y1 - y0) * (pb - pt);
 
@@ -923,7 +936,7 @@ fn render_panel(cv: &mut Canvas, p: &Panel, left: f64, top: f64, width: f64, hei
     }
     let (xt, xl) = x_ticks(p, (x0, x1), pr - pl);
     for (t, l) in xt.iter().zip(xl) {
-        if *t < x0.min(x1) || *t > x0.max(x1) {
+        if *t < x0.min(x1) || *t > x0.max(x1) || diagram {
             continue;
         }
         let x = sx(*t);
@@ -934,7 +947,9 @@ fn render_panel(cv: &mut Canvas, p: &Panel, left: f64, top: f64, width: f64, hei
             cv.text(x, pb + 16.0, 11.0, if p.xticks.is_empty() { INK_TICK } else { INK_LABEL }, &l).anchor = Anchor::Middle;
         }
     }
-    cv.line(&[(pl, pb), (pr, pb)], stroke(AXIS, 1.0));
+    if !diagram {
+        cv.line(&[(pl, pb), (pr, pb)], stroke(AXIS, 1.0));
+    }
     if p.yaxis && cat == 0 {
         cv.line(&[(pl, pt), (pl, pb)], stroke(AXIS, 1.0));
     }
@@ -1068,10 +1083,20 @@ fn render_data(cv: &mut Canvas, p: &Panel, [(x0, x1), (y0, y1)]: [(f64, f64); 2]
                     .collect();
                 cv.ops.push(Op::Path { subs, fill: None, stroke: Some(series_stroke(c, s.width, s.alpha, s.dash)) });
             }
-            Kind::Text => {}
+            Kind::Polygon => {
+                let pts: Vec<_> = (0..n).filter(|&i| fin(&[s.x[i], s.y[i]])).map(|i| (sx(s.x[i]), sy(s.y[i]))).collect();
+                cv.ops.push(Op::Path { subs: vec![(pts, true)], fill: Some(paint(c, s.alpha)), stroke: None });
+            }
+            Kind::Text | Kind::Label => {}
         }
     }
     cv.ops.push(Op::ClipEnd);
+    for s in p.series.iter().filter(|s| s.kind == Kind::Label) {
+        for i in 0..s.x.len() {
+            // (the baseline is about a third of the font size below the middle of the letters)
+            cv.text(sx(s.x[i]), sy(s.y[i]) + 0.35 * s.width, s.width, &s.color, &s.text[i]).anchor = Anchor::Middle;
+        }
+    }
     // point labels, unclipped so they can sit beside a point at the edge; flipped below a point
     // near the top and to the left of one near the right
     for s in p.series.iter().filter(|s| s.kind == Kind::Text) {
@@ -1158,7 +1183,29 @@ pub fn b_svg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     render(it, &a[0], format, a.get(2)).map(|s| Value::str(&s))
 }
 
-pub(crate) fn render(it: &Interp, value: &Value, format: Format, width: Option<&Value>) -> Result<String, crate::interp::Ctrl> {
+/// `_plot_file(p, :pdf | :png, width, dpi, path)`: write the plot to a file, `width` wide (nothing:
+/// its own size, at 96 pixels to the inch).
+pub(crate) fn b_plot_file(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "_plot_file", a, 5, 5)?;
+    let path = string(it, &a[4])?.to_string();
+    let bytes = match &a[1] {
+        Value::Sym(s) if &**s == "pdf" => crate::plotraster::pdf(&draw(it, &a[0], Format::Pdf, Some(&a[2]))?),
+        Value::Sym(s) if &**s == "png" => {
+            let dpi = a[3].as_f64().filter(|d| (10.0..=2400.0).contains(d)).ok_or_else(|| it.err("ArgumentError: dpi must be between 10 and 2400"))?;
+            let doc = draw(it, &a[0], Format::Png, Some(&a[2]))?;
+            crate::plotraster::png(&doc, dpi / 96.0).map_err(|e| it.err(format!("savefig: {e}")))?
+        }
+        _ => return Err(it.err("ArgumentError: plot format must be :pdf or :png")),
+    };
+    std::fs::write(&path, bytes).map_err(|e| it.err(format!("SystemError: opening file {path:?}: {e}")))?;
+    Ok(a[4].clone())
+}
+
+pub(crate) fn render(it: &Interp, value: &Value, format: Format, width: Option<&Value>) -> Result<String, Ctrl> {
+    Ok(plotdraw::write(draw(it, value, format, width)?, format))
+}
+
+fn draw(it: &Interp, value: &Value, format: Format, width: Option<&Value>) -> Result<Doc, Ctrl> {
     let name = match value {
         Value::Struct(s) => it.types.structs[s.def as usize].name.to_string(),
         _ => return Err(no_method(it, "svg", std::slice::from_ref(value))),
@@ -1189,9 +1236,13 @@ pub(crate) fn render(it: &Interp, value: &Value, format: Format, width: Option<&
         }
         _ => return Err(no_method(it, "svg", std::slice::from_ref(value))),
     };
-    if matches!(format, Format::Tikz | Format::Cetz) && w > 0.0 {
-        // a pixel is 0.75 pt; by default at most 12 cm wide
-        let default = (w * 0.75).min(if format == Format::Tikz { 341.43 } else { 340.16 });
+    if matches!(format, Format::Tikz | Format::Cetz | Format::Pdf | Format::Png) && w > 0.0 {
+        // a pixel is 0.75 pt; by default code for a document is at most 12 cm wide
+        let default = (w * 0.75).min(match format {
+            Format::Tikz => 341.43,
+            Format::Cetz => 340.16,
+            _ => f64::INFINITY,
+        });
         let target = doc_width(it, width.unwrap_or(&Value::Nothing), format)?.unwrap_or(default);
         let scale = target / 0.75 / w;
         (w, h) = (w * scale, h * scale);
@@ -1263,7 +1314,7 @@ pub(crate) fn render(it: &Interp, value: &Value, format: Format, width: Option<&
         hash: doc_hash(&panels, w, h, &title),
         ops: cv.ops,
     };
-    Ok(plotdraw::write(doc, format))
+    Ok(doc)
 }
 
 #[cfg(test)]

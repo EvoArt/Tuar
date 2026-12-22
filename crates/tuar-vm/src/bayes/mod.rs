@@ -385,33 +385,7 @@ fn b_nuts(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     let mut failure: Option<Ctrl> = None;
     let d = x0.len();
     let out = {
-        let mut call = |x: &[f64], g: &mut [f64]| -> f64 {
-            if failure.is_some() {
-                return f64::NAN;
-            }
-            let xv = Value::arr(Array { dims: vec![d], data: ArrData::F64(x.to_vec()) });
-            match it.call_value(&f, &mut vec![xv], &[]) {
-                Ok(Value::Tuple(t)) if t.len() == 2 => {
-                    let lp = t[0].as_f64().unwrap_or(f64::NAN);
-                    match &t[1] {
-                        Value::Arr(ga) => match &ga.data {
-                            ArrData::F64(gd) if gd.len() == d => g.copy_from_slice(gd),
-                            _ => return f64::NAN,
-                        },
-                        _ => return f64::NAN,
-                    }
-                    lp
-                }
-                Ok(_) => {
-                    failure = Some(it.err("nuts: the log density function must return (logdensity, gradient::Vector{Float64})"));
-                    f64::NAN
-                }
-                Err(e) => {
-                    failure = Some(e);
-                    f64::NAN
-                }
-            }
-        };
+        let mut call = density_caller(it, &f, d, &mut failure);
         nuts::chain(&mut call, &x0, &mut rng, &s)
     };
     if let Some(e) = failure {
@@ -484,8 +458,17 @@ fn b_nuts_step(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::tuple(vec![fv(xn), fv(ss.to_vec()), fv(stats.to_vec())]))
 }
 
+/// Whether `e` is a `PosDefException` from a matrix that is symmetric but not positive definite.
+fn not_posdef(it: &Interp, e: &Ctrl) -> bool {
+    let (Ctrl::Err(e), Some(Value::Type(t))) = (e, it.global_value("PosDefException")) else { return false };
+    let (Type::Struct(want), Some(Value::Struct(s))) = (&**t, &e.value) else { return false };
+    s.def == *want && matches!(s.fields.first(), Some(Value::Int(k)) if *k > 0)
+}
+
 /// The Rust view of a Tuar log density `f(x) -> (logdensity, gradient)`. An error inside `f` is
-/// kept in `failure` and the point reads as -Inf.
+/// kept in `failure` and the point reads as -Inf. A Cholesky factorisation that fails is not an
+/// error: extreme parameters met in warm-up make covariances numerically singular, and the step
+/// is rejected (Stan's rule, and what `MvNormal` does here).
 fn density_caller<'a>(it: &'a mut Interp, f: &'a Value, d: usize, failure: &'a mut Option<Ctrl>) -> impl FnMut(&[f64], &mut [f64]) -> f64 + 'a {
     move |x: &[f64], g: &mut [f64]| -> f64 {
         if failure.is_some() {
@@ -508,6 +491,7 @@ fn density_caller<'a>(it: &'a mut Interp, f: &'a Value, d: usize, failure: &'a m
                 *failure = Some(it.err("nuts: the log density function must return (logdensity, gradient::Vector{Float64})"));
                 f64::NAN
             }
+            Err(e) if not_posdef(it, &e) => f64::NEG_INFINITY,
             Err(e) => {
                 *failure = Some(e);
                 f64::NAN

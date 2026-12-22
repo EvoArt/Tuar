@@ -106,6 +106,7 @@ fn builtin_lambda(it: &Interp, fid: u32, n: usize) -> Rc<Lambda> {
                     file: Rc::from(""),
                     self_ref: false,
                     field_suspects: Vec::new(),
+                    with: None,
                     tier: Default::default(),
                 })
             })
@@ -346,7 +347,15 @@ fn b_accum(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         return Err(it.err("internal error: _accum takes two arrays"));
     };
     if s.dims != c.dims {
-        return Err(it.err("internal error: _accum of different shapes"));
+        // (an array that grows in a loop: the shadow of its other sizes is still zero)
+        let zero = |x: &Array| matches!(&x.data, ArrData::F64(d) if d.iter().all(|v| *v == 0.0));
+        if zero(s) {
+            return copy_f64(it, &a[1]);
+        }
+        if zero(c) {
+            return Ok(a[0].clone());
+        }
+        return Err(it.err("derivative code: an array changes size in a loop in a way the reverse sweep cannot follow"));
     }
     let dims = s.dims.clone();
     let mut x = crate::builtins::f64s(it, &a[0])?;

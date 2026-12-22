@@ -1,0 +1,12 @@
+(0.089206, 3.813355) (0.961619, 2.691949)
+[(1.0, 3.0), (1.0, 9.0)] (NaN, NaN)
+hpdi: prob must be between 0 and 1
+hpdi: prob must be between 0 and 1
+[-39.4399, 25.328, 16.7931]
+[0.293299, 0.501849, 0.201686, 0.232702, 0.167529, 2.97871, 0.20632, 0.371771]
+[-40.0908, 26.0057, 17.444]
+PSIS-LOO: elpd -39.4 (se 25.3), p 16.8, deviance scale 78.9
+1 observation has Pareto k > 0.7: the estimate is unreliable for them
+WAIC: elpd -40.1 (se 26.0), p 17.4, deviance scale 80.2
+["shifted", "a"] [0.0, -2.9] [0.0, 4.3] [0.95, 0.05]
+compare: use the same method for every model

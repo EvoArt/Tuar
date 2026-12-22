@@ -1,0 +1,9 @@
+# Truncated, shifted and scaled distributions and OrderedLogistic; the output is that of
+# Distributions.jl and Turing.jl.
+using Distributions
+r(x) = round.(x; sigdigits = 9)
+for d in (truncated(Normal(0, 1), 0, 3), truncated(TDist(3); upper = 1.0), truncated(Gamma(2, 1), 1, 4), truncated(LogNormal(0, 1), 0.5, 2), truncated(Exponential(2), 1, 3), truncated(Normal(0, 1), 5, 6), 1.5 + 2 * TDist(4), 2 * Normal(1, 3), LocationScale(1.0, 0.5, TDist(5)))
+    println(r((logpdf(d, 0.9), logpdf(d, 1.7), cdf(d, 1.2), quantile(d, 0.3), minimum(d), maximum(d))))
+end
+o = OrderedLogistic(0.3, [-2.0, -0.5, 1.0, 1.001])
+println(r([logpdf(o, k) for k in 1:5]))

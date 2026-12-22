@@ -1,0 +1,9 @@
+# `f(; p.x)` is `f(; x = p.x)`, in calls and named tuples; and `step`, `codeunits` may be redefined.
+struct P
+    width::Int
+    dash::Symbol
+end
+f(; width, dash = :solid, cap = 0) = (width, dash, cap)
+p = P(3, :dot)
+println(f(; p.width, p.dash), f(; p.width, cap = 1), (; p.width, z = 2))
+println(step(1:2:9), " ", Int.(codeunits("ab")))

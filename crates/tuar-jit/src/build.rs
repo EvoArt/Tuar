@@ -28,6 +28,34 @@ pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
 /// (`ad`), which takes the non-constant globals the function reads as data arguments after those
 /// (`Func::globals`). Otherwise functions reading such globals are not compiled.
 pub fn build_with(it: &Interp, lam: &Lambda, data: bool) -> IResult<Func> {
+    build_for(it, lam, data, data)
+}
+
+/// Built-ins that derivative code replaces by a Tuar definition (stdlib/autodiff.tuar) when it is
+/// built, by name: their arguments may have types compiled code cannot pass to the built-in.
+const AD_BUILD: &[(&str, &str)] = &[
+    ("vcat", "_ad_vcat"),
+    ("hcat", "_ad_hcat"),
+    (":", "_ad_colon"),
+    ("reverse", "_ad_reverse"),
+    ("sort", "_ad_sort"),
+    ("repeat", "_ad_repeat"),
+    ("reshape", "_ad_reshape"),
+    ("map", "_ad_map"),
+    ("reduce", "_ad_reduce"),
+    ("foldl", "_ad_reduce"),
+];
+
+/// `ad`: for derivative code, which may use the definitions of stdlib/autodiff.tuar.
+pub fn build_for(it: &Interp, lam: &Lambda, data: bool, ad: bool) -> IResult<Func> {
+    match &lam.with {
+        Some((f, names)) => build_passing(it, f, data, ad, names),
+        None => build_passing(it, lam, data, ad, &[]),
+    }
+}
+
+/// `passed`: keyword arguments that are given, as parameters after the captured values.
+fn build_passing(it: &Interp, lam: &Lambda, data: bool, ad: bool, passed: &[Sym]) -> IResult<Func> {
     if lam.vararg {
         return bail("varargs");
     }
@@ -55,6 +83,8 @@ pub fn build_with(it: &Interp, lam: &Lambda, data: bool) -> IResult<Func> {
         globals: data.then(Vec::new),
         prelude: Vec::new(),
         const_arrays: HashMap::new(),
+        ad,
+        multi: Vec::new(),
         inout: it.inout_mask_of_lambda(lam) & if lam.nparams >= 64 { u64::MAX } else { (1u64 << lam.nparams) - 1 },
     };
     let entry = b.new_block();
@@ -71,7 +101,13 @@ pub fn build_with(it: &Interp, lam: &Lambda, data: bool) -> IResult<Func> {
     }
     // keyword parameters: compiled code is entered without keyword arguments (T0 runs calls
     // that pass some), so each takes its default, in order, as T0's `invoke`
-    for kp in &lam.kwparams {
+    for name in passed {
+        let Some(kp) = lam.kwparams.iter().find(|p| p.name == *name) else { return bail(format!("keyword argument `{name}`")) };
+        let p = b.new_val(Some(name.clone()));
+        b.blocks[0].params.push(p);
+        b.write(kp.slot, entry, p);
+    }
+    for kp in lam.kwparams.iter().filter(|p| !passed.contains(&p.name)) {
         let Some(d) = &kp.default else { return bail(format!("keyword argument `{}` without a default", kp.name)) };
         let Some(v) = b.emit(d, true)? else { return bail("keyword default does not return") };
         b.write(kp.slot, b.cur, v);
@@ -97,6 +133,10 @@ enum Bind {
     Offset(u32, V),
     /// The loop variable is the counter-th element of the array.
     Elt(u32, V),
+    /// The counter-th column (or row) of a matrix: (variable, matrix, all indices along it, is it a column).
+    Slice(u32, V, V, bool),
+    /// Several variables, `for (i, x) in enumerate(xs)`: an entry of `Builder::multi`.
+    Multi(u32),
 }
 
 struct Builder<'a> {
@@ -136,6 +176,8 @@ struct Builder<'a> {
     /// checks of its indices can be removed).
     prelude: Vec<Inst>,
     const_arrays: HashMap<u32, V>,
+    ad: bool,
+    multi: Vec<Vec<Bind>>,
     /// The in-out parameters (`Interp::inout_mask` of the function this is a method of).
     inout: u64,
 }
@@ -325,6 +367,11 @@ impl<'a> Builder<'a> {
                 self.write(*s, self.cur, x);
                 x
             }
+            Global(_) if self.ad && self.is_identity(n) => {
+                let Some(Value::Struct(s)) = self.it.global_value("_ad_I") else { return bail("derivative code needs the global `_ad_I`") };
+                let one = self.lit(Lit::Float(1.0));
+                self.push(Op::NewStruct(s.def, vec![one]))
+            }
             Global(g) => {
                 let g = *g as usize;
                 match (&self.it.globals[g], self.it.global_const[g]) {
@@ -337,7 +384,7 @@ impl<'a> Builder<'a> {
                     // a type passed as a value (`floor(Int, x)`); type bindings are constants
                     (v @ Value::Type(_), _) => self.lit(Lit::Const(tuar_vm::tier::const_id(v))),
                     // (derivative code takes a struct or named tuple field by field, `tuar_vm::tier::AdArgs`)
-                    (v, _) if self.globals.is_some() && (tuar_vm::tier::Kind::of(v).is_some() || matches!(v, Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_))) => {
+                    (v, _) if self.globals.is_some() && (tuar_vm::tier::Kind::of(v).is_some() || matches!(v, Value::Range(_)) || matches!(v, Value::Arr(a) if a.dims.len() == 2 && matches!(a.data, tuar_vm::value::ArrData::I64(_) | tuar_vm::value::ArrData::Bool(_))) || matches!(v, Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_))) => {
                         let gs = self.globals.as_ref().unwrap();
                         match gs.iter().find(|(x, _)| *x == g as u32) {
                             Some((_, p)) => *p,
@@ -421,18 +468,17 @@ impl<'a> Builder<'a> {
                 return self.emit_counted(a, st, b, Bind::Counter(*slot), Some(body), &mut |s| s.emit(body, false));
             }
             ForIter { pat, iter, body } => {
-                let Pattern::Slot(slot) = pat else { return bail("destructuring loop") };
-                let Some((n, bind)) = self.iteration(*slot, iter)? else { return Ok(None) };
+                let Some((n, bind)) = self.iterate(pat, iter)? else { return Ok(None) };
                 let one = self.lit(Lit::Int(1));
                 return self.emit_counted(one, Step::Const(1), n, bind, Some(body), &mut |s| s.emit(body, false));
             }
             Comprehension { specs, filter, body, flatten } => {
-                if filter.is_some() || *flatten || specs.len() != 1 {
-                    return bail("comprehension with a filter or several iterators");
-                }
-                let (pat, iter) = &specs[0];
-                let Pattern::Slot(slot) = pat else { return bail("destructuring comprehension") };
-                return self.emit_comprehension(*slot, iter, body);
+                return match (&specs[..], filter, flatten) {
+                    ([(pat, iter)], None, false) => self.emit_map(pat, iter, body, true),
+                    ([(pat, iter)], Some(keep), false) if self.ad => self.emit_filtered(pat, iter, keep, body),
+                    ([rows, cols], None, false) if self.ad => self.emit_grid(rows, cols, body),
+                    _ => bail("comprehension with a filter or several iterators"),
+                };
             }
             Return(v) => {
                 let Some(x) = self.emit(v, true)? else { return Ok(None) };
@@ -460,9 +506,60 @@ impl<'a> Builder<'a> {
                     }
                 }
                 if !kw.is_empty() {
+                    // `truncated(d; lower = a, upper = b)`
+                    if let (true, Some(g @ Value::Func(fid)), [_]) = (self.ad, callee_value(self.it, f), &args[..]) {
+                        let named = |n: &str| kw.iter().find(|k| &*k.0 == n).map(|k| &k.1);
+                        if &*self.it.fns[fid as usize].name == "truncated" && kw.iter().all(|k| matches!(&*k.0, "lower" | "upper")) {
+                            let Some(mut xs) = self.emit_args(args)? else { return Ok(None) };
+                            for n in ["lower", "upper"] {
+                                xs.push(match named(n) {
+                                    Some(x) => match self.emit(x, true)? {
+                                        Some(v) => v,
+                                        None => return Ok(None),
+                                    },
+                                    None => self.nothing(),
+                                });
+                            }
+                            if named("upper").is_none() {
+                                xs.pop();
+                            }
+                            return Ok(Some(self.call(g, xs, false)?));
+                        }
+                    }
+                    // a function with one method for this number of arguments
+                    if let (true, Some(Value::Func(fid)), true) = (self.ad, callee_value(self.it, f), args.iter().all(|a| !a.splat)) {
+                        let names: Vec<Sym> = kw.iter().map(|k| k.0.clone()).collect();
+                        let mut fits = self.it.fns[fid as usize].methods.iter().filter(|m| m.lambda.nparams == args.len() && !m.lambda.kwparams.is_empty());
+                        if let (Some(m), None) = (fits.next(), fits.next()) {
+                            if let Some(lam) = Lambda::with_keywords(&m.lambda, &names) {
+                                let Some(mut xs) = self.emit_args(args)? else { return Ok(None) };
+                                for (_, x) in kw {
+                                    let Some(v) = self.emit(x, true)? else { return Ok(None) };
+                                    xs.push(v);
+                                }
+                                let g = Value::Closure(Rc::new(tuar_vm::value::Closure::new(Rc::new(lam), Vec::new())));
+                                return Ok(Some(self.call(g, xs, false)?));
+                            }
+                        }
+                    }
                     return bail("keyword arguments");
                 }
-                let Some(fv) = callee_value(self.it, f) else {
+                // `Matrix(I, m, n)` and `I(n)`
+                if self.ad && self.is_identity(f) && args.len() == 1 && !args[0].splat {
+                    let Some(xs) = self.emit_args(args)? else { return Ok(None) };
+                    let eye = self.global_fn("_ad_eye")?;
+                    return Ok(Some(self.call(eye, xs, false)?));
+                }
+                if self.ad && args.len() == 3 && self.is_identity(&args[0].node) && args.iter().all(|a| !a.splat) && matches!(callee_value(self.it, f), Some(Value::Type(_))) {
+                    let Some(xs) = self.emit_args(&args[1..])? else { return Ok(None) };
+                    let eye = self.global_fn("_ad_eye")?;
+                    return Ok(Some(self.call(eye, xs, false)?));
+                }
+                let fv = match callee_value(self.it, f) {
+                    Some(fv) => self.ad_def(&fv, args)?.or(Some(fv)),
+                    None => None,
+                };
+                let Some(fv) = fv else {
                     // a parameter, a closure, ...: what it calls follows from its kind
                     let Some(g) = self.emit(f, true)? else { return Ok(None) };
                     let Some(xs) = self.emit_args(args)? else { return Ok(None) };
@@ -485,6 +582,18 @@ impl<'a> Builder<'a> {
                     return Ok(r);
                 }
                 let Some(xs) = self.emit_args(args)? else { return Ok(None) };
+                // `min(a, b, c)`: two at a time
+                if let (Value::Func(fid), true) = (&fv, xs.len() > 2) {
+                    let func = &self.it.fns[*fid as usize];
+                    if func.methods.is_empty() && matches!(&*func.name, "min" | "max") {
+                        let mut xs = xs.into_iter();
+                        let mut v = xs.next().expect("arguments");
+                        for x in xs {
+                            v = self.call(fv.clone(), vec![v, x], false)?;
+                        }
+                        return Ok(Some(v));
+                    }
+                }
                 self.call(fv, xs, false)?
             }
             CallInout { f, args, kw, places, after } => {
@@ -563,6 +672,21 @@ impl<'a> Builder<'a> {
                 xs.splice(0..0, [mv, nv]);
                 self.call(Value::Func(fid), xs, false)?
             }
+            // `[a; b]` in derivative code: numbers and vectors, one under the other
+            VCat(rows) if self.ad && !rows.is_empty() && rows.iter().all(|r| r.len() == 1) => {
+                let parts: Vec<&Node> = rows.iter().map(|r| &r[0]).collect();
+                let Some(xs) = self.emit_all(&parts)? else { return Ok(None) };
+                let join = self.global_fn("_ad_vcat")?;
+                let mut xs = xs.into_iter();
+                let mut v = xs.next().expect("a row");
+                if rows.len() == 1 {
+                    v = self.call(join.clone(), vec![v], false)?;
+                }
+                for x in xs {
+                    v = self.call(join.clone(), vec![v, x], false)?;
+                }
+                v
+            }
             Index(base, idx) => {
                 let Some(a) = self.emit(base, true)? else { return Ok(None) };
                 let Some(iv) = self.emit_all(&idx.iter().collect::<Vec<_>>())? else { return Ok(None) };
@@ -571,7 +695,16 @@ impl<'a> Builder<'a> {
             SetIndex { target, idx, val, broadcast } => {
                 let LValue::Local(s) = target else { return bail("indexed assignment to a global") };
                 if *broadcast {
-                    return bail("broadcasting indexed assignment");
+                    if !self.ad || idx.len() != 1 {
+                        return bail("broadcasting indexed assignment");
+                    }
+                    let Some(v) = self.emit(val, true)? else { return Ok(None) };
+                    let Some(at) = self.emit(&idx[0], true)? else { return Ok(None) };
+                    let a = self.read(*s, self.cur);
+                    let set = self.global_fn("_ad_setat")?;
+                    let a2 = self.call(set, vec![a, at, v], false)?;
+                    self.write(*s, self.cur, a2);
+                    return Ok(Some(v));
                 }
                 // T0's order: value, indices, then the target variable
                 let Some(v) = self.emit(val, true)? else { return Ok(None) };
@@ -801,6 +934,11 @@ impl<'a> Builder<'a> {
                 func.name.clone()
             }
             Value::Type(t) => Rc::from(self.it.types.type_name(t)),
+            // a function with some of its keyword arguments given (`Lambda::with_keywords`)
+            Value::Closure(c) => {
+                self.calls_user = true;
+                c.lambda.name.clone()
+            }
             _ => unreachable!(),
         };
         let site = self.ncalls;
@@ -893,7 +1031,7 @@ impl<'a> Builder<'a> {
             Some(Value::Func(g)) => tuar_vm::builtins::EMPTY_SUM_FNS.contains(&&*self.it.fns[g as usize].name),
             _ => false,
         };
-        let Some(mut v) = self.emit_map(slot, &args[1].node, &body, false)? else { return Ok(Some(None)) };
+        let Some(mut v) = self.emit_map(&Pattern::Slot(slot), &args[1].node, &body, false)? else { return Ok(Some(None)) };
         if &*name == "sum" && !known {
             // `isempty(v) && error(...)`: as the runtime's `sum(f, x)`
             let tmp = self.nslots;
@@ -944,15 +1082,162 @@ impl<'a> Builder<'a> {
         Ok(Some((self.push(Op::Len(arr)), Bind::Elt(slot, arr))))
     }
 
-    /// `[body for x in iter]`: a new vector filled in a counted loop.
-    fn emit_comprehension(&mut self, slot: u32, iter: &Node, body: &Node) -> IResult<Option<V>> {
-        self.emit_map(slot, iter, body, true)
+    /// `iteration` for a pattern: a variable, or `(i, x) in enumerate(xs)` and `(a, b) in zip(xs, ys)`.
+    fn iterate(&mut self, pat: &Pattern, iter: &Node) -> IResult<Option<(V, Bind)>> {
+        let pats = match pat {
+            Pattern::Slot(slot) => {
+                if let (true, Node::Call { f, args, .. }) = (self.ad, iter) {
+                    if let (Some(Value::Func(fid)), [m]) = (callee_value(self.it, f), &args[..]) {
+                        let name = self.it.fns[fid as usize].name.clone();
+                        if matches!(&*name, "eachcol" | "eachrow") {
+                            let col = &*name == "eachcol";
+                            let Some(m) = self.emit(&m.node, true)? else { return Ok(None) };
+                            let Some(size) = self.it.builtin_id("size") else { return bail("size") };
+                            let (one, two) = (self.lit(Lit::Int(1)), self.lit(Lit::Int(2)));
+                            let n = self.call(Value::Func(size), vec![m, if col { two } else { one }], false)?;
+                            let len = self.call(Value::Func(size), vec![m, if col { one } else { two }], false)?;
+                            let colon = self.global_fn("_ad_colon")?;
+                            let all = self.call(colon, vec![one, len], false)?;
+                            return Ok(Some((n, Bind::Slice(*slot, m, all, col))));
+                        }
+                    }
+                }
+                return self.iteration(*slot, iter);
+            }
+            Pattern::Tuple(ps) => ps,
+        };
+        let no = || bail("a loop that unpacks something other than `enumerate(x)` or `zip(x, y)`");
+        let Node::Call { f, args, kw, .. } = iter else { return no() };
+        let Some(Value::Func(fid)) = callee_value(self.it, f) else { return no() };
+        let func = &self.it.fns[fid as usize];
+        if func.builtin.is_none() || !func.methods.is_empty() || !kw.is_empty() || args.iter().any(|a| a.splat) {
+            return no();
+        }
+        let mut binds = Vec::new();
+        let mut count = None;
+        match (&*func.name, &pats[..], &args[..]) {
+            ("enumerate", [Pattern::Slot(i), x], [xs]) => {
+                let Some((n, bind)) = self.iterate(x, &xs.node)? else { return Ok(None) };
+                binds = vec![Bind::Counter(*i), bind];
+                count = Some(n);
+            }
+            ("zip", ps, xs) if !ps.is_empty() && ps.len() == xs.len() => {
+                for (p, x) in ps.iter().zip(xs) {
+                    let Some((n, bind)) = self.iterate(p, &x.node)? else { return Ok(None) };
+                    binds.push(bind);
+                    count = Some(match count {
+                        None => n,
+                        Some(m) => {
+                            let less = self.push(Op::Bin(BinOp::Lt, n, m));
+                            self.push(Op::Select(less, n, m))
+                        }
+                    });
+                }
+            }
+            _ => return no(),
+        }
+        self.multi.push(binds);
+        Ok(count.map(|n| (n, Bind::Multi(self.multi.len() as u32 - 1))))
+    }
+
+    /// Is `n` LinearAlgebra's `I`?
+    fn is_identity(&self, n: &Node) -> bool {
+        let Node::Global(g) = n else { return false };
+        let Value::Struct(s) = &self.it.globals[*g as usize] else { return false };
+        &*self.it.types.structs[s.def as usize].name == "UniformScaling" && matches!(s.fields.first(), Some(Value::Bool(true)))
+    }
+
+    /// A function of the standard library, by name (asks for it to be loaded if it is not yet).
+    fn global_fn(&self, name: &str) -> IResult<Value> {
+        match self.it.global_value(name) {
+            Some(g @ Value::Func(_)) => Ok(g.clone()),
+            _ => bail(format!("derivative code needs the global `{name}`")),
+        }
+    }
+
+    /// What derivative code calls instead of the built-in `f` (`AD_BUILD`), if anything.
+    fn ad_def(&self, f: &Value, args: &[Arg]) -> IResult<Option<Value>> {
+        let Value::Func(fid) = f else { return Ok(None) };
+        let func = &self.it.fns[*fid as usize];
+        if !self.ad || func.builtin.is_none() || !func.methods.is_empty() || args.is_empty() || args.iter().any(|a| a.splat) {
+            return Ok(None);
+        }
+        match AD_BUILD.iter().find(|d| d.0 == &*func.name) {
+            Some((_, def)) => self.global_fn(def).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// `[body for x in iter if keep]` (derivative code): the kept values fill the start of a
+    /// vector, which is then cut to length.
+    fn emit_filtered(&mut self, pat: &Pattern, iter: &Node, keep: &Node, body: &Node) -> IResult<Option<V>> {
+        let Some((n, bind)) = self.iterate(pat, iter)? else { return Ok(None) };
+        let (zero, one) = (self.lit(Lit::Float(0.0)), self.lit(Lit::Int(1)));
+        let arr = self.push(Op::Fill(zero, vec![n]));
+        let (out, kept) = (self.nslots, self.nslots + 1);
+        self.nslots += 2;
+        self.write(out, self.cur, arr);
+        let none = self.lit(Lit::Int(0));
+        self.write(kept, self.cur, none);
+        let r = self.emit_counted(one, Step::Const(1), n, bind, None, &mut |s| {
+            let Some(c) = s.emit(keep, true)? else { return Ok(None) };
+            let (yes, next) = (s.new_block(), s.new_block());
+            s.br(c, yes, vec![], next, vec![]);
+            s.seal(yes);
+            s.cur = yes;
+            if let Some(v) = s.emit(body, true)? {
+                let k = s.read(kept, s.cur);
+                let one = s.lit(Lit::Int(1));
+                let k = s.push(Op::Bin(BinOp::Add, k, one));
+                s.write(kept, s.cur, k);
+                let a = s.read(out, s.cur);
+                let a = s.push(Op::SetElt(a, vec![k], v));
+                s.write(out, s.cur, a);
+                s.jump(next, vec![]);
+            }
+            s.seal(next);
+            s.cur = next;
+            Ok(Some(s.nothing()))
+        })?;
+        if r.is_none() {
+            return Ok(None);
+        }
+        let head = self.global_fn("_ad_head")?;
+        let (a, k) = (self.read(out, self.cur), self.read(kept, self.cur));
+        Ok(Some(self.call(head, vec![a, k], false)?))
+    }
+
+    /// `[body for i in rows, j in cols]` (derivative code): a matrix of Float64.
+    fn emit_grid(&mut self, rows: &(Pattern, Node), cols: &(Pattern, Node), body: &Node) -> IResult<Option<V>> {
+        let Some((m, across)) = self.iterate(&rows.0, &rows.1)? else { return Ok(None) };
+        let Some((n, down)) = self.iterate(&cols.0, &cols.1)? else { return Ok(None) };
+        let (zero, one) = (self.lit(Lit::Float(0.0)), self.lit(Lit::Int(1)));
+        let arr = self.push(Op::Fill(zero, vec![m, n]));
+        let out = self.nslots;
+        self.nslots += 1;
+        self.write(out, self.cur, arr);
+        let r = self.emit_counted(one, Step::Const(1), n, down, None, &mut |s| {
+            let j = s.counter.expect("column counter");
+            let one = s.lit(Lit::Int(1));
+            s.emit_counted(one, Step::Const(1), m, across, None, &mut |s| {
+                let Some(v) = s.emit(body, true)? else { return Ok(None) };
+                let i = s.counter.expect("row counter");
+                let a = s.read(out, s.cur);
+                let a = s.push(Op::SetElt(a, vec![i, j], v));
+                s.write(out, s.cur, a);
+                Ok(Some(v))
+            })
+        })?;
+        if r.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(self.read(out, self.cur)))
     }
 
     /// A new vector of `body` evaluated for each element of `iter` (bound to `slot`). Empty:
     /// `Vector{Any}` if `any` (T0's comprehensions), else of the element type.
-    fn emit_map(&mut self, slot: u32, iter: &Node, body: &Node, any: bool) -> IResult<Option<V>> {
-        let Some((n, bind)) = self.iteration(slot, iter)? else { return Ok(None) };
+    fn emit_map(&mut self, pat: &Pattern, iter: &Node, body: &Node, any: bool) -> IResult<Option<V>> {
+        let Some((n, bind)) = self.iterate(pat, iter)? else { return Ok(None) };
         let arr = self.push(Op::NewVec { len: n, like: n, any });
         let (nb, ni) = (self.cur as usize, self.blocks[self.cur as usize].insts.len() - 1);
         // the vector being filled is a hidden variable, so the loop carries it like any other
@@ -1155,6 +1440,15 @@ impl<'a> Builder<'a> {
                 let x = self.push(Op::Elt(arr, vec![i]));
                 self.write(slot, self.cur, x);
             }
+            Bind::Slice(slot, m, all, col) => {
+                let x = self.push(Op::Index(m, if col { vec![all, i] } else { vec![i, all] }));
+                self.write(slot, self.cur, x);
+            }
+            Bind::Multi(k) => {
+                for b in self.multi[k as usize].clone() {
+                    self.bind_var(b, i);
+                }
+            }
         }
     }
 
@@ -1173,6 +1467,7 @@ impl<'a> Builder<'a> {
                 let hi = self.push(Op::Bin(BinOp::Add, s, hi));
                 (lo, hi)
             }
+            Bind::Multi(_) | Bind::Slice(..) => unreachable!("no plan for several variables"),
             Bind::Elt(..) => (a, b),
         };
         // the fast copy runs while i <= lim, so its last iteration's i + u - 1 <= b
@@ -1622,7 +1917,7 @@ fn plan_loop(it: &Interp, body: &Node, bind: Bind) -> Option<Plan> {
     };
     let mut s = Scan { cheap: Some(&cheap), ..Scan::default() };
     scan(body, &mut s);
-    if s.complex {
+    if s.complex || matches!(bind, Bind::Multi(_) | Bind::Slice(..)) {
         return None;
     }
     let var = match bind {
@@ -1632,6 +1927,7 @@ fn plan_loop(it: &Interp, body: &Node, bind: Bind) -> Option<Plan> {
             s.assigned.insert(v);
             None
         }
+        Bind::Multi(_) | Bind::Slice(..) => None,
     };
     let mut proven = Vec::new();
     for (node, arr, idx) in &s.accesses {

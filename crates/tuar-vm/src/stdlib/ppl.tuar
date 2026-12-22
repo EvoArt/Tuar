@@ -133,6 +133,41 @@ macro model(def)
     return esc(_ppl_model_expr(def, __module__))
 end
 
+# A model with its arguments. Data of which some is `missing`: what is missing becomes a parameter
+# `x_missing`, and the body starts by putting it in its place, so that everything after it (and the
+# `~` that gives the data its distribution) sees a complete array.
+function _ppl_model(name, def, mod, args, id)
+    holes = [v for v in keys(args) if args[v] isa AbstractArray && any(ismissing, args[v]) && !all(ismissing, args[v])]
+    isempty(holes) && return Model(name, def, mod, args, NamedTuple{()}(()), id)
+    pre = Any[]
+    names, vals = Any[keys(args)...], Any[values(args)...]
+    for v in holes
+        x = args[v]
+        ndims(x) == 1 || error("@model: `" * string(v) * "` has missing values: only a vector may have some")
+        at = findall(ismissing, x)
+        new, idx = Symbol(v, "_missing"), Symbol("#ppl#at#", v)
+        vals[findfirst(==(v), names)] = Float64[ismissing(a) ? 0.0 : a for a in x]
+        push!(names, idx)
+        push!(vals, at)
+        push!(pre, :($new ~ filldist(Flat(), $(length(at)))))
+        push!(pre, :($v = _ppl_complete($v, $idx, $new)))
+    end
+    nt = NamedTuple{Tuple(names)}(Tuple(vals))
+    # (the code differs with the number missing: `id` is the code cache's key)
+    key = 1_000_003 * id + hash(string([length(nt[Symbol("#ppl#at#", v)]) for v in holes], holes)) % 1_000_000
+    return Model(name, Expr(def.head, def.args[1], Expr(:block, pre..., def.args[2])), mod, nt, NamedTuple{()}(()), Int(key))
+end
+function _ppl_complete(x, at, new)
+    y = zeros(length(x))
+    for i in 1:length(x)
+        y[i] = x[i]
+    end
+    for k in 1:length(at)
+        y[at[k]] = new[k]
+    end
+    return copy(y)
+end
+
 function _ppl_unwrap_sig(sig)
     while sig isa Expr && (sig.head == :where || sig.head == :(::))
         sig = sig.args[1]
@@ -149,11 +184,43 @@ function _ppl_argname(a)
     error("@model: unsupported argument `" * string(a) * "`")
 end
 
+# `truncated(d; lower = l, upper = u)` as `truncated(d, l, u)`: a model's log density is compiled,
+# and compiled code calls without keywords.
+function _ppl_positional(e)
+    e isa Expr || return e
+    args = Any[_ppl_positional(a) for a in e.args]
+    if e.head == :call && length(args) == 2 && args[1] == :ordered
+        d = args[2]
+        d isa Expr && d.head == :call && d.args[1] == :filldist && length(d.args) == 3 ||
+            error("ordered: write `ordered(filldist(Normal(m, s), n))`")
+        return Expr(:call, :OrderedNormal, d.args[2], d.args[3])
+    end
+    (e.head == :call && length(args) > 1 && args[1] == :truncated) || return Expr(e.head, args...)
+    pos = Any[]
+    lower, upper = nothing, nothing
+    for a in args[2:end]
+        for k in (a isa Expr && a.head == :parameters ? a.args : [a])
+            if k isa Expr && k.head == :kw && k.args[1] == :lower
+                lower = k.args[2]
+            elseif k isa Expr && k.head == :kw && k.args[1] == :upper
+                upper = k.args[2]
+            else
+                push!(pos, k)
+            end
+        end
+    end
+    lower === nothing && upper === nothing && return Expr(:call, args...)
+    # (`ordered(filldist(D, n))`: below)
+    upper === nothing && return Expr(:call, :truncated, pos..., lower)
+    return Expr(:call, :truncated, pos..., lower === nothing ? -Inf : lower, upper)
+end
+
 function _ppl_model_expr(def, mod)
     usage = "@model needs a function definition: @model function name(args...) ... end"
     (def isa Expr && (def.head == :function || def.head == :(=))) || error(usage)
     call = _ppl_unwrap_sig(def.args[1])
     (call isa Expr && call.head == :call) || error(usage)
+    def = Expr(def.head, def.args[1], _ppl_positional(def.args[2]))
     names = Symbol[]
     for a in call.args[2:end]
         if a isa Expr && a.head == :parameters
@@ -166,7 +233,7 @@ function _ppl_model_expr(def, mod)
     end
     nt = Expr(:call, Expr(:curly, :NamedTuple, Expr(:tuple, [QuoteNode(n) for n in names]...)), Expr(:tuple, names...))
     _PPL_COUNT[] = _PPL_COUNT[] + 1
-    ctor = Expr(:call, :Model, QuoteNode(call.args[1]), QuoteNode(def), QuoteNode(mod), nt, :(NamedTuple{()}(())), _PPL_COUNT[])
+    ctor = Expr(:call, :_ppl_model, QuoteNode(call.args[1]), QuoteNode(def), QuoteNode(mod), nt, _PPL_COUNT[])
     return Expr(:function, def.args[1], Expr(:block, ctor))
 end
 
@@ -814,6 +881,52 @@ _ppl_lpj(θ, k, d::MvNormal) = _ppl_mvnθ(d, θ, k)
 _ppl_lpn(θ, k, d::MvNormal) = _ppl_mvnθ(d, θ, k)
 _ppl_invlink(d::MvNormal, u) = Float64[u[i] for i in eachindex(u)]
 _ppl_link(d::MvNormal, x) = Float64[x[i] for i in eachindex(x)]
+
+"""
+    ordered(filldist(Normal(m, s), n))
+
+`n` increasing values, each with the prior `Normal(m, s)` before they were put in order: what the
+cutpoints of an [`OrderedLogistic`](@ref) need. For the left-hand side of a `~` in a model.
+"""
+ordered(d) = error("ordered is for priors in a model: `κ ~ ordered(filldist(Normal(m, s), n))`")
+struct OrderedNormal <: ContinuousMultivariateDistribution
+    μ::Float64
+    σ::Float64
+    n::Int
+end
+OrderedNormal(d::Normal, n::Integer) = OrderedNormal(d.μ, d.σ, Int(n))
+Base.show(io::IO, d::OrderedNormal) = print(io, "ordered(filldist(", Normal(d.μ, d.σ), ", ", d.n, "))")
+Base.length(d::OrderedNormal) = d.n
+Base.size(d::OrderedNormal) = (d.n,)
+rand(rng::AbstractRNG, d::OrderedNormal) = sort(d.μ .+ d.σ .* randn(rng, d.n))
+insupport(d::OrderedNormal, x::AbstractVector) = length(x) == d.n && issorted(x)
+logpdf(d::OrderedNormal, x::AbstractVector) = insupport(d, x) ? loggamma(d.n + 1) + sum(normlogpdf(d.μ, d.σ, v) for v in x) : -Inf
+# the first value, then the log of each step up
+_ppl_ulen(d::OrderedNormal) = d.n
+function _ppl_val(θ, k, d::OrderedNormal)
+    x = zeros(d.n)
+    s = θ[k + 1]
+    x[1] = s
+    for i in 2:d.n
+        s = s + exp(θ[k + i])
+        x[i] = s
+    end
+    return copy(x)
+end
+function _ppl_ordθ(d::OrderedNormal, θ, k, jac)
+    v = θ[k + 1]
+    s = loggamma(d.n + 1) + normlogpdf(d.μ, d.σ, v)
+    for i in 2:d.n
+        v = v + exp(θ[k + i])
+        s = s + normlogpdf(d.μ, d.σ, v)
+        jac && (s = s + θ[k + i])
+    end
+    return s
+end
+_ppl_lpj(θ, k, d::OrderedNormal) = _ppl_ordθ(d, θ, k, true)
+_ppl_lpn(θ, k, d::OrderedNormal) = _ppl_ordθ(d, θ, k, false)
+_ppl_invlink(d::OrderedNormal, u) = _ppl_val(u, 0, d)
+_ppl_link(d::OrderedNormal, x) = Float64[i == 1 ? x[1] : log(x[i] - x[i - 1]) for i in 1:d.n]
 
 _ppl_ulen(d::Dirichlet) = length(d.alpha) - 1
 function _ppl_val(θ, k, d::Dirichlet)
