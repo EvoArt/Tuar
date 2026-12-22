@@ -190,6 +190,12 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
             Kind::Const(_) if ty_of(*k).is_some() => type_lit(Type::DataType),
             k => type_lit(k.jtype()),
         },
+        // (a built-in may take what no method says)
+        ("applicable", [Kind::Func(g), xs @ ..]) if it.fns[*g as usize].builtin.is_none() => {
+            let tys: Vec<Type> = xs.iter().map(|k| k.jtype()).collect();
+            Lit::Bool(it.dispatch_types(*g, &tys).is_some())
+        }
+        ("applicable", [Kind::Closure(id), xs @ ..]) => Lit::Bool(tier::closure_body(tier::closure_parts(*id).0).takes(xs.len())),
         ("isa", [k, t]) => {
             let t = ty_of(*t)?;
             Lit::Bool(match k {

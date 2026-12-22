@@ -213,6 +213,12 @@ impl Jit {
             }
         }
         let mut built = self.ir_of(it, &lam);
+        if built.is_err() && build::passes_functions(&params) {
+            // (`f!(x)` of a parameter: built for the function it is here)
+            if let Ok(f) = build::build_for(it, &lam, false, false, &params) {
+                built = Ok(Rc::new(f));
+            }
+        }
         if params.iter().any(|k| k.is_comptime()) {
             let n = self.specs.iter().filter(|s| s.fid == fid && s.m == m && s.params.iter().any(|k| k.is_comptime())).count();
             if n >= MAX_COMPTIME_SPECS {

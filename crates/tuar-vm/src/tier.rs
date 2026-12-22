@@ -165,6 +165,23 @@ pub fn closure_fid(lam: &Rc<Lambda>) -> u32 {
     })
 }
 
+/// Closure code `lam` as the in-out function `Lambda::as_inout` makes of it: one per `mask`, so
+/// that its specialisations are shared.
+pub fn inout_closure(lam: &Rc<Lambda>, mask: u64) -> Option<Rc<Lambda>> {
+    thread_local! {
+        static MADE: std::cell::RefCell<std::collections::HashMap<(*const Lambda, u64), Rc<Lambda>>> = Default::default();
+    }
+    // (`lam` is kept alive by the entry, so its address stays its own)
+    MADE.with(|m| {
+        if let Some(l) = m.borrow().get(&(Rc::as_ptr(lam), mask)) {
+            return Some(l.clone());
+        }
+        let l = Rc::new(Lambda::as_inout(lam, mask)?);
+        m.borrow_mut().insert((Rc::as_ptr(lam), mask), l.clone());
+        Some(l)
+    })
+}
+
 /// The kind of a closure of code `lam` whose captured values have kinds `caps`.
 pub fn closure_kind(lam: &Rc<Lambda>, caps: &[Kind]) -> Kind {
     let fid = closure_fid(lam);

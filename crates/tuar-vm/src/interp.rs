@@ -1629,6 +1629,17 @@ impl Interp {
         m
     }
 
+    /// `inout_mask_of` a closure, without loading anything.
+    pub fn closure_inout_mask_ro(&self, lam: &Lambda) -> u64 {
+        if !lam.inout {
+            return 1;
+        }
+        lam.inout_deps.iter().fold(lam.inout_own, |m, d| {
+            let cm = self.dep_fid(d.callee).map_or(u64::MAX, |h| self.inout_mask_ro(h));
+            if d.pos < 64 && cm >> d.pos & 1 != 0 { m | 1 << d.param } else { m }
+        })
+    }
+
     /// The in-out set of the function `lam` is a method of (`inout_mask_ro`); 0 if `lam` is not
     /// a `!` function's method.
     pub fn inout_mask_of_lambda(&self, lam: &Lambda) -> u64 {
@@ -1638,7 +1649,7 @@ impl Interp {
         let p = lam as *const Lambda;
         match self.fns.iter().position(|f| f.methods.iter().any(|m| Rc::as_ptr(&m.lambda) == p)) {
             Some(fid) => self.inout_mask_ro(fid as u32),
-            None => 1,
+            None => lam.inout_own | 1,
         }
     }
 

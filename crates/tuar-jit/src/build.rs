@@ -15,6 +15,7 @@
 use crate::infer::{Bail, IResult, bail, callee_value, eachindex_arg, node_name};
 use crate::ir::*;
 use tuar_vm::interp::Interp;
+use tuar_vm::tier::Kind;
 use tuar_vm::lower::{Arg, BinOp, LValue, Lambda, Node, Pattern};
 use tuar_vm::value::{Sym, Type, Value};
 use std::collections::{HashMap, HashSet};
@@ -28,7 +29,7 @@ pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
 /// (`ad`), which takes the non-constant globals the function reads as data arguments after those
 /// (`Func::globals`). Otherwise functions reading such globals are not compiled.
 pub fn build_with(it: &Interp, lam: &Lambda, data: bool) -> IResult<Func> {
-    build_for(it, lam, data, data)
+    build_for(it, lam, data, data, &[])
 }
 
 /// Built-ins that derivative code replaces by a Tuar definition (stdlib/autodiff.tuar) when it is
@@ -47,15 +48,24 @@ const AD_BUILD: &[(&str, &str)] = &[
 ];
 
 /// `ad`: for derivative code, which may use the definitions of stdlib/autodiff.tuar.
-pub fn build_for(it: &Interp, lam: &Lambda, data: bool, ad: bool) -> IResult<Func> {
+///
+/// `kinds`: the parameters' kinds, or none. In-out calls of a parameter (`f!(du, u)`) need the
+/// function: which variables the call changes depends on it. Without `kinds` they are refused.
+pub fn build_for(it: &Interp, lam: &Lambda, data: bool, ad: bool, kinds: &[Kind]) -> IResult<Func> {
     match &lam.with {
-        Some((f, names)) => build_passing(it, f, data, ad, names),
-        None => build_passing(it, lam, data, ad, &[]),
+        Some((f, names)) => build_passing(it, f, data, ad, names, kinds, lam),
+        None => build_passing(it, lam, data, ad, &[], kinds, lam),
     }
 }
 
-/// `passed`: keyword arguments that are given, as parameters after the captured values.
-fn build_passing(it: &Interp, lam: &Lambda, data: bool, ad: bool, passed: &[Sym]) -> IResult<Func> {
+/// Could knowing the parameters' `kinds` make a function compile that `build` refused?
+pub fn passes_functions(kinds: &[Kind]) -> bool {
+    kinds.iter().any(|k| matches!(k, Kind::Func(_) | Kind::Closure(_)))
+}
+
+/// `passed`: keyword arguments that are given, as parameters after the captured values. `outer`:
+/// the function `lam`'s body is compiled as (`Lambda::with`), which says what is in-out.
+fn build_passing(it: &Interp, lam: &Lambda, data: bool, ad: bool, passed: &[Sym], kinds: &[Kind], outer: &Lambda) -> IResult<Func> {
     if lam.vararg {
         return bail("varargs");
     }
@@ -85,7 +95,10 @@ fn build_passing(it: &Interp, lam: &Lambda, data: bool, ad: bool, passed: &[Sym]
         const_arrays: HashMap::new(),
         ad,
         multi: Vec::new(),
-        inout: it.inout_mask_of_lambda(lam) & if lam.nparams >= 64 { u64::MAX } else { (1u64 << lam.nparams) - 1 },
+        kinds,
+        callees: Vec::new(),
+        first_out: outer.inout,
+        inout: it.inout_mask_of_lambda(outer) & if lam.nparams >= 64 { u64::MAX } else { (1u64 << lam.nparams) - 1 },
     };
     let entry = b.new_block();
     b.seal(entry);
@@ -180,6 +193,12 @@ struct Builder<'a> {
     multi: Vec<Vec<Bind>>,
     /// The in-out parameters (`Interp::inout_mask` of the function this is a method of).
     inout: u64,
+    /// Is the first parameter in-out?
+    first_out: bool,
+    /// The parameters' kinds, if this is built for particular ones (`build_for`).
+    kinds: &'a [Kind],
+    /// (value called in-out, the parameter it must be)
+    callees: Vec<(V, V)>,
 }
 
 impl<'a> Builder<'a> {
@@ -208,7 +227,7 @@ impl<'a> Builder<'a> {
     fn push(&mut self, op: Op) -> V {
         let dst = self.new_val(None);
         let mut inst = Inst::new(dst, op, self.line);
-        if self.lam.inout {
+        if self.first_out {
             inst.x0 = Some(self.read(0, self.cur));
         }
         self.blocks[self.cur as usize].insts.push(inst);
@@ -600,9 +619,17 @@ impl<'a> Builder<'a> {
                 if !kw.is_empty() {
                     return bail("keyword arguments");
                 }
-                let Some(fv) = callee_value(self.it, f) else { return bail(format!("call of a non-constant function{}", self.callee_desc(f))) };
+                // (`g`: the closure called, for its captured values)
+                let (fv, g) = match callee_value(self.it, f) {
+                    Some(fv) => (fv, None),
+                    None => match self.passed_function(f) {
+                        Some((fv, g)) => (fv, Some(g)),
+                        None => return bail(format!("call of a non-constant function{}", self.callee_desc(f))),
+                    },
+                };
                 let mask = match &fv {
                     Value::Func(fid) => self.it.inout_mask_ro(*fid),
+                    Value::Closure(c) => c.lambda.inout_own,
                     _ => 1,
                 };
                 if args.iter().any(|a| a.splat) {
@@ -638,7 +665,15 @@ impl<'a> Builder<'a> {
                         xs[k] = self.read(*s, self.cur);
                     }
                 }
-                let r = self.call(fv, xs, true)?;
+                if let (Value::Closure(c), Some(g)) = (&fv, g) {
+                    if xs.len() != c.lambda.nparams {
+                        return bail("call of a closure with the wrong number of arguments");
+                    }
+                    for i in 0..c.lambda.capture_slots.len() {
+                        xs.push(self.push(Op::Part(g, i as u32)));
+                    }
+                }
+                let r = self.call(fv, xs, mask != 0)?;
                 for (k, s) in slots.iter().enumerate() {
                     if let Some(s) = s {
                         let fin = self.push(if k == 0 { Op::Final(r) } else { Op::FinalAt(r, k as u32) });
@@ -867,6 +902,27 @@ impl<'a> Builder<'a> {
     }
 
     /// ` `name`` of a callee node, for messages.
+    /// The function that parameter (or captured variable) `f` is, when building for particular
+    /// kinds, and its value; a closure as the in-out function `f!(...)` calls it as.
+    fn passed_function(&mut self, f: &Node) -> Option<(Value, V)> {
+        let Node::Local(s) = f else { return None };
+        let n = self.lam.nparams;
+        let i = if (*s as usize) < n { *s as usize } else { n + self.lam.capture_slots.iter().position(|c| c == s)? };
+        let fv = match *self.kinds.get(i)? {
+            Kind::Func(fid) => Value::Func(fid),
+            Kind::Closure(id) => {
+                let lam = tuar_vm::tier::closure_body(tuar_vm::tier::closure_parts(id).0);
+                let mask = self.it.closure_inout_mask_ro(&lam);
+                Value::Closure(Rc::new(tuar_vm::value::Closure::new(tuar_vm::tier::inout_closure(&lam, mask)?, Vec::new())))
+            }
+            _ => return None,
+        };
+        let v = self.read(*s, self.cur);
+        let p = self.blocks[0].params[i];
+        self.callees.push((v, p));
+        Some((fv, v))
+    }
+
     fn callee_desc(&self, f: &Node) -> String {
         match f {
             Node::Global(g) => format!(" `{}`", self.it.global_names[*g as usize]),
@@ -1584,7 +1640,7 @@ impl<'a> Builder<'a> {
     // ------------------------------------------------------------------------- finishing
 
     fn finish(self) -> IResult<Func> {
-        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, globals, prelude, asserts, inout, .. } = self;
+        let Builder { lam, mut blocks, var, ncalls, calls_user, undefs, in_bounds, unrolled, globals, prelude, asserts, inout, first_out, callees, .. } = self;
         blocks[0].insts.splice(0..0, prelude);
         let nvals = var.len();
         let nparams = blocks[0].params.len();
@@ -1598,7 +1654,7 @@ impl<'a> Builder<'a> {
             ncalls,
             updated: vec![false; nparams],
             calls_user,
-            inout: lam.inout,
+            inout: first_out,
             inout_more: inout & !1,
             unrolled,
             asserts,
@@ -1705,6 +1761,9 @@ impl<'a> Builder<'a> {
         }
         for (v, _) in &mut f.asserts {
             *v = res(&alias, *v);
+        }
+        if callees.iter().any(|(v, p)| res(&alias, *v) != *p) {
+            return bail("in-out call of a parameter that is assigned another function");
         }
         check_defined(&f, &undefs)?;
         // `a[i]` with `i` counting over `1:length(a)` (the same array value): no bounds check

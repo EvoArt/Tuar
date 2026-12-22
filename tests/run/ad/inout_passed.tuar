@@ -1,0 +1,69 @@
+# Gradients through `f!(x, ...)` where `f!` is an argument or a closure: against the same
+# computation without in-place calls, and central differences.
+
+function lv!(du, u, p, t)
+    du[1] = u[1] * (p[1] - p[2] * u[2])
+    du[2] = u[2] * (p[3] * u[1] - p[4])
+    nothing
+end
+lv(u, p, t) = [u[1] * (p[1] - p[2] * u[2]), u[2] * (p[3] * u[1] - p[4])]
+function heun_inplace(f!, u0, p, h, n)
+    k1 = zeros(length(u0))
+    k2 = zeros(length(u0))
+    w = zeros(length(u0))
+    u = copy(u0)
+    for s in 1:n
+        f!(k1, u, p, 0.0)
+        for i in eachindex(u)
+            w[i] = u[i] + h * k1[i]
+        end
+        f!(k2, w, p, h)
+        for i in eachindex(u)
+            u[i] += h / 2 * (k1[i] + k2[i])
+        end
+    end
+    u
+end
+function heun(f, u, p, h, n)
+    for s in 1:n
+        k1 = f(u, p, 0.0)
+        k2 = f(u .+ h .* k1, p, h)
+        u = u .+ (h / 2) .* (k1 .+ k2)
+    end
+    u
+end
+θ = [1.1, 0.4, 0.1, 0.4, 5.0, 3.0]
+loss(θ) = sum(abs2, heun_inplace(lv!, θ[5:6], θ[1:4], 0.05, 40))
+plain(θ) = sum(abs2, heun(lv, θ[5:6], θ[1:4], 0.05, 40))
+closure(θ) = (c = θ[1]; q = θ[2:4];
+              sum(abs2, heun_inplace((du, u, p, t) -> (du[1] = u[1] * (c - q[1] * u[2]); du[2] = u[2] * (q[2] * u[1] - q[3]); nothing), θ[5:6], θ[1:4], 0.05, 40)))
+central(f, x) = [(f([x[j] + (j == i) * 1e-5 for j in eachindex(x)]) - f([x[j] - (j == i) * 1e-5 for j in eachindex(x)])) / 2e-5 for i in eachindex(x)]
+close(a, b, tol) = maximum(abs.(a .- b) ./ (1 .+ abs.(b))) < tol
+println(loss(θ) ≈ plain(θ), " ", closure(θ) ≈ plain(θ))
+g = gradient(plain, θ)
+println(close(g, central(plain, θ), 1e-6))
+println(close(gradient(loss, θ), g, 1e-10), " ", close(gradient(closure, θ), g, 1e-10))
+
+# two in-out arguments, and the result of the call used
+function spread!(a, b, x)
+    a[1] = x^2
+    b[2] += 3x
+    x * a[1]
+end
+function use(f!, x, n)
+    a = zeros(2)
+    b = zeros(2)
+    s = 0.0
+    for k in 1:n
+        s += f!(a, b, x + k)
+    end
+    s + a[1] * b[2]
+end
+x = 0.7
+exact = sum(3 * (x + k)^2 for k in 1:3) + 2 * (x + 3) * sum(3 * (x + k) for k in 1:3) + (x + 3)^2 * 9
+println(gradient(z -> use(spread!, z, 3), x) ≈ exact)
+
+# second derivatives
+H = hessian(loss, θ)
+Hc = reduce(hcat, [(gradient(loss, [θ[j] + (j == i) * 1e-5 for j in 1:6]) .- gradient(loss, [θ[j] - (j == i) * 1e-5 for j in 1:6])) ./ 2e-5 for i in 1:6])
+println(close(H, Hc, 1e-4))

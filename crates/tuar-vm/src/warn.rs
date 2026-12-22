@@ -44,7 +44,7 @@ pub fn check_function(it: &mut Interp, name: &str, params: &[ParamSpec], body: &
         }
         let what = if anonymous { "this function".to_string() } else { format!("`{name}`") };
         let fix = if anonymous {
-            format!("Return `{pname}` instead.")
+            format!("Return `{pname}` instead, or call the function by a name ending in `!` (as `f!(...)`), which writes the change back.")
         } else {
             format!("Rename it `{name}!` (Tuar writes back the arguments a `!` function changes) or return `{pname}`.")
         };

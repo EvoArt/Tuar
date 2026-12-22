@@ -4239,6 +4239,9 @@ fn b_hasmethod(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::Bool(it.dispatch_types(f, &tys).is_some() || it.fns[f as usize].builtin.is_some()))
 }
 fn b_applicable(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if let Some(Value::Closure(c)) = a.first() {
+        return Ok(Value::Bool(c.lambda.takes(a.len() - 1)));
+    }
     let Some(Value::Func(f)) = a.first().cloned() else { return Ok(Value::Bool(!a.is_empty())) };
     Ok(Value::Bool(it.fns[f as usize].builtin.is_some() || it.dispatch(f, &a[1..]) != crate::interp::NO_METHOD))
 }

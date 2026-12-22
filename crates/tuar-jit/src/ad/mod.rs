@@ -114,11 +114,17 @@ fn derive_in(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &[K
 /// tuples, until no user call is left.
 pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &[Kind]) -> IResult<Flat> {
     let _ = closure;
-    let mut f = build::build_with(it, lam, true)?;
+    let mut args = std::mem::take(&mut jit.ad_args);
+    // the arguments' kinds (those of structs passed field by field do not matter here)
+    let known: Vec<Kind> = if args.is_empty() {
+        kinds.to_vec()
+    } else {
+        args.iter().map(|a| if let tuar_vm::tier::AdArg::Leaf(k) = a { *k } else { Kind::Nothing }).collect()
+    };
+    let mut f = build::build_with(it, lam, true).or_else(|e| if build::passes_functions(&known) { build::build_for(it, lam, true, true, &known) } else { Err(e) })?;
     if f.inout {
         return bail("cannot differentiate a `!` function");
     }
-    let mut args = std::mem::take(&mut jit.ad_args);
     let mut kinds = kinds.to_vec();
     // the globals it reads are parameters after the arguments (structs field by field)
     let gvals: Vec<Value> = f.globals.iter().map(|g| it.globals[*g as usize].clone()).collect();
@@ -141,7 +147,8 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         return bail("wrong number of arguments");
     }
     f.unrolled.clear();
-    let mut cache: HashMap<*const Lambda, Rc<Func>> = HashMap::new();
+    // (the functions passed, for those built for particular ones)
+    let mut cache: HashMap<(*const Lambda, Vec<Kind>), Rc<Func>> = HashMap::new();
     let mut inlined = 0;
     let mut rounds = 0;
     loop {
@@ -253,11 +260,16 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         calls.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
         for (b, k, fid, m) in calls {
             let clam = tuar_vm::tier::lambda_of(it, fid, m);
-            let g = match cache.get(&Rc::as_ptr(&clam)) {
+            let Op::Call { args: cargs, .. } = &f.blocks[b as usize].insts[k].op else { unreachable!() };
+            let ks: Vec<Kind> = cargs.iter().map(|a| if let Some(Ty::K(k)) = t.tys.get(*a as usize) { *k } else { Kind::Nothing }).collect();
+            let key = (Rc::as_ptr(&clam), if build::passes_functions(&ks) { ks } else { Vec::new() });
+            let g = match cache.get(&key) {
                 Some(g) => g.clone(),
                 None => {
-                    let g = Rc::new(build::build_for(it, &clam, false, true).map_err(|e| infer::Bail(format!("{}: {}", clam.name, e.0)))?);
-                    cache.insert(Rc::as_ptr(&clam), g.clone());
+                    let g = build::build_for(it, &clam, false, true, &[]);
+                    let g = g.or_else(|e| if key.1.is_empty() { Err(e) } else { build::build_for(it, &clam, false, true, &key.1) });
+                    let g = Rc::new(g.map_err(|e| infer::Bail(format!("{}: {}", clam.name, e.0)))?);
+                    cache.insert(key, g.clone());
                     g
                 }
             };

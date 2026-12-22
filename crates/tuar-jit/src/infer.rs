@@ -946,7 +946,10 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
             let mut skip: Option<usize> = None;
             match f.term(b) {
                 Term::Br(c, ..) => match t.tys[*c as usize] {
-                    Ty::Bottom | Ty::K(Kind::Bool) => {
+                    // not known yet: neither side is reached (one may turn out never to be, and
+                    // its code need not have types)
+                    Ty::Bottom => continue,
+                    Ty::K(Kind::Bool) => {
                         if let Cst::Lit(Lit::Bool(x)) = t.cst[*c as usize] {
                             skip = Some(x as usize);
                         }
@@ -1038,7 +1041,11 @@ fn call_ty(it: &Interp, jit: &mut Jit, fv: &Value, ks: Vec<Kind>, lits: &[Option
             return Ok((Ty::K(comptime::lit_kind(l)), Cst::Lit(l)));
         }
     }
-    let target = resolve(it, fv, &ks)?;
+    let target = match fv {
+        // `f!(x, ...)` of a closure (`tier::inout_closure`)
+        Value::Closure(c) if inout && ks.len() == c.lambda.nparams + c.lambda.capture_slots.len() => Target::User { fid: tuar_vm::tier::closure_fid(&c.lambda), m: 0 },
+        _ => resolve(it, fv, &ks)?,
+    };
     if inout && !matches!(target, Target::User { .. } | Target::Rt(_)) {
         return bail("in-out call of a built-in function");
     }

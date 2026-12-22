@@ -344,6 +344,40 @@ impl Lambda {
             tier: Default::default(),
         })
     }
+
+    /// Can it be called with `n` positional arguments?
+    pub fn takes(&self, n: usize) -> bool {
+        n == self.nparams || self.vararg && n + 1 >= self.nparams
+    }
+
+    /// Closure code `lam` as an in-out function (`mask`: the arguments it hands back), as
+    /// `f!(x, ...)` calls it whatever its own name. It shares `lam`'s body (`with`).
+    pub fn as_inout(lam: &Rc<Lambda>, mask: u64) -> Option<Lambda> {
+        if lam.with.is_some() || lam.vararg || lam.self_ref || lam.nparams == 0 {
+            return None;
+        }
+        Some(Lambda {
+            name: lam.name.clone(),
+            nparams: lam.nparams,
+            vararg: false,
+            capture_slots: lam.capture_slots.clone(),
+            kwparams: Vec::new(),
+            kwrest: None,
+            nslots: lam.nslots,
+            body: Node::Const(Value::Nothing),
+            inout: true,
+            inout_own: mask,
+            inout_deps: Vec::new(),
+            inout_rebound: lam.inout_rebound,
+            slot_names: lam.slot_names.clone(),
+            line: lam.line,
+            file: lam.file.clone(),
+            self_ref: false,
+            field_suspects: Vec::new(),
+            with: Some((lam.clone(), Vec::new())),
+            tier: Default::default(),
+        })
+    }
 }
 
 pub const KNOWN_MODULES: &[&str] = &[
