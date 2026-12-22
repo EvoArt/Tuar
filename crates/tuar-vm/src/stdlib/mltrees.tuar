@@ -14,11 +14,11 @@
 #
 # A tree is flat arrays indexed by node: `feat` (0 at a leaf), `cut` (go left when the row's bin
 # is ≤ it), `left`, `right`, and `val` (K values per node). A group of trees is these arrays
-# end to end with `roots` giving where each starts. The kernels are written as loops over
-# Float64 and Int vectors because that is what the JIT compiles.
-
-# Lehmer generator (MINSTD), for the choices made inside compiled code
-_ml_next(x::Int) = (x * 48271) % 2147483647
+# end to end with `roots` giving where each starts. Trees are grown in mlkern.rs:
+#     _tree_grow(B, n, nb, rows, G, H, K, λ, min_gain, max_depth, min_leaf, min_weight, mtry, seed)
+# grows one on `rows` (repeats allowed, as in a bootstrap sample), trying `mtry` columns that vary
+# within the node at each split, drawn without replacement. It returns (number of nodes, feat, cut,
+# left, right, val, gain, rows per node). `_tree_bag` and `_tree_boost` also update predictions.
 
 # Bin edges of the sorted values `v`: the midpoints between neighbouring distinct values, or, with
 # more than `bins` of them, those nearest to `bins` equally filled intervals.
@@ -69,7 +69,8 @@ function _ml_codes!(B::Vector{Int}, off::Int, X::Matrix{Float64}, j::Int, cuts::
     nothing
 end
 
-# Bin every column: (codes of the columns end to end, cuts per column, number of bins per column)
+# Bin every column: (codes of the columns end to end, packed for the kernels; cuts per column; number
+# of bins per column)
 function _ml_bin(X::Matrix{Float64}, bins::Int)
     n, p = size(X)
     B = zeros(Int, n * p)
@@ -82,232 +83,7 @@ function _ml_bin(X::Matrix{Float64}, bins::Int)
         push!(cuts, c)
         nb[j] = k + 1
     end
-    (B, cuts, nb)
-end
-
-# Grow one tree on `rows` (repeats allowed, as in a bootstrap sample). Nodes are numbered breadth
-# first. `mtry` columns that vary within the node are tried at each split, drawn without
-# replacement. Returns (number of nodes, feat, cut, left, right, val, gain, rows per node).
-function _tree_grow(B::Vector{Int}, n::Int, nb::Vector{Int}, rows0::Vector{Int}, G::Vector{Float64}, H::Vector{Float64},
-                    K::Int, lambda::Float64, mingain::Float64, maxdepth::Int, minleaf::Int, minweight::Float64,
-                    mtry::Int, seed::Int)
-    rows = copy(rows0)
-    m = length(rows)
-    p = length(nb)
-    cap = 2 * div(m, max(minleaf, 1)) + 1
-    if maxdepth < 24
-        cap = min(cap, 2^(maxdepth + 1))
-    end
-    feat = zeros(Int, cap)
-    cut = zeros(Int, cap)
-    left = zeros(Int, cap)
-    right = zeros(Int, cap)
-    first = zeros(Int, cap)
-    last = zeros(Int, cap)
-    depth = zeros(Int, cap)
-    gain = zeros(cap)
-    count = zeros(Int, cap)
-    val = zeros(cap * K)
-    maxnb = 1
-    for j in 1:p
-        maxnb = max(maxnb, nb[j])
-    end
-    hg = zeros(maxnb * K)
-    hh = zeros(maxnb)
-    hc = zeros(Int, maxnb)
-    total = zeros(K)
-    acc = zeros(K)
-    og = zeros(m)         # targets and weights in the node's row order (one target)
-    oh = zeros(m)
-    buf = zeros(Int, m)
-    perm = zeros(Int, p)
-    for j in 1:p
-        perm[j] = j
-    end
-    x = seed
-    first[1] = 1
-    last[1] = m
-    nn = 1
-    node = 1
-    while node <= nn
-        a = first[node]
-        b = last[node]
-        nrows = b - a + 1
-        count[node] = nrows
-        # totals and the node's value
-        sh = 0.0
-        for k in 1:K
-            total[k] = 0.0
-        end
-        for t in a:b
-            r = rows[t]
-            w = H[r]
-            sh += w
-            oh[t] = w
-            if K == 1
-                og[t] = G[r]
-                total[1] += G[r]
-            else
-                for k in 1:K
-                    total[k] += G[(k - 1) * n + r]
-                end
-            end
-        end
-        score = 0.0
-        pure = false
-        for k in 1:K
-            val[(node - 1) * K + k] = sh + lambda > 0 ? total[k] / (sh + lambda) : 0.0
-            score += total[k] * total[k]
-            if K > 1 && total[k] == sh
-                pure = true
-            end
-        end
-        score = sh + lambda > 0 ? score / (sh + lambda) : 0.0
-        best = mingain
-        bestj = 0
-        bestlo = 0
-        besthi = 0
-        if !pure && depth[node] < maxdepth && nrows >= 2 * minleaf
-            tried = 0
-            q = p
-            while q > 0 && tried < mtry
-                j = perm[q]
-                if mtry < p
-                    x = _ml_next(x)
-                    s = 1 + x % q
-                    j = perm[s]
-                    perm[s] = perm[q]
-                    perm[q] = j
-                end
-                q -= 1
-                nj = nb[j]
-                if nj > 1
-                    off = (j - 1) * n
-                    lo = maxnb
-                    hi = 1
-                    if K == 1
-                        for t in a:b
-                            c = B[off + rows[t]]
-                            hg[c] += og[t]
-                            hh[c] += oh[t]
-                            hc[c] += 1
-                            lo = min(lo, c)
-                            hi = max(hi, c)
-                        end
-                    else
-                        for t in a:b
-                            r = rows[t]
-                            c = B[off + r]
-                            for k in 1:K
-                                hg[(c - 1) * K + k] += G[(k - 1) * n + r]
-                            end
-                            hh[c] += oh[t]
-                            hc[c] += 1
-                            lo = min(lo, c)
-                            hi = max(hi, c)
-                        end
-                    end
-                    if lo < hi
-                        tried += 1
-                        lh = 0.0
-                        lc = 0
-                        for k in 1:K
-                            acc[k] = 0.0
-                        end
-                        pending = false      # the best split so far ends at the last filled bin
-                        for c in lo:hi
-                            if hc[c] > 0
-                                if pending
-                                    besthi = c - 1
-                                    pending = false
-                                end
-                                lh += hh[c]
-                                lc += hc[c]
-                                sl = 0.0
-                                sr = 0.0
-                                for k in 1:K
-                                    u = acc[k] + hg[(c - 1) * K + k]
-                                    acc[k] = u
-                                    sl += u * u
-                                    sr += (total[k] - u) * (total[k] - u)
-                                end
-                                rh = sh - lh
-                                if c < hi && lc >= minleaf && nrows - lc >= minleaf && lh >= minweight && rh >= minweight && lh + lambda > 0 && rh + lambda > 0
-                                    g = sl / (lh + lambda) + sr / (rh + lambda) - score
-                                    if g > best
-                                        best = g
-                                        bestj = j
-                                        bestlo = c
-                                        besthi = c
-                                        pending = true
-                                    end
-                                end
-                            end
-                        end
-                    end
-                    for c in lo:hi
-                        hh[c] = 0.0
-                        hc[c] = 0
-                    end
-                    for c in ((lo - 1) * K + 1):(hi * K)
-                        hg[c] = 0.0
-                    end
-                end
-            end
-        end
-        if bestj > 0 && nn + 2 <= cap
-            # the middle of the gap between the two sides' nearest filled bins
-            c = div(bestlo + besthi, 2)
-            off = (bestj - 1) * n
-            t1 = a
-            nbuf = 0
-            for t in a:b
-                r = rows[t]
-                if B[off + r] <= c
-                    rows[t1] = r
-                    t1 += 1
-                else
-                    nbuf += 1
-                    buf[nbuf] = r
-                end
-            end
-            for t in 1:nbuf
-                rows[t1 + t - 1] = buf[t]
-            end
-            feat[node] = bestj
-            cut[node] = c
-            gain[node] = best
-            left[node] = nn + 1
-            right[node] = nn + 2
-            first[nn + 1] = a
-            last[nn + 1] = t1 - 1
-            first[nn + 2] = t1
-            last[nn + 2] = b
-            depth[nn + 1] = depth[node] + 1
-            depth[nn + 2] = depth[node] + 1
-            nn += 2
-        end
-        node += 1
-    end
-    (nn, feat, cut, left, right, val, gain, count)
-end
-
-# Add `scale` times a tree's values to F (rows × outputs, flat) from output `out` on, for the
-# binned rows with use[i] == 0
-function _tree_add!(F::Vector{Float64}, B::Vector{Int}, n::Int, K::Int, scale::Float64, feat::Vector{Int}, cut::Vector{Int},
-                    left::Vector{Int}, right::Vector{Int}, val::Vector{Float64}, use::Vector{Int}, out::Int)
-    for i in 1:n
-        if use[i] == 0
-            q = 1
-            while feat[q] > 0
-                q = B[(feat[q] - 1) * n + i] <= cut[q] ? left[q] : right[q]
-            end
-            for k in 1:K
-                F[(out + k - 2) * n + i] += scale * val[(q - 1) * K + k]
-            end
-        end
-    end
-    nothing
+    (_ml_pack(B, nb), cuts, nb)
 end
 
 # Sum the values of trees `from:to` (end to end, thresholds in the data's units). Tree t adds to

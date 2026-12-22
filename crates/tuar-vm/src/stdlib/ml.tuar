@@ -879,14 +879,6 @@ function ml_train(m::DecisionTree, X, y, K, rng)
     _TreeState(_join_trees(max(K, 1), [t], [1], cuts), K == 0 ? sum(y) / n : 0.0, nothing)
 end
 
-function _count_rows(rows::Vector{Int}, n::Int)
-    c = zeros(Int, n)
-    for r in rows
-        c[r] += 1
-    end
-    c
-end
-
 function ml_train(m::RandomForest, X, y, K, rng)
     n, p = size(X)
     m.trees > 0 || throw(ArgumentError("RandomForest: trees must be positive"))
@@ -902,19 +894,13 @@ function ml_train(m::RandomForest, X, y, K, rng)
     parts = Any[]
     for i in 1:m.trees
         rows = rand(rng, 1:n, n)
-        t = _tree_grow(B, n, nb, rows, G, H, k, 0.0, tiny, m.max_depth, leaf, 0.0, mtry, rand(rng, 1:2147483646))
-        used = _count_rows(rows, n)
-        _tree_add!(F, B, n, k, 1.0, t[2], t[3], t[4], t[5], t[6], used, 1)
-        seen = seen .+ (used .== 0)
-        push!(parts, _trim_tree(t, k))
+        F, seen, t = _tree_bag(F, seen, B, n, nb, rows, G, H, k, 0.0, tiny, m.max_depth, leaf, 0.0, mtry, rand(rng, 1:2147483646))
+        push!(parts, t)
     end
     base = K == 0 ? sum(y) / n : 0.0
     S = reshape(F, n, k) ./ max.(seen, 1.0) .+ base
     _TreeState(_join_trees(k, parts, ones(Int, m.trees), cuts), base, (S, findall(seen .> 0)))
 end
-# drop the unused end of a tree's arrays
-_trim_tree(t, k) = (n = t[1]; (n, t[2][1:n], t[3][1:n], t[4][1:n], t[5][1:n], t[6][1:(n * k)], t[7][1:n], t[8][1:n]))
-
 ml_score(m::Union{DecisionTree, RandomForest}, s, X, K) = _trees_predict(s.trees, X, max(K, 1)) ./ _ntrees(s.trees) .+ s.base
 
 struct _BoostState
@@ -950,7 +936,6 @@ function ml_train(m::GradientBoosting, X, y, K, rng)
     F = vec(_same_rows(base, n))
     mtry = clamp(round(Int, m.colsample * p), 1, p)
     nsub = max(1, round(Int, m.subsample * length(train)))
-    all0 = zeros(Int, n)
     parts = Any[]
     outs = Int[]
     tl = Float64[]
@@ -964,10 +949,8 @@ function ml_train(m::GradientBoosting, X, y, K, rng)
         for k in 1:q
             g, h = gh[k]
             # (the kernel's gain is twice XGBoost's, so min_gain is doubled)
-            t = _tree_grow(B, n, nb, rows, g, h, 1, m.lambda, max(2 * m.min_gain, 1e-12), m.max_depth, 1, m.min_weight, mtry, rand(rng, 1:2147483646))
-            t = _trim_tree(t, 1)
-            t = (t[1], t[2], t[3], t[4], t[5], m.learning_rate .* t[6], t[7], t[8])
-            _tree_add!(F, B, n, 1, 1.0, t[2], t[3], t[4], t[5], t[6], all0, k)
+            F, t = _tree_boost(F, k, m.learning_rate, B, n, nb, rows, g, h, 1, m.lambda, max(2 * m.min_gain, 1e-12), m.max_depth, 1, m.min_weight,
+                               mtry, rand(rng, 1:2147483646))
             push!(parts, t)
             push!(outs, k)
         end
@@ -1015,7 +998,19 @@ function _ml_scale(X::Matrix{Float64})
     end
     (mu, sd)
 end
-_ml_standard(X, sc) = (X .- sc[1]') ./ sc[2]'
+_ml_standard(X, sc) = _ml_standard(X, sc[1], sc[2])
+function _ml_standard(X::Matrix{Float64}, mu::Vector{Float64}, sd::Vector{Float64})
+    n, p = size(X)
+    Z = zeros(n, p)
+    for j in 1:p
+        a = mu[j]
+        b = 1.0 / sd[j]
+        for i in 1:n
+            Z[i, j] = (X[i, j] - a) * b
+        end
+    end
+    Z
+end
 
 struct _NetState
     net
@@ -1059,7 +1054,7 @@ function ml_train(m::NeuralNet, X, y, K, rng)
     Yv = Y[:, va]
     for e in 1:m.epochs
         order = tr[randperm(rng, length(tr))]
-        l, step, seed = _nn_epoch!(w, a, b, Z, Y, order, net.sizes, net.acts, net.drops, loss, m.batch, m.learning_rate, decay, step, seed)
+        w, a, b, l, step, seed = _nn_epoch(w, a, b, Z, Y, order, net.sizes, net.acts, net.drops, loss, m.batch, m.learning_rate, decay, step, seed)
         isfinite(l) || throw(ArgumentError("NeuralNet: training diverged in epoch $e. Try a smaller learning_rate"))
         push!(tl, l)
         if !isempty(va)
@@ -1081,227 +1076,7 @@ end
 
 # ------------------------------------------------------------------------------- elastic net
 
-# Coordinate descent for ½ Σ w (r - Δb0 - X Δb)² + λ (α|b|₁ + (1 - α)|b|²/2), updating b and the
-# residuals r in place. After each full pass, only the nonzero coefficients are cycled until they
-# settle. Returns the change of the intercept.
-function _enet_cd!(b::Vector{Float64}, r::Vector{Float64}, X::Matrix{Float64}, w::Vector{Float64}, lam::Float64, alpha::Float64, tol::Float64)
-    n, p = size(X)
-    xw = zeros(p)
-    sw = 0.0
-    for i in 1:n
-        sw += w[i]
-    end
-    for j in 1:p
-        s = 0.0
-        for i in 1:n
-            s += w[i] * X[i, j] * X[i, j]
-        end
-        xw[j] = s
-    end
-    b0 = 0.0
-    full = true
-    for it in 1:100000
-        most = 0.0
-        s = 0.0
-        for i in 1:n
-            s += w[i] * r[i]
-        end
-        d = s / sw
-        b0 += d
-        for i in 1:n
-            r[i] -= d
-        end
-        most = sw * d * d
-        for j in 1:p
-            if (full || b[j] != 0.0) && xw[j] > 0.0
-                g = xw[j] * b[j]
-                s = 0.0
-                for i in 1:n
-                    s += w[i] * X[i, j] * r[i]
-                end
-                g += s
-                a = abs(g) - lam * alpha
-                u = a > 0.0 ? (g > 0.0 ? a : -a) / (xw[j] + lam * (1.0 - alpha)) : 0.0
-                d = u - b[j]
-                if d != 0.0
-                    b[j] = u
-                    for i in 1:n
-                        r[i] -= d * X[i, j]
-                    end
-                    most = max(most, xw[j] * d * d)
-                end
-            end
-        end
-        if most < tol
-            full && break
-            full = true
-        else
-            full = false
-        end
-    end
-    b0
-end
-
-# The same problem on the covariances ("covariance updates" of glmnet): A = X'WX and g = X'Wr, with
-# X and r centred by their weighted means, both updated for b. A pass costs p² instead of n p.
-function _gram_cd!(b::Vector{Float64}, g::Vector{Float64}, A::Matrix{Float64}, lam::Float64, alpha::Float64, tol::Float64)
-    p = length(b)
-    full = true
-    for it in 1:1000000
-        most = 0.0
-        for j in 1:p
-            v = A[j, j]
-            if (full || b[j] != 0.0) && v > 0.0
-                s = g[j] + v * b[j]
-                a = abs(s) - lam * alpha
-                u = a > 0.0 ? (s > 0.0 ? a : -a) / (v + lam * (1.0 - alpha)) : 0.0
-                d = u - b[j]
-                if d != 0.0
-                    b[j] = u
-                    for k in 1:p
-                        g[k] -= d * A[k, j]
-                    end
-                    most = max(most, v * d * d)
-                end
-            end
-        end
-        if most < tol
-            full && break
-            full = true
-        else
-            full = false
-        end
-    end
-    nothing
-end
-# (A, g, weighted means of the columns, weighted mean of r) for `_gram_cd!`
-function _gram(X::Matrix{Float64}, w::Vector{Float64}, r::Vector{Float64})
-    n, p = size(X)
-    A = zeros(p, p)
-    g = zeros(p)
-    m = zeros(p)
-    v = zeros(n)
-    sw = 0.0
-    sr = 0.0
-    for i in 1:n
-        sw += w[i]
-        sr += w[i] * r[i]
-    end
-    rbar = sr / sw
-    for j in 1:p
-        s = 0.0
-        for i in 1:n
-            v[i] = w[i] * X[i, j]
-            s += v[i]
-        end
-        m[j] = s / sw
-        t = 0.0
-        for i in 1:n
-            t += v[i] * r[i]
-        end
-        g[j] = t - s * rbar
-        for k in 1:j
-            t = 0.0
-            for i in 1:n
-                t += v[i] * X[i, k]
-            end
-            t -= s * m[k]
-            A[j, k] = t
-            A[k, j] = t
-        end
-    end
-    (A, g, m, rbar)
-end
-# more columns than this: updates on the residuals, `_enet_cd!`
-const _GRAM_MAX = 200
-
-# One λ of the logistic or multinomial fit: the classes in turn, each with a quadratic
-# approximation of its log likelihood (glmnet's partial Newton steps), until nothing changes.
-# E (n × q, flat) holds the linear predictors, B (p × q, flat) the coefficients, b0 the intercepts;
-# q = 1 for two classes. Returns the mean deviance / 2 (log loss).
-function _enet_class!(B::Vector{Float64}, b0::Vector{Float64}, E::Vector{Float64}, X::Matrix{Float64}, y::Vector{Float64}, q::Int,
-                      lam::Float64, alpha::Float64, tol::Float64)
-    n, p = size(X)
-    w = zeros(n)
-    r = zeros(n)
-    b = zeros(p)
-    old = zeros(p)
-    for it in 1:1000
-        most = 0.0
-        for k in 1:q
-            o = (k - 1) * n
-            c = q == 1 ? 2.0 : float(k)
-            for i in 1:n
-                u = 0.0
-                if q == 1
-                    u = 1 / (1 + exp(-E[i]))
-                else
-                    t = E[i]
-                    for l in 2:q
-                        t = max(t, E[(l - 1) * n + i])
-                    end
-                    s = 0.0
-                    for l in 1:q
-                        s += exp(E[(l - 1) * n + i] - t)
-                    end
-                    u = exp(E[o + i] - t) / s
-                end
-                v = max(u * (1.0 - u), 1e-5)
-                w[i] = v / n
-                r[i] = ((y[i] == c ? 1.0 : 0.0) - u) / v
-            end
-            for j in 1:p
-                b[j] = B[(k - 1) * p + j]
-                old[j] = b[j]
-            end
-            d = 0.0
-            if p <= 200
-                A, g, m, d = _gram(X, w, r)
-                _gram_cd!(b, g, A, lam, alpha, 0.1 * tol)
-                for j in 1:p
-                    d -= (b[j] - old[j]) * m[j]
-                end
-            else
-                d = _enet_cd!(b, r, X, w, lam, alpha, 0.1 * tol)
-            end
-            b0[k] += d
-            most = max(most, d * d)
-            for i in 1:n
-                E[o + i] += d
-            end
-            for j in 1:p
-                u = b[j] - old[j]
-                if u != 0.0
-                    B[(k - 1) * p + j] = b[j]
-                    most = max(most, u * u)
-                    for i in 1:n
-                        E[o + i] += u * X[i, j]
-                    end
-                end
-            end
-        end
-        if most < tol
-            break
-        end
-    end
-    loss = 0.0
-    for i in 1:n
-        if q == 1
-            loss += log1pexp(y[i] == 2.0 ? -E[i] : E[i])
-        else
-            t = E[i]
-            for l in 2:q
-                t = max(t, E[(l - 1) * n + i])
-            end
-            s = 0.0
-            for l in 1:q
-                s += exp(E[(l - 1) * n + i] - t)
-            end
-            loss += log(s) + t - E[(floor(Int, y[i]) - 1) * n + i]
-        end
-    end
-    loss / n
-end
+# (coordinate descent is `_enet_gauss` and `_enet_class` in mlkern.rs)
 
 struct _EnetState
     scale
@@ -1320,70 +1095,73 @@ function _enet_lmax(Z, y, K, alpha)
     maximum([maximum(abs.(Z' * u)) for u in q]) / n / max(alpha, 1e-3)
 end
 
-# coefficients along `lambdas` (decreasing), warm-started; the path ends early once the fit is
-# (almost) perfect, and later λ keep its last coefficients. Changes of the standardised
-# coefficients below √tol count as converged.
+# coefficients along `lambdas` (decreasing), warm-started: (outputs × λ, columns × outputs × λ
+# flat). The path ends early once the fit is (almost) perfect, and later λ keep its last
+# coefficients. Changes of the standardised coefficients below √tol count as converged.
 function _enet_path(Z, y, K, alpha, lambdas, tol)
     n, p = size(Z)
-    q = K <= 2 ? 1 : K
-    b0 = zeros(q, length(lambdas))
-    B = Any[]
     if K == 0
+        # (the columns of Z have mean 0, so the intercept is the mean of y)
         m = sum(y) / n
-        r = y .- m
-        null = sum(abs2, r) / n
-        b = zeros(p)
-        a = m
-        done = null == 0
-        w = fill(1 / n, n)
-        gram = p <= _GRAM_MAX
-        A, g, _, _ = gram ? _gram(Z, w, r) : (nothing, nothing, nothing, nothing)
-        for l in eachindex(lambdas)
-            if !done
-                if gram
-                    # (the columns of Z have mean 0, so the intercept stays the mean of y)
-                    _gram_cd!(b, g, A, lambdas[l], alpha, tol * null)
-                    r = y .- m .- Z * b
-                else
-                    a += _enet_cd!(b, r, Z, w, lambdas[l], alpha, tol * null)
-                end
-                done = lambdas[l] > 0 && sum(abs2, r) / n < 1e-3 * null
-            end
-            b0[1, l] = a
-            push!(B, reshape(b, p, 1))
-        end
-        return b0, B
+        return fill(m, 1, length(lambdas)), vec(_enet_gauss(Z, y .- m, lambdas, alpha, tol))
     end
     share = [count(==(Float64(k)), y) / n for k in 1:K]
     a = K == 2 ? [log(share[2] / share[1])] : log.(share)
-    E = vec(_same_rows(a, n))
-    b = zeros(p * q)
-    null = -sum(share .* log.(share))
-    done = false
-    for l in eachindex(lambdas)
-        if !done
-            loss = _enet_class!(b, a, E, Z, y, q, lambdas[l], alpha, tol)
-            done = lambdas[l] > 0 && loss < 0.01 * null
-        end
-        b0[:, l] = a
-        push!(B, reshape(b, p, q))
-    end
-    b0, B
+    _enet_class(Z, y, K, a, zeros(p * length(a)), lambdas, alpha, tol, -0.01 * sum(share .* log.(share)))
 end
+# the coefficients of the l-th λ, columns × outputs
+_enet_at(B, p, q, l) = reshape(B[((l - 1) * p * q + 1):(l * p * q)], p, q)
 # The classification fit at one λ taken from the path's tolerance to full convergence (a numeric
 # response is fitted that far all along the path, which costs little)
 function _enet_polish(Z, y, K, alpha, path, b0, B, l)
     K == 0 && return b0, B
+    p = size(Z, 2)
     q = K == 2 ? 1 : K
-    a = b0[:, l]
-    b = vec(B[l])
-    E = vec(Z * B[l] .+ a')
+    b = vec(_enet_at(B, p, q, l))
     # nothing to polish where the path stopped at an almost perfect fit
-    l > 1 && B[l] == B[l - 1] && any(!=(0), b) && return b0, B
-    _enet_class!(b, a, E, Z, y, q, path[l], alpha, 1e-14)
-    b0[:, l] = a
-    B[l] = reshape(b, size(Z, 2), q)
+    l > 1 && b == vec(_enet_at(B, p, q, l - 1)) && any(!=(0), b) && return b0, B
+    a, b = _enet_class(Z, y, K, b0[:, l], b, [path[l]], alpha, 1e-14, 0.0)
+    b0[:, l] = a[:, 1]
+    B[((l - 1) * p * q + 1):(l * p * q)] = b
     b0, B
+end
+# mean squared error or log loss at every λ of a path
+function _enet_losses(Z, y, K, b0, B)
+    p = size(Z, 2)
+    q = K <= 2 ? 1 : K
+    F = Z * reshape(B, p, q * size(b0, 2))
+    _enet_losses(F, y, K, q, b0)
+end
+function _enet_losses(F::Matrix{Float64}, y::Vector{Float64}, K::Int, q::Int, b0::Matrix{Float64})
+    n = length(y)
+    L = size(b0, 2)
+    out = zeros(L)
+    for l in 1:L
+        o = (l - 1) * q
+        s = 0.0
+        for i in 1:n
+            if K == 0
+                u = F[i, l] + b0[1, l] - y[i]
+                s += u * u
+            elseif K == 2
+                u = F[i, l] + b0[1, l]
+                s += log1pexp(y[i] == 2.0 ? -u : u)
+            else
+                t = F[i, o + 1] + b0[1, l]
+                for k in 2:q
+                    t = max(t, F[i, o + k] + b0[k, l])
+                end
+                e = 0.0
+                for k in 1:q
+                    e += exp(F[i, o + k] + b0[k, l] - t)
+                end
+                c = floor(Int, y[i])
+                s += log(e) + t - F[i, o + c] - b0[c, l]
+            end
+        end
+        out[l] = s / n
+    end
+    out
 end
 function _enet_score(Z, b0, B, K)
     F = Z * B .+ b0'
@@ -1407,7 +1185,7 @@ function ml_train(m::ElasticNet, X, y, K, rng)
         path = Float64[path[path .> m.lambda]; m.lambda]
         b0, B = _enet_path(Z, y, K, m.alpha, path, K == 0 ? 1e-14 : 1e-7)
         b0, B = _enet_polish(Z, y, K, m.alpha, path, b0, B, length(path))
-        return _EnetState(sc, path, b0, B, Float64[], Float64[], length(path))
+        return _EnetState(sc, path, b0, _enet_list(B, p, K, length(path)), Float64[], Float64[], length(path))
     end
     b0, B = _enet_path(Z, y, K, m.alpha, path, K == 0 ? 1e-14 : 1e-7)
     folds = min(m.folds, n)
@@ -1420,16 +1198,14 @@ function ml_train(m::ElasticNet, X, y, K, rng)
         K > 0 && length(unique(y[tr])) < K && throw(ArgumentError("ElasticNet: a class has too few rows for $folds folds; use fewer, or give lambda"))
         c0, C = _enet_path(_ml_standard(X[tr, :], s), y[tr], K, m.alpha, path, K == 0 ? 1e-9 : 1e-7)
         Zt = _ml_standard(X[te, :], s)
-        for l in eachindex(path)
-            S = _enet_score(Zt, c0[:, l], C[l], K)
-            L[k, l] = K == 0 ? sum(abs2, S[:, 1] .- y[te]) / length(te) : _class_losses(S, y[te])[1]
-        end
+        L[k, :] = _enet_losses(Zt, y[te], K, c0, C)
     end
     cv = [sum(L[:, l]) / folds for l in eachindex(path)]
     se = [std(L[:, l]) / sqrt(folds) for l in eachindex(path)]
     b0, B = _enet_polish(Z, y, K, m.alpha, path, b0, B, argmin(cv))
-    _EnetState(sc, path, b0, B, cv, se, argmin(cv))
+    _EnetState(sc, path, b0, _enet_list(B, p, K, length(path)), cv, se, argmin(cv))
 end
+_enet_list(B, p, K, n) = Any[_enet_at(B, p, K <= 2 ? 1 : K, l) for l in 1:n]
 ml_score(m::ElasticNet, s, X, K) = _enet_score(_ml_standard(X, s.scale), s.b0[:, s.best], s.B[s.best], K)
 
 """

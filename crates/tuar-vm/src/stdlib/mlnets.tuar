@@ -10,9 +10,8 @@
 #
 # There are two implementations of the same function. `_nn_forward` is written for the AD (one
 # variable per layer; activations applied to numbers, since whole-array activations chosen by a
-# branch make the reverse sweep copy arrays for every element). `_nn_grad!` is backpropagation
-# by hand on one mini-batch, allocating nothing, used for training; tests check it against
-# `gradient`.
+# branch make the reverse sweep copy arrays for every element). Training uses
+# backpropagation written by hand, in mlkern.rs; tests check it against `gradient`.
 
 """
     Dense(units, activation = identity)
@@ -64,17 +63,6 @@ function _act_code(f)
 end
 _act(z, a) = a == 0 ? z : a == 1 ? tanh(z) : a == 2 ? max(z, 0.0) : a == 3 ? logistic(z) : a == 4 ? log1pexp(z) :
              a == 5 ? z * 0.5 * erfc(-0.7071067811865476 * z) : z * logistic(z)
-# its derivative, given the input z and the output y
-function _dact(z::Float64, y::Float64, a::Int)
-    a == 0 && return 1.0
-    a == 1 && return 1.0 - y * y
-    a == 2 && return z > 0.0 ? 1.0 : 0.0
-    a == 3 && return y * (1.0 - y)
-    a == 4 && return logistic(z)
-    a == 5 && return 0.5 * erfc(-0.7071067811865476 * z) + z * 0.3989422804014327 * exp(-0.5 * z * z)
-    s = logistic(z)
-    s + y * (1.0 - s)
-end
 
 Base.show(io::IO, d::Dense) = print(io, "Dense(", d.inputs == 0 ? "" : string(d.inputs, " => "), d.units, d.act == 0 ? "" : ", " * _ACT_NAMES[d.act + 1], ")")
 Base.show(io::IO, d::Dropout) = print(io, "Dropout(", d.rate, ")")
@@ -234,162 +222,7 @@ _nn6(X, w, s, a, o) = _nn_layer(_nn5(X, w, s, a, o), w, o[6], s[6], s[7], a[6])
 
 # ------------------------------------------------------------------------------- training
 
-# w[a+1:a+n] ⋅ h[b+1:b+n], in four sums that run in parallel
-function _nn_dot(w::Vector{Float64}, a::Int, h::Vector{Float64}, b::Int, n::Int)
-    s1 = 0.0
-    s2 = 0.0
-    s3 = 0.0
-    s4 = 0.0
-    k = 1
-    while k + 3 <= n
-        s1 += w[a + k] * h[b + k]
-        s2 += w[a + k + 1] * h[b + k + 1]
-        s3 += w[a + k + 2] * h[b + k + 2]
-        s4 += w[a + k + 3] * h[b + k + 3]
-        k += 4
-    end
-    while k <= n
-        s1 += w[a + k] * h[b + k]
-        k += 1
-    end
-    (s1 + s2) + (s3 + s4)
-end
-
-# Sum of the losses and, in g, of their gradients, over the observations order[from:to].
-# X is features × observations and Y outputs × observations. loss 0: half squared error; 1:
-# cross-entropy of the softmax. Both have d loss / d output = prediction - Y.
-# work: space for h, z and d, the outputs, inputs to the activation and errors of every unit
-# (u = sum(s) units), end to end.
-function _nn_grad!(g::Vector{Float64}, h::Vector{Float64}, u::Int, w::Vector{Float64},
-                   X::Matrix{Float64}, Y::Matrix{Float64}, order::Vector{Int}, from::Int, to::Int, s::Vector{Int},
-                   acts::Vector{Int}, drops::Vector{Float64}, loss::Int, seed::Int)
-    L = length(acts)
-    total = 0.0
-    x = seed
-    zo = u
-    od = 2 * u
-    for i in 1:length(g)
-        g[i] = 0.0
-    end
-    for t in from:to
-        i = order[t]
-        for k in 1:s[1]
-            h[k] = X[k, i]
-        end
-        hin = 0
-        off = 0
-        for l in 1:L
-            p = s[l]
-            q = s[l + 1]
-            if drops[l] > 0.0
-                keep = 1.0 - drops[l]
-                for k in 1:p
-                    x = (x * 48271) % 2147483647
-                    h[hin + k] = x < keep * 2147483647 ? h[hin + k] / keep : 0.0
-                end
-            end
-            hout = hin + p
-            for j in 1:q
-                v = w[off + p * q + j] + _nn_dot(w, off + (j - 1) * p, h, hin, p)
-                h[zo + hout + j] = v
-                h[hout + j] = _act(v, acts[l])
-            end
-            off += (p + 1) * q
-            hin = hout
-        end
-        q = s[L + 1]
-        if loss == 1
-            m = h[hin + 1]
-            for j in 2:q
-                m = max(m, h[hin + j])
-            end
-            e = 0.0
-            for j in 1:q
-                e += exp(h[hin + j] - m)
-            end
-            for j in 1:q
-                total -= Y[j, i] * (h[hin + j] - m - log(e))
-                h[od + hin + j] = exp(h[hin + j] - m) / e - Y[j, i]
-            end
-        else
-            for j in 1:q
-                r = h[hin + j] - Y[j, i]
-                total += 0.5 * r * r
-                h[od + hin + j] = r
-            end
-        end
-        hout = hin
-        for l in L:-1:1
-            p = s[l]
-            q = s[l + 1]
-            off -= (p + 1) * q
-            hin = hout - p
-            for k in 1:p
-                h[od + hin + k] = 0.0
-            end
-            for j in 1:q
-                e = h[od + hout + j] * _dact(h[zo + hout + j], h[hout + j], acts[l])
-                if e != 0.0
-                    o = off + (j - 1) * p
-                    g[off + p * q + j] += e
-                    for k in 1:p
-                        g[o + k] += e * h[hin + k]
-                    end
-                    if l > 1
-                        for k in 1:p
-                            h[od + hin + k] += e * w[o + k]
-                        end
-                    end
-                end
-            end
-            # through dropout: the scale of the inputs kept (a dropped input is exactly 0)
-            if l > 1 && drops[l] > 0.0
-                keep = 1.0 - drops[l]
-                for k in 1:p
-                    h[od + hin + k] = h[hin + k] == 0.0 ? 0.0 : h[od + hin + k] / keep
-                end
-            end
-            hout = hin
-        end
-    end
-    (total, x)
-end
-
-# One pass over the data in mini-batches with Adam (Kingma & Ba 2015) and decoupled weight decay
-# (AdamW), which leaves the biases (decay[i] = 0) alone. Returns (mean loss, steps so far, seed).
-function _nn_epoch!(w::Vector{Float64}, m::Vector{Float64}, v::Vector{Float64}, X::Matrix{Float64}, Y::Matrix{Float64},
-                    order::Vector{Int}, s::Vector{Int}, acts::Vector{Int}, drops::Vector{Float64}, loss::Int, batch::Int,
-                    lr::Float64, decay::Vector{Float64}, step0::Int, seed0::Int)
-    np = length(w)
-    units = 0
-    for l in 1:length(s)
-        units += s[l]
-    end
-    g = zeros(np)
-    work = zeros(3 * units)
-    n = length(order)
-    total = 0.0
-    step = step0
-    seed = seed0
-    a = 1
-    while a <= n
-        b = min(a + batch - 1, n)
-        l, seed = _nn_grad!(g, work, units, w, X, Y, order, a, b, s, acts, drops, loss, seed)
-        total += l
-        step += 1
-        c1 = 1.0 - 0.9^step
-        c2 = 1.0 - 0.999^step
-        r = 1.0 / (b - a + 1)
-        for i in 1:np
-            u = g[i] * r
-            m[i] = 0.9 * m[i] + 0.1 * u
-            v[i] = 0.999 * v[i] + 0.001 * u * u
-            w[i] = w[i] - lr * ((m[i] / c1) / (sqrt(v[i] / c2) + 1.0e-8) + decay[i] * w[i])
-        end
-        a = b + 1
-    end
-    (total / n, step, seed)
-end
+# (backpropagation and Adam are `_nn_grad` and `_nn_epoch` in mlkern.rs)
 
 # mean loss of the outputs F (observations × outputs) against Y (outputs × observations)
 function _nn_loss(F::Matrix{Float64}, Y::Matrix{Float64}, loss::Int)

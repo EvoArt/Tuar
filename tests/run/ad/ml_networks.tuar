@@ -9,9 +9,7 @@ for (p, q) in ((tanh, relu), (sigmoid, softplus), (gelu, swish))
     w = initial_weights(net; rng) .+ 0.1 .* randn(rng, nparams(net))
     X, Y = randn(rng, 20, 2), randn(rng, 20, 2)
     loss(w, X, Y, net) = 0.5 * sum(abs2.(net(X, w) .- Y))
-    g = zeros(length(w))
-    units = sum(net.sizes)
-    l, _ = _nn_grad!(g, zeros(3 * units), units, w, permutedims(X), permutedims(Y), collect(1:20), 1, 20, net.sizes, net.acts, net.drops, 0, 1)
+    g, l = _nn_grad(w, permutedims(X), permutedims(Y), collect(1:20), net.sizes, net.acts, net.drops, 0, 1)
     check("network gradient, $(nameof(p)) and $(nameof(q))", near(g, gradient(loss, w, X, Y, net), 1e-10) && near(l, loss(w, X, Y, net), 1e-10))
 end
 
