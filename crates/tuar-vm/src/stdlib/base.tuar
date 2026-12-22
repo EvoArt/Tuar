@@ -3,6 +3,75 @@
 ismissing(x) = x === missing
 isnothing(x) = x === nothing
 mod1(x, n) = (m = mod(x, n); m == 0 ? n : m)
+filesize(p::AbstractString) = _filesize(p)
+showable(mime, x) = _showable(mime, x)
+function only(xs)
+    ys = [x for x in xs]
+    length(ys) == 1 || throw(ArgumentError(isempty(ys) ? "Collection is empty, must contain exactly 1 element" : "Collection has multiple elements, must contain exactly 1 element"))
+    return ys[1]
+end
+pwd() = _abspath(".")
+abspath(p::AbstractString) = _abspath(p)
+abspath(p::AbstractString, rest...) = _abspath(joinpath(p, rest...))
+function isassigned(r::Ref)
+    try
+        r[]
+        return true
+    catch e
+        e isa UndefRefError || rethrow()
+        return false
+    end
+end
+isassigned(A::AbstractArray, i::Integer) = 1 <= i <= length(A)
+isassigned(A::AbstractArray, i::Integer, j::Integer) = 1 <= i <= size(A, 1) && 1 <= j <= size(A, 2)
+
+# Where values are displayed. Tuar shows its own; a package may define more.
+abstract type AbstractDisplay end
+struct TextDisplay <: AbstractDisplay
+    io
+end
+const displays = AbstractDisplay[]
+pushdisplay(d::AbstractDisplay) = nothing
+displayable(d::AbstractDisplay, mime) = false
+
+# Commands: `` `git log $n` `` is a `Cmd`; `run`, `read(cmd, String)` and `success` run it, without a
+# shell.
+struct Cmd
+    exec::Vector{String}
+    ignorestatus::Bool
+    quiet::Bool
+end
+function _cmd(words)
+    exec = String[]
+    for w in words
+        if length(w) == 1 && (w[1] isa AbstractVector || w[1] isa Tuple)
+            append!(exec, String[string(x) for x in w[1]])
+        else
+            push!(exec, join([string(x) for x in w]))
+        end
+    end
+    return Cmd(exec, false, false)
+end
+Cmd(words::AbstractVector) = Cmd(String[string(w) for w in words], false, false)
+Base.show(io::IO, c::Cmd) = print(io, '`', join([any(isspace, w) || isempty(w) ? "'" * w * "'" : w for w in c.exec], " "), '`')
+ignorestatus(c::Cmd) = Cmd(c.exec, true, c.quiet)
+struct _DevNull end
+const devnull = _DevNull()
+pipeline(c::Cmd; stdout = nothing, stderr = nothing) = Cmd(c.exec, c.ignorestatus, stdout isa _DevNull || stderr isa _DevNull)
+_cmdfailed(c, code) = error("failed process: Process(" * string(c) * ", ProcessExited(" * string(code) * ")) [" * string(code) * "]")
+function run(c::Cmd; wait::Bool = true)
+    code, _ = _run(c.exec, wait, false, c.quiet)
+    code == 0 || c.ignorestatus || _cmdfailed(c, code)
+    return nothing
+end
+function read(c::Cmd, ::Type{String})
+    code, out = _run(c.exec, true, true, false)
+    code == 0 || c.ignorestatus || _cmdfailed(c, code)
+    return out
+end
+readchomp(c::Cmd) = chomp(read(c, String))
+success(c::Cmd) = _run(c.exec, true, false, true)[1] == 0
+
 # (defined here so that programs may have their own functions of these names)
 step(r::AbstractRange) = _rangestep(r)
 codeunits(s::AbstractString) = _codeunits(s)

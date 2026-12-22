@@ -945,10 +945,11 @@ impl TypeRegistry {
             (Type::Real, Type::Number) => true,
             (Type::String, Type::AbstractString) => true,
             (Type::Range, Type::Array(None, None | Some(1))) => true,
+            (Type::Range, Type::Array(Some(e), None | Some(1))) => matches!(&**e, Type::TypeSub(u) if self.subtype(&Type::Real, u)),
             (Type::Array(ea, na), Type::Array(eb, nb)) => {
                 let e_ok = match (ea, eb) {
                     (_, None) => true,
-                    (Some(x), Some(y)) => x == y, // invariant, as Julia
+                    (Some(x), Some(y)) => self.param_ok(x, y), // invariant, as Julia
                     (None, Some(_)) => false,
                 };
                 let n_ok = match (na, nb) {
@@ -959,7 +960,7 @@ impl TypeRegistry {
                 e_ok && n_ok
             }
             (Type::Param(g, xs), Type::Param(h, ys)) => {
-                g == h && ys.iter().enumerate().all(|(i, y)| y.is_none() || xs.get(i).is_some_and(|x| x == y))
+                g == h && ys.iter().enumerate().all(|(i, y)| y.as_ref().is_none_or(|y| xs.get(i).is_some_and(|x| x.as_ref().is_some_and(|x| self.param_ok(x, y)))))
             }
             (Type::TypeOf(_) | Type::TypeSub(_), Type::DataType) => true,
             (Type::FnOf(_), Type::Function) => true,
@@ -1046,7 +1047,11 @@ impl TypeRegistry {
                     },
                     _ => unreachable!(),
                 };
-                n.is_none_or(|n| n == 1) && e.as_ref().is_none_or(|e| **e == r_e) && e.is_none()
+                n.is_none_or(|n| n == 1) && match e.as_deref() {
+                    None => true,
+                    Some(Type::TypeSub(u)) => self.subtype(&r_e, u),
+                    Some(_) => false,
+                }
             }
             (Value::Arr(a), Type::Array(e, n)) => {
                 n.is_none_or(|n| n as usize == a.dims.len()) && e.as_ref().is_none_or(|e| self.arr_eltype_matches(a, e))
@@ -1055,12 +1060,18 @@ impl TypeRegistry {
         }
     }
 
+    /// Does the type parameter `x` satisfy `y`: the same type, or below `y`'s bound (`<:B`)?
+    fn param_ok(&self, x: &Type, y: &Type) -> bool {
+        x == y || matches!(y, Type::TypeSub(u) if self.subtype(if let Type::TypeSub(v) = x { v } else { x }, u))
+    }
+
     fn arr_eltype_matches(&self, a: &Array, e: &Type) -> bool {
         match (&a.data, e) {
             (ArrData::F64(_), Type::Float64) => true,
             (ArrData::I64(_), Type::Int64) => true,
             (ArrData::Bool(_), Type::Bool) => true,
             (ArrData::Any(_), Type::Any) => true,
+            (_, Type::TypeSub(u)) => self.subtype(&a.eltype(), u),
             (ArrData::Any(_), t) => a.eltype() == *t,
             _ => false,
         }

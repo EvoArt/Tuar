@@ -1,0 +1,6 @@
+x = "a b"; v = ["1", "2"]
+c = `echo $x 'single q' "dq $x" pre$(1 + 1)post $v`
+println(c)
+println(c.exec)
+println(success(`git --version`), " ", startswith(read(`git --version`, String), "git version"))
+println(try run(`git no-such-command-x`) catch e; "failed" end)

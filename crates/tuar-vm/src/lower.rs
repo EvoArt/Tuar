@@ -1178,6 +1178,68 @@ impl<'a> Lowerer<'a> {
         Ok((args, kw))
     }
 
+    /// A command literal: words split as a shell splits them, with `$x` and `$(...)` put in as they
+    /// are (a vector gives several words). Lowered to `_cmd([[part, ...], ...])`.
+    fn lower_cmd(&mut self, s: &str, line: u32) -> LResult<Node> {
+        let cs: Vec<char> = s.chars().collect();
+        let (mut words, mut word): (Vec<Expr>, Option<Vec<Expr>>) = (Vec::new(), None);
+        let mut text = String::new();
+        let (mut quote, mut i) = (None, 0);
+        fn end(text: &mut String, word: &mut Option<Vec<Expr>>) {
+            if !text.is_empty() {
+                word.get_or_insert_with(Vec::new).push(Expr::Str(std::mem::take(text)));
+            }
+        }
+        while i < cs.len() {
+            let c = cs[i];
+            i += 1;
+            match (c, quote) {
+                ('\'', Some('\'')) | ('"', Some('"')) => quote = None,
+                ('\'' | '"', None) => {
+                    quote = Some(c);
+                    word.get_or_insert_with(Vec::new);
+                }
+                ('\\', q) if q != Some('\'') && i < cs.len() => {
+                    text.push(cs[i]);
+                    i += 1;
+                }
+                ('$', q) if q != Some('\'') => {
+                    let from = i;
+                    if cs.get(i) == Some(&'(') {
+                        let mut depth = 0;
+                        while i < cs.len() {
+                            depth += (cs[i] == '(') as i32 - (cs[i] == ')') as i32;
+                            i += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                    } else {
+                        while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_') {
+                            i += 1;
+                        }
+                    }
+                    let code: String = cs[from..i].iter().collect();
+                    let e = tuar_syntax::parse_toplevel(&code).map_err(|e| TuarError::new(e.msg, line))?;
+                    let Some(e) = e.args().iter().rev().find(|e| !matches!(e, Expr::Line(_))).cloned() else { return err(line, "invalid command literal") };
+                    end(&mut text, &mut word);
+                    word.get_or_insert_with(Vec::new).push(e);
+                }
+                (c, None) if c.is_whitespace() => {
+                    end(&mut text, &mut word);
+                    words.extend(word.take().map(|w| Expr::node("vect", w)));
+                }
+                (c, _) => text.push(c),
+            }
+        }
+        if quote.is_some() {
+            return err(line, "unterminated quote in a command literal");
+        }
+        end(&mut text, &mut word);
+        words.extend(word.take().map(|w| Expr::node("vect", w)));
+        self.lower(&Expr::node("call", vec![Expr::Sym("_cmd".into()), Expr::node("ref", std::iter::once(Expr::Sym("Any".into())).chain(words).collect())]))
+    }
+
     fn lower_kw(&mut self, k: &Expr, kw: &mut Vec<(Sym, Node)>) -> LResult<()> {
         match k {
             Expr::Node(h, p) if h == "kw" || h == "=" => {
@@ -1692,6 +1754,20 @@ impl<'a> Lowerer<'a> {
                     cache: CallCache::default(),
                 });
             }
+            // `get!(Vector{Int}, d, k)`: a type to call for the default is `() -> Vector{Int}()`; so in
+            // `push!(get!(Vector{Int}, d, k), x)`
+            let default_type = |g: &[Expr]| g.len() == 3 && (g[0].is_head("curly") || matches!(g[0].as_sym(), Some("Dict" | "Set" | "Vector" | "Int" | "Float64" | "String")));
+            let as_lambda = |g: &[Expr]| vec![Expr::node("->", vec![Expr::node("tuple", vec![]), Expr::node("block", vec![Expr::node("call", vec![g[0].clone()])])]), g[1].clone(), g[2].clone()];
+            if name == "get!" && plain_args && default_type(args) && self.is_builtin(name) {
+                return self.lower_call(&Expr::call("get!", as_lambda(args)).args().to_vec());
+            }
+            if let (true, true, Some(Expr::Node(h, g))) = (is_inout(name), plain_args, args.first()) {
+                if h == "call" && g[0].as_sym() == Some("get!") && default_type(&g[1..]) && self.is_builtin("get!") {
+                    let mut v = a.to_vec();
+                    v[1] = Expr::call("get!", as_lambda(&g[1..]));
+                    return self.lower_call(&v);
+                }
+            }
             // `filter!(f, v)`, `map!(f, dest, v)` and `shuffle!(rng, v)` change their second argument
             // (so does `get!(f, d, k)`, as a `do` block makes it)
             if plain_args && args.len() >= 2 && matches!(name.as_str(), "filter!" | "map!" | "shuffle!" | "get!") && self.is_builtin(name) {
@@ -2100,6 +2176,9 @@ impl<'a> Lowerer<'a> {
         let line = self.line;
         match lhs {
             Expr::Sym(name) => {
+                if let Some(m) = rhs.as_sym().and_then(|r| self.it.find_module(r)) {
+                    self.it.module_aliases.insert(name.to_string(), m);
+                }
                 // `f! = (x, ...) -> ...`: named `f!`, so it writes its first argument back
                 let arrow = match rhs {
                     Expr::Node(h, a) if h == "->" => Some((&a[0], &a[1])),
@@ -2764,6 +2843,11 @@ impl<'a> Lowerer<'a> {
                 let fid = self.it.builtin_fid("@printf");
                 Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args: fargs, kw: vec![], cache: CallCache::default() })
             }
+            // a command: `git log $branch`
+            "@cmd" | "Core.@cmd" => match args.last() {
+                Some(Expr::Str(s)) => self.lower_cmd(s, line),
+                _ => err(line, "invalid command literal"),
+            },
             "@jl_str" => {
                 // jl"code": Julia code, run by Julia (crates/tuar-interop)
                 let (fargs, _) = self.lower_args(&args[args.len().saturating_sub(1)..])?;

@@ -148,6 +148,8 @@ pub struct Interp {
     /// Modules (`modules.rs`); index 0 is Main. `cur_module` is the one whose code runs or is
     /// being lowered.
     pub modules: Vec<crate::modules::Module>,
+    /// Variables that were given a module, `PT = PlotPhyloTree`: `PT.T` in a type is that module's.
+    pub(crate) module_aliases: HashMap<String, usize>,
     pub cur_module: usize,
     /// Packages loaded by `using`/`import`, by name.
     pub packages: HashMap<String, usize>,
@@ -253,6 +255,7 @@ impl Interp {
             stmt_loaded: vec![false; STDLIB_STMTS.len()],
             load_depth: 0,
             modules: vec![crate::modules::Module::main()],
+            module_aliases: HashMap::new(),
             cur_module: crate::modules::MAIN,
             packages: HashMap::new(),
             loading_packages: Vec::new(),
@@ -1315,7 +1318,18 @@ impl Interp {
                     .iter()
                     .map(|p| match p {
                         Expr::Int(_) => Ok(None),
-                        Expr::Node(h, _) if h == "<:" => Ok(None),
+                        // `Vector{<:Real}`: an element type bounded above (`Type{<:Real}` in the slot)
+                        Expr::Node(h, b) if h == "<:" => match b.first() {
+                            Some(b) if matches!(base, "Vector" | "AbstractVector" | "Matrix" | "AbstractMatrix" | "Array" | "AbstractArray" | "Pair") => {
+                                Ok(self.resolve_type_inner(b, vars, line, false)?.filter(|u| *u != Type::Any).map(|u| Type::TypeSub(Box::new(u))))
+                            }
+                            _ => Ok(None),
+                        },
+                        // `Vector{T}` with `T <: Real`
+                        Expr::Sym(s) if matches!(base, "Vector" | "AbstractVector" | "Matrix" | "AbstractMatrix" | "Array" | "AbstractArray" | "Pair") && vars.iter().any(|(v, _)| v == s) => {
+                            let bound = vars.iter().find(|(v, _)| v == s).and_then(|(_, b)| b.clone());
+                            Ok(bound.filter(|u| *u != Type::Any).map(|u| Type::TypeSub(Box::new(u))))
+                        }
                         _ => self.resolve_type_inner(p, vars, line, true),
                     })
                     .collect::<Result<_, _>>()?;
@@ -1436,7 +1450,8 @@ impl Interp {
                 // Base.Float64 etc.; `M.T` is module M's T
                 match a.get(1) {
                     Some(Expr::Node(ih, n)) if ih == "inert" => {
-                        if let (Some(m), Some(tn)) = (self.module_of_expr(&a[0]), n[0].as_sym()) {
+                        let alias = || a[0].as_sym().and_then(|s| self.module_aliases.get(s).copied());
+                        if let (Some(m), Some(tn)) = (self.module_of_expr(&a[0]).or_else(alias), n[0].as_sym()) {
                             if !a[0].as_sym().is_some_and(|s| crate::lower::is_known_module(s)) {
                                 let k = self.member_key(m, tn);
                                 if k != tn {
@@ -3778,6 +3793,15 @@ impl Interp {
                 ("step", Range::Int { step, .. }) => Ok(Value::Int(*step)),
                 _ => Err(self.err(format!("range has no field {field}"))),
             },
+            // a module held in a variable
+            Value::Sym(s) if self.find_module(s).is_some() => {
+                let m = self.find_module(s).expect("a module");
+                let key = self.member_key(m, field);
+                match self.global_value(&key) {
+                    Some(v) => Ok(v.clone()),
+                    None => Err(self.err(format!("UndefVarError: `{field}` not defined in `{s}`"))),
+                }
+            }
             other => {
                 let t = self.type_name_of(other);
                 Err(self.err(format!("type {t} has no field {field}")))

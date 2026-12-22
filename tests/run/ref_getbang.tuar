@@ -1,0 +1,6 @@
+d = Dict{Tuple{Int,Int},Vector{Int}}()
+push!(get!(Vector{Int}, d, (1, 2)), 5); push!(get!(Vector{Int}, d, (1, 2)), 6); println(d[(1, 2)], length(get!(Vector{Int}, d, (3, 4))), length(d))
+struct A; x; end
+r = Ref{A}(); println(isassigned(r)); r[] = A(1); println(isassigned(r), isassigned([1, 2], 3))
+struct B; p::Tuple{Float64,Float64}; end
+println(B((1, 2)).p, Vector{Int}(), Vector{Any}(), abspath("a/../b") == abspath("b"))

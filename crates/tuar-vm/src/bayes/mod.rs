@@ -383,15 +383,16 @@ fn b_nuts(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     };
     let mut rng = Xoshiro::from_seed(seed);
     let mut failure: Option<Ctrl> = None;
+    let mut rejected: Option<Ctrl> = None;
     let d = x0.len();
     let out = {
-        let mut call = density_caller(it, &f, d, &mut failure);
+        let mut call = density_caller(it, &f, d, &mut failure, &mut rejected);
         nuts::chain(&mut call, &x0, &mut rng, &s)
     };
     if let Some(e) = failure {
         return Err(e);
     }
-    let out = out.map_err(|e| it.err(format!("nuts: {e}")))?;
+    let out = out.map_err(|e| rejected.unwrap_or_else(|| it.err(format!("nuts: {e}"))))?;
     let nk = s.nkeep;
     let mut draws = vec![0.0; nk * d];
     let mut stats = vec![0.0; nk * 7];
@@ -446,14 +447,15 @@ fn b_nuts_step(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let seed = a[3].as_f64().ok_or_else(|| it.err("_nuts_step: seed must be an integer"))? as i64;
     let mut rng = Xoshiro::from_seed(seed);
     let mut failure: Option<Ctrl> = None;
+    let mut rejected: Option<Ctrl> = None;
     let res = {
-        let mut call = density_caller(it, &f, x.len(), &mut failure);
+        let mut call = density_caller(it, &f, x.len(), &mut failure, &mut rejected);
         nuts::step(&mut call, &x, &mut rng, &mut ss)
     };
     if let Some(e) = failure {
         return Err(e);
     }
-    let (xn, stats) = res.map_err(|e| it.err(format!("NUTS: {e}")))?;
+    let (xn, stats) = res.map_err(|e| rejected.unwrap_or_else(|| it.err(format!("NUTS: {e}"))))?;
     let fv = |v: Vec<f64>| Value::arr(Array { dims: vec![v.len()], data: ArrData::F64(v) });
     Ok(Value::tuple(vec![fv(xn), fv(ss.to_vec()), fv(stats.to_vec())]))
 }
@@ -465,11 +467,18 @@ fn not_posdef(it: &Interp, e: &Ctrl) -> bool {
     s.def == *want && matches!(s.fields.first(), Some(Value::Int(k)) if *k > 0)
 }
 
+/// Whether `e` is a function such as `log` meeting a number outside its domain. (Not a distribution
+/// with an impossible parameter, which is a mistake in the model.)
+fn outside_domain(e: &Ctrl) -> bool {
+    matches!(e, Ctrl::Err(e) if e.msg.starts_with("DomainError with ") && (e.msg.contains("outside its real domain") || e.msg.contains("yielding a complex result")))
+}
+
 /// The Rust view of a Tuar log density `f(x) -> (logdensity, gradient)`. An error inside `f` is
-/// kept in `failure` and the point reads as -Inf. A Cholesky factorisation that fails is not an
-/// error: extreme parameters met in warm-up make covariances numerically singular, and the step
-/// is rejected (Stan's rule, and what `MvNormal` does here).
-fn density_caller<'a>(it: &'a mut Interp, f: &'a Value, d: usize, failure: &'a mut Option<Ctrl>) -> impl FnMut(&[f64], &mut [f64]) -> f64 + 'a {
+/// kept in `failure` and the point reads as -Inf. Two are not failures: a Cholesky factorisation
+/// that does not exist and a function called outside its domain. Extreme parameters met in warm-up
+/// make covariances numerically singular and solutions of equations stray, and the step is
+/// rejected (Stan's rule). The first is kept in `rejected`, to report if no start works.
+fn density_caller<'a>(it: &'a mut Interp, f: &'a Value, d: usize, failure: &'a mut Option<Ctrl>, rejected: &'a mut Option<Ctrl>) -> impl FnMut(&[f64], &mut [f64]) -> f64 + 'a {
     move |x: &[f64], g: &mut [f64]| -> f64 {
         if failure.is_some() {
             return f64::NAN;
@@ -491,7 +500,10 @@ fn density_caller<'a>(it: &'a mut Interp, f: &'a Value, d: usize, failure: &'a m
                 *failure = Some(it.err("nuts: the log density function must return (logdensity, gradient::Vector{Float64})"));
                 f64::NAN
             }
-            Err(e) if not_posdef(it, &e) => f64::NEG_INFINITY,
+            Err(e) if not_posdef(it, &e) || outside_domain(&e) => {
+                rejected.get_or_insert(e);
+                f64::NEG_INFINITY
+            }
             Err(e) => {
                 *failure = Some(e);
                 f64::NAN

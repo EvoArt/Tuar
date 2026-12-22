@@ -486,6 +486,10 @@ pub fn convert_to(it: &mut Interp, t: &Type, v: Value) -> R {
             }
         }
         (Type::Int64 | Type::Integer, Value::Bool(b)) => Ok(Value::Int(*b as i64)),
+        (Type::Tuple(Some(ts)), Value::Tuple(xs)) if ts.len() == xs.len() => {
+            let ys = ts.iter().zip(xs.iter()).map(|(t, x)| convert_to(it, t, x.clone())).collect::<Result<Vec<_>, _>>()?;
+            Ok(Value::tuple(ys))
+        }
         (Type::Fix(w), _) => crate::ints::to_fix(it, *w, &v),
         (Type::BigInt, _) => crate::ints::to_bigint(it, &v),
         (Type::BigFloat, _) => match crate::ints::convert_s(t, &v) {
@@ -712,6 +716,8 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
             }
         },
         Type::Val(Some(p)) if args.is_empty() => Ok(Value::Val(Rc::new(p.clone()))),
+        // `Vector{Int}()`
+        Type::Array(Some(e), Some(1)) if args.is_empty() => Ok(Value::arr(filled(e, vec![0], 0.0))),
         Type::Array(e, nd) => {
             if matches!(args.first(), Some(Value::Sym(s)) if &**s == "undef") {
                 let dims = dims_from(it, &args[1..])?;
@@ -2461,12 +2467,76 @@ fn b_length(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }))
 }
 
+/// `_run(words, wait, capture, quiet)`: run a program. Its exit code (0 without waiting), and what
+/// it wrote if `capture`.
+fn b_run(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "_run", a, 4, 4)?;
+    let words: Vec<String> = values_of(it, &a[0])?.iter().map(|w| if let Value::Str(s) = w { s.to_string() } else { it.types.print_str(w) }).collect();
+    let on = |v: &Value| matches!(v, Value::Bool(true));
+    let (wait, capture, quiet) = (on(&a[1]), on(&a[2]), on(&a[3]));
+    let Some((program, rest)) = words.split_first() else { return Err(it.err("ArgumentError: cannot run an empty command")) };
+    if cfg!(target_family = "wasm") {
+        return Err(it.err("programs cannot be run here"));
+    }
+    use std::process::Stdio;
+    it.flush_out();
+    let mut c = std::process::Command::new(program);
+    c.args(rest);
+    if quiet {
+        c.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    if capture {
+        c.stdout(Stdio::piped());
+    }
+    let failed = |it: &mut Interp, e: std::io::Error| it.err(format!("IOError: could not spawn `{}`: {e}", words.join(" ")));
+    let child = c.spawn().map_err(|e| failed(it, e))?;
+    if !wait {
+        return Ok(Value::tuple(vec![Value::Int(0), Value::str("")]));
+    }
+    let done = child.wait_with_output().map_err(|e| failed(it, e))?;
+    Ok(Value::tuple(vec![Value::Int(done.status.code().unwrap_or(-1) as i64), Value::str(&String::from_utf8_lossy(&done.stdout))]))
+}
+
+fn b_filesize(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "filesize", a, 1, 1)?;
+    // (0 for a file that does not exist, as in Julia)
+    Ok(Value::Int(std::fs::metadata(&*path_arg(it, "filesize", a)?).map_or(0, |m| m.len() as i64)))
+}
+
+/// `_showable(mime, x)`: is there a method `show(io, mime, x)`?
+fn b_showable(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "showable", a, 2, 2)?;
+    let tys = [Type::Any, type_of_simple(&a[0]), type_of_simple(&a[1])];
+    Ok(Value::Bool(it.has_method("show", &tys)))
+}
+
+fn b_abspath(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "abspath", a, 1, 1)?;
+    let Value::Str(p) = &a[0] else { return Err(no_method(it, "abspath", a)) };
+    let full = std::path::absolute(&**p).map_err(|e| it.err(format!("SystemError: abspath {p:?}: {e}")))?;
+    // `a/../b` and `a/.` are resolved in the text, as in Julia
+    let mut out = std::path::PathBuf::new();
+    for c in full.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    Ok(Value::str(&out.to_string_lossy()))
+}
+
 fn b_codeunits(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "codeunits", a, 1, 1)?;
     let Value::Str(s) = &a[0] else { return Err(no_method(it, "codeunits", a)) };
-    let bytes: Vec<Value> = s.bytes().map(|b| Value::Fix(Bits::new(b as u128), IW::U8)).collect();
-    let n = bytes.len();
-    Ok(Value::arr(typed_array(it, &Type::Fix(IW::U8), bytes, vec![n])?))
+    bytes_value(it, s.as_bytes())
+}
+
+fn bytes_value(it: &mut Interp, b: &[u8]) -> R {
+    let bytes: Vec<Value> = b.iter().map(|b| Value::Fix(Bits::new(*b as u128), IW::U8)).collect();
+    Ok(Value::arr(typed_array(it, &Type::Fix(IW::U8), bytes, vec![b.len()])?))
 }
 
 fn b_ncodeunits(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -2570,6 +2640,12 @@ fn b_thisind(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     b_strind(it, a, "thisind")
 }
 fn b_isvalid(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if let [Value::Type(t), x] = a.as_slice() {
+        if **t == Type::Char {
+            let n = to_i64(it, x)?;
+            return Ok(Value::Bool(u32::try_from(n).is_ok_and(|n| char::from_u32(n).is_some())));
+        }
+    }
     b_strind(it, a, "isvalid")
 }
 
@@ -2649,6 +2725,11 @@ fn b_rm(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn b_read(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     match a.as_slice() {
         [Value::Str(p), Value::Type(t)] if **t == Type::String => read_text_file(it, "read", p).map(|s| Value::str(&s)),
+        // the bytes
+        [Value::Str(p)] => {
+            let b = std::fs::read(&**p).map_err(|e| io_err(it, "opening file", p, e))?;
+            bytes_value(it, &b)
+        }
         [io @ Value::MStruct(_), Value::Type(t)] if **t == Type::String && is_io(it, io) => {
             let (s, i) = io_read_state(io);
             set_io_ptr(io, s.len() + 1);
@@ -3714,6 +3795,15 @@ fn b_all(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::Bool(t == n))
 }
 fn b_count(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    // of a character or a piece of text in a string
+    if let [Value::Char(_) | Value::Str(_), Value::Str(s)] = a.as_slice() {
+        let n = match &a[0] {
+            Value::Char(c) => s.chars().filter(|x| x == c).count(),
+            Value::Str(p) if !p.is_empty() => s.matches(&**p).count(),
+            _ => s.chars().count() + 1,
+        };
+        return Ok(Value::Int(n as i64));
+    }
     if let Some(r) = crate::regex::string_fn(it, "count", a, kw) {
         return r;
     }
@@ -5628,6 +5718,7 @@ pub fn register(it: &mut Interp) {
         ("exit", b_exit),
         ("length", b_length),
         ("ncodeunits", b_ncodeunits),
+        ("_run", b_run),
         ("_codeunits", b_codeunits),
         ("nextind", b_nextind),
         ("prevind", b_prevind),
@@ -5637,6 +5728,9 @@ pub fn register(it: &mut Interp) {
         ("tempname", b_tempname),
         ("tempdir", b_tempdir),
         ("isfile", b_isfile),
+        ("_abspath", b_abspath),
+        ("_filesize", b_filesize),
+        ("_showable", b_showable),
         ("rm", b_rm),
         ("read", b_read),
         ("readlines", b_readlines),

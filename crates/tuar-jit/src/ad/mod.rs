@@ -193,7 +193,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             continue;
         }
         if calls.is_empty() {
-            if remove_trivial_params(&mut f) | scalar_replace(it, &mut f, &t)? {
+            if remove_trivial_params(&mut f) | split_params(&mut f, &t) | scalar_replace(it, &mut f, &t)? {
                 continue;
             }
             // a broadcast giving structs that `expand_broadcasts` could not fuse
@@ -222,7 +222,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             loop {
                 let before: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
                 for b in &mut f.blocks {
-                    b.insts.retain(|i| used.contains(&i.dst) || !matches!(&i.op, Op::NewStruct(def, _) if tuar_vm::tier::struct_layout(*def).is_none()) && !matches!(i.op, Op::MkNamed(..)));
+                    b.insts.retain(|i| used.contains(&i.dst) || !matches!(&i.op, Op::NewStruct(def, _) if tuar_vm::tier::struct_layout(*def).is_none()) && !matches!(i.op, Op::MkNamed(..) | Op::MkFixed(..)));
                 }
                 if f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() == before {
                     break;
@@ -449,7 +449,9 @@ fn ad_ops(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                     Some(Kind::Struct(_)) => Some(call(f, global("-")?, "-", vec![*x])),
                     _ => None,
                 },
-                Op::Index(a, idx) if matches!(kind(*a), Some(Kind::Struct(_))) => {
+                // (the method checks its own bounds)
+                Op::InBounds(a, _) if matches!(kind(*a), Some(Kind::Struct(_))) => Some(Op::Const(Lit::Bool(true))),
+                Op::Index(a, idx) | Op::Elt(a, idx) if matches!(kind(*a), Some(Kind::Struct(_))) => {
                     let xs = std::iter::once(*a).chain(idx.iter().copied()).collect();
                     Some(call(f, global("getindex")?, "getindex", xs))
                 }
@@ -465,6 +467,27 @@ fn ad_ops(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                         });
                     }
                     Some(Op::Index(*a, at))
+                }
+                // `v[i]` of a fixed-size vector: a choice between its elements. (Reading `i` from
+                // `[1, ..., n]` checks the bounds.)
+                Op::Call { name, args, inout: false, .. } if &**name == "#getindex" && args.len() == 2 && matches!(kind(args[0]), Some(Kind::SArr(_))) && kind(args[1]) == Some(Kind::Int) => {
+                    let n = kind(args[0]).and_then(Kind::elts).map_or(0, |e| e.len());
+                    if n == 0 {
+                        None
+                    } else {
+                        let (v, i) = (args[0], args[1]);
+                        let ks: Vec<V> = (1..=n as i64).map(|k| new(f, &mut out, Op::Const(Lit::Int(k)))).collect();
+                        let all = new(f, &mut out, Op::VecLit(ks.clone()));
+                        let at = new(f, &mut out, Op::Index(all, vec![i]));
+                        let mut op = Op::Part(v, n as u32 - 1);
+                        for k in (0..n - 1).rev() {
+                            let rest = new(f, &mut out, op);
+                            let x = new(f, &mut out, Op::Part(v, k as u32));
+                            let eq = new(f, &mut out, Op::Bin(BinOp::Eq, at, ks[k]));
+                            op = Op::Select(eq, x, rest);
+                        }
+                        Some(op)
+                    }
                 }
                 // `reduce(+, x)`: an operator called as a function
                 Op::Call { f: Value::Func(fid), name, args, site, inout: false } if args.len() == 2 && matches!(t.targets.get(*site as usize), Some(Some(Target::Rt(g))) if g == fid) => {
@@ -527,7 +550,7 @@ fn inline(f: &mut Func, b: B, k: usize, g: &Func) {
             i.op.map_operands(&mut |v| rv(v));
             match &mut i.op {
                 Op::NewVec { like, .. } => *like = rv(*like),
-                Op::Call { site, .. } => *site += sbase,
+                Op::Call { site, .. } | Op::CallVal { site, .. } | Op::BcastVal { site, .. } => *site += sbase,
                 _ => {}
             }
             i.x0 = None;
@@ -1044,6 +1067,60 @@ pub fn apply_subst(f: &mut Func, subst: &HashMap<V, V>) {
     }
 }
 
+/// Block parameters holding a fixed-size array or a tuple (carried by a loop, or given by either
+/// branch of an `if`) become one parameter per element, from which the block builds the value
+/// again: `scalar_replace` then reads the elements directly. Returns whether there were any.
+fn split_params(f: &mut Func, t: &Typed) -> bool {
+    let parts = |v: V| match t.tys.get(v as usize) {
+        Some(Ty::K(k @ (Kind::SArr(_) | Kind::Tuple(_)))) => k.elts().filter(|e| !e.is_empty()).map(|e| (*k, e.len())),
+        _ => None,
+    };
+    let mut any = false;
+    for b in f.rpo.clone().into_iter().skip(1) {
+        let params = f.blocks[b as usize].params.clone();
+        let split: Vec<Option<(Kind, usize)>> = params.iter().map(|p| parts(*p)).collect();
+        if split.iter().all(|s| s.is_none()) {
+            continue;
+        }
+        any = true;
+        let line = f.blocks[b as usize].insts.first().map_or(0, |i| i.line);
+        let (mut new, mut build) = (Vec::new(), Vec::new());
+        for (p, s) in params.iter().zip(&split) {
+            let Some((k, n)) = s else {
+                new.push(*p);
+                continue;
+            };
+            let xs: Vec<V> = (0..*n).map(|_| f.new_val(None)).collect();
+            new.extend(&xs);
+            build.push(Inst::new(*p, if let Kind::SArr(id) = k { Op::MkFixed(*id, xs) } else { Op::MkTuple(xs) }, line));
+        }
+        let blk = &mut f.blocks[b as usize];
+        blk.params = new;
+        blk.insts.splice(0..0, build);
+        for from in f.rpo.clone() {
+            let Some(mut term) = f.blocks[from as usize].term.take() else { continue };
+            for e in term.edges_mut().into_iter().filter(|e| e.to == b) {
+                let mut args = Vec::new();
+                for (a, s) in e.args.iter().zip(&split) {
+                    match s {
+                        None => args.push(*a),
+                        Some((_, n)) => {
+                            for i in 0..*n {
+                                let x = f.new_val(None);
+                                f.blocks[from as usize].insts.push(Inst::new(x, Op::Part(*a, i as u32), line));
+                                args.push(x);
+                            }
+                        }
+                    }
+                }
+                e.args = args;
+            }
+            f.blocks[from as usize].term = Some(term);
+        }
+    }
+    any
+}
+
 /// `s.field` of a struct built in the function, `t[i]` / destructuring of a tuple built in it:
 /// the value itself (an Int stored in a Float64 field is converted). Returns whether anything
 /// changed.
@@ -1053,7 +1130,7 @@ fn scalar_replace(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
     for blk in &f.blocks {
         for inst in &blk.insts {
             match &inst.op {
-                Op::NewStruct(..) | Op::MkTuple(_) | Op::MkNamed(..) | Op::MkClosure(..) | Op::TypeAssert(..) => {
+                Op::NewStruct(..) | Op::MkTuple(_) | Op::MkNamed(..) | Op::MkClosure(..) | Op::MkFixed(..) | Op::TypeAssert(..) => {
                     defs.insert(inst.dst, inst.op.clone());
                 }
                 Op::Const(Lit::Int(i)) => {
@@ -1098,6 +1175,18 @@ fn scalar_replace(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                     }
                     _ => None,
                 },
+                // (an Int among the elements of a Float64 array is converted)
+                Op::Part(tv, i) if matches!(defs.get(&root(*tv)), Some(Op::MkFixed(..))) => {
+                    let Some(Op::MkFixed(id, xs)) = defs.get(&root(*tv)) else { unreachable!() };
+                    let float = Kind::SArr(*id).elts().is_some_and(|e| e.first() == Some(&Kind::Float));
+                    match xs.get(*i as usize) {
+                        Some(x) if float && ty(*x) == Some(Kind::Int) => {
+                            convert.push((inst.dst, *x));
+                            None
+                        }
+                        x => x.copied(),
+                    }
+                }
                 Op::Part(tv, i) => match defs.get(&root(*tv)) {
                     Some(Op::MkTuple(xs) | Op::MkNamed(_, xs) | Op::MkClosure(_, xs)) => xs.get(*i as usize).copied(),
                     _ => None,

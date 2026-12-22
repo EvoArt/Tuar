@@ -1599,6 +1599,8 @@ impl Parser {
                     binds.push(self.parse_eq_star()?);
                     if matches!(self.toks[self.pos].tok, Tok::Comma) {
                         self.pos += 1;
+                        // `let a = 1,` goes on over line ends
+                        self.skip_newlines();
                     } else {
                         break;
                     }
@@ -1607,8 +1609,6 @@ impl Parser {
                 let body = self.parse_block(&["end"])?;
                 self.expect_end("`let`")?;
                 let head = if binds.len() == 1 { binds.pop().unwrap() } else { Expr::node("block", binds) };
-                        // `let a = 1,` goes on over line ends
-                        self.skip_newlines();
                 Ok(Expr::node("let", vec![head, body]))
             }
             "struct" => {

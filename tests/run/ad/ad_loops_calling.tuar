@@ -1,0 +1,41 @@
+# Gradients of loops that carry arrays and call a function they were given.
+lv(u, p, t) = [u[1] * (p[1] - p[2] * u[2]), u[2] * (p[3] * u[1] - p[4])]
+θ = [0.55, 0.028, 0.024, 0.8, 30.0, 4.0]
+try1(n, f) = println(rpad(n, 14), try round(sum(abs, gradient(f, θ)); digits = 8) catch e; first(string(e), 130) end)
+g1(f, u0, p) = (u = copy(u0); k = f(u, p, 0.0); for i in 1:3; u = u .+ 0.1 .* k; k = f(u, p, 0.0); end; sum(u))
+g2(f, u0, p) = (u = u0; k = f(u, p, 0.0); for i in 1:3; u = u .+ 0.1 .* k; k = f(u, p, 0.0); end; sum(u))
+g3(f, u0, p) = (u = u0; k = f(u, p, 0.0); h = 0.1; for i in 1:3; v = u .+ h .* k; u = v; k = f(v, p, 0.0); h = h * 1.0; end; sum(u))
+g4(f, u0, p) = (u = u0; k = f(u, p, 0.0); going = true; i = 0; while going; i += 1; v = u .+ 0.1 .* k; if i <= 100; u = v; k = f(v, p, 0.0); going = i < 3; end; end; sum(u))
+function g5(f, u0, p, err)
+    u = u0; k = f(u, p, 0.0); i = 0
+    while i < 3
+        i += 1
+        v = u .+ 0.1 .* k
+        if err <= 1.0
+            u = v
+            k = f(v, p, 0.0)
+        end
+    end
+    sum(u)
+end
+function g6(f, u0, p)
+    u = u0; k = f(u, p, 0.0); i = 0; err = 0.5
+    while i < 3
+        i += 1
+        v = u .+ 0.1 .* k
+        err = 0.5
+        if err <= 1.0
+            u = v
+            k = f(v, p, 0.0)
+        end
+    end
+    sum(u)
+end
+for (n, g) in (("copy", g1), ("nocopy", g2), ("h", g3), ("going", g4), ("const if", g6)); try1(n, θ -> g(lv, θ[5:6], θ[1:4])); end
+try1("err arg", θ -> g5(lv, θ[5:6], θ[1:4], 0.5)); try1("err arg θ", θ -> g5(lv, θ[5:6], θ[1:4], θ[1]))
+try1("named", θ -> g1(lv, [θ[5], θ[6]], [θ[1], θ[2], θ[3], θ[4]]))
+# the same with fixed-size vectors, carried by the loop and indexed by a variable
+using StaticArrays
+slv(u, p, t) = SA[u[1] * (p[1] - p[2] * u[2]), u[2] * (p[3] * u[1] - p[4])]
+g7(f, u0, p) = (u = u0; s = 0.0; for i in 1:3; k = f(u, p, 0.0); u = u .+ 0.1 .* k; for j in 1:2; s += u[j]^2; end; end; s)
+try1("static", θ -> g7(slv, SA[θ[5], θ[6]], θ[1:4])); try1("arrays", θ -> g7(lv, θ[5:6], θ[1:4]))

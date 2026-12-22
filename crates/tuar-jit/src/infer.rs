@@ -1473,6 +1473,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
         // (while flattening, an array not yet typed may still turn out to be gathered from)
         // (a struct's `getindex` method: `ad::ad_ops`)
         Op::Index(a, _) if jit.ad_fusing && matches!(ty(a), Ty::Bottom | Ty::K(Kind::Struct(_))) => Ty::Bottom,
+        Op::Elt(a, _) if jit.ad_fusing && matches!(ty(a), Ty::K(Kind::Struct(_))) => Ty::Bottom,
+        Op::InBounds(a, _) if jit.ad_fusing && matches!(ty(a), Ty::K(Kind::Struct(_))) => Ty::K(Kind::Bool),
         Op::Index(a, idx) | Op::Elt(a, idx) => {
             ints(idx)?;
             match (ty(a), idx.len()) {

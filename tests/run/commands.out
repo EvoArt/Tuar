@@ -1,0 +1,4 @@
+`echo 'a b' 'single q' 'dq a b' pre2post 1 2`
+["echo", "a b", "single q", "dq a b", "pre2post", "1", "2"]
+true true
+failed
