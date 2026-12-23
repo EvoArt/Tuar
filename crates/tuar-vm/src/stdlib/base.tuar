@@ -721,3 +721,24 @@ _setenv(k, v) = v === nothing ? (haskey(ENV, k) && delete!(ENV, k); nothing) : (
 
 # `cglobal((:name, lib), T)`: a pointer to a C global variable
 cglobal(x::Tuple, T = Nothing) = Ptr{T}(Libdl.dlsym(Libdl.dlopen(x[2]), x[1]))
+
+"""
+    mktemp()
+    mktemp(f)
+
+A new temporary file: its path and the file, open for writing. With a function, `f(path, io)`, and
+the file is removed afterwards.
+"""
+function mktemp(; cleanup = true)
+    path = tempname()
+    return path, open(path, "w")
+end
+function mktemp(f; cleanup = true)
+    path, io = mktemp()
+    try
+        return f(path, io)
+    finally
+        close(io)
+        rm(path; force = true)
+    end
+end

@@ -1947,6 +1947,27 @@ fn b_print(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::Nothing)
 }
 
+/// `sleep(seconds)`: what has been printed so far appears first.
+fn b_sleep(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "sleep", a, 1, 1)?;
+    let s = to_f64(it, &a[0])?;
+    if !(0.0..=1.0e9).contains(&s) {
+        return Err(it.err("ArgumentError: the time to sleep must be zero or more seconds"));
+    }
+    it.flush_out();
+    // (a browser's main thread cannot wait)
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::sleep(std::time::Duration::from_secs_f64(s));
+    Ok(Value::Nothing)
+}
+
+/// `flush(io)`: what has been printed so far appears now (only stdout is held back).
+fn b_flush(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "flush", a, 1, 1)?;
+    it.flush_out();
+    Ok(Value::Nothing)
+}
+
 fn b_println(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if let Some(io) = a.first().cloned() {
         if is_io(it, &io) {
@@ -6192,6 +6213,8 @@ pub fn register(it: &mut Interp) {
         ("binomial", b_binomial),
         ("print", b_print),
         ("println", b_println),
+        ("flush", b_flush),
+        ("sleep", b_sleep),
         ("show", b_show),
         ("display", b_display),
         ("_plot_svg", crate::plot::b_svg),
