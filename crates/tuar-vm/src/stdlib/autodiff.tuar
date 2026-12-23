@@ -270,3 +270,35 @@ end
 # not here)
 _fd_gradient(f, x::AbstractVector) = value_and_gradient(f, Vector{Float64}(x))[2]
 _fd_derivative(f, x::Real) = value_and_gradient(v -> f(v[1]), [Float64(x)])[2][1]
+
+# A vector of vectors given as data (`tier::ragged`): the elements end to end, and where each
+# vector starts
+struct _RaggedF
+    data::Vector{Float64}
+    start::Vector{Int}
+end
+length(v::_RaggedF) = length(v.start) - 1
+getindex(v::_RaggedF, i::Int) = v.data[v.start[i]:v.start[i + 1] - 1]
+struct _RaggedI
+    data::Vector{Int}
+    start::Vector{Int}
+end
+length(v::_RaggedI) = length(v.start) - 1
+getindex(v::_RaggedI, i::Int) = v.data[v.start[i]:v.start[i + 1] - 1]
+struct _RaggedB
+    data::Vector{Bool}
+    start::Vector{Int}
+end
+length(v::_RaggedB) = length(v.start) - 1
+# (compiled code has no slices of Bool vectors)
+struct _RaggedRow <: AbstractVector{Bool}
+    data::Vector{Bool}
+    before::Int
+    n::Int
+end
+length(r::_RaggedRow) = r.n
+function getindex(r::_RaggedRow, j::Int)
+    (j < 1 || j > r.n) && error("BoundsError: attempt to access a Vector{Bool} at an index out of range")
+    r.data[r.before + j]
+end
+getindex(v::_RaggedB, i::Int) = _RaggedRow(v.data, v.start[i] - 1, v.start[i + 1] - v.start[i])

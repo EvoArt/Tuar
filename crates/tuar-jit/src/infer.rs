@@ -263,6 +263,7 @@ const RT_NAMES: &[&str] = &[
     "/",
     "^",
     "unique",
+    "oftype",
 ];
 
 /// Function or type a callee node refers to, if it is a compile-time constant.
@@ -731,6 +732,7 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("#matlit", [Int, Int, xs @ ..]) if !xs.is_empty() && xs.iter().all(|k| matches!(k, Int | Float)) && xs.contains(&Float) => MatF,
         ("diag", [MatF]) => VecF,
         ("unique", [a @ (VecF | VecI)]) => *a,
+        ("oftype", [Float, Int | Float]) => Float,
         ("permutedims" | "adjoint" | "transpose", [MatF]) => MatF,
         ("_outer", [VecF, VecF]) => MatF,
         ("_rowsum", [MatF]) => VecF,
@@ -1471,6 +1473,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             // (a loop over a tuple: `comptime::specialise` puts in the length)
             Ty::K(Kind::Tuple(_) | Kind::SArr(_)) => Ty::K(Kind::Int),
             Ty::Bottom => Ty::Bottom,
+            // (its `length` method: `ad::ad_ops`)
+            Ty::K(Kind::Struct(_)) if jit.ad_fusing => Ty::Bottom,
             Ty::K(k) => return bail(format!("loop over {}", k.name())),
         },
         // `v[g]` with an Int vector `g`, while flattening for AD only: `ad::expand_gathers` turns

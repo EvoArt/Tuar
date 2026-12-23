@@ -1,0 +1,12 @@
+# checks that raise errors, in differentiated code
+using ForwardDiff
+function f(x)
+    x[1] < 0 && throw(ArgumentError("negative: $(x[1])"))
+    x[2] < 0 && throw(DomainError(x[2], "x[2] is negative"))
+    length(x) == 2 || error("expected 2 values, got $(length(x))")
+    x[1] * x[2]
+end
+println(ForwardDiff.gradient(f, [3.0, 2.0]))
+for x in ([-1.0, 1.0], [1.0, -1.0], [1.0, 1.0, 1.0])
+    println(try ForwardDiff.gradient(f, x) catch e; e.msg end)
+end

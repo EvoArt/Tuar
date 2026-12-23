@@ -1,0 +1,25 @@
+# structs with type parameters, and structs in structs, built in differentiated code
+using ForwardDiff
+struct Line{T<:Real}
+    a::T
+    b::T
+end
+struct Rows{T<:Real}
+    M::Matrix{T}
+    v::Vector{T}
+    l::Line{T}
+    i::Int
+end
+at(l::Line, x) = l.a + l.b * x
+value(r::Rows) = sum(r.M[r.i, j] * r.v[j] for j in 1:length(r.v)) + at(r.l, 2.0)
+X = [1.0 2; 3 4; 5 6]
+function f(p)
+    M = X .* p[1]
+    s = zero(eltype(p))
+    for i in 1:3
+        s += value(Rows(M, p .^ 2, Line(p[1], p[2]), i))
+    end
+    s
+end
+println(ForwardDiff.gradient(f, [1.0, 2.0]))
+println(ForwardDiff.gradient(p -> p[1] > 5 ? oftype(p[1], -Inf) : p[1] * oftype(p[2], 3), [1.0, 2.0]))

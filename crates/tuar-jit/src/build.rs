@@ -403,7 +403,7 @@ impl<'a> Builder<'a> {
                     // a type passed as a value (`floor(Int, x)`); type bindings are constants
                     (v @ Value::Type(_), _) => self.lit(Lit::Const(tuar_vm::tier::const_id(v))),
                     // (derivative code takes a struct or named tuple field by field, `tuar_vm::tier::AdArgs`)
-                    (v, _) if self.globals.is_some() && (tuar_vm::tier::Kind::of(v).is_some() || matches!(v, Value::Range(_)) || matches!(v, Value::Arr(a) if a.dims.len() == 2 && matches!(a.data, tuar_vm::value::ArrData::I64(_) | tuar_vm::value::ArrData::Bool(_))) || matches!(v, Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_))) => {
+                    (v, _) if self.globals.is_some() && (tuar_vm::tier::Kind::of(v).is_some() || matches!(v, Value::Range(_)) || matches!(v, Value::Arr(a) if a.dims.len() == 2 && matches!(a.data, tuar_vm::value::ArrData::I64(_) | tuar_vm::value::ArrData::Bool(_))) || matches!(v, Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_)) || tuar_vm::tier::is_ragged(v)) => {
                         let gs = self.globals.as_ref().unwrap();
                         match gs.iter().find(|(x, _)| *x == g as u32) {
                             Some((_, p)) => *p,
@@ -517,6 +517,13 @@ impl<'a> Builder<'a> {
             Neg(_, a) => {
                 let Some(x) = self.emit(a, true)? else { return Ok(None) };
                 self.push(Op::Neg(x))
+            }
+            // derivative code only knows errors with constant text
+            Call { f, args, kw, .. } if self.ad && kw.is_empty() && self.raises(f, args).is_some() => {
+                let text = self.raises(f, args).unwrap();
+                let Some(error) = self.it.builtin_id("error") else { return bail("error") };
+                let text = self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::str(&text))));
+                self.call(Value::Func(error), vec![text], false)?
             }
             Call { f, args, kw, .. } => {
                 if let (Some(Value::Func(fid)), true) = (callee_value(self.it, f), args.is_empty()) {
@@ -1052,6 +1059,34 @@ impl<'a> Builder<'a> {
         Ok(Some(Some(self.push(Op::Fill(val, ds)))))
     }
 
+    /// `error("... $x")` and `throw(ArgumentError("... $x"))`: the message, without the values in
+    /// it (`None`: not such a call, or `error` of a constant string, compiled as it is).
+    fn raises(&self, f: &Node, args: &[Arg]) -> Option<String> {
+        fn text(n: &Node) -> Option<String> {
+            match n {
+                Node::Const(Value::Str(s)) => Some(s.to_string()),
+                Node::StrCat(parts) => Some(parts.iter().map(|p| text(p).unwrap_or_else(|| "…".into())).collect()),
+                _ => None,
+            }
+        }
+        let Some(Value::Func(fid)) = callee_value(self.it, f) else { return None };
+        let func = &self.it.fns[fid as usize];
+        let ([a], true) = (args, func.builtin.is_some()) else { return None };
+        match (&*func.name, &a.node) {
+            ("error", n @ Node::StrCat(_)) => text(n),
+            ("throw", Node::Call { f, args, .. }) => {
+                let name = match callee_value(self.it, f)? {
+                    Value::Type(t) => self.it.types.type_name(&t),
+                    Value::Func(g) => self.it.fns[g as usize].name.to_string(),
+                    _ => return None,
+                };
+                let parts: Vec<String> = args.iter().filter_map(|a| text(&a.node)).collect();
+                Some(if parts.is_empty() { name } else { format!("{name}: {}", parts.join(" ")) })
+            }
+            _ => None,
+        }
+    }
+
     /// `zero(T)` of a value that is a type.
     fn zero_of_type(&mut self, t: V) -> IResult<V> {
         let zero = self.global_fn("zero")?;
@@ -1095,7 +1130,7 @@ impl<'a> Builder<'a> {
         if val.is_none() {
             nodes.remove(0);
         }
-        if nodes.is_empty() || nodes.len() > 2 {
+        if nodes.is_empty() || nodes.len() > 2 + (name == "zeros") as usize {
             return bail(format!("{name} with {} dimensions", nodes.len()));
         }
         let val = match val {
@@ -1108,9 +1143,12 @@ impl<'a> Builder<'a> {
         let Some(mut ds) = self.emit_all(&nodes)? else { return Ok(Some(None)) };
         // `zeros(T, n)` where only inference knows `T`
         let mut val = val;
-        if name == "zeros" && ds.len() == 2 && self.is_type_value(ds[0]) {
+        if name == "zeros" && ds.len() >= 2 && self.is_type_value(ds[0]) {
             val = self.zero_of_type(ds[0])?;
             ds.remove(0);
+        }
+        if ds.len() > 2 {
+            return bail(format!("{name} with {} dimensions", ds.len()));
         }
         let ds = ds.into_iter().map(|d| self.push(Op::TypeAssert(d, Type::Int64))).collect();
         Ok(Some(Some(self.push(Op::Fill(val, ds)))))
@@ -1186,6 +1224,19 @@ impl<'a> Builder<'a> {
         if let Some(x) = eachindex_arg(self.it, iter) {
             let Some(arr) = self.emit(x, true)? else { return Ok(None) };
             return Ok(Some((self.push(Op::Len(arr)), Bind::Counter(slot))));
+        }
+        // `axes(x, d)`: counts to `size(x, d)`
+        if let Node::Call { f, args, kw, .. } = iter {
+            if let (true, [x, d], Some(Value::Func(fid))) = (kw.is_empty() && !args.iter().any(|a| a.splat), &args[..], callee_value(self.it, f)) {
+                let func = &self.it.fns[fid as usize];
+                if &*func.name == "axes" && func.builtin.is_some() && plain(self.it, func) {
+                    let Some(size) = self.it.builtin_id("size") else { return bail("size") };
+                    let Some(xs) = self.emit_all(&[&x.node, &d.node])? else { return Ok(None) };
+                    let n = self.call(Value::Func(size), xs, false)?;
+                    let n = self.push(Op::TypeAssert(n, Type::Int64));
+                    return Ok(Some((n, Bind::Counter(slot))));
+                }
+            }
         }
         if let Some([a, b]) = colon_args(self.it, iter) {
             // `a:b` (a `ForRange` in loops; comprehensions get the call)
@@ -2107,7 +2158,7 @@ pub(crate) fn plain(it: &Interp, f: &tuar_vm::interp::Function) -> bool {
     f.methods.iter().all(|m| {
         m.sig.iter().any(|t| {
             let n = it.types.type_name(t);
-            n.starts_with("DataFrame") || n.starts_with("SparseMatrixCSC")
+            n.starts_with("DataFrame") || n.starts_with("SparseMatrixCSC") || n.starts_with("_Ragged")
         })
     })
 }

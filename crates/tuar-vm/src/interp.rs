@@ -1017,6 +1017,9 @@ impl Interp {
         }
         let sid = self.types.structs.len() as u32;
         set_supertype(true, sid, supertype);
+        if name.starts_with("_Ragged") {
+            crate::tier::set_ragged(&name, sid);
+        }
         if let Some(t) = builtin_super {
             self.types.builtin_super.insert((true, sid), t);
         }
@@ -1097,9 +1100,31 @@ impl Interp {
         let ad_layout: Option<Vec<crate::tier::Kind>> = if mutable || layout.is_some() {
             None
         } else {
+            // a field declared with a parameter `T<:Real` (`μ::T`, `Σ::Matrix{T}`) holds floats in
+            // the structs that derivative code builds; other values are refused there
+            let head = if a[1].is_head("<:") { &a[1].args()[0] } else { &a[1] };
+            let real = |s: &str| {
+                head.is_head("curly")
+                    && head.args()[1..].iter().any(|p| {
+                        p.is_head("<:") && p.args()[0].as_sym() == Some(s) && matches!(p.args()[1].as_sym(), Some("Real" | "Number" | "AbstractFloat"))
+                    })
+            };
+            let is_param = |e: &Expr| e.as_sym().is_some_and(real);
+            let of_param = |e: &Expr| match e {
+                e if is_param(e) => Some(crate::tier::Kind::Float),
+                Expr::Node(h, b) if h == "curly" && b.len() == 2 && is_param(&b[1]) => match b[0].as_sym() {
+                    Some("Vector" | "AbstractVector") => Some(crate::tier::Kind::VecF),
+                    Some("Matrix" | "AbstractMatrix") => Some(crate::tier::Kind::MatF),
+                    _ => None,
+                },
+                _ => None,
+            };
             ftypes
                 .iter()
-                .map(|t| match t {
+                .zip(&annotations)
+                .map(|(t, a)| match t {
+                    _ if a.as_ref().and_then(of_param).is_some() => a.as_ref().and_then(of_param),
+                    Type::Struct(d) if !self.types.structs[*d as usize].mutable => Some(crate::tier::Kind::Struct(*d)),
                     Type::Float64 => Some(crate::tier::Kind::Float),
                     Type::Int64 => Some(crate::tier::Kind::Int),
                     Type::Bool => Some(crate::tier::Kind::Bool),

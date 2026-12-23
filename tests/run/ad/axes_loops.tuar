@@ -1,0 +1,26 @@
+# loops over `axes(x, d)` in differentiated code
+using ForwardDiff
+X = [1.0 2 3; 4 5 6]
+f(b) = begin
+    s = zero(eltype(b))
+    for i in axes(X, 1)
+        e = zero(s)
+        for j in axes(X, 2)
+            e += X[i, j] * b[j]
+        end
+        s += e^2
+    end
+    s + sum([b[j] for j in axes(b, 1)])
+end
+b = [1.0, 0.5, -1.0]
+println(ForwardDiff.gradient(f, b))
+println(2 * X' * (X * b) .+ 1)
+# `zeros` of a matrix with the element type of another
+function g(b)
+    Z = zeros(eltype(b), 2, 3)
+    for j in axes(Z, 2), i in axes(Z, 1)
+        Z[i, j] = i * b[j]^2
+    end
+    sum(Z)
+end
+println(ForwardDiff.gradient(g, b))

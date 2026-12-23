@@ -461,6 +461,7 @@ fn ad_ops(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                     Some(Kind::Struct(_)) => Some(call(f, global("-")?, "-", vec![*x])),
                     _ => None,
                 },
+                Op::Len(a) if matches!(kind(*a), Some(Kind::Struct(_))) => Some(call(f, global("length")?, "length", vec![*a])),
                 // (the method checks its own bounds)
                 Op::InBounds(a, _) if matches!(kind(*a), Some(Kind::Struct(_))) => Some(Op::Const(Lit::Bool(true))),
                 Op::Index(a, idx) | Op::Elt(a, idx) if matches!(kind(*a), Some(Kind::Struct(_))) => {
@@ -500,6 +501,10 @@ fn ad_ops(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                         }
                         Some(op)
                     }
+                }
+                Op::Call { f: Value::Func(fid), name, args, inout: false, .. } if &**name == "oftype" && args.len() == 2 && it.fns[*fid as usize].builtin.is_some() && kind(args[0]) == Some(Kind::Float) && matches!(kind(args[1]), Some(Kind::Int | Kind::Float)) => {
+                    let one = new(f, &mut out, Op::Const(Lit::Float(1.0)));
+                    Some(Op::Bin(BinOp::Mul, args[1], one))
                 }
                 // `reduce(+, x)`: an operator called as a function
                 Op::Call { f: Value::Func(fid), name, args, site, inout: false } if args.len() == 2 && matches!(t.targets.get(*site as usize), Some(Some(Target::Rt(g))) if g == fid) => {

@@ -1,0 +1,37 @@
+# vectors of vectors as data in differentiated code
+using ForwardDiff
+y = [[1.0, 2.0], [0.5], [3.0, -1.0, 2.0]]
+present = [[true, false], [false, true], [true, true]]
+at = [[1, 2], [2, 2]]
+f(b) = begin
+    s = 0.0
+    for i in eachindex(y)
+        for v in y[i]
+            s += (v - b[1])^2
+        end
+    end
+    for i in 1:length(present), k in 1:2
+        present[i][k] && (s += i * b[k])
+    end
+    for a in at
+        s += b[a[1]] * b[a[2]]
+    end
+    s
+end
+println(ForwardDiff.gradient(f, [0.5, 2.0]))
+struct Groups
+    name::String
+    y::Vector{Vector{Float64}}
+end
+g = Groups("a", y)
+h(b, d) = sum(sum(d.y[i]) * b[i] for i in 1:length(d.y))
+println(ForwardDiff.gradient(b -> h(b, g), [1.0, 1.0, 1.0]))
+# a row of Bools given to a method for vectors
+count_on(z::AbstractVector, b) = begin
+    s = 0.0
+    for k in eachindex(z)
+        s += z[k] ? b[k] : 0.0
+    end
+    s
+end
+println(ForwardDiff.gradient(b -> sum(i * count_on(present[i], b) for i in 1:3), [1.0, 1.0]))
