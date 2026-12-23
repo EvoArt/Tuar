@@ -611,6 +611,23 @@ impl<'a> Rev<'a> {
         }
     }
 
+    /// Reverse code reached an array of `v`'s class that does not depend on x (the zeros a loop
+    /// starts from): the class's adjoint ends here. In a loop the shadow is used again, for the
+    /// array of the iteration before, and must start from zero.
+    fn drop_shadow(&mut self, v: V, def: B) -> IResult<()> {
+        if def == u32::MAX || self.direct[def as usize] && self.direct[self.cur_c as usize] {
+            return Ok(());
+        }
+        let i = self.shadow_index(v)?;
+        self.sh[i] = if self.shads[i].dynamic {
+            self.empty_shadow(i)?
+        } else {
+            let z = self.g.fc(0.0);
+            self.g.fill_like(self.sh[i], z)?
+        };
+        Ok(())
+    }
+
     /// Accumulate the array `c` (shaped like `v`) into the shadow of array `v`.
     fn add_arr(&mut self, v: V, c: V) -> IResult<()> {
         if !self.act(v) {
@@ -1062,6 +1079,9 @@ impl<'a> Rev<'a> {
                                 self.g.ew(BinOp::Add, self.sh[j], s)?
                             };
                         }
+                    } else if !self.act(*a) {
+                        self.cur_c = c;
+                        self.drop_shadow(*pv, self.cfg.def[*a as usize])?;
                     }
                     continue;
                 }
@@ -1172,7 +1192,13 @@ impl<'a> Rev<'a> {
         self.g.line = inst.line;
         let kd = self.pk(d);
         if is_arr(kd) {
-            return self.rule_arr(inst);
+            self.rule_arr(inst)?;
+            // written into an array that does not depend on x: what is left is that array's
+            // adjoint, which nothing takes
+            if let Some(a) = inst.op.updates().filter(|a| !self.act(*a) && !self.copying.contains(&d)) {
+                self.drop_shadow(d, self.cfg.def[a as usize])?;
+            }
+            return Ok(());
         }
         if kd != Some(Kind::Float) {
             return bail(format!("{} gives a {}{} that depends on x: not supported yet", op_desc(&inst.op), kd.map_or("value", |k| k.name()), self.name(d)));
@@ -1804,7 +1830,7 @@ impl<'a> Rev<'a> {
                         Ok(())
                     }
                     // a vector's adjoint (a 1 × n matrix) and `vec(A)`: the same elements
-                    ("adjoint" | "transpose" | "vec", 1) => {
+                    ("adjoint" | "transpose" | "permutedims" | "vec", 1) => {
                         if self.act(args[0]) {
                             let pa = self.prim(args[0])?;
                             let k = self.pk(args[0]).unwrap();
