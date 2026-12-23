@@ -644,6 +644,8 @@ impl Jit {
         }
         // load the standard-library code it may call, so it is inlined
         it.preload_lambda(lam);
+        // (loading defines methods: without this, the code compiled now would be thrown away)
+        self.check_epoch(it);
         let t0 = std::time::Instant::now();
         self.ad_args = a.args.clone();
         tuar_vm::tier::set_ad_arg_layouts(&a);
