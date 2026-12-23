@@ -458,3 +458,8 @@ pub fn command(cmd: &str, args: &[String], start: &Path, log: &mut dyn FnMut(&st
         _ => Err(format!("unknown command `{cmd}`")),
     }
 }
+
+/// The bytes at `url`, for `Downloads.download` in programs.
+pub fn download(url: &str) -> Result<Vec<u8>, String> {
+    fetch::get(url, None)
+}

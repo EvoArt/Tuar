@@ -29,7 +29,7 @@ function group(k)
 end
 
 # Julia 1.10's JuliaSyntax has no is_dottable; these can never take a leading dot.
-const NOT_DOTTABLE = ("...", "->", "?", "::", ".", "..", "\$", "'", ":", "<:", ">:", "=>")
+const NOT_DOTTABLE = ("...", "->", "?", "::", ".", "..", "\$", "'", ":", "<:", ">:")
 
 rs(s) ="\"" * escape_string(s) * "\""
 

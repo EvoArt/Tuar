@@ -13,6 +13,11 @@
 ≥(x) = y -> y >= x
 isequal(x) = y -> isequal(y, x)
 in(xs) = y -> y in xs
+isapprox(y; kw...) = x -> isapprox(x, y; kw...)
+≈(y) = x -> isapprox(x, y)
+startswith(p) = s -> startswith(s, p)
+endswith(p) = s -> endswith(s, p)
+contains(p) = s -> contains(s, p)
 !(f::Function) = (args...) -> !f(args...)
 |>(x, f) = f(x)
 # `f ∘ g`, as in Julia: a callable object whose parts packages read (`c.outer`, `c.inner`) and

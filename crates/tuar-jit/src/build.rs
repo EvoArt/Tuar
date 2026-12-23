@@ -454,8 +454,8 @@ impl<'a> Builder<'a> {
                 }
             }
             If(c, a, b) => return self.emit_if(c, a, b, want),
-            And(a, b) => return self.emit_andor(a, b, true),
-            Or(a, b) => return self.emit_andor(a, b, false),
+            And(a, b) => return self.emit_andor(a, b, true, want),
+            Or(a, b) => return self.emit_andor(a, b, false, want),
             Not(a) => {
                 let Some(x) = self.emit(a, true)? else { return Ok(None) };
                 self.push(Op::Not(x))
@@ -574,6 +574,9 @@ impl<'a> Builder<'a> {
                     let eye = self.global_fn("_ad_eye")?;
                     return Ok(Some(self.call(eye, xs, false)?));
                 }
+                if let Some(r) = self.emit_undef_array(f, args)? {
+                    return Ok(r);
+                }
                 let fv = match callee_value(self.it, f) {
                     Some(fv) => self.ad_def(&fv, args)?.or(Some(fv)),
                     None => None,
@@ -604,7 +607,7 @@ impl<'a> Builder<'a> {
                 // `min(a, b, c)`: two at a time
                 if let (Value::Func(fid), true) = (&fv, xs.len() > 2) {
                     let func = &self.it.fns[*fid as usize];
-                    if func.methods.is_empty() && matches!(&*func.name, "min" | "max") {
+                    if plain(self.it, func) && matches!(&*func.name, "min" | "max") {
                         let mut xs = xs.into_iter();
                         let mut v = xs.next().expect("arguments");
                         for x in xs {
@@ -984,7 +987,7 @@ impl<'a> Builder<'a> {
         let name: Sym = match &fv {
             Value::Func(fid) => {
                 let func = &self.it.fns[*fid as usize];
-                if !func.methods.is_empty() {
+                if !plain(self.it, func) {
                     self.calls_user = true;
                 }
                 func.name.clone()
@@ -1002,12 +1005,70 @@ impl<'a> Builder<'a> {
         Ok(self.push(Op::Call { f: fv, name, args, site, inout }))
     }
 
+    /// `Vector{T}(undef, n)`, `Matrix{T}(undef, m, n)`: a `Fill` with zeros, as T0 makes them. `T` may
+    /// be known only to inference (`T = eltype(x)`). `Ok(None)`: not such a call.
+    fn emit_undef_array(&mut self, f: &Node, args: &[Arg]) -> IResult<Option<Option<V>>> {
+        let [Arg { node: Node::Global(u), splat: false }, dims @ ..] = args else { return Ok(None) };
+        if &*self.it.global_names[*u as usize] != "undef" || dims.is_empty() || dims.iter().any(|a| a.splat) {
+            return Ok(None);
+        }
+        let (elt, nd) = match callee_value(self.it, f) {
+            Some(Value::Type(t)) => match &*t {
+                Type::Array(Some(e), nd) if **e == Type::Float64 => (Ok(Lit::Float(0.0)), *nd),
+                Type::Array(Some(e), nd) if **e == Type::Int64 => (Ok(Lit::Int(0)), *nd),
+                _ => return Ok(None),
+            },
+            Some(_) => return Ok(None),
+            None => {
+                let Node::Call { f: g, args: ps, .. } = f else { return Ok(None) };
+                let (Some(Value::Func(fid)), [Arg { node: Node::Const(Value::Str(head)), .. }, Arg { node: t, splat: false }]) = (callee_value(self.it, g), &ps[..]) else {
+                    return Ok(None);
+                };
+                if &*self.it.fns[fid as usize].name != "#apply_type" {
+                    return Ok(None);
+                }
+                let nd = match &*head.to_string() {
+                    "Vector" => Some(1),
+                    "Matrix" => Some(2),
+                    "Array" => None,
+                    _ => return Ok(None),
+                };
+                (Err(t), nd)
+            }
+        };
+        if dims.len() > 2 || nd.is_some_and(|n| n as usize != dims.len()) {
+            return Ok(None);
+        }
+        let val = match elt {
+            Ok(l) => self.lit(l),
+            Err(t) => {
+                let Some(t) = self.emit(t, true)? else { return Ok(Some(None)) };
+                self.zero_of_type(t)?
+            }
+        };
+        let nodes: Vec<&Node> = dims.iter().map(|a| &a.node).collect();
+        let Some(ds) = self.emit_all(&nodes)? else { return Ok(Some(None)) };
+        let ds = ds.into_iter().map(|d| self.push(Op::TypeAssert(d, Type::Int64))).collect();
+        Ok(Some(Some(self.push(Op::Fill(val, ds)))))
+    }
+
+    /// `zero(T)` of a value that is a type.
+    fn zero_of_type(&mut self, t: V) -> IResult<V> {
+        let zero = self.global_fn("zero")?;
+        self.call(zero, vec![t], false)
+    }
+
+    /// Is this value the result of a call that gives a type (`eltype(x)`, `promote_type(S, T)`)?
+    fn is_type_value(&self, v: V) -> bool {
+        self.blocks.iter().flat_map(|b| &b.insts).any(|i| i.dst == v && matches!(&i.op, Op::Call { name, .. } if matches!(&**name, "eltype" | "promote_type" | "typeof" | "float") ))
+    }
+
     /// `zeros`/`ones`/`fill` (built-in, not extended): a `Fill`. `Ok(None)` if `fv` is not one
     /// of them; `Ok(Some(None))` if control does not continue.
     fn emit_constructor(&mut self, fv: &Value, args: &[Arg]) -> IResult<Option<Option<V>>> {
         let Value::Func(fid) = fv else { return Ok(None) };
         let func = &self.it.fns[*fid as usize];
-        if !func.methods.is_empty() || func.builtin.is_none() || args.iter().any(|a| a.splat) {
+        if !plain(self.it, func) || func.builtin.is_none() || args.iter().any(|a| a.splat) {
             return Ok(None);
         }
         let name = &*func.name;
@@ -1044,7 +1105,13 @@ impl<'a> Builder<'a> {
                 None => return Ok(Some(None)),
             },
         };
-        let Some(ds) = self.emit_all(&nodes)? else { return Ok(Some(None)) };
+        let Some(mut ds) = self.emit_all(&nodes)? else { return Ok(Some(None)) };
+        // `zeros(T, n)` where only inference knows `T`
+        let mut val = val;
+        if name == "zeros" && ds.len() == 2 && self.is_type_value(ds[0]) {
+            val = self.zero_of_type(ds[0])?;
+            ds.remove(0);
+        }
         let ds = ds.into_iter().map(|d| self.push(Op::TypeAssert(d, Type::Int64))).collect();
         Ok(Some(Some(self.push(Op::Fill(val, ds)))))
     }
@@ -1055,7 +1122,7 @@ impl<'a> Builder<'a> {
     fn emit_mapreduce(&mut self, fv: &Value, args: &[Arg]) -> IResult<Option<Option<V>>> {
         let Value::Func(fid) = fv else { return Ok(None) };
         let func = &self.it.fns[*fid as usize];
-        if !func.methods.is_empty() || func.builtin.is_none() || args.len() != 2 || args.iter().any(|a| a.splat) {
+        if !plain(self.it, func) || func.builtin.is_none() || args.len() != 2 || args.iter().any(|a| a.splat) {
             return Ok(None);
         }
         if !matches!(&*func.name, "sum" | "prod" | "maximum" | "minimum") {
@@ -1166,7 +1233,7 @@ impl<'a> Builder<'a> {
         let Node::Call { f, args, kw, .. } = iter else { return no() };
         let Some(Value::Func(fid)) = callee_value(self.it, f) else { return no() };
         let func = &self.it.fns[fid as usize];
-        if func.builtin.is_none() || !func.methods.is_empty() || !kw.is_empty() || args.iter().any(|a| a.splat) {
+        if func.builtin.is_none() || !plain(self.it, func) || !kw.is_empty() || args.iter().any(|a| a.splat) {
             return no();
         }
         let mut binds = Vec::new();
@@ -1215,7 +1282,7 @@ impl<'a> Builder<'a> {
     fn ad_def(&self, f: &Value, args: &[Arg]) -> IResult<Option<Value>> {
         let Value::Func(fid) = f else { return Ok(None) };
         let func = &self.it.fns[*fid as usize];
-        if !self.ad || func.builtin.is_none() || !func.methods.is_empty() || args.is_empty() || args.iter().any(|a| a.splat) {
+        if !self.ad || func.builtin.is_none() || !plain(self.it, func) || args.is_empty() || args.iter().any(|a| a.splat) {
             return Ok(None);
         }
         match AD_BUILD.iter().find(|d| d.0 == &*func.name) {
@@ -1294,6 +1361,10 @@ impl<'a> Builder<'a> {
     /// `Vector{Any}` if `any` (T0's comprehensions), else of the element type.
     fn emit_map(&mut self, pat: &Pattern, iter: &Node, body: &Node, any: bool) -> IResult<Option<V>> {
         let Some((n, bind)) = self.iterate(pat, iter)? else { return Ok(None) };
+        // a comprehension over a matrix is a matrix: left to the interpreter
+        if let (true, false, Bind::Elt(_, over)) = (any, self.ad, bind) {
+            self.push(Op::Check(Check::NotMatrix, over));
+        }
         let arr = self.push(Op::NewVec { len: n, like: n, any });
         let (nb, ni) = (self.cur as usize, self.blocks[self.cur as usize].insts.len() - 1);
         // the vector being filled is a hidden variable, so the loop carries it like any other
@@ -1350,10 +1421,26 @@ impl<'a> Builder<'a> {
         }))
     }
 
-    fn emit_andor(&mut self, a: &Node, b: &Node, is_and: bool) -> IResult<Option<V>> {
+    fn emit_andor(&mut self, a: &Node, b: &Node, is_and: bool, want: bool) -> IResult<Option<V>> {
         let Some(av) = self.emit(a, true)? else { return Ok(None) };
         let rhs = self.new_block();
         let merge = self.new_block();
+        if !want {
+            // `c && (x = y)` as a statement: the two sides need not have the same type
+            if is_and {
+                self.br(av, rhs, vec![], merge, vec![]);
+            } else {
+                self.br(av, merge, vec![], rhs, vec![]);
+            }
+            self.seal(rhs);
+            self.cur = rhs;
+            if self.emit_branch(b, false)?.is_some() {
+                self.jump(merge, vec![]);
+            }
+            self.seal(merge);
+            self.cur = merge;
+            return Ok(Some(self.nothing()));
+        }
         let p = self.new_val(None);
         self.blocks[merge as usize].params.push(p);
         let short = self.lit(Lit::Bool(!is_and));
@@ -1969,7 +2056,7 @@ fn plan_loop(it: &Interp, body: &Node, bind: Bind) -> Option<Plan> {
     let cheap = |f: &Node| match callee_value(it, f) {
         Some(Value::Func(fid)) => {
             let func = &it.fns[fid as usize];
-            func.methods.is_empty() && CHEAP_CALLS.contains(&&*func.name)
+            plain(it, func) && CHEAP_CALLS.contains(&&*func.name)
         }
         Some(Value::Type(t)) => matches!(*t, Type::Float64),
         _ => false,
@@ -2014,6 +2101,17 @@ fn plan_loop(it: &Interp, body: &Node, bind: Bind) -> Option<Plan> {
 }
 
 /// The node is a constant type (`Int`, `Float64`, ...)?
+/// Is the built-in `f` what it was: no methods, or only the standard library's own for tables and
+/// sparse matrices, which no compiled code holds?
+pub(crate) fn plain(it: &Interp, f: &tuar_vm::interp::Function) -> bool {
+    f.methods.iter().all(|m| {
+        m.sig.iter().any(|t| {
+            let n = it.types.type_name(t);
+            n.starts_with("DataFrame") || n.starts_with("SparseMatrixCSC")
+        })
+    })
+}
+
 fn const_type(it: &Interp, n: &Node) -> Option<Type> {
     match callee_value(it, n)? {
         Value::Type(t) => Some((*t).clone()),
@@ -2026,7 +2124,7 @@ fn length_arg<'n>(it: &Interp, n: &'n Node) -> Option<&'n Node> {
     if let Node::Call { f, args, kw, .. } = n {
         if let (Some(Value::Func(fid)), [a], true) = (callee_value(it, f), &args[..], kw.is_empty()) {
             let func = &it.fns[fid as usize];
-            if &*func.name == "length" && func.methods.is_empty() && !a.splat {
+            if &*func.name == "length" && plain(it, func) && !a.splat {
                 return Some(&a.node);
             }
         }
@@ -2039,7 +2137,7 @@ fn colon_args<'n>(it: &Interp, n: &'n Node) -> Option<[&'n Node; 2]> {
     if let Node::Call { f, args, kw, .. } = n {
         if let (Some(Value::Func(fid)), [a, b], true) = (callee_value(it, f), &args[..], kw.is_empty()) {
             let func = &it.fns[fid as usize];
-            if &*func.name == ":" && func.methods.is_empty() && !a.splat && !b.splat {
+            if &*func.name == ":" && plain(it, func) && !a.splat && !b.splat {
                 return Some([&a.node, &b.node]);
             }
         }

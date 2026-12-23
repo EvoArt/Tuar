@@ -52,6 +52,23 @@ rand(d::UnivariateDistribution, m::Integer, n::Integer) = rand(default_rng(), d,
 rand(d::UnivariateDistribution, dims::Tuple) = rand(default_rng(), d, dims...)
 rand(rng::AbstractRNG, d::UnivariateDistribution, dims::Tuple) = rand(rng, d, dims...)
 # fallback: inversion
+# A package's own multivariate distribution, as Distributions.jl has it: `length`, `_logpdf(d, x)`
+# and `_rand!(rng, d, x)` are its methods, and these follow
+eltype(d::MultivariateDistribution) = eltype(typeof(d))
+eltype(::Type{<:ContinuousMultivariateDistribution}) = Float64
+eltype(::Type{<:DiscreteMultivariateDistribution}) = Int
+function logpdf(d::MultivariateDistribution, x::AbstractVector)
+    length(x) == length(d) || throw(DimensionMismatch("the distribution has $(length(d)) variables, but `x` has $(length(x))"))
+    return _logpdf(d, x)
+end
+logpdf(d::MultivariateDistribution, X::AbstractMatrix) = [logpdf(d, X[:, j]) for j in 1:size(X, 2)]
+pdf(d::MultivariateDistribution, x::AbstractArray) = exp.(logpdf(d, x))
+loglikelihood(d::MultivariateDistribution, X::AbstractMatrix) = sum(logpdf(d, X))
+rand(rng::AbstractRNG, d::MultivariateDistribution) = _rand!(rng, d, Vector{eltype(d)}(undef, length(d)))
+rand(rng::AbstractRNG, d::MultivariateDistribution, n::Integer) = reduce(hcat, [rand(rng, d) for _ in 1:n])
+rand(d::MultivariateDistribution) = rand(default_rng(), d)
+rand(d::MultivariateDistribution, n::Integer) = rand(default_rng(), d, n)
+
 rand(rng::AbstractRNG, d::ContinuousUnivariateDistribution) = quantile(d, rand(rng))
 function rand(rng::AbstractRNG, d::ContinuousUnivariateDistribution, n::Integer)
     x = zeros(n)
@@ -832,6 +849,7 @@ function tdistcdf(ν::Real, x::Real)
         1 - _fdistccdf(1.0, ν, x^2) / 2
     end
 end
+tdistccdf(ν::Real, x::Real) = tdistcdf(ν, -x)
 function _fdistinvccdf(ν1, ν2, y)
     x = _beta_cinv(ν1 / 2, ν2 / 2, y)
     x / (1 - x) * ν2 / ν1
@@ -1454,6 +1472,7 @@ function _fdist_u(ν1, ν2, x)
     r = (ν1 * max(0, x)) / ν2
     r > 1 ? inv(1 + inv(r)) : r / (1 + r)
 end
+fdistccdf(ν1::Real, ν2::Real, x::Real) = _fdistccdf(ν1, ν2, x)
 fdistcdf(ν1::Real, ν2::Real, x::Real) = betacdf(ν1 / 2, ν2 / 2, _fdist_u(ν1, ν2, x))
 fdistccdf(ν1::Real, ν2::Real, x::Real) = betaccdf(ν1 / 2, ν2 / 2, _fdist_u(ν1, ν2, x))
 function fdistinvcdf(ν1::Real, ν2::Real, p::Real)

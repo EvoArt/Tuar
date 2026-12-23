@@ -1,0 +1,24 @@
+# SparseArrays: checked against the same operations on ordinary matrices
+using SparseArrays, LinearAlgebra, Random
+rng = Xoshiro(1)
+S = sparse([1, 2, 2, 3], [1, 1, 2, 3], [1.0, 2.0, 3.0, 4.0], 3, 3)
+println(S); println(S[2, 1], " ", S[1, 2], " ", nnz(S), " ", findnz(S), " ", size(S))
+A = [rand(rng) < 0.3 ? round(randn(rng); digits = 2) : 0.0 for i in 1:12, j in 1:9]; B = [rand(rng) < 0.3 ? 1.5 : 0.0 for i in 1:9, j in 1:7]
+sA, sB = sparse(A), sparse(B)
+println(Matrix(sA) == A, Matrix(sA * sB) ≈ A * B, Matrix(sA') == A', sA * ones(9) ≈ A * ones(9), Matrix(2sA - sA) ≈ A, Matrix(sA' * sA) ≈ A'A)
+println(Matrix(sA[2:5, [1, 3]]) == A[2:5, [1, 3]], sA[:, 2] == A[:, 2], sA[3, :] == A[3, :], sum(sA; dims = 1) ≈ sum(A; dims = 1), sA * B ≈ A * B, A' * sA ≈ A'A)
+println(Matrix(hcat(sA, sA)) == [A A], Matrix(vcat(sA, sA)) == [A; A], Matrix(blockdiag(sA, sB)) == [A zeros(12, 7); zeros(9, 9) B])
+println(Matrix(sparse(2.0I, 3, 3)) == 2.0 * Matrix(1.0I, 3, 3), Matrix(tril(sA, -1)) == tril(A, -1), sparse([1, 1], [1, 1], [2, 3], 2, 2))
+for n in (1, 5, 40, 150)
+    M = [rand(rng) < 2 / n ? randn(rng) : 0.0 for i in 1:n, j in 1:n]
+    K = M * M' + 0.5I; sK = sparse(K); b = randn(rng, n)
+    F = cholesky(sK); G = ldlt(sK)
+    println(n, " ", F \ b ≈ K \ b, G \ b ≈ K \ b, logdet(F) ≈ logdet(K), (L = sparse(F.L); Matrix(L * L') ≈ K[F.p, F.p]), isperm(F.p), norm(sK \ b - K \ b) < 1e-8,
+        Matrix(sparse(cholesky(sK; perm = 1:n).L)) ≈ cholesky(Symmetric(K)).L)
+end
+println(try cholesky(sparse([1.0 2; 2 1])) catch e; typeof(e) end)
+S[1, 2] = 9.0; S[1, 1] = 5.0; println(S)
+L = sparse([4.0 1 0; 1 4 1; 0 1 4]); F = ldlt(L; perm = 1:3)
+println(F \ [1.0, 2, 3] ≈ Matrix(L) \ [1.0, 2, 3], Matrix(sparse(F.LD)) ≈ [4 0 0; 0.25 3.75 0; 0 1/3.75 4-1/3.75])
+G = cholesky(L); cholesky!(G, 2.0L); println(logdet(G) ≈ logdet(2Matrix(L)), issuccess(cholesky(sparse([1.0 2; 2 1]); check = false)))
+println(size(L, 1), length(L), ndims(L), issparse(L), issparse(Matrix(L)), issymmetric(L), tr(L), Vector(diag(L)))

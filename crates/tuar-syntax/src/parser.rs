@@ -394,11 +394,12 @@ impl Parser {
 
     fn parse_pair(&mut self) -> PResult<Expr> {
         let lhs = self.parse_cond()?;
-        if self.is_op("=>") {
+        let op = if self.is_op("=>") { "=>" } else { ".=>" };
+        if self.is_op(op) {
             self.next();
             self.skip_newlines();
             let rhs = self.parse_pair()?;
-            return Ok(Expr::call("=>", vec![lhs, rhs]));
+            return Ok(Expr::call(op, vec![lhs, rhs]));
         }
         Ok(lhs)
     }

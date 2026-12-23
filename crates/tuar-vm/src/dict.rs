@@ -731,6 +731,10 @@ fn b_get(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             None => it.call_value(&a[0].clone(), &mut Vec::new(), &[]),
         };
     }
+    // an IO property (`get(io, :color, false)`): Tuar's standard streams have none set
+    if matches!(&a[0], Value::Sym(s) if matches!(&**s, "stdout" | "stderr")) {
+        return Ok(a.pop().unwrap());
+    }
     Ok(match lookup(it, "get", &a[0].clone(), &a[1].clone())? {
         Some(v) => v,
         None => a.pop().unwrap(),
@@ -1169,11 +1173,12 @@ fn b_issetequal(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 fn b_hash(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "hash", a, 1, 2)?;
-    // (Tuar's integers are Int64: the same bits as Julia's UInt64)
-    Ok(Value::Int(match a.get(1) {
+    let h = match a.get(1) {
         None => hash1(&a[0]),
+        Some(Value::Fix(b, _)) => hash(&a[0], b.get() as u64),
         Some(h) => hash(&a[0], crate::builtins::to_i64(it, h)? as u64),
-    } as i64))
+    };
+    Ok(crate::ints::fix(h as u128, crate::value::IW::U64))
 }
 
 fn b_eltypes(it: &mut Interp, a: &mut Vec<Value>, name: &str, key: bool) -> R {

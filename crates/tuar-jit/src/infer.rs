@@ -107,7 +107,12 @@ pub enum Intr {
     /// `floor(Int, x)` and friends (mode: floor, ceil, round, trunc; builtin fid, called only to
     /// raise the InexactError)
     ToInt(u8, u32),
+    /// `BITS`: bit operations of two Ints (the first three also of two Bools)
+    Bits(u8),
 }
+
+/// The operators of `Intr::Bits`, by number.
+pub const BITS: [&str; 7] = ["&", "|", "xor", "<<", ">>", ">>>", "⊻"];
 
 /// The type a `Kind::Const` stands for, if it is one.
 pub fn const_type(id: u32) -> Option<Type> {
@@ -328,6 +333,10 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
         ("float", [k]) if scalar(*k) => Intr::ToFloat,
         ("iseven", [Kind::Int]) => Intr::IsEven,
         ("isodd", [Kind::Int]) => Intr::IsOdd,
+        (_, [Kind::Int, Kind::Int] | [Kind::Bool, Kind::Bool]) if BITS.iter().position(|b| *b == name).is_some_and(|b| args[0] == Kind::Int || !(3..6).contains(&b)) => {
+            let b = BITS.iter().position(|b| *b == name).unwrap();
+            Intr::Bits(if b == 6 { 2 } else { b as u8 })
+        }
         (_, [k]) if scalar(*k) && MATH1.iter().any(|m| m.0 == name) => Intr::Math1(MATH1.iter().position(|m| m.0 == name).unwrap()),
         (_, [x, y]) if scalar(*x) && scalar(*y) && tuar_vm::builtins::MATH2.iter().any(|m| m.0 == name) => {
             Intr::Math2(tuar_vm::builtins::MATH2.iter().position(|m| m.0 == name).unwrap())
@@ -354,7 +363,7 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
 pub fn intr_kind(i: Intr, args: &[Kind]) -> Kind {
     match i {
         Intr::Math1(_) | Intr::Sqrt | Intr::ToFloat | Intr::Eps => Kind::Float,
-        Intr::Abs | Intr::Abs2 | Intr::Id => args[0],
+        Intr::Abs | Intr::Abs2 | Intr::Id | Intr::Bits(_) => args[0],
         Intr::Length | Intr::Size => Kind::Int,
         Intr::IsEven | Intr::IsOdd | Intr::IsInteger | Intr::Pred(_) | Intr::IsEmpty => Kind::Bool,
         Intr::Math2(_) | Intr::Math3(_) => Kind::Float,
@@ -1521,6 +1530,10 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             (Ty::K(k), Some(k2)) if k == k2 => Ty::K(k),
             (Ty::K(k), None) if it.types.subtype(&k.jtype(), want) => Ty::K(k),
             (Ty::K(k), _) => return bail(format!("{} where {want:?} is required", k.name())),
+        },
+        Op::Check(Check::NotMatrix, a) => match ty(a) {
+            Ty::K(k) if it.types.subtype(&k.jtype(), &Type::Array(None, Some(2))) => return bail("comprehension over a matrix"),
+            _ => Ty::K(Kind::Nothing),
         },
         Op::Check(Check::StepNonzero | Check::BroadcastLen | Check::FixedIndex(_), _) => Ty::K(Kind::Nothing),
     })

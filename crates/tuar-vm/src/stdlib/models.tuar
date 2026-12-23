@@ -22,7 +22,11 @@
 
 # ------------------------------------------------------------------------------------ formulas
 
-struct FunctionTerm
+abstract type AbstractTerm end
+# (types packages name or extend)
+abstract type StatisticalModel end
+abstract type RegressionModel <: StatisticalModel end
+struct FunctionTerm <: AbstractTerm
     label::String   # the call as Julia prints it, e.g. "log(x + 1)"
     syms            # the columns it reads (a Tuple of Symbols), in order of first appearance
     f               # a function of those columns' values in one row
@@ -30,17 +34,23 @@ end
 _fterm(label, syms, f) = FunctionTerm(label, syms, f)
 Base.show(io::IO, t::FunctionTerm) = print(io, ":(", t.label, ")")
 
-struct FormulaTerm
+# `terms` and `intercept` are Tuar's own form of the right-hand side; `f.rhs` gives StatsModels' terms
+# (see "StatsModels' terms and schemas" below). `applied`: the MatrixTerm made by `apply_schema`.
+struct FormulaTerm <: AbstractTerm
     lhs
-    rhs
+    terms
     intercept
+    applied
 end
+FormulaTerm(lhs, terms, intercept) = FormulaTerm(lhs, terms, intercept, nothing)
 
 _factors(t::Tuple) = t
 _factors(t) = (t,)
 _fkey(f::Symbol) = string(f)
 _fkey(f::FunctionTerm) = f.label
+_fkey(f::Integer) = string(f)
 _fshow(f::Symbol) = string(f)
+_fshow(f::Integer) = string(f)
 _fshow(f::FunctionTerm) = ":(" * f.label * ")"
 # identity of a term as a set of factors (StatsModels' `termsyms`): `a & b` is `b & a`
 _tkey(t) = sort([_fkey(f) for f in _factors(t)])
@@ -97,18 +107,19 @@ function _formula(lhs, rhs::Tuple)
 end
 
 function Base.show(io::IO, f::FormulaTerm)
-    names = [_tshow(t) for t in f.rhs]
+    names = [_tshow(t) for t in f.terms]
     f.intercept ? pushfirst!(names, "1") : pushfirst!(names, "0")
     print(io, _fshow(f.lhs), " ~ ", join(names, " + "))
 end
 
 # names of the terms (before the data decide how categorical terms are coded)
-coefnames(f::FormulaTerm) = f.intercept ? ["(Intercept)"; [_tname(t) for t in f.rhs]] : [_tname(t) for t in f.rhs]
+coefnames(f::FormulaTerm) = f.intercept ? ["(Intercept)"; [_tname(t) for t in f.terms]] : [_tname(t) for t in f.terms]
 
 # every column a formula reads (`lhs = false`: only the right-hand side's)
 function _formula_syms(f::FormulaTerm; lhs::Bool = true)
     out = Symbol[]
-    for t in (lhs ? vcat([f.lhs], f.rhs) : f.rhs)
+    # (a constant left-hand side, `1 ~ x`, reads no column)
+    for t in (lhs && !(f.lhs isa Integer) ? vcat([f.lhs], f.terms) : f.terms)
         for g in _factors(t)
             (g isa Symbol || g isa FunctionTerm) || throw(ArgumentError("Formula term $(_fshow(g)) requires brm(formula, data). lm and glm accept fixed-effect terms."))
             for s in (g isa Symbol ? (g,) : g.syms)
@@ -236,21 +247,22 @@ end
 # The model frame of formula `f` on `df`: how every term is coded, and the rows used.
 # `rows`: the rows to use (default: those with a value in every column the formula reads); brm
 # passes one row set for the population- and group-level designs
-function _schema(f::FormulaTerm, df::DataFrame; rows = nothing)
+function _schema(f::FormulaTerm, df::DataFrame; rows = nothing, hints = nothing)
     rows === nothing && (rows = _mf_rows(df, _formula_syms(f)))
     already = []
     f.intercept && push!(already, ["1"])
     terms = []
-    for t in f.rhs
+    for t in f.terms
         push!(already, _tkey(t))
         fs = _factors(t)
         facs = []
         for g in fs
             v = _fvals(df, g, rows)
-            if _isnumeric(v)
+            coding = hints === nothing || !(g isa Symbol) ? nothing : get(hints, g, nothing)
+            if coding === nothing ? _isnumeric(v) : coding === ContinuousTerm
                 push!(facs, _Factor(_fkey(g), g, nothing, false))
             else
-                lv = sort(unique(v))
+                lv = _coded_levels(coding, sort(unique(v)))
                 # full dummy coding unless the term without this factor is already in the model
                 aliased = length(fs) == 1 ? ["1"] : sort([_fkey(h) for h in fs if _fkey(h) != _fkey(g)])
                 full = !(aliased in already)
@@ -305,6 +317,160 @@ function modelmatrix(f::FormulaTerm, df::DataFrame)
     sch, rows = _schema(f, df)
     _modelmatrix(sch, df, rows)
 end
+
+# ------------------------------------------------------------ StatsModels' terms and schemas
+#
+# The lower-level StatsModels interface packages use to build their own design matrices:
+# `FormulaTerm(lhs, rhs)`, `f.rhs`, `schema`, `apply_schema`, `modelcols`, `coefnames`, `terms`,
+# `termvars`. Categorical terms have dummy coding (`DummyCoding`), StatsModels' default.
+
+struct Term <: AbstractTerm
+    sym::Symbol
+end
+struct ConstantTerm <: AbstractTerm
+    n
+end
+struct InteractionTerm <: AbstractTerm
+    terms
+end
+# (StatsModels has the Bool as a type parameter)
+struct InterceptTerm <: AbstractTerm
+    has::Bool
+end
+# a term once the data have said what its column holds
+struct ContinuousTerm <: AbstractTerm
+    sym
+    factor
+end
+struct CategoricalTerm <: AbstractTerm
+    sym
+    factor
+end
+struct MatrixTerm <: AbstractTerm
+    terms
+end
+# `a + b + c`: several terms (a tuple of terms in StatsModels)
+struct _TermSum <: AbstractTerm
+    terms
+end
+iterate(t::_TermSum) = iterate(t, 1)
+iterate(t::_TermSum, i::Int) = i > length(t.terms) ? nothing : (t.terms[i], i + 1)
+length(t::_TermSum) = length(t.terms)
+getindex(t::_TermSum, i::Integer) = t.terms[i]
+
+term(s::Symbol) = Term(s)
+term(s::AbstractString) = Term(Symbol(s))
+term(n::Number) = ConstantTerm(n)
+term(t::AbstractTerm) = t
+
+Base.show(io::IO, t::Term) = print(io, t.sym)
+Base.show(io::IO, t::ConstantTerm) = print(io, t.n)
+Base.show(io::IO, t::InteractionTerm) = print(io, join([string(x) for x in t.terms], " & "))
+Base.show(io::IO, t::InterceptTerm) = print(io, t.has ? "1" : "0")
+Base.show(io::IO, t::ContinuousTerm) = print(io, t.factor.key)
+Base.show(io::IO, t::CategoricalTerm) = print(io, t.factor.key)
+Base.show(io::IO, t::MatrixTerm) = print(io, join([string(x) for x in t.terms], " + "))
+Base.show(io::IO, t::_TermSum) = print(io, join([string(x) for x in t.terms], " + "))
+
+# Tuar's form of a term (Symbol, FunctionTerm, Integer, Tuple of factors) as StatsModels', and back
+_api_term(s::Symbol) = Term(s)
+_api_term(n::Integer) = ConstantTerm(n)
+_api_term(t::Tuple) = InteractionTerm(Tuple([_api_term(x) for x in t]))
+_api_term(t) = t
+_own_terms(t::Term) = Any[t.sym]
+_own_terms(t::ConstantTerm) = Any[Int(t.n)]
+_own_terms(t::InteractionTerm) = Any[Tuple([_own_terms(x)[1] for x in t.terms])]
+_own_terms(t::InterceptTerm) = Any[t.has ? 1 : 0]
+_own_terms(t::Union{ContinuousTerm, CategoricalTerm}) = Any[t.factor.src]
+_own_terms(t::Union{MatrixTerm, _TermSum}) = reduce(vcat, [_own_terms(x) for x in t.terms]; init = Any[])
+_own_terms(t::Union{Tuple, AbstractVector}) = reduce(vcat, [_own_terms(x) for x in t]; init = Any[])
+_own_terms(t) = Any[t]
+
+FormulaTerm(lhs, rhs) = _formula(lhs === nothing ? nothing : _own_terms(lhs)[1], Tuple(_own_terms(rhs)))
+function getproperty(f::FormulaTerm, s::Symbol)
+    s === :rhs || return getfield(f, s)
+    f.applied === nothing || return f.applied
+    ts = Any[_api_term(t) for t in f.terms]
+    f.intercept || pushfirst!(ts, ConstantTerm(0))
+    isempty(ts) && push!(ts, ConstantTerm(1))
+    return length(ts) == 1 ? ts[1] : _TermSum(ts)
+end
+
+abstract type AbstractContrasts end
+struct DummyCoding <: AbstractContrasts
+    base
+    levels
+end
+DummyCoding(; base = nothing, levels = nothing) = DummyCoding(base, levels)
+# a column's levels in the order coded, the reference level first
+_coded_levels(::Nothing, lv) = lv
+function _coded_levels(c::DummyCoding, lv)
+    c.levels === nothing || (lv = collect(c.levels))
+    c.base === nothing && return lv
+    c.base in lv || throw(ArgumentError("DummyCoding: base level $(repr(c.base)) is not one of the levels $(repr(lv))"))
+    return vcat([c.base], [l for l in lv if l != c.base])
+end
+_coded_levels(c, lv) = c === CategoricalTerm ? lv : throw(ArgumentError("contrasts $(c) are not supported (DummyCoding is)"))
+
+struct Schema
+    data
+    hints
+end
+_term_frame(data) = data isa DataFrame ? data : DataFrame(_Tables_columntable(data))
+schema(f::AbstractTerm, data, hints = Dict{Symbol, Any}()) = Schema(_term_frame(data), hints)
+schema(data, hints = Dict{Symbol, Any}()) = Schema(_term_frame(data), hints)
+
+function _applied(fac::_Factor)
+    fac.src isa FunctionTerm && fac.levels === nothing && return ContinuousTerm(fac.src, fac)
+    return fac.levels === nothing ? ContinuousTerm(fac.src, fac) : CategoricalTerm(fac.src, fac)
+end
+# A right-hand side with nothing but an intercept, or without one, is still a MatrixTerm.
+# Any model type implies an intercept unless the formula has `0`, as for StatsModels' StatisticalModel.
+function apply_schema(f::FormulaTerm, sch::Schema, mod = nothing)
+    own, _ = _schema(f, sch.data; hints = sch.hints)
+    ts = Any[InterceptTerm(f.intercept)]
+    for facs in own.terms
+        push!(ts, length(facs) == 1 ? _applied(facs[1]) : InteractionTerm(Tuple([_applied(x) for x in facs])))
+    end
+    return FormulaTerm(f.lhs, f.terms, f.intercept, MatrixTerm(Tuple(ts)))
+end
+
+# the columns of a term, as a matrix
+_term_cols(t::InterceptTerm, df) = ones(nrow(df), t.has ? 1 : 0)
+_term_cols(t::Union{ContinuousTerm, CategoricalTerm}, df) = _fcols(t.factor, df, collect(1:nrow(df)))
+_term_cols(t::InteractionTerm, df) = _kron_cols([_term_cols(x, df) for x in t.terms])
+_term_cols(t::MatrixTerm, df) = reduce(hcat, [_term_cols(x, df) for x in t.terms])
+_term_cols(t, df) = throw(ArgumentError("modelcols: term `$(t)` has no type yet; call apply_schema first"))
+
+modelcols(t::Union{MatrixTerm, CategoricalTerm, InterceptTerm}, data) = _term_cols(t, _term_frame(data))
+function modelcols(t::Union{ContinuousTerm, InteractionTerm}, data)
+    M = _term_cols(t, _term_frame(data))
+    return size(M, 2) == 1 && !_has_categorical(t) ? M[:, 1] : M
+end
+_has_categorical(t::InteractionTerm) = any(x -> x isa CategoricalTerm, t.terms)
+_has_categorical(t) = t isa CategoricalTerm
+
+_term_names(t::InterceptTerm) = t.has ? ["(Intercept)"] : String[]
+_term_names(t::Union{ContinuousTerm, CategoricalTerm}) = _fnames(t.factor)
+_term_names(t::InteractionTerm) = _kron_names([x.factor for x in t.terms])
+_term_names(t::MatrixTerm) = reduce(vcat, [_term_names(x) for x in t.terms]; init = String[])
+coefnames(t::MatrixTerm) = _term_names(t)
+function coefnames(t::Union{InterceptTerm, ContinuousTerm, CategoricalTerm, InteractionTerm})
+    names = _term_names(t)
+    return length(names) == 1 ? names[1] : names
+end
+width(t::Union{MatrixTerm, InterceptTerm, ContinuousTerm, CategoricalTerm, InteractionTerm}) = length(_term_names(t))
+
+# the single terms of a formula or term, and the columns they read
+terms(t::Union{InteractionTerm, MatrixTerm, _TermSum}) = unique(reduce(vcat, [terms(x) for x in t.terms]; init = Any[]))
+terms(f::FormulaTerm) = unique(vcat(terms(_api_term(f.lhs)), terms(f.rhs)))
+terms(t::AbstractTerm) = Any[t]
+termvars(t::Term) = Symbol[t.sym]
+termvars(t::FunctionTerm) = Symbol[s for s in t.syms]
+termvars(t::Union{ContinuousTerm, CategoricalTerm}) = t.sym isa Symbol ? Symbol[t.sym] : termvars(t.sym)
+termvars(t::Union{InteractionTerm, MatrixTerm, _TermSum}) = unique(reduce(vcat, [termvars(x) for x in t.terms]; init = Symbol[]))
+termvars(f::FormulaTerm) = unique(vcat(termvars(_api_term(f.lhs)), termvars(f.rhs)))
+termvars(t) = Symbol[]
 
 # ----------------------------------------------------------------------- dense least squares
 #
@@ -1404,7 +1570,7 @@ _show_plain(io, ct::CoefTable) = print(io, _coef_table(_ui_display(), ct))
 # the formula, lightly highlighted: response bold, operators dimmed
 function _hl_formula(ui::_UI, f::FormulaTerm)
     op = s -> _sty(ui, s; color = _UI_KEY)
-    terms = [join([_fshow(s) for s in _factors(t)], op(" & ")) for t in f.rhs]
+    terms = [join([_fshow(s) for s in _factors(t)], op(" & ")) for t in f.terms]
     pushfirst!(terms, f.intercept ? "1" : "0")
     return _sty(ui, _fshow(f.lhs); bold = true) * op(" ~ ") * join(terms, op(" + "))
 end

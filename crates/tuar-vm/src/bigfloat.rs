@@ -461,7 +461,7 @@ pub fn unary(it: &mut Interp, name: &str, b: &BF) -> Option<R> {
                     Some((_, m, k)) => Value::Int(m.bits() as i64 - 1 + k),
                     None => return Some(Err(it.err(format!("DomainError with {}:\nCannot be NaN, Inf or zero", show(b))))),
                 },
-                "hash" => Value::Int(crate::dict::hash(&value(b.clone()), 0) as i64),
+                "hash" => crate::ints::fix(crate::dict::hash(&value(b.clone()), 0) as u128, crate::value::IW::U64),
                 _ => return None,
             }));
         }

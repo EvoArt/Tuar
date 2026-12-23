@@ -921,6 +921,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let v = self.tape_pop(ty, off);
                 vec![if *k == Kind::Bool { self.b.ins().ireduce(types::I8, v) } else { v }]
             }
+            Op::Check(Check::NotMatrix, _) => vec![],
             Op::Check(Check::StepNonzero, s) => {
                 let s = self.val(*s);
                 let z = self.b.ins().icmp_imm_s(IntCC::Equal, s, 0);
@@ -1244,6 +1245,32 @@ impl<'a, 'b> Gen<'a, 'b> {
             }
             Intr::ToFloat => self.to_f64(k0, args[0]),
             Intr::Id => args[0],
+            Intr::Bits(op) => {
+                let (x, s) = (args[0], args[1]);
+                match op {
+                    0 => self.b.ins().band(x, s),
+                    1 => self.b.ins().bor(x, s),
+                    2 => self.b.ins().bxor(x, s),
+                    _ => {
+                        // a negative shift goes the other way; one of 64 or more leaves nothing
+                        // (Cranelift takes shifts modulo 64)
+                        let zero = self.b.ins().iconst(types::I64, 0);
+                        let sign = self.b.ins().sshr_imm(x, 63);
+                        let n = self.b.ins().ineg(s);
+                        let (fwd, back, over, under) = match op {
+                            3 => (self.b.ins().ishl(x, s), self.b.ins().sshr(x, n), zero, sign),
+                            4 => (self.b.ins().sshr(x, s), self.b.ins().ishl(x, n), sign, zero),
+                            _ => (self.b.ins().ushr(x, s), self.b.ins().ishl(x, n), zero, zero),
+                        };
+                        let far = self.b.ins().icmp_imm(IntCC::SignedGreaterThanOrEqual, s, 64);
+                        let near = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, n, 64);
+                        let ok = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, s, 64);
+                        let b = self.b.ins().select(near, back, under);
+                        let o = self.b.ins().select(far, over, b);
+                        self.b.ins().select(ok, fwd, o)
+                    }
+                }
+            }
             Intr::IsEven | Intr::IsOdd => {
                 let bit = self.b.ins().band_imm_u(args[0], 1);
                 let cc = if i == Intr::IsEven { IntCC::Equal } else { IntCC::NotEqual };

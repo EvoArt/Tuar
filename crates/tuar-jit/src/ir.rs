@@ -52,6 +52,9 @@ pub enum Check {
     BroadcastLen,
     /// The bounds error of a fixed-size array of this kind if the operand (an Int) is no index of it.
     FixedIndex(tuar_vm::tier::Kind),
+    /// What a comprehension runs over is not a matrix (whose shape the result would have): decided
+    /// when types are inferred, nothing at run time.
+    NotMatrix,
 }
 
 #[derive(Clone)]

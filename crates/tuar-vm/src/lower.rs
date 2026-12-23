@@ -383,7 +383,7 @@ impl Lambda {
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
     "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys", "StaticArrays",
-    "Test", "Docs", "GC", "Libdl", "Dates", "Base64", "Pkg", "PPL", "PracticalBayes", "Turing", "Tables", "Logging", "PDMats",
+    "Test", "Docs", "GC", "Libdl", "Dates", "Base64", "Pkg", "PPL", "PracticalBayes", "Turing", "Tables", "Logging", "PDMats", "StableRNGs", "Downloads", "p7zip_jll", "DataAPI", "SparseArrays", "CHOLMOD", "ForwardDiff",
 ];
 
 thread_local! {
@@ -411,6 +411,9 @@ pub fn add_known_module(s: &str) {
 /// Base's `read`).
 pub fn qualified_name(module: &str, name: &str) -> Option<&'static str> {
     Some(match (module, name) {
+        ("ForwardDiff", "gradient") => "_fd_gradient",
+        ("ForwardDiff", "derivative") => "_fd_derivative",
+        ("CHOLMOD", "Factor") => "_SparseFactor",
         ("CSV", "read") => "_CSV_read",
         ("CSV", "write") => "_CSV_write",
         ("CSV", "File") => "_CSV_File",
@@ -421,6 +424,13 @@ pub fn qualified_name(module: &str, name: &str) -> Option<&'static str> {
         ("Tables", "rows") => "_Tables_rowtable",
         ("Tables", "columnnames") => "_Tables_columnnames",
         ("Tables", "getcolumn") => "_Tables_getcolumn",
+        ("Tables", "rowcount") => "_Tables_rowcount",
+        ("Tables", "columnaccess") => "_Tables_columnaccess",
+        ("Tables", "rowaccess") => "_Tables_rowaccess",
+        ("Printf", "Format") => "_PrintfFormat",
+        ("Printf", "format") => "_printf_format",
+        ("Downloads", "download") => "_download",
+        ("p7zip_jll", "p7zip") => "_p7zip",
         ("Tables", "matrix") => "_Tables_matrix",
         ("Iterators", "take") => "_iter_take",
         ("Iterators", "drop") => "_iter_drop",
@@ -464,7 +474,21 @@ fn known_module(e: &Expr) -> Option<&str> {
             Expr::Node(ih, n) if ih == "inert" => n[0].as_sym().filter(|s| is_known_module(s)),
             _ => None,
         },
+        // (`PkgName.StatsModels`: a module the package uses)
+        Expr::Node(h, a) if h == "." && a.len() == 2 && dotted_name(&a[0]) => match &a[1] {
+            Expr::Node(ih, n) if ih == "inert" => n[0].as_sym().filter(|s| *s != "Main" && *s != "Base" && is_known_module(s)),
+            _ => None,
+        },
         _ => None,
+    }
+}
+
+/// Is `e` a name that looks like a module's (`A`, `A.B`)?
+fn dotted_name(e: &Expr) -> bool {
+    match e {
+        Expr::Sym(s) => s.starts_with(|c: char| c.is_uppercase()),
+        Expr::Node(h, a) => h == "." && a.len() == 2 && dotted_name(&a[0]),
+        _ => false,
     }
 }
 
@@ -1206,6 +1230,8 @@ impl<'a> Lowerer<'a> {
                         match k {
                             // `f(; kw...)`
                             Expr::Node(h2, s) if h2 == "..." => kw.push((Rc::from("..."), self.lower(&s[0])?)),
+                            // `f(; name => value)`: a keyword whose name is computed
+                            _ if is_kw_pair(k) => kw.push((Rc::from("..."), self.lower(k)?)),
                             _ => self.lower_kw(k, &mut kw)?,
                         }
                     }
@@ -1420,7 +1446,7 @@ impl<'a> Lowerer<'a> {
             "tuple" => {
                 if let Some(Expr::Node(ph, p)) = a.first() {
                     // `(; kw...)`, `(; a = 1, nt...)`: built from keyword arguments at run time
-                    if ph == "parameters" && p.iter().any(|k| k.is_head("...")) {
+                    if ph == "parameters" && p.iter().any(|k| k.is_head("...") || is_kw_pair(k)) {
                         let (_, kw) = self.lower_args(&a[..1])?;
                         let fid = self.it.builtin_fid("#kwtuple");
                         return Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args: vec![], kw, cache: CallCache::default() });
@@ -1717,6 +1743,18 @@ impl<'a> Lowerer<'a> {
         if f.as_sym() == Some("ccall") {
             return self.lower_ccall(args);
         }
+        // `Random.shuffle!(rng, v)`: an in-out standard-library function by its qualified name
+        if let Expr::Node(h, p) = f {
+            if let (true, Some(m), Some(Expr::Node(ih, n))) = (h == ".", p.first().and_then(known_module), p.get(1)) {
+                if let (true, Some(name)) = (ih == "inert", n[0].as_sym()) {
+                    if is_inout(name) && qualified_name(m, name).is_none() && self.is_builtin(name) {
+                        let mut v = a.to_vec();
+                        v[0] = Expr::sym(name);
+                        return self.lower_call(&v);
+                    }
+                }
+            }
+        }
         if let Expr::Sym(name) = f {
             let is_local = self.fns.last().is_some_and(|sc| sc.lookup(name).is_some());
             // `big(π)`, `BigFloat(ℯ)`: the constant to full precision (Tuar's `π` is a `Float64`)
@@ -1810,7 +1848,7 @@ impl<'a> Lowerer<'a> {
             }
             // `filter!(f, v)`, `map!(f, dest, v)` and `shuffle!(rng, v)` change their second argument
             // (so does `get!(f, d, k)`, as a `do` block makes it)
-            if plain_args && args.len() >= 2 && matches!(name.as_str(), "filter!" | "map!" | "shuffle!" | "get!") && self.is_builtin(name) {
+            if plain_args && args.len() >= 2 && matches!(name.as_str(), "filter!" | "map!" | "shuffle!" | "rand!" | "randn!" | "randexp!" | "get!") && self.is_builtin(name) {
                 let second = match name.as_str() {
                     "map!" => args.len() >= 3,
                     "get!" => args.len() == 3 && args[0].is_head("->"),
@@ -2904,6 +2942,11 @@ impl<'a> Lowerer<'a> {
     }
 }
 
+/// `name => value` among keyword arguments, as in `f(; name => value)`.
+fn is_kw_pair(e: &Expr) -> bool {
+    matches!(e, Expr::Node(h, a) if h == "call" && a.len() == 3 && a[0].as_sym() == Some("=>"))
+}
+
 /// Remove BenchmarkTools-style `$x` interpolation.
 fn strip_interp(e: &Expr) -> Expr {
     match e {
@@ -3038,6 +3081,11 @@ pub fn parse_signature(sig: &Expr, line: u32) -> LResult<Signature> {
         // `(f::T)(x) = ...`, a method for calling objects of type T
         Expr::Node(h, _) if h == "::" => "#functor".to_string(),
         _ => return err(line, "invalid function name"),
+    };
+    // `Tables.istable(::Type{MyTable}) = true`: the name Tuar has for the module's function
+    let name = match qual.as_ref().and_then(|q| q.as_sym()).and_then(|m| qualified_name(m, &name)) {
+        Some(n) => n.to_string(),
+        None => name,
     };
     let qual = if name == "#functor" { Some(Expr::sym("Base")) } else { qual };
     let mut params = Vec::new();

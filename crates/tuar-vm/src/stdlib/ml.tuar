@@ -251,16 +251,16 @@ _is_everything(t) = t isa FunctionTerm && startswith(t.label, "everything()")
 
 # `everything()` written out as columns
 function _ml_expand(f::FormulaTerm, df)
-    any(_is_everything, f.rhs) || return f, Symbol[]
+    any(_is_everything, f.terms) || return f, Symbol[]
     left = f.lhs isa Symbol ? [f.lhs] : f.lhs === nothing ? Symbol[] : collect(f.lhs.syms)
     out = []
     added = Symbol[]
     named = Symbol[]
-    for t in f.rhs
+    for t in f.terms
         # (columns after a minus, or already in the formula on their own)
         _is_everything(t) ? append!(named, collect(t.syms)) : t isa Symbol && push!(named, t)
     end
-    for t in f.rhs
+    for t in f.terms
         if _is_everything(t)
             for s in propertynames(df)
                 if !(s in left) && !(s in named)
@@ -281,7 +281,7 @@ function _ml_coding(f::FormulaTerm, df, rows, added)
     names = String[]
     groups = Int[]
     labels = String[]
-    for t in f.rhs
+    for t in f.terms
         facs = []
         for g in _factors(t)
             v = _fvals(df, g, rows)
@@ -1875,7 +1875,7 @@ function boundaryplot(m::MLFit, df::DataFrame; grid = 80, kw...)
     ok = m.classes !== nothing && c.formula !== nothing && length(c.labels) == 2 && all(t -> length(t) == 1 && t[1].levels === nothing && t[1].src isa Symbol, c.terms)
     ok || throw(ArgumentError("boundaryplot: needs a classifier with exactly two numeric predictors"))
     X, y = _ml_evaldata(m, df)
-    a, b = c.formula.rhs
+    a, b = c.formula.terms
     x1, x2 = extrema(X[:, 1])
     y1, y2 = extrema(X[:, 2])
     dx = 0.05 * (x2 - x1)

@@ -391,8 +391,8 @@ function _brm_model(f::FormulaTerm, df::DataFrame, fam::BrmsFamily, prior)
     resp = f.lhs
     yterm = resp isa ResponseTerm ? resp.y : resp
     adds = resp isa ResponseTerm ? collect(resp.adds) : []
-    fixed = [t for t in f.rhs if !(t isa GroupTerm)]
-    gterms = [t for t in f.rhs if t isa GroupTerm]
+    fixed = [t for t in f.terms if !(t isa GroupTerm)]
+    gterms = [t for t in f.terms if t isa GroupTerm]
     # one row set for every part of the model: rows with a value in every column it reads
     syms = _syms_of(yterm)
     for t in fixed

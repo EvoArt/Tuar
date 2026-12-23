@@ -1003,6 +1003,24 @@ fn b_eval(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     eval_expr(it, m, &e)
 }
 
+/// `Base.include(m, path)`: run a file's statements in module `m`.
+pub fn include_in(it: &mut Interp, a: &mut Vec<Value>) -> R {
+    let (Some(m), Value::Str(path)) = (module_arg(it, &a[0]), a[1].clone()) else { return Err(no_method(it, "include", a)) };
+    let full = std::path::Path::new(&it.file).parent().map(|p| p.to_path_buf()).unwrap_or_default().join(&*path);
+    let src = std::fs::read_to_string(&full).map_err(|e| it.err(format!("SystemError: opening file \"{}\": {e}", full.display())))?;
+    let ast = tuar_syntax::parse_toplevel(&src).map_err(|e| it.err(format!("syntax: {}\n  in {}:{}", e.msg, full.display(), e.line)))?;
+    let saved = std::mem::replace(&mut it.file, full.display().to_string());
+    let mut r = Ok(Value::Nothing);
+    for s in ast.stmts() {
+        r = eval_expr(it, m, s);
+        if r.is_err() {
+            break;
+        }
+    }
+    it.file = saved;
+    r
+}
+
 fn b_parse_code(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let Some(Value::Str(s)) = a.first() else { return Err(no_method(it, "Meta.parse", a)) };
     let ast = tuar_syntax::parse_toplevel(s).map_err(|e| it.err(format!("ParseError: {}", e.msg)))?;

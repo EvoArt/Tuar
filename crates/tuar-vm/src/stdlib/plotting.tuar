@@ -1296,7 +1296,7 @@ end
 # The effects to show: each population-level variable, then each pair of variables that
 # interact in one term (as brms's default). `effects`: a Symbol, "x", "x:z", or a vector of them.
 function _ce_effects(m, effects)
-    terms = [t for t in m.formula.rhs if !(t isa GroupTerm)]
+    terms = [t for t in m.formula.terms if !(t isa GroupTerm)]
     vars = Symbol[]
     for t in terms
         for s in _syms_of(t)

@@ -265,3 +265,8 @@ function _ad_accumulate(f, v)
     end
     y
 end
+
+# ForwardDiff's `gradient` and `derivative`, by Tuar's own differentiation (its dual numbers are
+# not here)
+_fd_gradient(f, x::AbstractVector) = value_and_gradient(f, Vector{Float64}(x))[2]
+_fd_derivative(f, x::Real) = value_and_gradient(v -> f(v[1]), [Float64(x)])[2][1]

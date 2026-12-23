@@ -40,6 +40,7 @@ fn main() {
 
 fn real_main(mut args: Vec<String>) -> i32 {
     let _ = tuar_vm::pkg::MANAGER.set(tuar_pkg::command);
+    let _ = tuar_vm::pkg::FETCH.set(tuar_pkg::download);
     term::init();
     let profile = args.first().is_some_and(|a| a == "--profile");
     if profile {

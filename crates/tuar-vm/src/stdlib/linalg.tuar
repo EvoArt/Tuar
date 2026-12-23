@@ -74,14 +74,26 @@ function _chol_fmat(A::AbstractMatrix)
     end
     return S
 end
-function cholesky(A::AbstractMatrix)
+function cholesky(A::AbstractMatrix; check::Bool = true)
+    check || return _cholesky_unchecked(A)
     F = _chol_fmat(A)
     L = _cholL(F)
     _cholcheck(F, L)
     # stored as Julia stores it: U in the upper triangle, A's strict lower triangle below
     Cholesky(permutedims(L) + tril(F, -1), false, 0)
 end
+# `cholesky(A; check = false)`: a matrix that is not positive definite gives a factorisation for
+# which `issuccess` is false
+function _cholesky_unchecked(A)
+    F = _chol_fmat(A)
+    L = _cholL(F)
+    k = findfirst(<(0), diag(L))
+    return Cholesky(permutedims(L) + tril(F, -1), false, k === nothing ? 0 : k)
+end
+issuccess(C::Cholesky) = C.info == 0
 cholesky(C::Cholesky) = C
+# (the matrix is not overwritten)
+cholesky!(A::AbstractMatrix; check::Bool = true) = check ? cholesky(A) : _cholesky_unchecked(A)
 # The lower (`lower`) or upper factor, from factors stored in the lower (`stored_lower`) or the
 # upper triangle.
 function _chol_factor(A, stored_lower::Bool, lower::Bool)
@@ -265,7 +277,8 @@ struct SVD <: Factorization
     S::Vector{Float64}
     Vt::Matrix{Float64}
 end
-function svd(A::AbstractMatrix)
+function svd(A::AbstractMatrix; full::Bool = false)
+    full && throw(ArgumentError("svd: `full = true` is not supported"))
     U, S, V = _svd(A)
     SVD(U, S, permutedims(V))
 end

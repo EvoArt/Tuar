@@ -146,13 +146,15 @@ impl Check<'_> {
             "call" => {
                 if let Some(Expr::Sym(f)) = a.first() {
                     if crate::lower::is_inout(f) {
+                        // `shuffle!(rng, v)`, `filter!(f, v)`, `map!(f, v, x)` change their second argument
+                        let rest = if matches!(f.as_str(), "shuffle!" | "rand!" | "randn!" | "randexp!" | "filter!" | "map!") && a.len() > 2 { &a[2..] } else { &a[1..] };
                         // `push!(p.a, x)`
-                        if let Some(x) = a[1..].iter().find(|x| !x.is_head("parameters")) {
+                        if let Some(x) = rest.iter().find(|x| !x.is_head("parameters")) {
                             if let (Some(root), true, false) = field_root(x) {
                                 self.field_writes.push(root.to_string());
                             }
                         }
-                        if let Some(Expr::Sym(x)) = a[1..].iter().find(|x| !x.is_head("parameters")) {
+                        if let Some(Expr::Sym(x)) = rest.iter().find(|x| !x.is_head("parameters")) {
                             // a standard-library function that changes arrays (a user's may be
                             // given a mutable struct)
                             let base = match self.it.global_value(f) {

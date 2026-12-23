@@ -241,7 +241,7 @@ fn take_iobuffer(io: &Value) -> String {
 pub(crate) fn is_io(it: &Interp, v: &Value) -> bool {
     match v {
         Value::MStruct(s) => s.borrow().def == iobuffer_def(it),
-        Value::Sym(s) => &**s == "stdout",
+        Value::Sym(s) => matches!(&**s, "stdout" | "stderr"),
         _ => false,
     }
 }
@@ -259,6 +259,10 @@ fn io_write(it: &mut Interp, io: &Value, s: &str) {
             if let Value::Str(x) = n {
                 b.fields[1] = Value::Int(x.len() as i64 + 1);
             }
+        }
+        Value::Sym(n) if &**n == "stderr" && !it.capture => {
+            it.flush_out();
+            eprint!("{s}");
         }
         _ => it.write_out(s),
     }
@@ -556,7 +560,7 @@ pub fn convert_to(it: &mut Interp, t: &Type, v: Value) -> R {
     }
 }
 
-fn typed_array(it: &mut Interp, e: &Type, vals: Vec<Value>, dims: Vec<usize>) -> Result<Array, Ctrl> {
+pub fn typed_array(it: &mut Interp, e: &Type, vals: Vec<Value>, dims: Vec<usize>) -> Result<Array, Ctrl> {
     let data = match e {
         Type::Float64 => ArrData::F64(vals.iter().map(|x| to_f64(it, x)).collect::<Result<_, _>>()?),
         Type::Int64 => ArrData::I64(vals.iter().map(|x| to_i64(it, x)).collect::<Result<_, _>>()?),
@@ -812,6 +816,8 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
             }
             Ok(Value::NamedTuple(Rc::new((names, vals))))
         }
+        // `Colon()`
+        Type::FnOf(f) if it.types.colon == Some(*f) => Ok(Value::Func(*f)),
         _ => {
             let n = it.types.type_name(t);
             Err(it.err(format!("cannot construct a value of type {n}")))
@@ -2440,7 +2446,10 @@ fn b_time(_: &mut Interp, _: &mut Vec<Value>, _: Kw) -> R {
 }
 
 fn b_include(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
-    nargs(it, "include", a, 1, 1)?;
+    nargs(it, "include", a, 1, 2)?;
+    if a.len() == 2 {
+        return crate::meta::include_in(it, a);
+    }
     let Value::Str(path) = &a[0] else { return Err(it.err("include: path must be a string")) };
     let base = std::path::Path::new(&it.file).parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let full = base.join(&**path);
@@ -2532,6 +2541,15 @@ fn b_pkg(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     });
     r.map_err(|e| it.err(e))?;
     Ok(Value::Nothing)
+}
+
+/// `_fetch_url(url, path)`: the file at `url`, saved as `path`.
+fn b_fetch_url(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let (Some(Value::Str(url)), Some(Value::Str(path))) = (a.first(), a.get(1)) else { return Err(no_method(it, "download", a)) };
+    let Some(get) = crate::pkg::FETCH.get() else { return Err(it.err("files cannot be downloaded from here: use the `tuar` program")) };
+    let bytes = get(url).map_err(|e| it.err(e))?;
+    std::fs::write(&**path, bytes).map_err(|e| it.err(format!("SystemError: opening file \"{path}\": {e}")))?;
+    Ok(a[1].clone())
 }
 
 fn b_filesize(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
@@ -2824,10 +2842,16 @@ fn io_readline(io: &Value, keep: bool) -> Option<String> {
 /// `readline(io; keep = false)`: the next line of an IOBuffer (`""` at its end, as Julia).
 fn b_readline(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "readline", a, 1, 1)?;
+    let keep = matches!(kwarg(kw, "keep"), Some(Value::Bool(true)));
+    // `readline(path)`: a file's first line
+    if let Value::Str(p) = &a[0] {
+        let s = read_text_file(it, "readline", &p.to_string())?;
+        let line = s.split_inclusive('\n').next().unwrap_or("");
+        return Ok(Value::str(if keep { line } else { line.trim_end_matches('\n').trim_end_matches('\r') }));
+    }
     if !is_io(it, &a[0]) || !matches!(a[0], Value::MStruct(_)) {
         return Err(no_method(it, "readline", a));
     }
-    let keep = matches!(kwarg(kw, "keep"), Some(Value::Bool(true)));
     Ok(Value::str(&io_readline(&a[0], keep).unwrap_or_default()))
 }
 
@@ -3099,6 +3123,11 @@ fn b_vec(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }
 }
 
+/// `:`, as the index syntax or as the function.
+fn is_colon(it: &Interp, v: &Value) -> bool {
+    matches!(v, Value::Sym(s) if &**s == ":") || matches!(v, Value::Func(f) if it.types.colon == Some(*f))
+}
+
 fn b_reshape(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if a.is_empty() {
         return Err(no_method(it, "reshape", a));
@@ -3113,7 +3142,7 @@ fn b_reshape(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let mut colon = None;
     for (k, d) in rest.iter().enumerate() {
         match d {
-            Value::Sym(s) if &**s == ":" => {
+            d if is_colon(it, d) => {
                 colon = Some(k);
                 dims.push(1);
             }
@@ -3419,6 +3448,85 @@ fn mapped(it: &mut Interp, a: &mut Vec<Value>, name: &str) -> Result<(Vec<Value>
     Ok((values_of(it, &a[0])?, Some(dims_of(&a[0]))))
 }
 
+/// What a function does with the `dims` keyword (`by_dims`).
+#[derive(Clone, Copy, PartialEq)]
+enum Dims {
+    /// one value per slice along the dimensions, which become 1
+    Reduce,
+    /// a slice as long as the one given
+    Keep,
+}
+
+/// `name(..., A; dims)`: the function without `dims` on each slice of the last argument along the
+/// dimension or dimensions given (`None`: no `dims`).
+fn by_dims(it: &mut Interp, a: &[Value], kw: Kw, name: &str, kind: Dims) -> Option<R> {
+    let d = kwarg(kw, "dims")?.clone();
+    let rest: Vec<(Sym, Value)> = kw.iter().filter(|(k, _)| &**k != "dims").cloned().collect();
+    Some(by_dims_of(it, a, &rest, name, kind, d))
+}
+
+fn by_dims_of(it: &mut Interp, a: &[Value], kw: Kw, name: &str, kind: Dims, d: Value) -> R {
+    let over: Vec<usize> = match &d {
+        c if is_colon(it, c) => return it.call_global_kw(name, &mut a.to_vec(), kw),
+        Value::Tuple(t) => t.iter().map(|x| to_i64(it, x).map(|x| uz(x.max(0)))).collect::<Result<_, _>>()?,
+        x => vec![uz(to_i64(it, x)?.max(0))],
+    };
+    if over.contains(&0) || (kind == Dims::Keep && over.len() != 1) {
+        return Err(it.err(format!("ArgumentError: {name}: invalid dims")));
+    }
+    let Some((last, first)) = a.split_last() else { return Err(no_method(it, name, a)) };
+    let Value::Arr(x) = collect(it, &mut vec![last.clone()], &[])? else { return Err(no_method(it, name, a)) };
+    let along: Vec<bool> = (0..x.dims.len()).map(|k| over.contains(&(k + 1))).collect();
+    let odims: Vec<usize> = x.dims.iter().zip(&along).map(|(&n, &r)| if r { 1 } else { n }).collect();
+    let nout: usize = odims.iter().product();
+    // the elements of each slice, in order
+    let mut at: Vec<Vec<usize>> = vec![Vec::new(); nout];
+    for i in 0..x.len() {
+        let (mut r, mut o, mut stride) = (i, 0, 1);
+        for ((&n, &red), &on) in x.dims.iter().zip(&along).zip(&odims) {
+            if !red {
+                o += (r % n) * stride;
+            }
+            r /= n;
+            stride *= on;
+        }
+        at[o].push(i);
+    }
+    let et = x.eltype();
+    let mut out = vec![Value::Nothing; if kind == Dims::Keep { x.len() } else { nout }];
+    for (o, idx) in at.iter().enumerate() {
+        let slice = typed_array(it, &et, idx.iter().map(|&i| x.get(i)).collect(), vec![idx.len()])?;
+        let mut args = first.to_vec();
+        args.push(Value::arr(slice));
+        let y = it.call_global_kw(name, &mut args, kw)?;
+        match kind {
+            Dims::Reduce => out[o] = y,
+            Dims::Keep => {
+                for (v, &i) in values_of(it, &y)?.into_iter().zip(idx) {
+                    out[i] = v;
+                }
+            }
+        }
+    }
+    if kind == Dims::Keep {
+        return Ok(Value::arr(typed_array(it, &et, out, x.dims.clone())?));
+    }
+    Ok(Value::arr(Array::from_values(out, odims)))
+}
+
+/// `dims` of more than one dimension, or `:`.
+fn many_dims(it: &Interp, kw: Kw) -> bool {
+    kwarg(kw, "dims").is_some_and(|d| matches!(d, Value::Tuple(_)) || is_colon(it, d))
+}
+
+/// `dims` where Tuar has no version of the function with it: an error, not the wrong result.
+fn no_dims(it: &Interp, kw: Kw, name: &str) -> Result<(), Ctrl> {
+    match kwarg(kw, "dims") {
+        Some(_) => Err(it.err(format!("ArgumentError: {name}: the `dims` keyword is not supported; use `map({name}, eachcol(A))` or `eachrow`"))),
+        None => Ok(()),
+    }
+}
+
 fn dims_kw(it: &mut Interp, kw: Kw) -> Result<Option<usize>, Ctrl> {
     match kwarg(kw, "dims") {
         Some(d) => Ok(Some(uz(to_i64(it, d)?))),
@@ -3467,6 +3575,9 @@ fn reduce_dims(it: &mut Interp, v: &Value, dim: usize, f: &dyn Fn(&mut Interp, V
 }
 
 fn b_sum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if many_dims(it, kw) {
+        return by_dims(it, a, kw, "sum", Dims::Reduce).unwrap();
+    }
     if let Some(d) = dims_kw(it, kw)? {
         let v = dims_input(it, a)?;
         return reduce_dims(it, &v, d, &|_, x| Ok(pairwise_sum(&x)));
@@ -3557,7 +3668,10 @@ fn empty_sum(it: &Interp, a: &[Value]) -> R {
     Ok(if float { Value::Float(0.0) } else { Value::Int(0) })
 }
 
-fn b_prod(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_prod(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = by_dims(it, a, kw, "prod", Dims::Reduce) {
+        return r;
+    }
     let (vals, _) = mapped(it, a, "prod")?;
     let fid = it.builtin_fid("*");
     let mut acc = Value::Int(1);
@@ -3605,9 +3719,15 @@ fn extreme(it: &mut Interp, a: &mut Vec<Value>, kw: Kw, name: &str, want_max: bo
 }
 
 fn b_maximum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if many_dims(it, kw) {
+        return by_dims(it, a, kw, "maximum", Dims::Reduce).unwrap();
+    }
     extreme(it, a, kw, "maximum", true)
 }
 fn b_minimum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if many_dims(it, kw) {
+        return by_dims(it, a, kw, "minimum", Dims::Reduce).unwrap();
+    }
     extreme(it, a, kw, "minimum", false)
 }
 
@@ -3652,16 +3772,20 @@ fn arg_extreme(it: &mut Interp, a: &mut Vec<Value>, name: &str, want_max: bool, 
     Ok(idx)
 }
 
-fn b_argmax(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_argmax(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    no_dims(it, kw, "argmax")?;
     arg_extreme(it, a, "argmax", true, false)
 }
-fn b_argmin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_argmin(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    no_dims(it, kw, "argmin")?;
     arg_extreme(it, a, "argmin", false, false)
 }
-fn b_findmax(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_findmax(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    no_dims(it, kw, "findmax")?;
     arg_extreme(it, a, "findmax", true, true)
 }
-fn b_findmin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_findmin(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    no_dims(it, kw, "findmin")?;
     arg_extreme(it, a, "findmin", false, true)
 }
 
@@ -3825,6 +3949,9 @@ fn b_reduce(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
 }
 
 fn b_mapreduce(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = by_dims(it, a, kw, "mapreduce", Dims::Reduce) {
+        return r;
+    }
     nargs(it, "mapreduce", a, 3, 3)?;
     let (f, op) = (a[0].clone(), a[1].clone());
     let vals = values_of(it, &a[2])?;
@@ -3852,15 +3979,24 @@ fn truthy_count(it: &mut Interp, a: &mut Vec<Value>, name: &str) -> Result<(usiz
     Ok((t, vals.len()))
 }
 
-fn b_any(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_any(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = by_dims(it, a, kw, "any", Dims::Reduce) {
+        return r;
+    }
     let (t, _) = truthy_count(it, a, "any")?;
     Ok(Value::Bool(t > 0))
 }
-fn b_all(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_all(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = by_dims(it, a, kw, "all", Dims::Reduce) {
+        return r;
+    }
     let (t, n) = truthy_count(it, a, "all")?;
     Ok(Value::Bool(t == n))
 }
 fn b_count(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = by_dims(it, a, kw, "count", Dims::Reduce) {
+        return r;
+    }
     // of a character or a piece of text in a string
     if let [Value::Char(_) | Value::Str(_), Value::Str(s)] = a.as_slice() {
         let n = match &a[0] {
@@ -4048,7 +4184,8 @@ fn b_last(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     vals.last().cloned().ok_or_else(|| it.err("BoundsError: attempt to access empty collection"))
 }
 
-fn b_unique(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_unique(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    no_dims(it, kw, "unique")?;
     nargs(it, "unique", a, 1, 1)?;
     let out = crate::dict::unique_values(values_of(it, &a[0])?);
     let n = out.len();
@@ -4160,6 +4297,16 @@ fn construct_param(it: &mut Interp, id: u32, ps: &[Option<Type>], args: &mut Vec
             return it.call_fid(f, &mut full, kw, None);
         }
     }
+    if !kw.is_empty() {
+        // `P{Float64}(x = 3)`: `P`'s keyword constructor, its fields then converted
+        let ctor = it.types.structs[id as usize].ctor;
+        let fields = match it.call_fid(ctor, args, kw, None)? {
+            Value::Struct(s) if s.def == id => s.fields.clone(),
+            Value::MStruct(s) if s.borrow().def == id => s.borrow().fields.clone(),
+            v => return Ok(v),
+        };
+        return new_param(it, id, ps, fields);
+    }
     new_param(it, id, ps, std::mem::take(args))
 }
 
@@ -4177,8 +4324,10 @@ fn new_param(it: &mut Interp, id: u32, ps: &[Option<Type>], mut args: Vec<Value>
         };
         args[*i] = convert_to(it, &t, v)?;
     }
-    let newf = it.types.structs[id as usize].newf;
-    it.call_fid(newf, &mut args, &[], None)
+    // one value per field makes the object, whatever methods `P(...)` has (`P(x) = P{T}(x)`)
+    let d = &it.types.structs[id as usize];
+    let f = if args.len() == d.fields.len() { d.newf } else { d.ctor };
+    it.call_fid(f, &mut args, &[], None)
 }
 
 /// `new{T}(args...)` in an inner constructor: `#param_new(struct, (T,), args...)`.
@@ -4250,8 +4399,18 @@ fn b_typejoin(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 }
 fn b_promote_type(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     match a.as_slice() {
-        [Value::Type(x), Value::Type(y)] => Ok(Value::Type(Rc::new(crate::dict::promote_type(x, y)))),
-        _ => Err(no_method(it, "promote_type", a)),
+        [] => Err(no_method(it, "promote_type", a)),
+        ts => {
+            let mut out: Option<Rc<Type>> = None;
+            for t in ts {
+                let Value::Type(t) = t else { return Err(no_method(it, "promote_type", a)) };
+                out = Some(match out {
+                    None => t.clone(),
+                    Some(o) => Rc::new(crate::dict::promote_type(&o, t)),
+                });
+            }
+            Ok(Value::Type(out.unwrap()))
+        }
     }
 }
 
@@ -4386,6 +4545,14 @@ fn b_apply_type(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::Type(Rc::new(t)))
 }
 
+/// `getindex(x, i...)` as a function (`getindex.(xs, 2)`); a program's own types have methods.
+fn b_getindex(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    match a.first() {
+        Some(Value::Struct(_) | Value::MStruct(_)) | None => Err(no_method(it, "getindex", a)),
+        _ => b_getindex_splat(it, a, kw),
+    }
+}
+
 /// `x[I...]`: indexing with splatted indices.
 fn b_getindex_splat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if a.is_empty() {
@@ -4475,7 +4642,10 @@ fn b_levelcodes(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::arr(Array { dims: vec![out.len()], data: ArrData::I64(out) }))
 }
 
-fn b_reverse(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_reverse(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = by_dims(it, a, kw, "reverse", Dims::Keep) {
+        return r;
+    }
     nargs(it, "reverse", a, 1, 1)?;
     if let Value::Str(s) = &a[0] {
         return Ok(Value::str(&s.chars().rev().collect::<String>()));
@@ -4633,6 +4803,9 @@ pub fn sort_f64(v: &mut [f64]) {
 }
 
 fn b_sort(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    if let Some(r) = by_dims(it, a, kw, "sort", Dims::Keep) {
+        return r;
+    }
     nargs(it, "sort", a, 1, 1)?;
     // fast path: a Float64 / Int64 vector, default order
     if let (Value::Arr(x), true) = (&a[0], kw.is_empty()) {
@@ -4999,6 +5172,14 @@ fn b_getindex_rt(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 /// `setindex(v, x, i)`: a copy of `v` with element `i` set (StaticArrays; fixed-size results).
 fn b_setindex_copy(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "setindex", a, 3, 3)?;
+    if let (Value::Tuple(t), Value::Int(i)) = (&a[0], &a[2]) {
+        let mut t = t.to_vec();
+        if *i < 1 || *i as usize > t.len() {
+            return Err(it.err(format!("BoundsError: attempt to access Tuple of length {} at index [{i}]", t.len())));
+        }
+        t[*i as usize - 1] = a[1].clone();
+        return Ok(Value::tuple(t));
+    }
     let (Value::Arr(x), Value::Int(i)) = (&a[0], &a[2]) else { return Err(no_method(it, "setindex", a)) };
     let mut vals = x.to_values();
     match usize::try_from(*i - 1).ok().filter(|k| *k < vals.len()) {
@@ -5536,9 +5717,24 @@ macro_rules! bit_builtin {
 bit_builtin!(b_band, "&", |x, y| x & y, Some(|x: bool, y: bool| x & y));
 bit_builtin!(b_bor, "|", |x, y| x | y, Some(|x: bool, y: bool| x | y));
 bit_builtin!(b_xor, "xor", |x, y| x ^ y, Some(|x: bool, y: bool| x ^ y));
-bit_builtin!(b_shl, "<<", |x, y| if (0..64).contains(&y) { x.wrapping_shl(y as u32) } else { 0 }, None);
-bit_builtin!(b_shr, ">>", |x, y| if (0..64).contains(&y) { x >> y } else if x < 0 { -1 } else { 0 }, None);
-bit_builtin!(b_ushr, ">>>", |x, y| if (0..64).contains(&y) { ((x as u64) >> y) as i64 } else { 0 }, None);
+// (a negative shift goes the other way)
+fn shl(x: i64, y: i64) -> i64 {
+    match y {
+        0..64 => x << y,
+        64.. => 0,
+        _ => shr(x, y.checked_neg().unwrap_or(64)),
+    }
+}
+fn shr(x: i64, y: i64) -> i64 {
+    match y {
+        0..64 => x >> y,
+        64.. => x >> 63,
+        _ => shl(x, y.checked_neg().unwrap_or(64)),
+    }
+}
+bit_builtin!(b_shl, "<<", |x, y| shl(x, y), None);
+bit_builtin!(b_shr, ">>", |x, y| shr(x, y), None);
+bit_builtin!(b_ushr, ">>>", |x, y| if (0..64).contains(&y) { ((x as u64) >> y) as i64 } else if y < 0 { shl(x, y.checked_neg().unwrap_or(64)) } else { 0 }, None);
 
 fn b_bnot(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "~", a, 1, 1)?;
@@ -5593,6 +5789,9 @@ pub fn register(it: &mut Interp) {
         ("AbstractArray", Type::Array(None, None)),
         ("AbstractVector", Type::Array(None, Some(1))),
         ("AbstractMatrix", Type::Array(None, Some(2))),
+        ("BitVector", Type::Array(Some(Box::new(Type::Bool)), Some(1))),
+        ("BitMatrix", Type::Array(Some(Box::new(Type::Bool)), Some(2))),
+        ("BitArray", Type::Array(Some(Box::new(Type::Bool)), None)),
         ("Vector", Type::Array(None, Some(1))),
         ("Matrix", Type::Array(None, Some(2))),
         ("Array", Type::Array(None, None)),
@@ -5614,12 +5813,17 @@ pub fn register(it: &mut Interp) {
     ] {
         it.set_global(name, Value::Type(Rc::new(t)));
     }
+    for name in ["AbstractVecOrMat", "VecOrMat", "DenseVecOrMat"] {
+        let t = it.types.union(vec![Type::Array(None, Some(1)), Type::Array(None, Some(2))]);
+        it.set_global(name, Value::Type(Rc::new(t)));
+    }
     let colon = it.builtin_fid(":");
     it.types.colon = Some(colon);
     it.set_global("Colon", Value::Type(Rc::new(Type::FnOf(colon))));
     it.set_global("nothing", Value::Nothing);
     it.set_global("undef", Value::Sym(Rc::from("undef")));
     it.set_global("stdout", Value::Sym(Rc::from("stdout")));
+    it.set_global("stderr", Value::Sym(Rc::from("stderr")));
     it.set_global("pi", Value::Float(std::f64::consts::PI));
     it.set_global("π", Value::Float(std::f64::consts::PI));
     it.set_global("ℯ", Value::Float(std::f64::consts::E));
@@ -5781,6 +5985,8 @@ pub fn register(it: &mut Interp) {
         ("sprint", b_sprint),
         ("@printf", b_printf),
         ("@sprintf", b_sprintf),
+        ("_sprintf", b_sprintf),
+        ("_fetch_url", b_fetch_url),
         ("_display_color", b_display_color),
         ("_display_width", b_display_width),
         ("printf", b_printf),
@@ -5944,6 +6150,7 @@ pub fn register(it: &mut Interp) {
         ("#typeassert", b_typeassert),
         ("#type_expr", b_type_expr),
         ("#kwtuple", b_kwtuple),
+        ("getindex", b_getindex),
         ("#getindex", b_getindex_splat),
         ("#namedtuple", b_namedtuple),
         ("isdefined", b_isdefined),

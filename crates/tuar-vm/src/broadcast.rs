@@ -2,6 +2,7 @@
 use crate::interp::{Interp, R};
 use crate::lower::BinOp;
 use crate::value::*;
+use std::rc::Rc;
 
 /// Shape of a broadcast argument; `None` = scalar.
 fn shape_of(v: &Value) -> Option<Vec<usize>> {
@@ -40,6 +41,35 @@ pub fn broadcast_kw(it: &mut Interp, f: &Value, op: Option<BinOp>, mut args: Vec
             Value::Arr(a) if all => Value::SArr(a),
             r => r,
         });
+    }
+    // `Ref(x)`: `x` itself for every element
+    if args.iter().any(|a| matches!(a, Value::Cell(_))) {
+        let inner = |a: &Value| if let Value::Cell(c) = a { Some(c.v.borrow().clone()) } else { None };
+        if args.iter().all(|a| matches!(a, Value::Cell(_)) || shape_of(a).is_none()) {
+            let mut plain: Vec<Value> = args.iter().map(|a| inner(a).unwrap_or_else(|| a.clone())).collect();
+            return match (op, plain.len()) {
+                (Some(op), 2) => {
+                    let fid = it.builtin_fid(op.name());
+                    let y = plain.pop().unwrap();
+                    let x = plain.pop().unwrap();
+                    it.binop(op, fid, x, y)
+                }
+                _ => it.call_value(f, &mut plain, kw),
+            };
+        }
+        for a in args.iter_mut() {
+            if let Some(x) = inner(a) {
+                *a = Value::Tuple(Rc::new(vec![x]));
+            }
+        }
+    }
+    // a program's own array types are broadcast over like arrays
+    if !it.types.builtin_super.is_empty() {
+        for a in args.iter_mut().filter(|a| matches!(a, Value::Struct(_) | Value::MStruct(_))) {
+            if let Some(x) = it.array_like_values(a)? {
+                *a = x;
+            }
+        }
     }
     let op = if kw.is_empty() { op } else { None };
     // fast paths for Float64 arithmetic

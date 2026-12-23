@@ -213,6 +213,17 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
             Type::Array(Some(e), _) => type_lit(*e),
             _ => return None,
         },
+        ("promote_type", [k, ks @ ..]) => {
+            let mut t = ty_of(*k)?;
+            for k in ks {
+                t = tuar_vm::dict::promote_type(&t, &ty_of(*k)?);
+            }
+            type_lit(t)
+        }
+        ("float", [k @ Kind::Const(_)]) => match ty_of(*k)? {
+            Type::Float64 | Type::Int64 | Type::Bool => type_lit(Type::Float64),
+            _ => return None,
+        },
         ("ndims", [Kind::VecF | Kind::VecI | Kind::VecB]) => Lit::Int(1),
         ("ndims", [Kind::MatF]) => Lit::Int(2),
         ("length" | "lastindex", [Kind::Tuple(id)]) => Lit::Int(tier::tuple_elts(*id).len() as i64),
@@ -439,6 +450,7 @@ impl Eval<'_> {
                 }
                 x
             }
+            Op::Check(Check::NotMatrix, _) => Cv::L(Lit::Nothing),
             Op::Check(Check::StepNonzero, a) => match lit(a)? {
                 Lit::Int(0) => return None,
                 _ => Cv::L(Lit::Nothing),
@@ -523,6 +535,16 @@ impl Eval<'_> {
             (Intr::Abs, [Lit::Float(x)]) => return out(x.abs()),
             (Intr::Abs2, [Lit::Int(i)]) => Lit::Int(i.wrapping_mul(*i)),
             (Intr::Abs2, [Lit::Float(x)]) => return out(x * x),
+            (Intr::Bits(op), [Lit::Int(x), Lit::Int(y)]) => Lit::Int(match op {
+                0 => x & y,
+                1 => x | y,
+                2 => x ^ y,
+                // (other shifts: at run time)
+                3 if (0..64).contains(y) => x << y,
+                4 if (0..64).contains(y) => x >> y,
+                5 if (0..64).contains(y) => ((*x as u64) >> y) as i64,
+                _ => return None,
+            }),
             (Intr::IsEven, [Lit::Int(i)]) => Lit::Bool(i & 1 == 0),
             (Intr::IsOdd, [Lit::Int(i)]) => Lit::Bool(i & 1 == 1),
             (Intr::MinMax(max), [Lit::Int(a), Lit::Int(b)]) => Lit::Int(if max { *a.max(b) } else { *a.min(b) }),

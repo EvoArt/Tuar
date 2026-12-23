@@ -1067,6 +1067,7 @@ impl<'a> Em<'a> {
             }
             Op::Unique(a) => self.set(dst, &format!("jrt_unique(v{a})")),
             Op::Push(_) | Op::Pop(_) => self.unsupported("derivative code (`gradient` and friends) is not compiled ahead of time yet"),
+            Op::Check(Check::NotMatrix, _) => {}
             Op::Check(Check::StepNonzero, s) => self.raise_msg(&format!("v{s} == 0"), "ArgumentError: step cannot be zero"),
             Op::Check(Check::FixedIndex(k), i) => {
                 let n = k.elts().map_or(0, |e| e.len());
@@ -1411,6 +1412,27 @@ impl<'a> Em<'a> {
             Intr::ToFloat => {
                 let x = self.fv(a0);
                 self.set(dst, &x)
+            }
+            Intr::Bits(op) => {
+                let (x, s) = (format!("v{a0}"), format!("v{}", args[1]));
+                let e = match op {
+                    0 => format!("{x} & {s}"),
+                    1 => format!("{x} | {s}"),
+                    2 => format!("{x} ^ {s}"),
+                    _ => {
+                        // a negative shift goes the other way; one of 64 or more leaves nothing
+                        let left = |n: &str| format!("(int64_t)((uint64_t){x} << {n})");
+                        let right = |n: &str| if op == 4 { format!("({x} >> {n})") } else { format!("(int64_t)((uint64_t){x} >> {n})") };
+                        let gone = if op == 5 { "INT64_C(0)".to_string() } else { format!("({x} >> 63)") };
+                        let neg = format!("(0 - (uint64_t){s})");
+                        if op == 3 {
+                            format!("(uint64_t){s} < 64 ? {} : {s} >= 64 ? INT64_C(0) : {neg} < 64 ? ({x} >> {neg}) : {gone}", left(&s))
+                        } else {
+                            format!("(uint64_t){s} < 64 ? {} : {s} >= 64 ? {gone} : {neg} < 64 ? {} : INT64_C(0)", right(&s), left(&neg))
+                        }
+                    }
+                };
+                self.set(dst, &e)
             }
             Intr::IsEven => self.set(dst, &format!("(v{a0} & 1) == 0")),
             Intr::IsOdd => self.set(dst, &format!("(v{a0} & 1) != 0")),

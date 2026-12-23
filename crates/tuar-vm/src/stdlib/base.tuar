@@ -45,7 +45,9 @@ end
 function _cmd(words)
     exec = String[]
     for w in words
-        if length(w) == 1 && (w[1] isa AbstractVector || w[1] isa Tuple)
+        if length(w) == 1 && w[1] isa Cmd
+            append!(exec, w[1].exec)
+        elseif length(w) == 1 && (w[1] isa AbstractVector || w[1] isa Tuple)
             append!(exec, String[string(x) for x in w[1]])
         else
             push!(exec, join([string(x) for x in w]))
@@ -91,6 +93,33 @@ function accumulate(op, v; init = nothing)
     y
 end
 allunique(xs) = length(unique(xs)) == length(xs)
+allequal(xs) = length(unique(xs)) <= 1
+allequal(f, xs) = allequal([f(x) for x in xs])
+function isperm(p)
+    n = length(p)
+    seen = fill(false, n)
+    for i in p
+        (i isa Integer && 1 <= i <= n && !seen[i]) || return false
+        seen[i] = true
+    end
+    return true
+end
+function invperm(p::AbstractVector)
+    isperm(p) || throw(ArgumentError("argument is not a permutation"))
+    q = zeros(Int, length(p))
+    for (i, k) in enumerate(p)
+        q[k] = i
+    end
+    return q
+end
+# the position of each element: `LinearIndices(A)[i, j]`
+LinearIndices(A::AbstractArray) = reshape(collect(1:length(A)), size(A))
+LinearIndices(dims::Tuple) = (d = Tuple([x isa Integer ? x : length(x) for x in dims]); reshape(collect(1:prod(d)), d))
+# (rows, columns) of the terminal; output that is not a terminal counts as 24 × 80, as in Julia
+function displaysize(io = nothing)
+    w = _display_width()
+    return parse(Int, get(ENV, "LINES", "24")), w > 10000 ? parse(Int, get(ENV, "COLUMNS", "80")) : w
+end
 # Tuar's numbers have no units: `oneunit` is `one`
 oneunit(x) = one(x)
 # Tuar has no complex numbers: every number is real
@@ -254,6 +283,17 @@ isabspath(p::AbstractString) = _path(:isabs, p)
 isdir(p::AbstractString) = _path(:isdir, p)
 ispath(p::AbstractString) = isfile(p) || isdir(p)
 mkpath(p::AbstractString) = _path(:mkpath, p)
+function readdir(p::AbstractString = "."; join::Bool = false, sort::Bool = true)
+    names = _path(:readdir, p)
+    return join ? [joinpath(p, n) for n in names] : names
+end
+function mv(src::AbstractString, dst::AbstractString; force::Bool = false)
+    if ispath(dst)
+        force || throw(ArgumentError("'$dst' exists. `force=true` is required to remove '$dst' before moving."))
+        isdir(dst) ? _path(:rmtree, dst) : rm(dst)
+    end
+    _path(:mv, src, dst)
+end
 mktempdir() = mkpath(tempname())
 function mktempdir(f::Function)
     d = mktempdir()
@@ -384,6 +424,26 @@ function ndigits(n::Integer; base::Int = 10)
         k += 1
     end
     k
+end
+findnext(p::Char, v::AbstractString, i::Int) = findnext(==(p), v, i)
+findprev(p::Char, v::AbstractString, i::Int) = findprev(==(p), v, i)
+function findnext(p, v::AbstractString, i::Int)
+    for k in i:ncodeunits(v)
+        isvalid(v, k) && p(v[k]) && return k
+    end
+    nothing
+end
+function findprev(p, v::AbstractString, i::Int)
+    for k in i:-1:1
+        isvalid(v, k) && p(v[k]) && return k
+    end
+    nothing
+end
+function findnext(p::AbstractString, v::AbstractString, i::Int)
+    for k in i:ncodeunits(v)
+        isvalid(v, k) && startswith(SubString(v, k), p) && return k:prevind(v, k + ncodeunits(p))
+    end
+    nothing
 end
 function findnext(p, v, i::Int)
     for k in i:length(v)
@@ -593,3 +653,32 @@ const RTLD_NODELETE = 0x00000010
 const RTLD_NOLOAD = 0x00000020
 const RTLD_DEEPBIND = 0x00000040
 const RTLD_FIRST = 0x00000080
+
+# Downloads.jl (a Julia standard library): `Downloads.download(url[, path])`
+_download(url::AbstractString, path::AbstractString = tempname()) = _fetch_url(url, path)
+download(url::AbstractString, path::AbstractString = tempname()) = _fetch_url(url, path)
+
+# p7zip_jll: the 7-Zip program, which Julia ships and Tuar looks for on the PATH
+function _p7zip()
+    for dir in split(get(ENV, "PATH", ""), _iswindows() ? ';' : ':'), name in ("7z", "7za", "7zz")
+        file = joinpath(dir, _iswindows() ? name * ".exe" : name)
+        isfile(file) && return Cmd([file])
+    end
+    error("7-Zip is not installed: no `7z`, `7za` or `7zz` on the PATH")
+end
+
+# Printf.Format("%.3f") and Printf.format, for format strings made at run time
+struct _PrintfFormat
+    str::String
+end
+_printf_format(f::_PrintfFormat, args...) = _sprintf(f.str, args...)
+_printf_format(io::IO, f::_PrintfFormat, args...) = print(io, _sprintf(f.str, args...))
+
+# Terminal streams: `io isa Base.TTY` is false, as for output that is not a terminal
+abstract type TTY end
+
+# `Module(:M)`: a new, empty module, for `Base.include(m, file)`
+function Module(name::Symbol = :anonymous)
+    eval(:Main, Expr(:module, true, name, Expr(:block)))
+    return name
+end

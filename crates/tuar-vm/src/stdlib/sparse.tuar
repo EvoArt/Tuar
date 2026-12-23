@@ -1,0 +1,643 @@
+# Sparse matrices (SparseArrays), stored by column, and the sparse Cholesky and LDLᵀ factorisations.
+# A function with no method here gets the matrix as an ordinary one, and so do broadcasts:
+# `sum(S; dims = 1)` is right, but not sparse work. The kernels take plain vectors, which compile.
+
+struct SparseMatrixCSC{Tv, Ti} <: AbstractMatrix{Tv}
+    m::Int
+    n::Int
+    colptr::Vector{Ti}
+    rowval::Vector{Ti}
+    nzval::Vector{Tv}
+end
+SparseMatrixCSC(A::AbstractMatrix) = sparse(A)
+SparseMatrixCSC{Tv, Ti}(A::AbstractMatrix) where {Tv, Ti} = (S = sparse(A); SparseMatrixCSC(S.m, S.n, S.colptr, S.rowval, Vector{Tv}(S.nzval)))
+SparseMatrixCSC{Tv}(A::AbstractMatrix) where {Tv} = (S = sparse(A); SparseMatrixCSC(S.m, S.n, S.colptr, S.rowval, Vector{Tv}(S.nzval)))
+
+# Entries (I[k], J[k], V[k]) sorted by column and row, those in the same place still apart:
+# a counting sort by row, then by column.
+function _sp_sort!(colptr, rows, vals, I, J, V, m, n)
+    nz = length(I)
+    at = zeros(Int, m + 1)
+    for k in 1:nz
+        at[I[k]] += 1
+    end
+    s = 1
+    for i in 1:m
+        c = at[i]
+        at[i] = s
+        s += c
+    end
+    byrow = zeros(Int, nz)
+    for k in 1:nz
+        i = I[k]
+        byrow[at[i]] = k
+        at[i] += 1
+    end
+    next = zeros(Int, n + 1)
+    for k in 1:nz
+        next[J[k]] += 1
+    end
+    s = 1
+    for j in 1:n
+        c = next[j]
+        next[j] = s
+        colptr[j] = s
+        s += c
+    end
+    colptr[n + 1] = s
+    for q in 1:nz
+        k = byrow[q]
+        t = next[J[k]]
+        rows[t] = I[k]
+        vals[t] = V[k]
+        next[J[k]] = t + 1
+    end
+    return vals
+end
+
+"""
+    sparse(A), sparse(I, J, V[, m, n[, combine]])
+
+The matrix `A` stored sparsely, or the `m × n` matrix with `V[k]` at row `I[k]` and column
+`J[k]`. Entries for the same place are combined with `combine` (default: added).
+"""
+function sparse(I::AbstractVector, J::AbstractVector, V::AbstractVector, m::Integer, n::Integer, combine = +)
+    nz = length(I)
+    nz == length(J) == length(V) || throw(ArgumentError("sparse: I, J and V must have the same length"))
+    I = Vector{Int}(collect(I))
+    J = Vector{Int}(collect(J))
+    V = collect(V)
+    if nz > 0
+        1 <= minimum(I) && maximum(I) <= m || throw(ArgumentError("sparse: row indices must be in 1:$m"))
+        1 <= minimum(J) && maximum(J) <= n || throw(ArgumentError("sparse: column indices must be in 1:$n"))
+    end
+    colptr = zeros(Int, n + 1)
+    rows = zeros(Int, nz)
+    vals = copy(V)
+    _sp_sort!(colptr, rows, vals, I, J, V, Int(m), Int(n))
+    out = zeros(Int, n + 1)
+    k = 0
+    for j in 1:n
+        out[j] = k + 1
+        for t in colptr[j]:colptr[j + 1] - 1
+            if k >= out[j] && rows[k] == rows[t]
+                vals[k] = combine(vals[k], vals[t])
+            else
+                k += 1
+                rows[k] = rows[t]
+                vals[k] = vals[t]
+            end
+        end
+    end
+    out[n + 1] = k + 1
+    return SparseMatrixCSC(Int(m), Int(n), out, rows[1:k], vals[1:k])
+end
+sparse(I::AbstractVector, J::AbstractVector, V::Number, m::Integer, n::Integer) = sparse(I, J, fill(V, length(I)), m, n)
+sparse(I::AbstractVector, J::AbstractVector, V::Number) = sparse(I, J, fill(V, length(I)))
+sparse(I::AbstractVector, J::AbstractVector, V::AbstractVector) = sparse(I, J, V, maximum(I; init = 0), maximum(J; init = 0))
+sparse(S::SparseMatrixCSC) = S
+function sparse(A::AbstractMatrix)
+    M = Matrix(A)
+    m, n = size(M)
+    colptr = ones(Int, n + 1)
+    rows = Int[]
+    vals = M[1:0]
+    for j in 1:n
+        for i in 1:m
+            if !iszero(M[i, j])
+                push!(rows, i)
+                push!(vals, M[i, j])
+            end
+        end
+        colptr[j + 1] = length(rows) + 1
+    end
+    return SparseMatrixCSC(m, n, colptr, rows, vals)
+end
+# `sparse(1.0I, m, n)` (no type for J: it would load this with every use of `I`)
+function sparse(J, m::Integer, n::Integer)
+    J isa UniformScaling || throw(ArgumentError("sparse(J, m, n): J must be a multiple of `I`"))
+    k = min(m, n)
+    return SparseMatrixCSC(Int(m), Int(n), [min(j, k + 1) for j in 1:n + 1], collect(1:k), fill(J.λ, k))
+end
+spdiagm(v::AbstractVector) = (n = length(v); SparseMatrixCSC(n, n, collect(1:n + 1), collect(1:n), collect(v)))
+spzeros(m::Integer, n::Integer) = SparseMatrixCSC(Int(m), Int(n), ones(Int, n + 1), Int[], Float64[])
+spzeros(::Type{T}, m::Integer, n::Integer) where {T} = SparseMatrixCSC(Int(m), Int(n), ones(Int, n + 1), Int[], zeros(T, 0))
+sprand(rng::AbstractRNG, m::Integer, n::Integer, p::Real) = sparse([rand(rng) < p ? rand(rng) : 0.0 for i in 1:m, j in 1:n])
+sprand(m::Integer, n::Integer, p::Real) = sprand(default_rng(), m, n, p)
+sprandn(rng::AbstractRNG, m::Integer, n::Integer, p::Real) = sparse([rand(rng) < p ? randn(rng) : 0.0 for i in 1:m, j in 1:n])
+sprandn(m::Integer, n::Integer, p::Real) = sprandn(default_rng(), m, n, p)
+
+issparse(A) = false
+issparse(A::SparseMatrixCSC) = true
+nnz(S::SparseMatrixCSC) = length(S.nzval)
+# (copies, as every array handed over is: to change the values, `S.nzval[k] = x`)
+nonzeros(S::SparseMatrixCSC) = S.nzval
+rowvals(S::SparseMatrixCSC) = S.rowval
+nzrange(S::SparseMatrixCSC, j::Integer) = S.colptr[j]:S.colptr[j + 1] - 1
+size(S::SparseMatrixCSC) = (S.m, S.n)
+size(S::SparseMatrixCSC, k::Integer) = k == 1 ? S.m : k == 2 ? S.n : 1
+length(S::SparseMatrixCSC) = S.m * S.n
+eltype(S::SparseMatrixCSC) = eltype(S.nzval)
+copy(S::SparseMatrixCSC) = S
+_sp_columns(S) = [j for j in 1:S.n for _ in S.colptr[j]:S.colptr[j + 1] - 1]
+findnz(S::SparseMatrixCSC) = (S.rowval, Vector{Int}(_sp_columns(S)), S.nzval)
+function Matrix(S::SparseMatrixCSC)
+    A = zeros(eltype(S.nzval), S.m, S.n)
+    for j in 1:S.n, k in S.colptr[j]:S.colptr[j + 1] - 1
+        A[S.rowval[k], j] = S.nzval[k]
+    end
+    return A
+end
+collect(S::SparseMatrixCSC) = Matrix(S)
+
+# the place of row i in the sorted rows[lo:hi], or 0
+function _sp_find(rows, lo, hi, i)
+    while lo <= hi
+        mid = (lo + hi) >> 1
+        r = rows[mid]
+        r == i && return mid
+        if r < i
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return 0
+end
+function getindex(S::SparseMatrixCSC, i::Integer, j::Integer)
+    1 <= i <= S.m && 1 <= j <= S.n || throw(BoundsError(S, (i, j)))
+    k = _sp_find(S.rowval, S.colptr[j], S.colptr[j + 1] - 1, i)
+    return k == 0 ? zero(eltype(S.nzval)) : S.nzval[k]
+end
+getindex(S::SparseMatrixCSC, k::Integer) = S[(k - 1) % S.m + 1, (k - 1) ÷ S.m + 1]
+_sp_index(i::Colon, n) = 1:n
+_sp_index(i::AbstractVector, n) = eltype(i) == Bool ? findall(i) : i
+function getindex(S::SparseMatrixCSC, i::Integer, J::Union{AbstractVector, Colon})
+    return [S[i, j] for j in _sp_index(J, S.n)]
+end
+function getindex(S::SparseMatrixCSC, I::Union{AbstractVector, Colon}, j::Integer)
+    x = zeros(eltype(S.nzval), S.m)
+    for k in S.colptr[j]:S.colptr[j + 1] - 1
+        x[S.rowval[k]] = S.nzval[k]
+    end
+    return x[_sp_index(I, S.m)]
+end
+function getindex(S::SparseMatrixCSC, I::Union{AbstractVector, Colon}, J::Union{AbstractVector, Colon})
+    I = _sp_index(I, S.m)
+    J = _sp_index(J, S.n)
+    # where each row of S goes in the result
+    to = [Int[] for _ in 1:S.m]
+    for (a, i) in enumerate(I)
+        push!(to[i], a)
+    end
+    rows, cols, vals = Int[], Int[], S.nzval[1:0]
+    for (b, j) in enumerate(J), k in S.colptr[j]:S.colptr[j + 1] - 1, a in to[S.rowval[k]]
+        push!(rows, a)
+        push!(cols, b)
+        push!(vals, S.nzval[k])
+    end
+    return sparse(rows, cols, vals, length(I), length(J))
+end
+function setindex!(S::SparseMatrixCSC, v, i::Integer, j::Integer)
+    1 <= i <= S.m && 1 <= j <= S.n || throw(BoundsError(S, (i, j)))
+    k = _sp_find(S.rowval, S.colptr[j], S.colptr[j + 1] - 1, i)
+    if k != 0
+        S.nzval[k] = v
+    elseif !iszero(v)
+        I, J, V = findnz(S)
+        S = sparse([I; i], [J; j], [V; v], S.m, S.n)
+    end
+    return S
+end
+
+_sp_flip(S, f) = sparse(_sp_columns(S), S.rowval, f.(S.nzval), S.n, S.m)
+transpose(S::SparseMatrixCSC) = _sp_flip(S, identity)
+adjoint(S::SparseMatrixCSC) = _sp_flip(S, identity)
+permutedims(S::SparseMatrixCSC) = _sp_flip(S, identity)
+_sp_map(f, S) = SparseMatrixCSC(S.m, S.n, S.colptr, S.rowval, f.(S.nzval))
+-(S::SparseMatrixCSC) = _sp_map(-, S)
+abs(S::SparseMatrixCSC) = _sp_map(abs, S)
+*(a::Number, S::SparseMatrixCSC) = _sp_map(x -> a * x, S)
+*(S::SparseMatrixCSC, a::Number) = _sp_map(x -> x * a, S)
+/(S::SparseMatrixCSC, a::Number) = _sp_map(x -> x / a, S)
+function _sp_add(A, B)
+    size(A) == size(B) || throw(DimensionMismatch("the matrices are $(size(A)) and $(size(B))"))
+    return sparse([A.rowval; B.rowval], [_sp_columns(A); _sp_columns(B)], [A.nzval; B.nzval], A.m, A.n)
+end
++(A::SparseMatrixCSC, B::SparseMatrixCSC) = _sp_add(A, B)
+-(A::SparseMatrixCSC, B::SparseMatrixCSC) = _sp_add(A, -B)
++(A::SparseMatrixCSC, J::UniformScaling) = _sp_add(A, sparse(J, A.m, A.n))
++(J::UniformScaling, A::SparseMatrixCSC) = _sp_add(sparse(J, A.m, A.n), A)
+-(A::SparseMatrixCSC, J::UniformScaling) = _sp_add(A, sparse(-J, A.m, A.n))
+==(A::SparseMatrixCSC, B::SparseMatrixCSC) = size(A) == size(B) && (D = dropzeros(A - B); nnz(D) == 0)
+
+function _sp_mulvec!(y, colptr, rowval, nzval, x, n)
+    for j in 1:n
+        xj = x[j]
+        for k in colptr[j]:colptr[j + 1] - 1
+            y[rowval[k]] += nzval[k] * xj
+        end
+    end
+    return y
+end
+function *(A::SparseMatrixCSC, x::AbstractVector)
+    A.n == length(x) || throw(DimensionMismatch("the matrix is $(size(A)), but the vector has length $(length(x))"))
+    return _sp_mulvec!(zeros(A.m), A.colptr, A.rowval, Vector{Float64}(A.nzval), Vector{Float64}(collect(x)), A.n)
+end
+function *(A::SparseMatrixCSC, X::Matrix)
+    A.n == size(X, 1) || throw(DimensionMismatch("the matrices are $(size(A)) and $(size(X))"))
+    size(X, 2) == 0 && return zeros(A.m, 0)
+    return reduce(hcat, [A * X[:, j] for j in 1:size(X, 2)])
+end
+*(X::Matrix, A::SparseMatrixCSC) = permutedims(transpose(A) * permutedims(X))
+function *(A::SparseMatrixCSC, B::SparseMatrixCSC)
+    A.n == B.m || throw(DimensionMismatch("the matrices are $(size(A)) and $(size(B))"))
+    # one entry for each product of two stored values, then those in the same place added
+    total = 0
+    for k in B.rowval
+        total += A.colptr[k + 1] - A.colptr[k]
+    end
+    I, J = zeros(Int, total), zeros(Int, total)
+    V = zeros(promote_type(eltype(A.nzval), eltype(B.nzval)), total)
+    I, J, V = _sp_products!(I, J, V, A.colptr, A.rowval, A.nzval, B.colptr, B.rowval, B.nzval, B.n)
+    return sparse(I, J, V, A.m, B.n)
+end
+function _sp_products!(I, J, V, ap, ai, ax, bp, bi, bx, n)
+    t = 0
+    for j in 1:n
+        for q in bp[j]:bp[j + 1] - 1
+            k = bi[q]
+            for p in ap[k]:ap[k + 1] - 1
+                t += 1
+                I[t] = ai[p]
+                J[t] = j
+                V[t] = ax[p] * bx[q]
+            end
+        end
+    end
+    return I, J, V
+end
+
+function _sp_keep(S, keep)
+    J = _sp_columns(S)
+    at = [k for k in 1:nnz(S) if keep(S.rowval[k], J[k], S.nzval[k])]
+    return sparse(Vector{Int}(S.rowval[at]), Vector{Int}(J[at]), S.nzval[at], S.m, S.n)
+end
+dropzeros(S::SparseMatrixCSC) = _sp_keep(S, (i, j, x) -> !iszero(x))
+tril(S::SparseMatrixCSC, k::Integer = 0) = _sp_keep(S, (i, j, x) -> j - i <= k)
+triu(S::SparseMatrixCSC, k::Integer = 0) = _sp_keep(S, (i, j, x) -> j - i >= k)
+diag(S::SparseMatrixCSC) = [S[i, i] for i in 1:min(S.m, S.n)]
+tr(S::SparseMatrixCSC) = sum(diag(S))
+dot(x::AbstractVector, S::SparseMatrixCSC, y::AbstractVector) = dot(x, S * y)
+sum(S::SparseMatrixCSC; dims = nothing) = dims === nothing ? sum(S.nzval) : sum(Matrix(S); dims = dims)
+issymmetric(S::SparseMatrixCSC) = S.m == S.n && S == transpose(S)
+function hcat(A::SparseMatrixCSC, Bs::SparseMatrixCSC...)
+    I, J, V = findnz(A)
+    n = A.n
+    for B in Bs
+        B.m == A.m || throw(DimensionMismatch("hcat: the matrices have $(A.m) and $(B.m) rows"))
+        append!(I, B.rowval)
+        append!(J, _sp_columns(B) .+ n)
+        V = [V; B.nzval]
+        n += B.n
+    end
+    return sparse(I, J, V, A.m, n)
+end
+vcat(A::SparseMatrixCSC, Bs::SparseMatrixCSC...) = transpose(hcat(transpose(A), map(transpose, Bs)...))
+function blockdiag(As::SparseMatrixCSC...)
+    I, J, V = Int[], Int[], As[1].nzval[1:0]
+    m = n = 0
+    for A in As
+        append!(I, A.rowval .+ m)
+        append!(J, _sp_columns(A) .+ n)
+        V = [V; A.nzval]
+        m += A.m
+        n += A.n
+    end
+    return sparse(I, J, V, m, n)
+end
+# the upper triangle and its mirror image
+Symmetric(S::SparseMatrixCSC) = Symmetric(S, :U)
+function Symmetric(S::SparseMatrixCSC, uplo::Symbol)
+    T = uplo === :U ? triu(S) : tril(S)
+    return T + transpose(uplo === :U ? triu(S, 1) : tril(S, -1))
+end
+
+function Base.show(io::IO, S::SparseMatrixCSC)
+    print(io, "sparse(", S.rowval, ", ", Vector{Int}(_sp_columns(S)), ", ", S.nzval, ", ", S.m, ", ", S.n, ")")
+end
+function _show_plain(io, S::SparseMatrixCSC)
+    k = nnz(S)
+    print(io, S.m, "×", S.n, " SparseMatrixCSC{", eltype(S.nzval), ", Int64} with ", k, " stored ", k == 1 ? "entry" : "entries")
+    k == 0 && return
+    print(io, ":")
+    if S.m <= 40 && S.n <= 20
+        cells = [i == 0 ? "" : string(S.nzval[i]) for i in [_sp_find(S.rowval, S.colptr[j], S.colptr[j + 1] - 1, i) for i in 1:S.m, j in 1:S.n]]
+        cells = [c == "" ? "⋅" : c for c in cells]
+        w = [maximum([length(cells[i, j]) for i in 1:S.m]) for j in 1:S.n]
+        for i in 1:S.m
+            print(io, "\n ", join([lpad(cells[i, j], w[j]) for j in 1:S.n], "  "))
+        end
+    else
+        J = _sp_columns(S)
+        for t in 1:min(k, 10)
+            print(io, "\n  [", S.rowval[t], ", ", J[t], "]  =  ", S.nzval[t])
+        end
+        k > 10 && print(io, "\n  ⋮")
+    end
+end
+
+# ------------------------------------------------------------------------------ factorisation
+
+# L D Lᵀ = A[p, p], L unit lower triangular (its diagonal not stored). `ll`: made by `cholesky`,
+# whose `L` is this one with √D multiplied in. (Mutable: `cholesky!(F, S)` changes F for all who hold it.)
+mutable struct _SparseFactor{Tv, Ti} <: Factorization
+    p::Vector{Ti}
+    parent::Vector{Ti}
+    lp::Vector{Ti}
+    li::Vector{Ti}
+    lx::Vector{Tv}
+    d::Vector{Tv}
+    ll::Bool
+    ok::Bool
+end
+
+# A fill-reducing order by minimum degree. What has been eliminated is kept as the sets of
+# variables it joined (`members`), so the graph never grows; degrees are upper bounds
+# (Amestoy, Davis & Duff 1996).
+function _min_degree(S::SparseMatrixCSC)
+    n = S.n
+    vars = [Int[] for _ in 1:n]       # neighbours not reached through an eliminated variable
+    for j in 1:n
+        vars[j] = [i for i in S.rowval[S.colptr[j]:S.colptr[j + 1] - 1] if i != j]
+    end
+    elems = [Int[] for _ in 1:n]      # eliminated variables next to each variable
+    members = [Int[] for _ in 1:n]
+    degree = [length(v) for v in vars]
+    done = fill(false, n)
+    absorbed = fill(false, n)
+    mark = zeros(Int, n)
+    outside = zeros(Int, n)           # |members[e] outside the new set|, for the current pivot
+    seen = zeros(Int, n)
+    # variables by degree; an entry is stale when the variable's degree has changed since
+    bucket = [Int[] for _ in 1:n]
+    for i in 1:n
+        push!(bucket[degree[i] + 1], i)
+    end
+    order = Int[]
+    low = 1
+    while length(order) < n
+        while isempty(bucket[low])
+            low += 1
+        end
+        p = pop!(bucket[low])
+        (done[p] || degree[p] + 1 != low) && continue
+        done[p] = true
+        push!(order, p)
+        k = length(order)
+        new = Int[]
+        mark[p] = k
+        for i in vars[p]
+            if !done[i] && mark[i] != k
+                mark[i] = k
+                push!(new, i)
+            end
+        end
+        for e in elems[p]
+            for i in members[e]
+                if !done[i] && mark[i] != k
+                    mark[i] = k
+                    push!(new, i)
+                end
+            end
+            absorbed[e] = true
+            members[e] = Int[]
+        end
+        members[p] = new
+        for i in new, e in elems[i]
+            absorbed[e] && continue
+            if seen[e] != k
+                seen[e] = k
+                outside[e] = count(j -> !done[j], members[e])
+            end
+            outside[e] -= 1
+        end
+        left = n - k
+        for i in new
+            es = [e for e in elems[i] if !absorbed[e]]
+            deg = length(new) - 1
+            for e in es
+                deg += outside[e]
+            end
+            push!(es, p)
+            vs = [j for j in vars[i] if !done[j] && mark[j] != k]
+            deg = min(deg + length(vs), left - 1)
+            elems[i] = es
+            vars[i] = vs
+            degree[i] = deg
+            push!(bucket[deg + 1], i)
+            low = min(low, deg + 1)
+        end
+    end
+    return order
+end
+
+# the upper triangle of A[p, p], by column
+function _sp_permuted_upper(S, p)
+    n = S.n
+    to = zeros(Int, n)
+    for k in 1:n
+        to[p[k]] = k
+    end
+    J = _sp_columns(S)
+    at = [k for k in 1:nnz(S) if S.rowval[k] <= J[k]]
+    a = to[Vector{Int}(S.rowval[at])]
+    b = to[Vector{Int}(J[at])]
+    return sparse(min.(a, b), max.(a, b), Vector{Float64}(S.nzval[at]), n, n)
+end
+
+# elimination tree, and where each column of L starts
+function _ldl_symbolic!(parent, lp, ap, ai, n)
+    flag = zeros(Int, n)
+    count = zeros(Int, n)
+    for k in 1:n
+        parent[k] = 0
+        flag[k] = k
+        for q in ap[k]:ap[k + 1] - 1
+            i = ai[q]
+            while flag[i] != k
+                parent[i] == 0 && (parent[i] = k)
+                count[i] += 1
+                flag[i] = k
+                i = parent[i]
+            end
+        end
+    end
+    lp[1] = 1
+    for k in 1:n
+        lp[k + 1] = lp[k] + count[k]
+    end
+    return parent, lp
+end
+
+# up-looking LDLᵀ (Davis 2005): row k of L from a sparse triangular solve. Returns the number of
+# columns done (n, or the last before a pivot that is zero or, for `positive`, not positive).
+function _ldl_numeric!(li, lx, d, parent, lp, ap, ai, ax, n, positive)
+    y = zeros(n)
+    pattern = zeros(Int, n)
+    flag = zeros(Int, n)
+    used = zeros(Int, n)
+    for k in 1:n
+        top = n + 1
+        flag[k] = k
+        for q in ap[k]:ap[k + 1] - 1
+            i = ai[q]
+            y[i] += ax[q]
+            len = 0
+            while flag[i] != k
+                len += 1
+                pattern[len] = i
+                flag[i] = k
+                i = parent[i]
+            end
+            while len > 0
+                top -= 1
+                pattern[top] = pattern[len]
+                len -= 1
+            end
+        end
+        dk = y[k]
+        y[k] = 0.0
+        for t in top:n
+            i = pattern[t]
+            yi = y[i]
+            y[i] = 0.0
+            stop = lp[i] + used[i]
+            for q in lp[i]:stop - 1
+                y[li[q]] -= lx[q] * yi
+            end
+            l = yi / d[i]
+            dk -= l * yi
+            li[stop] = k
+            lx[stop] = l
+            used[i] += 1
+        end
+        d[k] = dk
+        if !(positive ? dk > 0 : dk != 0)
+            return li, lx, d, k - 1
+        end
+    end
+    return li, lx, d, n
+end
+
+function _sp_factor(S::SparseMatrixCSC, perm, ll::Bool, check::Bool)
+    S.m == S.n || throw(DimensionMismatch("the matrix is not square: $(size(S))"))
+    n = S.n
+    p = perm === nothing ? _min_degree(S + transpose(S)) : Vector{Int}(collect(perm))
+    length(p) == n && isperm(p) || throw(ArgumentError("`perm` must be a permutation of 1:$n"))
+    U = _sp_permuted_upper(S, p)
+    parent, lp = _ldl_symbolic!(zeros(Int, n), zeros(Int, n + 1), U.colptr, U.rowval, n)
+    nz = lp[n + 1] - 1
+    li, lx, d, done = _ldl_numeric!(zeros(Int, nz), zeros(nz), zeros(n), parent, lp, U.colptr, U.rowval, U.nzval, n, ll)
+    if done < n && check
+        ll && throw(PosDefException(done + 1))
+        throw(ArgumentError("ldlt: zero pivot at column $(done + 1)"))
+    end
+    return _SparseFactor(p, parent, lp, li, lx, d, ll, done == n)
+end
+"""
+    cholesky(S::SparseMatrixCSC; perm = nothing, check = true)
+    ldlt(S::SparseMatrixCSC; perm = nothing, check = true)
+
+Factorise a symmetric sparse matrix (its upper triangle is read). `perm` is the elimination
+order; by default one that keeps the factor sparse. `F \\ b`, `logdet(F)`, `F.p` and `F.L` work on
+the result.
+"""
+cholesky(S::SparseMatrixCSC; perm = nothing, check::Bool = true) = _sp_factor(S, perm, true, check)
+ldlt(S::SparseMatrixCSC; perm = nothing, check::Bool = true) = _sp_factor(S, perm, false, check)
+# the values of S in the order already chosen
+function _sp_refactor!(F, S, ll, check)
+    G = _sp_factor(S, F.p, ll, check)
+    F.parent, F.lp, F.li, F.lx, F.d, F.ll, F.ok = G.parent, G.lp, G.li, G.lx, G.d, G.ll, G.ok
+    return F
+end
+cholesky!(F::_SparseFactor, S::SparseMatrixCSC; check::Bool = true) = _sp_refactor!(F, S, true, check)
+ldlt!(F::_SparseFactor, S::SparseMatrixCSC; check::Bool = true) = _sp_refactor!(F, S, false, check)
+
+size(F::_SparseFactor) = (length(F.d), length(F.d))
+size(F::_SparseFactor, k::Integer) = k <= 2 ? length(F.d) : 1
+nnz(F::_SparseFactor) = length(F.li) + length(F.d)
+issuccess(F::_SparseFactor) = F.ok
+logdet(F::_SparseFactor) = sum(log, F.d; init = 0.0)
+det(F::_SparseFactor) = prod(F.d)
+# L with `diagonal` on its diagonal and column j multiplied by `scale[j]`
+function _sp_lower(F, scale, diagonal)
+    n = length(F.d)
+    colptr = [F.lp[j] + j - 1 for j in 1:n + 1]
+    rows = zeros(Int, length(F.li) + n)
+    vals = zeros(length(rows))
+    for j in 1:n
+        t = colptr[j]
+        rows[t] = j
+        vals[t] = diagonal[j]
+        for q in F.lp[j]:F.lp[j + 1] - 1
+            t += 1
+            rows[t] = F.li[q]
+            vals[t] = F.lx[q] * scale[j]
+        end
+    end
+    return SparseMatrixCSC(n, n, colptr, rows, vals)
+end
+function getproperty(F::_SparseFactor, s::Symbol)
+    s in (:p, :parent, :lp, :li, :lx, :d, :ll, :ok) && return getfield(F, s)
+    one_ = ones(length(F.d))
+    if s === :L
+        F.ll && return _sp_lower(F, sqrt.(F.d), sqrt.(F.d))
+        return _sp_lower(F, one_, one_)
+    elseif s === :U
+        return transpose(F.L)
+    elseif s === :D && !F.ll
+        return Diagonal(F.d)
+    elseif s === :LD
+        F.ll && throw(ArgumentError("`LD` is a part of an LDLᵀ factorisation (`ldlt`), not of `cholesky`'s"))
+        return _sp_lower(F, one_, F.d)
+    end
+    throw(ArgumentError("a sparse factorisation has no part `$s`"))
+end
+Base.show(io::IO, F::_SparseFactor) = print(io, F.ll ? "Cholesky" : "LDLᵀ", " factorisation of a ", length(F.d), "×", length(F.d), " sparse matrix, ", nnz(F), " values in the factor")
+
+function _ldl_solve!(x, lp, li, lx, d, n)
+    for j in 1:n
+        xj = x[j]
+        for q in lp[j]:lp[j + 1] - 1
+            x[li[q]] -= lx[q] * xj
+        end
+    end
+    for j in n:-1:1
+        s = x[j] / d[j]
+        for q in lp[j]:lp[j + 1] - 1
+            s -= lx[q] * x[li[q]]
+        end
+        x[j] = s
+    end
+    return x
+end
+function \(F::_SparseFactor, b::AbstractVector)
+    n = length(F.d)
+    length(b) == n || throw(DimensionMismatch("the matrix is $n × $n, but the right-hand side has length $(length(b))"))
+    x = Vector{Float64}(collect(b))[F.p]
+    x = _ldl_solve!(x, F.lp, F.li, F.lx, F.d, n)
+    y = zeros(n)
+    y[F.p] = x
+    return y
+end
+\(F::_SparseFactor, B::AbstractMatrix) = (M = Matrix(B); reduce(hcat, [F \ M[:, j] for j in 1:size(M, 2)]))
+\(F::_SparseFactor, B::SparseMatrixCSC) = sparse(F \ Matrix(B))
+function \(A::SparseMatrixCSC, b::AbstractVecOrMat)
+    if issymmetric(A)
+        F = cholesky(A; check = false)
+        issuccess(F) && return F \ b
+    end
+    return Matrix(A) \ b
+end
+logdet(S::SparseMatrixCSC) = issymmetric(S) ? logdet(cholesky(S)) : logdet(Matrix(S))

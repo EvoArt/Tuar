@@ -535,7 +535,7 @@ pub fn unary(it: &mut Interp, name: &str, x: &Value) -> Option<R> {
         "ndigits" => Value::Int(b.abs().to_string().len() as i64),
         "big" => x.clone(),
         "string" => Value::str(&b.to_string()),
-        "hash" => Value::Int(crate::dict::hash(x, 0) as i64),
+        "hash" => fix(crate::dict::hash(x, 0) as u128, IW::U64),
         "sqrt" | "cbrt" | "exp" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "inv" => {
             // a `BigFloat` result, as Julia
             return bf::unary(it, name, &bf::of_value(x)?);
@@ -596,7 +596,7 @@ fn unary_fix(it: &mut Interp, name: &str, x: &Value, b: u128, w: IW) -> Option<R
         "ndigits" => Value::Int(to_big(x)?.abs().to_string().len() as i64),
         "big" => big(to_big(x)?),
         "string" => Value::str(&decimal(x)),
-        "hash" => Value::Int(crate::dict::hash(x, 0) as i64),
+        "hash" => fix(crate::dict::hash(x, 0) as u128, IW::U64),
         _ => return None,
     };
     let _ = it;

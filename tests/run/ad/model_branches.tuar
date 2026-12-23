@@ -1,0 +1,21 @@
+# a parameter that only some models have; ForwardDiff's names for Tuar's derivatives
+using Distributions, PracticalBayes, Random, ForwardDiff
+@model function m(y, ng)
+    b ~ filldist(Normal(0, 1), 2)
+    if ng > 0
+        g ~ filldist(Normal(0, 1), ng)
+    else
+        g = zeros(0)
+    end
+    y .~ Normal(b[1] + sum(g), 1.0)
+end
+println(size(sample(Xoshiro(1), m([1.0, 2.0], 2), NUTS(), 50)))
+println(size(sample(Xoshiro(1), m([1.0, 2.0], 0), NUTS(), 50)))
+println(ForwardDiff.gradient(x -> x[1]^2 * x[2], [3.0, 2.0]), ForwardDiff.derivative(sin, 0.0))
+# work arrays and bit operations under differentiation
+f(x) = (T = promote_type(eltype(x), Float64, Float64); v = Vector{T}(undef, 2); v[1] = x[1]; v[2] = 2x[2]; k = 5 >>> 1; sum(v) * k)
+println(value_and_gradient(f, [1.0, 2.0]))
+# built-ins that tables and sparse matrices extend are still differentiated
+using DataFrames, SparseArrays
+d = vcat(DataFrame(a = [1.0]), DataFrame(a = [2.0])); S = sparse([1.0 0; 0 2]); println(sum(S), " ", nrow(d))
+println(value_and_gradient(θ -> sum(abs2, reshape(vcat(θ, 1.0), 2, 2) * [1.0 2; 3 4]), [1.0, 2.0, 3.0]))

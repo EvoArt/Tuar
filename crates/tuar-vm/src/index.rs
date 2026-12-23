@@ -38,6 +38,10 @@ fn spec(v: &Value, n: usize) -> Result<Spec, String> {
             }
             Ok(Spec::Scalar(uz(*i) - 1))
         }
+        Value::Fix(..) | Value::BigInt(_) => match crate::ints::to_i64(v) {
+            Some(i) => spec(&Value::Int(i), n),
+            None => Err(String::new()),
+        },
         Value::Sym(s) if &**s == ":" => Ok(Spec::List((0..n).collect())),
         Value::Range(r) => {
             let mut out = Vec::with_capacity(r.len());
@@ -65,6 +69,18 @@ fn spec(v: &Value, n: usize) -> Result<Spec, String> {
                     return Err(String::new());
                 }
                 Ok(Spec::List(m.iter().enumerate().filter(|(_, b)| **b).map(|(i, _)| i).collect()))
+            }
+            // (an empty comprehension has element type `Any`)
+            // or fixed-width integers
+            ArrData::Any(v) if v.iter().all(|x| matches!(x, Value::Int(_) | Value::Fix(..))) => {
+                let mut out = Vec::with_capacity(v.len());
+                for x in v.iter() {
+                    match if let Value::Int(i) = x { Some(*i) } else { crate::ints::to_i64(x) } {
+                        Some(i) if i >= 1 && uz(i) <= n => out.push(uz(i) - 1),
+                        _ => return Err(String::new()),
+                    }
+                }
+                Ok(Spec::List(out))
             }
             _ => Err("ArgumentError: invalid index: arrays of this type cannot be used as indices".into()),
         },

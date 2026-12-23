@@ -138,12 +138,13 @@ end
 # `~` that gives the data its distribution) sees a complete array.
 function _ppl_model(name, def, mod, args, id)
     holes = [v for v in keys(args) if args[v] isa AbstractArray && any(ismissing, args[v]) && !all(ismissing, args[v])]
+    # (a matrix stays as it is: the body skips what is missing, `ismissing(y[i, j]) || (y[i, j] ~ d)`)
+    filter!(v -> ndims(args[v]) == 1, holes)
     isempty(holes) && return Model(name, def, mod, args, NamedTuple{()}(()), id)
     pre = Any[]
     names, vals = Any[keys(args)...], Any[values(args)...]
     for v in holes
         x = args[v]
-        ndims(x) == 1 || error("@model: `" * string(v) * "` has missing values: only a vector may have some")
         at = findall(ismissing, x)
         new, idx = Symbol(v, "_missing"), Symbol("#ppl#at#", v)
         vals[findfirst(==(v), names)] = Float64[ismissing(a) ? 0.0 : a for a in x]
@@ -640,8 +641,12 @@ function _ppl_checklen(y, n)
     return nothing
 end
 
+# `~` of a parameter the first run did not reach
+_ppl_absent() = Expr(:return, Expr(:call, :error, "a parameter that the model's first run did not draw is drawn now: which parameters a model has must not depend on their values"))
+
 function _ppl_tilde(lhs, d, c::_PPLGen)
     base = _ppl_base(lhs)
+    c.roles[base] == :absent && return _ppl_absent()
     idx = lhs isa Symbol ? Expr(:tuple) : Expr(:tuple, lhs.args[2:end]...)
     role = c.roles[base]
     if c.mode == :gen
@@ -693,6 +698,7 @@ end
 # (`β = Vector{Float64}(undef, k)`; `β .~ Normal(0, 1)`).
 function _ppl_dottilde(lhs, d, c::_PPLGen)
     base = _ppl_base(lhs)
+    c.roles[base] == :absent && return _ppl_absent()
     role = c.roles[base]
     if c.mode == :gen
         (role == :data || !(lhs isa Symbol)) && return lhs
@@ -749,8 +755,17 @@ _ppl_bget(a, i) = a
 # :pointwise (with the discrete family `fam` and its unit loops, `_ppl_decomp`): every parameter
 # fixed; returns a vector with one entry per element of `fam`, the sum of the terms that depend
 # on that element (the others are left out), for `Enumerate`.
-function _ppl_compile(m::Model, mode::Symbol, θnames, fam = nothing, units = nothing)
+#
+# `drawn`: the parameters the model's first run drew. One it did not reach (`if n > 0; g ~ ...; else
+# g = zeros(0); end`) has no value, so its `~` is an error, which is also what lets the compiler
+# give `g` the type it has in the other branch.
+function _ppl_compile(m::Model, mode::Symbol, θnames, fam = nothing, units = nothing; drawn = nothing)
     tildes, roles, indexed = _ppl_roles(m, θnames)
+    if drawn !== nothing
+        for v in tildes
+            roles[v] == :fixed && !(v in drawn) && (roles[v] = :absent)
+        end
+    end
     fixed = Symbol[]
     for v in tildes
         r = roles[v]
@@ -1868,8 +1883,8 @@ function _ppl_run(rng, m::Model, spl::NUTS, N::Int; n_adapts::Int = min(1000, N 
     end
     θ0 = _ppl_theta0(rec, ps)
     vals0 = _ppl_collect(rec)
-    lpf, fixed = _ppl_compile(m, :lp, ps)
-    valf, _ = _ppl_compile(m, :values, ps)
+    lpf, fixed = _ppl_compile(m, :lp, ps; drawn = ps)
+    valf, _ = _ppl_compile(m, :values, ps; drawn = ps)
     fv = _ppl_fixvals(m, fixed, vals0)
     args = _ppl_argvals(m)
     f = θ -> value_and_gradient(lpf, θ, fv..., args...)
@@ -1907,8 +1922,8 @@ function _ppl_run(rng, m::Model, spl::Gibbs, N::Int; n_adapts::Int = -1, discard
         if b.kernel isa NUTS
             θs[j] = _ppl_theta0(rec, b.names)
             sts[j] = _nuts_state(length(θs[j]); warmup = n_adapts, delta = b.kernel.δ, max_depth = b.kernel.max_depth, dense = b.kernel.dense)
-            lpfs[j], fixeds[j] = _ppl_compile(m, :lp, b.names)
-            valfs[j], _ = _ppl_compile(m, :values, b.names)
+            lpfs[j], fixeds[j] = _ppl_compile(m, :lp, b.names; drawn = keys(vals))
+            valfs[j], _ = _ppl_compile(m, :values, b.names; drawn = keys(vals))
         elseif b.kernel isa Enumerate
             enums[j] = [_ppl_enum_setup(m, rec, vals, n) for n in b.names]
         end

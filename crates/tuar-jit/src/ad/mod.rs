@@ -363,7 +363,7 @@ fn ad_defs(it: &Interp, f: &mut Func, t: Option<&Typed>) -> IResult<bool> {
     for b in 0..f.blocks.len() {
         for k in 0..f.blocks[b].insts.len() {
             let Op::Call { f: Value::Func(fid), args, site, inout: false, .. } = &f.blocks[b].insts[k].op else { continue };
-            if args.len() != 1 || !it.fns[*fid as usize].methods.is_empty() {
+            if args.len() != 1 || !crate::build::plain(it, &it.fns[*fid as usize]) {
                 continue;
             }
             let name = &*it.fns[*fid as usize].name;
@@ -651,7 +651,7 @@ fn expand_broadcasts(it: &Interp, f: &mut Func, t: &Typed) -> bool {
     };
     let callee = |fv: &Value, nargs: usize| -> Option<Rc<str>> {
         match fv {
-            Value::Func(fid) if !it.fns[*fid as usize].methods.is_empty() || nargs >= 2 => Some(it.fns[*fid as usize].name.clone()),
+            Value::Func(fid) if !crate::build::plain(it, &it.fns[*fid as usize]) || nargs >= 2 => Some(it.fns[*fid as usize].name.clone()),
             Value::Type(t) if matches!(**t, Type::Struct(_)) => Some(Rc::from(it.types.type_name(t))),
             _ => None,
         }

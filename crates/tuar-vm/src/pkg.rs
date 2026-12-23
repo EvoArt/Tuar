@@ -269,6 +269,9 @@ pub fn tuar_depot() -> PathBuf {
 /// to do with each line it says). Set by the program (crates/tuar-cli).
 pub type Manager = fn(&str, &[String], &Path, &mut dyn FnMut(&str)) -> Result<(), String>;
 pub static MANAGER: std::sync::OnceLock<Manager> = std::sync::OnceLock::new();
+/// The bytes at a URL, for `Downloads.download`. Set by the program (crates/tuar-cli).
+pub type Fetch = fn(&str) -> Result<Vec<u8>, String>;
+pub static FETCH: std::sync::OnceLock<Fetch> = std::sync::OnceLock::new();
 
 /// Tuar's own depot, then Julia's.
 pub fn depots() -> Vec<PathBuf> {

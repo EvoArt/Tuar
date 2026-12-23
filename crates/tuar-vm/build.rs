@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 /// (file, modules accepted by `using`)
-const FILES: &[(&str, &[&str])] = &[("distributions.tuar", &["Distributions", "StatsFuns"]), ("linalg.tuar", &["LinearAlgebra"]), ("dataframes.tuar", &["DataFrames", "CSV", "Tables"]), ("models.tuar", &["GLM", "StatsModels"]), ("display.tuar", &[]), ("brms.tuar", &["PracticalBayesianRegression", "brms"]), ("ppl.tuar", &["PPL", "PracticalBayes", "Turing"]), ("plotting.tuar", &[]), ("base.tuar", &[]), ("dates.tuar", &["Dates"]), ("base64.tuar", &["Base64"]), ("pkg.tuar", &["Pkg"]), ("intervals.tuar", &[]), ("splines.tuar", &[]), ("ml.tuar", &["ML"]), ("mltrees.tuar", &[]), ("mlnets.tuar", &[]), ("autodiff.tuar", &[]), ("test.tuar", &["Test"])];
+const FILES: &[(&str, &[&str])] = &[("distributions.tuar", &["Distributions", "StatsFuns"]), ("linalg.tuar", &["LinearAlgebra"]), ("sparse.tuar", &["SparseArrays"]), ("dataframes.tuar", &["DataFrames", "CSV", "Tables"]), ("models.tuar", &["GLM", "StatsModels"]), ("display.tuar", &[]), ("brms.tuar", &["PracticalBayesianRegression", "brms"]), ("ppl.tuar", &["PPL", "PracticalBayes", "Turing"]), ("plotting.tuar", &[]), ("base.tuar", &[]), ("dates.tuar", &["Dates"]), ("base64.tuar", &["Base64"]), ("pkg.tuar", &["Pkg"]), ("intervals.tuar", &[]), ("splines.tuar", &[]), ("ml.tuar", &["ML"]), ("mltrees.tuar", &[]), ("mlnets.tuar", &[]), ("autodiff.tuar", &["ForwardDiff"]), ("test.tuar", &["Test"])];
 
 fn sym(e: &Expr) -> Option<&str> {
     match e {
@@ -112,7 +112,13 @@ fn sig_types(e: &Expr, types: &HashSet<String>, out: &mut Vec<String>) {
             c.iter().for_each(|x| annotated(x, &mut syms));
         }
     }
-    out.extend(syms.into_iter().filter(|s| types.contains(s)));
+    let mut syms: Vec<String> = syms.into_iter().filter(|s| types.contains(s)).collect();
+    // `SparseMatrixCSC + UniformScaling` is needed only once there are sparse matrices, not
+    // whenever a program uses `I`
+    if syms.iter().any(|s| s == "SparseMatrixCSC") {
+        syms.retain(|s| s == "SparseMatrixCSC");
+    }
+    out.extend(syms);
 }
 
 fn types_defined(e: &Expr, out: &mut HashSet<String>) {

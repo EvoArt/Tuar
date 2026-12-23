@@ -535,7 +535,16 @@ macro_rules! rng_builtin {
         }
     };
 }
-rng_builtin!(b_seed, seed_impl);
+/// `seed!([rng, ]seed)`: the first argument stays what it is (the call is in-out: it is written back).
+fn b_seed(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    let first = a.first().cloned();
+    let r = with_rng(it, a, kw, seed_impl)?;
+    if let Some(v) = first {
+        a.clear();
+        a.push(v);
+    }
+    Ok(r)
+}
 rng_builtin!(b_rand, rand_impl);
 rng_builtin!(b_randn, randn_impl);
 rng_builtin!(b_randexp, randexp_impl);
@@ -561,6 +570,8 @@ fn seed_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 fn b_xoshiro(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "Xoshiro", a, 0, 1)?;
     let s = match a.first() {
+        // (an unsigned seed: its bits)
+        Some(Value::Fix(b, _)) => b.get() as i64,
         Some(v) => to_i64(it, v)?,
         None => random_seed(it),
     };
@@ -632,6 +643,14 @@ fn rand_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
                 Type::Fix(w) if dims.is_none() => {
                     let x = ((it.rng.next_u64() as u128) << 64) | it.rng.next_u64() as u128;
                     return Ok(crate::ints::fix(x, w));
+                }
+                Type::Fix(w) => {
+                    let mut vals = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let x = ((it.rng.next_u64() as u128) << 64) | it.rng.next_u64() as u128;
+                        vals.push(crate::ints::fix(x, w));
+                    }
+                    return Ok(Value::arr(crate::builtins::typed_array(it, &t, vals, dims.unwrap())?));
                 }
                 _ => return Err(no_method(it, "rand", a)),
             };
@@ -838,6 +857,29 @@ fn b_randexp_inplace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     refill(it, "randexp!", a, crate::rng::Xoshiro::fill_exp)
 }
 
+/// `f!(rng, A)` with the array first (the lowering puts first the argument that changes).
+fn array_first(it: &mut Interp, a: &mut Vec<Value>, kw: Kw, f: fn(&mut Interp, &mut Vec<Value>, Kw) -> R) -> R {
+    a.swap(0, 1);
+    let r = with_rng(it, a, kw, f)?;
+    match a.first_mut() {
+        Some(x) => *x = r.clone(),
+        None => a.push(r.clone()),
+    }
+    Ok(r)
+}
+fn b_shuffle_first(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    array_first(it, a, kw, b_shuffle_inplace)
+}
+fn b_rand_first(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    array_first(it, a, kw, b_rand_inplace)
+}
+fn b_randn_first(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    array_first(it, a, kw, b_randn_inplace)
+}
+fn b_randexp_first(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
+    array_first(it, a, kw, b_randexp_inplace)
+}
+
 fn register_rng_types(it: &mut Interp) {
     let aid = it.types.abstracts.len() as u32;
     it.types.abstracts.push(AbstractDef { name: Rc::from("AbstractRNG"), supertype: None, ctor: None });
@@ -847,6 +889,9 @@ fn register_rng_types(it: &mut Interp) {
     let fields = ["s0", "s1", "s2", "s3"].iter().map(|f| Rc::from(*f)).collect();
     it.types.structs.push(StructDef { name: Rc::from("Xoshiro"), fields, types: vec![Type::Int64; 4], mutable: true, supertype: Some(aid), ctor, newf: ctor });
     it.set_global("Xoshiro", Value::Type(Rc::new(Type::Struct(sid))));
+    // Tuar has one seeded generator: code that asks for these gets it (other numbers than in Julia)
+    it.set_global("MersenneTwister", Value::Type(Rc::new(Type::Struct(sid))));
+    it.set_global("StableRNG", Value::Type(Rc::new(Type::Struct(sid))));
     let tid = it.types.structs.len() as u32;
     let tctor = it.def_builtin("TaskLocalRNG", b_task_local_rng);
     it.types.structs.push(StructDef { name: Rc::from("TaskLocalRNG"), fields: vec![], types: vec![], mutable: false, supertype: Some(aid), ctor: tctor, newf: tctor });
@@ -899,6 +944,10 @@ pub fn register(it: &mut Interp) {
         ("rand!", b_rand_inplace),
         ("randn!", b_randn_inplace),
         ("randexp!", b_randexp_inplace),
+        ("#shuffle!", b_shuffle_first),
+        ("#rand!", b_rand_first),
+        ("#randn!", b_randn_first),
+        ("#randexp!", b_randexp_first),
     ];
     for (name, f) in table {
         it.def_builtin(name, *f);

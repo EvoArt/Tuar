@@ -115,6 +115,17 @@ fn b_path(it: &mut Interp, a: &mut Vec<Value>, _: &[(Sym, Value)]) -> R {
             Ok(()) => Value::str(p),
             Err(e) => return Err(it.err(format!("SystemError: mkdir \"{p}\": {e}"))),
         },
+        "readdir" => {
+            let list = std::fs::read_dir(if p.is_empty() { "." } else { p }).map_err(|e| it.err(format!("SystemError: unable to read directory \"{p}\": {e}")))?;
+            let mut names: Vec<String> = list.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            let n = names.len();
+            Value::arr(crate::value::Array::from_values(names.iter().map(|s| Value::str(s)).collect(), vec![n]))
+        }
+        "mv" => match std::fs::rename(p, &ps[1]) {
+            Ok(()) => Value::str(&ps[1]),
+            Err(e) => return Err(it.err(format!("SystemError: mv \"{p}\" to \"{}\": {e}", ps[1]))),
+        },
         "rmtree" => match std::fs::remove_dir_all(p) {
             Ok(()) => Value::Nothing,
             Err(e) => return Err(it.err(format!("SystemError: rm \"{p}\": {e}"))),

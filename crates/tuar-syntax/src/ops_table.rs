@@ -647,7 +647,7 @@ pub static SYM_OPS: &[(&str, Prec, bool)] = &[
     ("<=", Prec::Comparison, true),
     ("<|", Prec::PipeLt, true),
     ("==", Prec::Comparison, true),
-    ("=>", Prec::Pair, false),
+    ("=>", Prec::Pair, true),
     (">:", Prec::Comparison, false),
     (">=", Prec::Comparison, true),
     (">>", Prec::Bitshift, true),

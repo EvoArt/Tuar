@@ -1069,16 +1069,16 @@ impl Interp {
         // With inner constructors there is no default constructor: `new(...)` in their bodies
         // calls a hidden field-wise constructor instead.
         let new_name = format!("#new#{key}");
-        let mut newf = ctor;
+        // (`P{T}(...)` calls it too, so that `P(x) = P{T}(x)` does not come back to itself.)
+        let lam = Rc::new(lam);
+        let newf = self.fns.len() as u32;
+        let mut f = Function::new(Rc::from(name.as_str()), self.base_mode);
+        f.methods.push(Method::new(vec![Type::Any; n], false, lam.clone()));
+        self.fns.push(f);
         if inner.is_empty() {
-            self.fns[ctor as usize].methods.push(Method::new(vec![Type::Any; n], false, Rc::new(lam)));
+            self.fns[ctor as usize].methods.push(Method::new(vec![Type::Any; n], false, lam));
         } else {
-            let nf = self.fns.len() as u32;
-            let mut f = Function::new(Rc::from(name.as_str()), self.base_mode);
-            f.methods.push(Method::new(vec![Type::Any; n], false, Rc::new(lam)));
-            self.fns.push(f);
-            newf = nf;
-            self.set_global(&new_name, Value::Func(nf));
+            self.set_global(&new_name, Value::Func(newf));
         }
         // compiled code holds immutable structs of Float64 / Int64 / Bool fields unboxed
         let layout: Option<Vec<crate::tier::Kind>> = if mutable {
@@ -1231,6 +1231,7 @@ impl Interp {
                     "AbstractFloat" => Type::AbstractFloat,
                     "AbstractString" => Type::AbstractString,
                     "AbstractArray" => Type::Array(None, None),
+                    "AbstractVecOrMat" | "VecOrMat" | "DenseVecOrMat" => self.types.union(vec![Type::Array(None, Some(1)), Type::Array(None, Some(2))]),
                     "AbstractVector" | "Vector" => Type::Array(None, Some(1)),
                     "AbstractMatrix" | "Matrix" => Type::Array(None, Some(2)),
                     "Array" => Type::Array(None, None),
@@ -1268,7 +1269,8 @@ impl Interp {
                 // `Base.RefValue{Int}`: a standard-library type by its qualified name
                 let base = match &a[0] {
                     Expr::Node(d, q) if d == "." && q.len() == 2 && q[0].as_sym().is_some_and(crate::lower::is_known_module) && q[1].is_head("inert") => {
-                        q[1].args()[0].as_sym().unwrap_or("")
+                        let t = q[1].args()[0].as_sym().unwrap_or("");
+                        crate::lower::qualified_name(q[0].as_sym().unwrap_or(""), t).unwrap_or(t)
                     }
                     e => e.as_sym().unwrap_or(""),
                 };
@@ -1345,6 +1347,10 @@ impl Interp {
                     "Vector" | "AbstractVector" => Type::Array(elt(0), Some(1)),
                     "Matrix" | "AbstractMatrix" => Type::Array(elt(0), Some(2)),
                     "Array" | "AbstractArray" => Type::Array(elt(0), int_param(2)),
+                    "AbstractVecOrMat" | "VecOrMat" | "DenseVecOrMat" => {
+                        let (v, m) = (Type::Array(elt(0), Some(1)), Type::Array(elt(0), Some(2)));
+                        self.types.union(vec![v, m])
+                    }
                     "NTuple" => Type::Tuple(match (int_param(1), ps.get(1).cloned().flatten()) {
                         (Some(n), Some(t)) => Some(vec![t; n as usize]),
                         _ => None,
@@ -1463,7 +1469,12 @@ impl Interp {
                                 }
                             }
                         }
-                        self.resolve_type_inner(&n[0], vars, line, param)
+                        // (`CHOLMOD.Factor`: the name Tuar has for the module's type)
+                        let named = match (a[0].as_sym(), n[0].as_sym()) {
+                            (Some(m), Some(t)) => crate::lower::qualified_name(m, t).map(Expr::sym),
+                            _ => None,
+                        };
+                        self.resolve_type_inner(named.as_ref().unwrap_or(&n[0]), vars, line, param)
                     }
                     _ => Err(TuarError::new("invalid type expression", line)),
                 }
@@ -1770,6 +1781,9 @@ impl Interp {
                 if crate::ints::has_ext(args) {
                     return self.call_builtin_ints(fid, b, args, kw);
                 }
+                if !self.types.builtin_super.is_empty() && args.iter().any(|a| self.is_array_like(a)) {
+                    return self.call_builtin_array_like(fid, b, args, kw);
+                }
                 if self.prof.is_some() {
                     return self.call_builtin_profiled(fid, b, args, kw);
                 }
@@ -1813,6 +1827,9 @@ impl Interp {
                 }
                 if crate::ints::has_ext(args) {
                     return self.call_builtin_ints(fid, b, args, kw);
+                }
+                if !self.types.builtin_super.is_empty() && args.iter().any(|a| self.is_array_like(a)) {
+                    return self.call_builtin_array_like(fid, b, args, kw);
                 }
                 if self.prof.is_some() {
                     return self.call_builtin_profiled(fid, b, args, kw);
@@ -1913,6 +1930,121 @@ impl Interp {
             return r;
         }
         b(self, args, kw)
+    }
+
+    /// Is `v` of a program's own type declared as an array (`struct S <: AbstractMatrix{Float64}`)?
+    pub fn is_array_like(&self, v: &Value) -> bool {
+        let id = match v {
+            Value::Struct(s) => s.def,
+            Value::MStruct(s) => s.borrow().def,
+            _ => return false,
+        };
+        self.types.builtin_super_of(true, id).is_some_and(|t| self.types.subtype(&t, &Type::Array(None, None)))
+    }
+
+    /// The elements of a program's own array type, from its `size` and `getindex` methods, as an
+    /// ordinary array (`None`: not such a type, or it lacks the methods).
+    pub fn array_like_values(&mut self, v: &Value) -> Result<Option<Value>, Ctrl> {
+        if !self.is_array_like(v) || !self.has_method("size", &[type_of_simple(v)]) {
+            return Ok(None);
+        }
+        let Value::Tuple(dims) = self.call_global("size", &mut vec![v.clone()])? else { return Ok(None) };
+        let dims: Vec<usize> = dims.iter().filter_map(|d| d.as_i64().and_then(|d| usize::try_from(d).ok())).collect();
+        let sig = |n: usize| std::iter::once(type_of_simple(v)).chain(std::iter::repeat_n(Type::Int64, n)).collect::<Vec<_>>();
+        let cartesian = self.has_method("getindex", &sig(dims.len()));
+        if !cartesian && !self.has_method("getindex", &sig(1)) {
+            return Ok(None);
+        }
+        let n: usize = dims.iter().product();
+        let mut vals = Vec::with_capacity(n);
+        for k in 0..n {
+            let mut args = vec![v.clone()];
+            if cartesian {
+                let mut r = k;
+                for d in &dims {
+                    args.push(Value::Int((r % d) as i64 + 1));
+                    r /= d;
+                }
+            } else {
+                args.push(Value::Int(k as i64 + 1));
+            }
+            vals.push(self.call_global("getindex", &mut args)?);
+        }
+        Ok(Some(Value::arr(Array::from_values(vals, dims))))
+    }
+
+    /// `size(A, d)`, `length(A)`, `axes(A)`, ... of a program's own array type, from its `size(A)`
+    /// (its elements are not needed).
+    fn array_like_shape(&mut self, fid: u32, args: &[Value]) -> Result<Option<Value>, Ctrl> {
+        let name = self.fns[fid as usize].name.clone();
+        let (Some(v), true) = (args.first(), args.len() == 1 || args.len() == 2) else { return Ok(None) };
+        if (&*name == "size" && args.len() == 1) || !self.is_array_like(v) || !self.has_method("size", &[type_of_simple(v)]) {
+            return Ok(None);
+        }
+        let Value::Tuple(dims) = self.call_global("size", &mut vec![v.clone()])? else { return Ok(None) };
+        let dims: Vec<i64> = dims.iter().filter_map(|d| d.as_i64()).collect();
+        let upto = |n: i64| Value::Range(Rc::new(Range::int(1, 1, n)));
+        if let Some(d) = args.get(1) {
+            let Some(d) = d.as_i64().filter(|d| *d >= 1) else { return Ok(None) };
+            let n = usize::try_from(d - 1).ok().and_then(|k| dims.get(k)).copied().unwrap_or(1);
+            return Ok(match &*name {
+                "size" | "lastindex" => Some(Value::Int(n)),
+                "firstindex" => Some(Value::Int(1)),
+                "axes" => Some(upto(n)),
+                _ => None,
+            });
+        }
+        let n: i64 = dims.iter().product();
+        Ok(Some(match &*name {
+            "length" | "lastindex" => Value::Int(n),
+            "firstindex" => Value::Int(1),
+            "ndims" => Value::Int(dims.len() as i64),
+            "axes" => Value::tuple(dims.iter().map(|n| upto(*n)).collect()),
+            "eachindex" => upto(n),
+            "isempty" => Value::Bool(n == 0),
+            _ => return Ok(None),
+        }))
+    }
+
+    /// A builtin called with a program's own array type: when it has no method for it (`sum(d)`,
+    /// `d'`, `d[1:2, :]`), it gets the elements as an ordinary array.
+    #[inline(never)]
+    fn call_builtin_array_like(&mut self, fid: u32, b: Builtin, args: &mut Vec<Value>, kw: &[(Sym, Value)]) -> R {
+        let shape = matches!(&*self.fns[fid as usize].name, "size" | "length" | "ndims" | "axes" | "eachindex" | "firstindex" | "lastindex" | "isempty");
+        if shape {
+            if let Some(r) = self.array_like_shape(fid, args)? {
+                return Ok(r);
+            }
+        }
+        let saved = args.clone();
+        // (arrays are equal when their elements are, whatever their types)
+        if matches!(&*self.fns[fid as usize].name, "==" | "!=" | "isequal") {
+            for a in args.iter_mut() {
+                if let Some(x) = self.array_like_values(a)? {
+                    *a = x;
+                }
+            }
+            return b(self, args, kw);
+        }
+        let e = match b(self, args, kw) {
+            Err(Ctrl::Err(e)) if e.msg.starts_with("MethodError") && !self.fns[fid as usize].name.ends_with('!') => e,
+            r => return r,
+        };
+        let mut conv = Vec::with_capacity(saved.len());
+        let mut any = false;
+        for v in saved {
+            match self.array_like_values(&v)? {
+                Some(a) => {
+                    any = true;
+                    conv.push(a);
+                }
+                None => conv.push(v),
+            }
+        }
+        if !any {
+            return Err(Ctrl::Err(e));
+        }
+        self.call_fid(fid, &mut conv, kw, None)
     }
 
     #[inline(never)]
@@ -2378,10 +2510,14 @@ impl Interp {
 
     /// Call the function bound to global `name` (a function defined in Tuar or a builtin).
     pub fn call_global(&mut self, name: &str, args: &mut Vec<Value>) -> R {
+        self.call_global_kw(name, args, &[])
+    }
+
+    pub fn call_global_kw(&mut self, name: &str, args: &mut Vec<Value>, kw: &[(Sym, Value)]) -> R {
         match self.global_value(name) {
             Some(Value::Func(f)) => {
                 let f = *f;
-                self.call_fid(f, args, &[], None)
+                self.call_fid(f, args, kw, None)
             }
             _ => Err(self.err(format!("UndefVarError: `{name}` not defined"))),
         }
@@ -3491,7 +3627,27 @@ impl Interp {
                 // `f(; kw...)`: the pairs of a named tuple
                 match self.eval(n)? {
                     Value::NamedTuple(nt) => nt.0.iter().zip(&nt.1).for_each(|(k, v)| set(&mut out, k.clone(), v.clone())),
+                    // `f(; name => value)`
+                    Value::Pair(p) if matches!(p.0, Value::Sym(_)) => {
+                        let Value::Sym(k) = &p.0 else { unreachable!() };
+                        set(&mut out, k.clone(), p.1.clone())
+                    }
+                    // `f(; pairs...)`: a vector or tuple of `:name => value`
                     other => {
+                        let pairs = match &other {
+                            Value::Arr(_) | Value::Tuple(_) => crate::builtins::values_of(self, &other)?,
+                            _ => vec![],
+                        };
+                        let named = !pairs.is_empty() && pairs.iter().all(|p| matches!(p, Value::Pair(p) if matches!(p.0, Value::Sym(_))));
+                        let none = matches!(&other, Value::Arr(a) if a.len() == 0) || matches!(&other, Value::Tuple(t) if t.is_empty());
+                        if named || none {
+                            for p in &pairs {
+                                let Value::Pair(p) = p else { unreachable!() };
+                                let Value::Sym(k) = &p.0 else { unreachable!() };
+                                set(&mut out, k.clone(), p.1.clone());
+                            }
+                            continue;
+                        }
                         let t = self.type_name_of(&other);
                         return Err(self.err(format!("cannot splat a value of type {t} as keyword arguments")));
                     }
@@ -3661,6 +3817,9 @@ impl Interp {
                 }
             }
             other => {
+                if let Some(Value::Arr(a)) = self.array_like_values(&other)? {
+                    return Ok(IterSource::Arr(a));
+                }
                 let t = self.type_name_of(&other);
                 return Err(self.err(format!("MethodError: no method matching iterate(::{t})")));
             }
@@ -3713,7 +3872,13 @@ impl Interp {
                 }
             }
         }
-        let shape = if filter.is_some() || flatten || dims.len() == 1 { vec![out.len()] } else { dims };
+        // (over one array, the result has its shape)
+        let shape = match &sources[..] {
+            _ if filter.is_some() || flatten => vec![out.len()],
+            [IterSource::Arr(a)] => a.dims.clone(),
+            [_] => vec![out.len()],
+            _ => dims,
+        };
         Ok(Value::arr(Array::from_collected(out, shape)))
     }
 
@@ -3806,8 +3971,8 @@ impl Interp {
                 _ => Err(self.err(format!("range has no field {field}"))),
             },
             // a module held in a variable
-            Value::Sym(s) if self.find_module(s).is_some() => {
-                let m = self.find_module(s).expect("a module");
+            Value::Sym(s) if &**s == "Main" || self.find_module(s).is_some() => {
+                let m = self.find_module(s).unwrap_or(crate::modules::MAIN);
                 let key = self.member_key(m, field);
                 match self.global_value(&key) {
                     Some(v) => Ok(v.clone()),
