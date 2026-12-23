@@ -1209,6 +1209,11 @@ fn unary_float(it: &mut Interp, name: &str, a: &mut Vec<Value>, f: fn(f64) -> f6
         Value::Float(x) => *x,
         Value::Bool(b) => *b as i64 as f64,
         Value::Missing => return Ok(Value::Missing),
+        // the matrix exponential
+        Value::Arr(m) if name == "exp" && m.dims.len() == 2 && m.dims[0] == m.dims[1] => {
+            it.load_stdlib_name("_expm")?;
+            return it.call_global("_expm", a);
+        }
         Value::Arr(_) | Value::Range(_) => {
             return Err(it.err(format!("MethodError: no method matching {name}(::{}). Use broadcasting: `{name}.(x)`", it.type_name_of(&a[0]))))
         }
@@ -5789,6 +5794,9 @@ pub fn register(it: &mut Interp) {
         ("AbstractArray", Type::Array(None, None)),
         ("AbstractVector", Type::Array(None, Some(1))),
         ("AbstractMatrix", Type::Array(None, Some(2))),
+        ("DenseArray", Type::Array(None, None)),
+        ("DenseVector", Type::Array(None, Some(1))),
+        ("DenseMatrix", Type::Array(None, Some(2))),
         ("BitVector", Type::Array(Some(Box::new(Type::Bool)), Some(1))),
         ("BitMatrix", Type::Array(Some(Box::new(Type::Bool)), Some(2))),
         ("BitArray", Type::Array(Some(Box::new(Type::Bool)), None)),

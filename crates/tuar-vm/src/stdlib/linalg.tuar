@@ -371,3 +371,27 @@ function mul!(C::AbstractArray, A, B, α::Number, β::Number)
     end
     C
 end
+
+# `exp(A)` of a matrix: scaling and squaring with the [13/13] Padé approximant (Higham 2005)
+function _expm(A)
+    M = Matrix{Float64}(A)
+    n = size(M, 1)
+    n == 0 && return M
+    nrm = maximum(sum(abs.(M); dims = 1))
+    isfinite(nrm) || throw(ArgumentError("exp: the matrix has infinite or missing values"))
+    s = nrm > 5.371920351148152 ? max(0, ceil(Int, log2(nrm / 5.371920351148152))) : 0
+    M = M / 2.0^s
+    b = (64764752532480000.0, 32382376266240000.0, 7771770303897600.0, 1187353796428800.0, 129060195264000.0,
+         10559470521600.0, 670442572800.0, 33522128640.0, 1323241920.0, 40840800.0, 960960.0, 16380.0, 182.0, 1.0)
+    E = Matrix(1.0I, n, n)
+    M2 = M * M
+    M4 = M2 * M2
+    M6 = M2 * M4
+    U = M * (M6 * (b[14] * M6 + b[12] * M4 + b[10] * M2) + b[8] * M6 + b[6] * M4 + b[4] * M2 + b[2] * E)
+    V = M6 * (b[13] * M6 + b[11] * M4 + b[9] * M2) + b[7] * M6 + b[5] * M4 + b[3] * M2 + b[1] * E
+    X = (V - U) \ (V + U)
+    for _ in 1:s
+        X = X * X
+    end
+    return X
+end

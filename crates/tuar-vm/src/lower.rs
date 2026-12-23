@@ -1860,6 +1860,13 @@ impl<'a> Lowerer<'a> {
                     return self.lower_call(&v);
                 }
             }
+            // `view(A, i, :)`: as `@view A[i, :]`
+            if name == "view" && plain_args && args.len() >= 2 && !self.is_local(name) && !args.iter().any(|a| a.is_head("...")) {
+                let user = matches!(self.it.global_value_in(name), Some(Value::Func(f)) if !self.it.fns[*f as usize].base);
+                if !user {
+                    return self.lower_ref(args);
+                }
+            }
             // Julia sizes the table of `Dict(generator)` when it knows the length
             if let ("Dict" | "Set", [g]) = (name.as_str(), args) {
                 let unsized_gen = g.is_head("flatten") || (g.is_head("generator") && g.args().get(1).is_some_and(|f| f.is_head("filter")));

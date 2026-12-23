@@ -507,6 +507,7 @@ impl<'a> Lexer<'a> {
                 }
                 char::from_u32(v).unwrap_or('\u{fffd}')
             }
+            '`' => '`',
             other => return self.err(format!("invalid escape sequence \\{other}"), false),
         })
     }

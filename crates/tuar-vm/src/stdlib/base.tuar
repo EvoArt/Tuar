@@ -682,3 +682,19 @@ function Module(name::Symbol = :anonymous)
     eval(:Main, Expr(:module, true, name, Expr(:block)))
     return name
 end
+
+# `withenv(f, "NAME" => value, ...)`: environment variables set (`nothing`: removed) while f runs
+function withenv(f, kvs...)
+    old = [String(k) => get(ENV, k, nothing) for (k, _) in kvs]
+    try
+        for (k, v) in kvs
+            _setenv(k, v)
+        end
+        return f()
+    finally
+        for (k, v) in old
+            _setenv(k, v)
+        end
+    end
+end
+_setenv(k, v) = v === nothing ? (haskey(ENV, k) && delete!(ENV, k); nothing) : (ENV[k] = string(v); nothing)

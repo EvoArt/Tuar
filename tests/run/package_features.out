@@ -9,3 +9,8 @@ falsetrue
 Bool[0, 1] ["a" => 1, "b" => 2] [1 => "s", 2 => "s"]
 Bool[0 0 1]Bool[0; 1;;][4 10 18][21;;][1 5; 4 3; 2 6][3 2 1; 6 5 4]
 3.02.0
+afalse
+false
+xfalse
+truetruetrue
+15[2, 5]truea`b

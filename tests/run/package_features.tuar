@@ -36,3 +36,12 @@ println(any(A .> 5; dims = 1), all(A .> 1; dims = 2), prod(A; dims = 1), sum(A; 
 struct K{T}; a::T; b::T; end
 K{T}(; a, b = 2) where {T} = K{T}(a, b)
 k = K{Float64}(a = 3); println(k.a, k.b)
+# withenv
+withenv("TUAR_T1" => "a", "TUAR_T2" => nothing) do
+    println(ENV["TUAR_T1"], haskey(ENV, "TUAR_T2"))
+end
+println(haskey(ENV, "TUAR_T1"))
+println(try withenv(() -> error("x"), "TUAR_T1" => 3) catch e; e.msg end, haskey(ENV, "TUAR_T1"))
+# the matrix exponential; view as a function; DenseVector
+A = [0.0 1; -1 0]; println(exp(A) ≈ [cos(1) sin(1); -sin(1) cos(1)], exp(40A) ≈ [cos(40) sin(40); -sin(40) cos(40)], exp([1 0; 0 2]) ≈ [exp(1) 0; 0 exp(2)])
+B = [1 2 3; 4 5 6]; println(sum(view(B, 2, :)), collect(view(B, :, 2)), [1.0] isa DenseVector, "a\`b")
