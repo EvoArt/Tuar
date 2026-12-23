@@ -1,0 +1,54 @@
+# Writes through a mutable struct's fields (`d.agg.n[i, t] += 1`) in compiled code
+mutable struct S
+    focal::Int
+    agg::NamedTuple
+    v::Any
+end
+function add!(d, i, t, x)
+    d.agg.n[i, t] += x
+    d.agg.w[i] = x / 2
+    d.focal = i
+    nothing
+end
+function many(d, n)
+    for k in 1:n
+        add!(d, mod(k, 2) + 1, 1, k)
+    end
+    d.agg.n[1, 1]
+end
+mkS() = S(0, (; n = zeros(Int, 2, 2), w = zeros(2)), 1)
+d = mkS()
+for r in 1:3
+    println(many(d, 10), " ", d.agg.n, " ", d.agg.w, " ", d.focal)
+end
+# the array is a value: another holder keeps its own
+n0 = d.agg.n
+agg0 = d.agg
+many(d, 4)
+println(n0, " ", agg0.n, " ", d.agg.n)
+# a field that changes type: code compiled for the old one is not used
+getv(d) = d.v
+putv(d, x) = (d.v = x; nothing)
+for x in (1, 2.5, "s", [1, 2], (; a = 1), nothing, :q)
+    putv(d, x)
+    println(getv(d), " ", typeof(getv(d)))
+end
+# out of bounds and conversions
+try
+    add!(d, 3, 1, 1)
+catch e
+    println(typeof(e))
+end
+setn(d, x) = (d.agg.n[1, 1] = x; d.agg.n[1, 1])
+println(setn(d, 7), " ", setn(d, 8.0))
+try
+    setn(d, 1.5)
+catch e
+    println(typeof(e))
+end
+# varargs in compiled code, and a named tuple indexed by a symbol
+tot(a, xs...) = a * length(xs) + (isempty(xs) ? 0 : xs[end])
+lp(n) = (s = 0; for k in 1:n; s += tot(k) + tot(k, 1) + tot(k, 1, 2); end; s)
+println(lp(10), " ", lp(10))
+sel(nt) = nt[:a] + nt[:b][2]
+println(sel((; a = 1, b = [2.0, 3.0])), " ", sel((; a = 1.5, b = [2, 3])))

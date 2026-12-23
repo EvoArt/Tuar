@@ -1,0 +1,75 @@
+# `!` functions whose first argument is a named tuple holding arrays: compiled when they leave it
+# alone, and always with the interpreter's result
+function weigh!(m, x, out)
+    s = 0.0
+    for i in 1:length(x)
+        out[i] = m.w[i] * x[i] + m.b
+        s += out[i]
+    end
+    s
+end
+
+function outer!(m, x, out)
+    s = 0.0
+    for k in 1:3
+        s += weigh!(m, x, out)
+    end
+    s + m.w[1]
+end
+
+function bump!(m, k)
+    m.w[k] += 1.0
+    m.w[k]
+end
+
+function swap!(m, v)
+    s = sum(m.w)
+    m = (; w=v, b=m.b)
+    s + sum(m.w)
+end
+
+# changes a copy of the array it holds, not `m`
+function local_copy!(m)
+    w = m.w
+    for i in 1:length(w)
+        w[i] = 0.0
+    end
+    sum(w) + sum(m.w)
+end
+
+function checked!(m, i)
+    i > 2 && error("no $i")
+    m.w[i]
+end
+
+function run()
+    m = (; w=[1.0, 2.0, 3.0], b=0.5)
+    x = [1.0, 1.0, 2.0]
+    out = zeros(3)
+    for k in 1:50
+        s = outer!(m, x, out)
+        k < 50 && continue
+        println(s, " ", m, " ", out)
+    end
+    t = 0.0
+    for k in 1:200
+        t += local_copy!(m)
+    end
+    println(t, " ", m)
+    for k in 1:200
+        t += bump!(m, mod1(k, 3))
+    end
+    println(t, " ", m)
+    n = (; w=[1.0, 2.0], b=0.5)
+    keep = n
+    for k in 1:100
+        t += swap!(n, [Float64(k), 1.0])
+    end
+    println(t, " ", keep)
+    for i in 1:3
+        println(try checked!(n, i) catch e; e.msg end)
+    end
+    println(keep.b, " ", length(keep.w))
+end
+
+run()

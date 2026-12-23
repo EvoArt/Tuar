@@ -30,6 +30,8 @@ pub enum Kind {
     VecB,
     /// `Matrix{Float64}`
     MatF,
+    /// `Matrix{Int64}`
+    MatI,
     /// A known function (a compile-time constant, no run-time representation).
     Func(u32),
     /// Another compile-time constant (a type, a string, ...), by index into the constant pool
@@ -51,6 +53,18 @@ pub enum Kind {
     /// held as a tuple of the elements. (In derivative code an element of kind
     /// [`DROPPED`] stands for data compiled code does not support: reading it is an error.)
     NTuple(u32),
+    /// An immutable struct with fields of any kinds ([`rec_parts`], interned by [`rec_kind`], as
+    /// [`Kind::MRef`]'s, [`DROPPED`] for a field compiled code does not read): one word, the
+    /// `StructVal` pointer, borrowed or pinned as a `Kind::MRef`'s. (A struct of scalar fields
+    /// declared as such is a [`Kind::Struct`], held unboxed.)
+    Rec(u32),
+    /// A `mutable struct` ([`mref_parts`], interned by [`mref_kind`]: its definition and the
+    /// kinds its fields had, [`DROPPED`] for a field compiled code does not read): one word, the
+    /// `RefCell<StructVal>` pointer, borrowed. Compiled code does not count references to it:
+    /// the interpreter's argument vector keeps arguments alive, and every other one native code
+    /// gets (a field read, a runtime call's result) is pinned in [`JitCtx::pins`] until the
+    /// outermost native call returns.
+    MRef(u32),
 }
 
 /// The element kind of a named tuple's field that holds data compiled code does not support
@@ -60,6 +74,61 @@ pub const DROPPED: Kind = Kind::Func(u32::MAX);
 thread_local! {
     #[allow(clippy::type_complexity)]
     static NTUPLES: std::cell::RefCell<(Vec<(Rc<[Sym]>, Rc<[Kind]>)>, std::collections::HashMap<(Vec<Sym>, Vec<Kind>), u32>)> = std::cell::RefCell::new((Vec::new(), std::collections::HashMap::new()));
+}
+
+thread_local! {
+    static RECS: std::cell::RefCell<(Vec<(u32, Rc<[Kind]>, Type)>, std::collections::HashMap<(u32, Vec<Kind>, Type), u32>)> = std::cell::RefCell::new((Vec::new(), std::collections::HashMap::new()));
+    static MREFS: std::cell::RefCell<(Vec<(u32, Rc<[Kind]>, Type)>, std::collections::HashMap<(u32, Vec<Kind>, Type), u32>)> = std::cell::RefCell::new((Vec::new(), std::collections::HashMap::new()));
+    /// Depth of nested mutable structs `Kind::of` is looking into (cycles: `next::Node`).
+    static MREF_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn intern_def(t: &'static std::thread::LocalKey<std::cell::RefCell<(Vec<(u32, Rc<[Kind]>, Type)>, std::collections::HashMap<(u32, Vec<Kind>, Type), u32>)>>, def: u32, fields: &[Kind], ty: Type) -> u32 {
+    t.with(|t| {
+        let mut t = t.borrow_mut();
+        let key = (def, fields.to_vec(), ty);
+        if let Some(id) = t.1.get(&key) {
+            return *id;
+        }
+        let id = t.0.len() as u32;
+        t.0.push((def, Rc::from(fields), key.2.clone()));
+        t.1.insert(key, id);
+        id
+    })
+}
+
+/// The kind of an immutable struct `def` of type `ty` (`P{Int64}`: dispatch sees it) with
+/// fields of these kinds.
+pub fn rec_kind(def: u32, fields: &[Kind], ty: Type) -> Kind {
+    Kind::Rec(intern_def(&RECS, def, fields, ty))
+}
+
+/// Definition and field kinds of `Kind::Rec(id)`.
+pub fn rec_parts(id: u32) -> (u32, Rc<[Kind]>) {
+    RECS.with(|t| {
+        let t = t.borrow();
+        let e = &t.0[id as usize];
+        (e.0, e.1.clone())
+    })
+}
+
+/// The type of a `Kind::Rec` or `Kind::MRef` value.
+fn def_type(t: &'static std::thread::LocalKey<std::cell::RefCell<(Vec<(u32, Rc<[Kind]>, Type)>, std::collections::HashMap<(u32, Vec<Kind>, Type), u32>)>>, id: u32) -> Type {
+    t.with(|t| t.borrow().0[id as usize].2.clone())
+}
+
+/// The kind of a mutable struct `def` of type `ty` whose fields have these kinds.
+pub fn mref_kind(def: u32, fields: &[Kind], ty: Type) -> Kind {
+    Kind::MRef(intern_def(&MREFS, def, fields, ty))
+}
+
+/// Definition and field kinds of `Kind::MRef(id)`.
+pub fn mref_parts(id: u32) -> (u32, Rc<[Kind]>) {
+    MREFS.with(|t| {
+        let t = t.borrow();
+        let e = &t.0[id as usize];
+        (e.0, e.1.clone())
+    })
 }
 
 /// The kind of a named tuple with these names and element kinds.
@@ -112,7 +181,7 @@ pub fn sarr_parts(id: u32) -> (Rc<[usize]>, Rc<[Kind]>) {
 thread_local! {
     static LAYOUTS: std::cell::RefCell<Vec<Option<Rc<[Kind]>>>> = const { std::cell::RefCell::new(Vec::new()) };
     static AD_LAYOUTS: std::cell::RefCell<Vec<Option<Rc<[Kind]>>>> = const { std::cell::RefCell::new(Vec::new()) };
-    static TUPLES: std::cell::RefCell<(Vec<Rc<[Kind]>>, std::collections::HashMap<Vec<Kind>, u32>)> = std::cell::RefCell::new((Vec::new(), std::collections::HashMap::new()));
+    static TUPLES: std::cell::RefCell<(Vec<Rc<[Kind]>>, FastMap<Vec<Kind>, u32>)> = std::cell::RefCell::new((Vec::new(), FastMap::default()));
 }
 
 /// The kind of a tuple of values of kinds `elts` (interned: equal element kinds, equal kind).
@@ -227,7 +296,7 @@ pub fn callable(k: Kind) -> Option<Value> {
 }
 
 thread_local! {
-    static CODES: std::cell::RefCell<std::collections::HashMap<Kind, u16>> = Default::default();
+    static CODES: std::cell::RefCell<FastMap<Kind, u16>> = Default::default();
 }
 
 /// A 16-bit code of a function, type or closure, for `interp::arg_key` (0: none left).
@@ -377,6 +446,18 @@ pub fn plain_numbers(v: &Value) -> Option<Value> {
     }
 }
 
+/// `Kind::of` for derivative code, which takes structs apart field by field (`AdArgs`) rather
+/// than as `Kind::Rec` / `Kind::MRef` values, and integer matrices as Float64 (`plain_numbers`).
+pub fn ad_kind(v: &Value) -> Option<Kind> {
+    fn plain(k: Kind) -> bool {
+        match k {
+            Kind::Rec(_) | Kind::MRef(_) | Kind::MatI => false,
+            k => k.elts().is_none_or(|es| es.iter().all(|e| plain(*e))),
+        }
+    }
+    Kind::of(v).filter(|k| plain(*k))
+}
+
 impl AdArgs {
     /// `x` first, as it is; then the data. An empty error: a value compiled code cannot take.
     pub fn of(args: &[Value]) -> Result<AdArgs, String> {
@@ -393,7 +474,7 @@ impl AdArgs {
         for (i, v) in args.iter().enumerate() {
             let plain = if i >= first_data { plain_numbers(v) } else { None };
             let v = plain.as_ref().unwrap_or(v);
-            if let (Some(k), false) = (Kind::of(v), i >= first_data && matches!(v, Value::NamedTuple(_))) {
+            if let (Some(k), false) = (ad_kind(v), i >= first_data && matches!(v, Value::NamedTuple(_))) {
                 a.args.push(AdArg::Leaf(k));
                 a.values.push(v.clone());
                 a.kinds.push(k);
@@ -426,7 +507,7 @@ impl AdArgs {
         }
         let plain = plain_numbers(v);
         let v = plain.as_ref().unwrap_or(v);
-        if let Some(k) = Kind::of(v) {
+        if let Some(k) = ad_kind(v) {
             self.values.push(v.clone());
             self.kinds.push(k);
             self.key.push(k);
@@ -629,15 +710,43 @@ thread_local! {
 }
 
 /// Add a constant to the pool of compiled code (never freed, like compiled code).
+/// (Symbols and types, the common constants, are found by hashing; `egal` compares them by value.)
 pub fn const_id(v: &Value) -> u32 {
-    CONSTS.with(|c| {
-        let mut c = c.borrow_mut();
-        if let Some(i) = c.iter().position(|x| crate::builtins::egal(x, v)) {
-            return i as u32;
+    thread_local! {
+        static SYMS: std::cell::RefCell<FastMap<crate::value::Sym, u32>> = Default::default();
+        static TYPES: std::cell::RefCell<FastMap<Type, u32>> = Default::default();
+    }
+    let push = |v: &Value| {
+        CONSTS.with(|c| {
+            let mut c = c.borrow_mut();
+            c.push(v.clone());
+            (c.len() - 1) as u32
+        })
+    };
+    match v {
+        Value::Sym(s) => {
+            if let Some(i) = SYMS.with(|m| m.borrow().get(s).copied()) {
+                return i;
+            }
+            let i = push(v);
+            SYMS.with(|m| m.borrow_mut().insert(s.clone(), i));
+            i
         }
-        c.push(v.clone());
-        (c.len() - 1) as u32
-    })
+        Value::Type(t) => {
+            if let Some(i) = TYPES.with(|m| m.borrow().get(&**t).copied()) {
+                return i;
+            }
+            let i = push(v);
+            TYPES.with(|m| m.borrow_mut().insert((**t).clone(), i));
+            i
+        }
+        _ => {
+            if let Some(i) = CONSTS.with(|c| c.borrow().iter().position(|x| !matches!(x, Value::Sym(_) | Value::Type(_)) && crate::builtins::egal(x, v))) {
+                return i as u32;
+            }
+            push(v)
+        }
+    }
 }
 
 thread_local! {
@@ -679,11 +788,26 @@ impl Kind {
                 (ArrData::I64(_), 1) => Kind::VecI,
                 (ArrData::Bool(_), 1) => Kind::VecB,
                 (ArrData::F64(_), 2) => Kind::MatF,
+                (ArrData::I64(_), 2) => Kind::MatI,
                 _ => return None,
             },
             Value::Struct(st) if struct_layout(st.def).is_some() => Kind::Struct(st.def),
+            // (structs of other structs and arrays, named tuples: worked out once per object,
+            // while no write changes what it holds)
+            Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_) if MREF_DEPTH.with(|c| c.get()) == 0 => {
+                thread_local! {
+                    static CACHE: std::cell::RefCell<ObjCache<Option<Kind>>> = Default::default();
+                }
+                if let Some(k) = CACHE.with(|c| c.borrow_mut().get(v)) {
+                    return k;
+                }
+                let k = Kind::of_struct(v);
+                CACHE.with(|c| c.borrow_mut().put(v, k));
+                return k;
+            }
+            Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_) => return Kind::of_struct(v),
             Value::Tuple(t) => tuple_kind(&t.iter().map(Kind::of).collect::<Option<Vec<_>>>()?),
-            Value::NamedTuple(nt) => ntuple_kind(&nt.0, &nt.1.iter().map(Kind::of).collect::<Option<Vec<_>>>()?),
+            Value::Sym(_) => Kind::Const(const_id(v)),
             Value::SArr(a) if a.len() <= SARR_MAX => match &a.data {
                 ArrData::F64(_) => sarr_kind(&a.dims, Kind::Float),
                 ArrData::I64(_) => sarr_kind(&a.dims, Kind::Int),
@@ -695,6 +819,34 @@ impl Kind {
             Value::Closure(c) => c.kind()?,
             _ => return None,
         })
+    }
+    /// [`Kind::of`] for a struct without a scalar layout or a named tuple, computed (`MREF_DEPTH`
+    /// counts nesting).
+    fn of_struct(v: &Value) -> Option<Kind> {
+        Some(match v {
+            Value::Struct(st) => rec_kind(st.def, &st.fields.iter().map(|x| Kind::of(x).unwrap_or(DROPPED)).collect::<Vec<_>>(), struct_type(st.def, &st.fields)),
+            Value::MStruct(m) => {
+                let d = MREF_DEPTH.with(|c| c.get());
+                if d >= 3 {
+                    return None;
+                }
+                MREF_DEPTH.with(|c| c.set(d + 1));
+                let s = m.borrow();
+                let fs: Vec<Kind> = s.fields.iter().map(|x| Kind::of(x).unwrap_or(DROPPED)).collect();
+                MREF_DEPTH.with(|c| c.set(d));
+                mref_kind(s.def, &fs, struct_type(s.def, &s.fields))
+            }
+            Value::NamedTuple(nt) => ntuple_kind(&nt.0, &nt.1.iter().map(Kind::of).collect::<Option<Vec<_>>>()?),
+            _ => return None,
+        })
+    }
+    /// Is there a mutable struct in the value? (Its kind can change while the value stays the same.)
+    pub fn holds_mref(self) -> bool {
+        match self {
+            Kind::MRef(_) => true,
+            Kind::Rec(id) => rec_parts(id).1.iter().any(|k| *k != DROPPED && k.holds_mref()),
+            k => k.elts().is_some_and(|es| es.iter().any(|k| *k != DROPPED && k.holds_mref())),
+        }
     }
     /// Element kinds of a tuple, captured kinds of a closure.
     pub fn elts(self) -> Option<Rc<[Kind]>> {
@@ -717,6 +869,7 @@ impl Kind {
             Kind::Func(_) | Kind::Const(_) | Kind::Closure(_) => true,
             Kind::Tuple(id) => tuple_elts(id).iter().any(|k| k.is_comptime()),
             Kind::NTuple(id) => ntuple_parts(id).1.iter().any(|k| k.is_comptime()),
+            Kind::Rec(id) => rec_parts(id).1.iter().any(|k| *k != DROPPED && k.is_comptime()),
             _ => false,
         }
     }
@@ -726,13 +879,14 @@ impl Kind {
             Kind::Nothing | Kind::Func(_) | Kind::Const(_) => 0,
             Kind::Bool | Kind::Int | Kind::Float => 1,
             Kind::VecF | Kind::VecI | Kind::VecB => 3,
-            Kind::MatF => 4,
+            Kind::MatF | Kind::MatI => 4,
             Kind::Struct(def) => struct_layout(def).map_or(0, |l| l.len()),
             Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) => self.elts().unwrap().iter().map(|k| k.words()).sum(),
+            Kind::Rec(_) | Kind::MRef(_) => 1,
         }
     }
     pub fn is_array(self) -> bool {
-        matches!(self, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF)
+        matches!(self, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI)
     }
     /// Does the flattened value hold array references (an array, or a tuple or closure with one
     /// inside)?
@@ -770,6 +924,7 @@ impl Kind {
             Kind::VecI => Type::Array(Some(Box::new(Type::Int64)), Some(1)),
             Kind::VecB => Type::Array(Some(Box::new(Type::Bool)), Some(1)),
             Kind::MatF => Type::Array(Some(Box::new(Type::Float64)), Some(2)),
+            Kind::MatI => Type::Array(Some(Box::new(Type::Int64)), Some(2)),
             Kind::Func(f) => Type::FnOf(f),
             Kind::Closure(_) => Type::Function,
             Kind::Const(id) => match const_value(id) {
@@ -779,6 +934,8 @@ impl Kind {
             Kind::Struct(def) => Type::Struct(def),
             Kind::Tuple(id) => Type::Tuple(Some(tuple_elts(id).iter().map(|k| k.jtype()).collect())),
             Kind::NTuple(_) => Type::NamedTuple,
+            Kind::Rec(id) => def_type(&RECS, id),
+            Kind::MRef(id) => def_type(&MREFS, id),
             Kind::SArr(id) => {
                 let (dims, elts) = sarr_parts(id);
                 let e = elts.first().map_or(Type::Float64, |k| k.jtype());
@@ -796,12 +953,15 @@ impl Kind {
             Kind::VecI => "Vector{Int64}",
             Kind::VecB => "Vector{Bool}",
             Kind::MatF => "Matrix{Float64}",
+            Kind::MatI => "Matrix{Int64}",
             Kind::Func(_) => "Function",
             Kind::Const(_) => "constant",
             Kind::Closure(_) => "closure",
             Kind::Struct(_) => "struct",
             Kind::Tuple(_) => "Tuple",
             Kind::NTuple(_) => "NamedTuple",
+            Kind::Rec(_) => "struct",
+            Kind::MRef(_) => "mutable struct",
             Kind::SArr(_) => "fixed-size array",
         }
     }
@@ -820,6 +980,8 @@ impl Kind {
                 }
             }
             (Kind::Struct(_), Value::Struct(st)) => struct_words(st, words),
+            (Kind::Rec(_), Value::Struct(st)) => words.push(Rc::as_ptr(st) as u64),
+            (Kind::MRef(_), Value::MStruct(m)) => words.push(Rc::as_ptr(m) as u64),
             (Kind::Tuple(id), Value::Tuple(t)) => {
                 for (k, x) in tuple_elts(id).iter().zip(t.iter()) {
                     k.push_words(x, words);
@@ -856,7 +1018,7 @@ impl Kind {
             Kind::Bool => Value::Bool(w[0] & 0xff != 0),
             Kind::Int => Value::Int(w[0] as i64),
             Kind::Float => Value::Float(f64::from_bits(w[0])),
-            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF => {
+            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI => {
                 let p = w[0] as *const Array;
                 // SAFETY: (caller) a live array pointer holding a reference for us if `take`
                 unsafe {
@@ -877,6 +1039,24 @@ impl Kind {
                 };
                 Value::SArr(Rc::new(Array { dims: dims.to_vec(), data }))
             }
+            Kind::MRef(_) => {
+                // (borrowed: always a new reference)
+                let p = w[0] as *const std::cell::RefCell<StructVal>;
+                // SAFETY: (caller) a live mutable struct pointer (an argument or pinned)
+                unsafe {
+                    Rc::increment_strong_count(p);
+                    Value::MStruct(Rc::from_raw(p))
+                }
+            }
+            Kind::Rec(_) => {
+                // (borrowed: always a new reference)
+                let p = w[0] as *const StructVal;
+                // SAFETY: (caller) a live struct pointer (an argument or pinned)
+                unsafe {
+                    Rc::increment_strong_count(p);
+                    Value::Struct(Rc::from_raw(p))
+                }
+            }
             Kind::Tuple(_) | Kind::Closure(_) | Kind::NTuple(_) => {
                 let mut off = 0;
                 let mut out = Vec::new();
@@ -895,6 +1075,48 @@ impl Kind {
             Kind::Const(id) => const_value(id),
         }
     }
+}
+
+thread_local! {
+    /// Mutable structs native code got other than as arguments (`Kind::MRef`), kept alive until
+    /// the outermost native call returns.
+    static PINS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Counts the times `PINS` was emptied: what was pinned under another count is not any more.
+    static PIN_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    /// Native calls running (nested through runtime calls).
+    static NATIVE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Do the structs native code holds still have the field kinds it was compiled for? A native call
+/// is chosen by the kinds its arguments have at that moment, and every write that changes a kind
+/// starts a new shape epoch, so they do until one begins during the outermost call.
+/// (Then a field read checks what it finds.)
+#[inline]
+pub fn kinds_hold() -> bool {
+    // SAFETY: this thread's flag
+    unsafe { *kinds_changed_at() == 0 }
+}
+
+/// Where this thread's `PIN_GEN` is: compiled code reads it.
+pub fn pin_gen_at() -> *mut u64 {
+    PIN_GEN.with(|k| k.as_ptr())
+}
+
+/// Keep struct `v` (`Kind::MRef`, `Kind::Rec`) alive while native code runs.
+pub fn pin(v: Value) {
+    PINS.with(|p| {
+        let mut p = p.borrow_mut();
+        // (the same object read again and again in a loop)
+        let same = |x: &Value| match (x, &v) {
+            (Value::MStruct(a), Value::MStruct(b)) => Rc::ptr_eq(a, b),
+            (Value::Struct(a), Value::Struct(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        if p.iter().rev().take(8).any(same) {
+            return;
+        }
+        p.push(v);
+    })
 }
 
 /// Entry point: `entry(ctx, args, ret)`; `args` holds the flattened arguments, `ret` receives the
@@ -1166,6 +1388,29 @@ impl Interp {
     #[allow(clippy::too_many_arguments)]
     fn tier_call_lam(&mut self, clo: Option<&Rc<Closure>>, fid: u32, m: u32, key: u64, caps: u32, args: &mut Vec<Value>, out: u64) -> Option<R> {
         let epoch = self.epoch;
+        // structs whose fields compiled code reads: a slot per kind of struct (`arg_key_fine`),
+        // unless one of them already failed to compile (`coarse`)
+        let nargs = match clo {
+            Some(c) => c.lambda.nparams,
+            None => args.len(),
+        };
+        let mut key = key;
+        let mut coarse = None;
+        if crate::interp::needs_fine_key(&args[..nargs]) {
+            let lam: &Lambda = match clo {
+                Some(c) => &c.lambda,
+                None => &self.fns[fid as usize].methods[m as usize].lambda,
+            };
+            if lam.tier.borrow().iter().any(|s| s.key == key && s.caps == caps && s.epoch == epoch && matches!(s.state, TierState::Failed)) {
+                self.tier_failed = true;
+                return None;
+            }
+            coarse = Some(key);
+            key = crate::interp::arg_key_fine(&args[..nargs]);
+            if key == 0 {
+                return None;
+            }
+        }
         let state = {
             let lam: &Lambda = match clo {
                 Some(c) => &c.lambda,
@@ -1237,6 +1482,16 @@ impl Interp {
                         None => TierState::Failed,
                     };
                 }
+                // (a method that fails for one kind of struct fails for the others: stop looking)
+                if let (None, Some(c)) = (&r, coarse) {
+                    match tier.iter_mut().find(|s| s.key == c && s.caps == caps) {
+                        Some(s) => {
+                            s.epoch = epoch;
+                            s.state = TierState::Failed;
+                        }
+                        None => tier.push(TierSlot { key: c, caps, epoch, state: TierState::Failed }),
+                    }
+                }
                 r?
             }
         };
@@ -1270,11 +1525,10 @@ impl Interp {
             let k = ne.params[i];
             match a {
                 a @ Value::Arr(_) if k.is_array() && ne.owned[i] => {
-                    // hand over a unique reference (T0 copies on write the same way); keep one that
-                    // the caller wants back but the function does not hand back
+                    // hand over a reference (the function copies on write, as T0 does); keep one
+                    // that the caller wants back but the function does not hand back
                     let keep = i < 64 && out >> i & 1 != 0 && ne.inout >> i & 1 == 0;
-                    let Value::Arr(mut rc) = (if keep { a.clone() } else { std::mem::replace(a, Value::Nothing) }) else { unreachable!() };
-                    Rc::make_mut(&mut rc);
+                    let Value::Arr(rc) = (if keep { a.clone() } else { std::mem::replace(a, Value::Nothing) }) else { unreachable!() };
                     let data = arr_data_ptr(&rc);
                     let dims = rc.dims.clone();
                     words.push(Rc::into_raw(rc) as u64);
@@ -1302,33 +1556,51 @@ impl Interp {
         self.jit_ctx.err = 0;
         self.jit_ctx.final_ = 0;
         let ctx: *mut JitCtx = &mut *self.jit_ctx;
+        let depth = NATIVE_DEPTH.with(|d| d.replace(d.get() + 1));
+        if depth == 0 {
+            // SAFETY: this thread's flag
+            unsafe { *kinds_changed_at() = 0 };
+        }
         // SAFETY: `ne.entry` was compiled for exactly these argument kinds; borrowed arrays stay
         // alive (owned by `args`) for the duration of the call, owned ones were handed over.
         unsafe { (ne.entry)(ctx, words.as_ptr(), ret.as_mut_ptr()) };
+        NATIVE_DEPTH.with(|d| d.set(depth));
+        // (after the results are boxed, which takes references of their own)
+        let unpin = || {
+            if depth == 0 {
+                let pins = PINS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+                if !pins.is_empty() {
+                    PIN_GEN.with(|g| g.set(g.get() + 1));
+                }
+                drop(pins);
+            }
+        };
         self.native_words = words;
         self.jit_ctx.stack_limit = saved_limit;
         if self.jit_ctx.err != 0 {
             self.jit_ctx.err = 0;
-            if ne.inout & 1 != 0 {
+            if ne.inout & 1 != 0 && ne.params[0].is_array() {
                 let p = std::mem::replace(&mut self.jit_ctx.final_, 0) as *const Array;
                 assert!(!p.is_null(), "in-out native function raised without handing back its argument");
                 // SAFETY: native code handed over a reference to a live array.
                 args[0] = Value::Arr(unsafe { Rc::from_raw(p) });
             }
             let e = self.jit_ctx.error.take().unwrap_or_else(|| TuarError::new("native code failed", self.line));
+            unpin();
             return Err(Ctrl::Err(Box::new(e)));
         }
-        // SAFETY: native code returns arrays with a reference for the caller.
-        let take_arr = |p: u64| Value::Arr(unsafe { Rc::from_raw(p as *const Array) });
-        // SAFETY: native code returned a flattened value of kind `ne.ret` (references for us)
+        // SAFETY: native code returned a flattened value of kind `ne.ret`, then the final values of
+        // the in-out arguments (references for us)
         let v = unsafe { ne.ret.from_words(ret, true) };
         let mut at = ne.ret.words();
         for k in 0..ne.params.len().min(64) {
             if ne.inout >> k & 1 != 0 {
-                args[k] = take_arr(ret[at]);
+                // SAFETY: as above
+                args[k] = unsafe { ne.params[k].from_words(&ret[at..], true) };
                 at += ne.params[k].words();
             }
         }
+        unpin();
         Ok(v)
     }
 }

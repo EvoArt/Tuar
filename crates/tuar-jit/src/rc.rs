@@ -10,8 +10,10 @@
 //!   arguments, returns. A consumed value that is still live afterwards gets an `inc` first; an
 //!   owned value dies (`dec`) after its last use if that use does not consume it.
 //! - In-place updates need a unique buffer. When that is not known statically (the value may
-//!   come from a call, or another version of the buffer is still live), a `unique` check (copy
-//!   on write) goes first. Owned call arguments get the same check, so callees can trust them.
+//!   come from a call or a parameter, or another version of the buffer is still live), a `unique`
+//!   check (copy on write) goes first. An owned parameter holds a reference, not necessarily the
+//!   only one: the callee copies when it first writes, so a path that does not write copies
+//!   nothing. Builtins that update an argument in place (`push!`) get the check at the call.
 //! - Every instruction records what to release if it raises (`Inst::unwind`); in-out functions
 //!   hand the current value of their in-out argument back instead.
 use crate::build::Classes;
@@ -56,7 +58,11 @@ impl Set {
 /// of the in-out argument (needed if the instruction raises).
 fn inst_uses(inst: &Inst) -> Vec<V> {
     let mut u = inst.op.operands();
-    u.extend(inst.x0);
+    // (taking a call's final value cannot raise: it needs no in-out value to hand back, and its
+    // `x0`, the value the call consumed, must not be kept alive past the call)
+    if !matches!(inst.op, Op::Final(_) | Op::FinalAt(..)) {
+        u.extend(inst.x0);
+    }
     u
 }
 
@@ -108,8 +114,9 @@ fn live_out_of(f: &Func, live_in: &[Set], b: B) -> Set {
 pub struct Rc_<'a> {
     pub f: Func,
     pub tys: Vec<Ty>,
-    /// Owned-parameter mask of the callee of each call site (empty: all borrowed).
-    pub callee_owned: &'a dyn Fn(u32) -> Vec<bool>,
+    /// Owned-parameter mask of the callee of each call site (empty: all borrowed), and whether
+    /// the callee makes those arguments unique itself (compiled code) or needs them so (a builtin).
+    pub callee_owned: &'a dyn Fn(u32) -> (Vec<bool>, bool),
     pub owned_params: Vec<bool>,
     /// Constant arrays: kept alive by the constant pool, so borrowed.
     pub const_arrays: Set,
@@ -117,7 +124,7 @@ pub struct Rc_<'a> {
 
 /// Make reference counting explicit in a copy of `f` typed by `tys`.
 /// Returns the new function and the types of its values (new values appended).
-pub fn insert_rc(f: &Func, tys: &[Ty], params: &[Kind], callee_owned: &dyn Fn(u32) -> Vec<bool>) -> (Func, Vec<Ty>) {
+pub fn insert_rc(f: &Func, tys: &[Ty], params: &[Kind], callee_owned: &dyn Fn(u32) -> (Vec<bool>, bool)) -> (Func, Vec<Ty>) {
     let owned_params: Vec<bool> = params.iter().zip(&f.updated).map(|(k, u)| k.is_array() && *u).collect();
     let mut const_arrays = Set::new(f.nvals);
     for &b in &f.rpo {
@@ -167,7 +174,7 @@ impl<'a> Rc_<'a> {
     fn call_owned(&self, op: &Op) -> Vec<bool> {
         match op {
             Op::Call { site, args, .. } => {
-                let mut m = (self.callee_owned)(*site);
+                let mut m = (self.callee_owned)(*site).0;
                 m.resize(args.len(), false);
                 m
             }
@@ -245,16 +252,15 @@ impl<'a> Rc_<'a> {
     /// known to be unique there.
     fn insert_unique(&mut self) {
         let mut classes = Classes::of(&self.f);
-        // statically unique values: fresh buffers, owned parameters (unique by convention), and
-        // block parameters all of whose arguments are
+        // statically unique values: fresh buffers, and block parameters all of whose arguments
+        // are (not the function's own: a parameter may share its buffer with the caller's)
         let n = self.f.nvals as usize;
         let mut uniq = vec![false; n];
-        for (i, p) in self.f.blocks[0].params.iter().enumerate() {
-            uniq[*p as usize] = self.owned_params[i];
-        }
         for &b in &self.f.rpo {
-            for p in &self.f.blocks[b as usize].params {
-                uniq[*p as usize] = true;
+            if b != 0 {
+                for p in &self.f.blocks[b as usize].params {
+                    uniq[*p as usize] = true;
+                }
             }
             for inst in &self.f.blocks[b as usize].insts {
                 uniq[inst.dst as usize] = matches!(inst.op, Op::Fill(..) | Op::NewVec { .. } | Op::VecLit(_) | Op::SetIndex(..) | Op::SetElt(..) | Op::Unique(_));
@@ -290,7 +296,7 @@ impl<'a> Rc_<'a> {
                 // positions of operands that must be unique buffers
                 let positions: Vec<usize> = match &inst.op {
                     Op::SetIndex(..) | Op::SetElt(..) => vec![0],
-                    Op::Call { args, .. } => {
+                    Op::Call { args, site, .. } if !(self.callee_owned)(*site).1 => {
                         let own = self.call_owned(&inst.op);
                         (0..args.len()).filter(|i| own[*i] && self.is_array(args[*i])).collect()
                     }

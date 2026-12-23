@@ -263,7 +263,7 @@ fn input(lib: &Lib, types: &mut Types, k: Kind, x: &str, name: &str) -> String {
             format!("({t}){{{}}}", vals.join(", "))
         }
         // (not exported: `aot::kind_ser`)
-        Kind::Func(_) | Kind::Const(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) => "0".into(),
+        Kind::Func(_) | Kind::Const(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) | Kind::MatI | Kind::Rec(_) | Kind::MRef(_) => "0".into(),
     }
 }
 

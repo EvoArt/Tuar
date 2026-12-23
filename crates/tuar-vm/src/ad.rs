@@ -8,7 +8,7 @@
 use crate::host::uz;
 use crate::interp::{Ctrl, Interp, R};
 use crate::lower::Lambda;
-use crate::tier::{AdMode, Kind, NativeEntry};
+use crate::tier::{AdMode, Kind, NativeEntry, ad_kind};
 use crate::value::*;
 use std::rc::Rc;
 
@@ -176,8 +176,8 @@ fn lookup(it: &Interp, mode: AdMode, f: &Value, primal: &[Value]) -> Option<(Rc<
                 && h.mode == mode
                 && h.epoch == it.epoch
                 && h.kinds.len() == primal.len() + caps.len()
-                && primal.iter().chain(caps).zip(&h.kinds).all(|(a, k)| Kind::of(a) == Some(*k))
-                && h.globals.iter().zip(&h.gkinds).all(|(g, k)| Kind::of(&it.globals[*g as usize]) == Some(*k))
+                && primal.iter().chain(caps).zip(&h.kinds).all(|(a, k)| ad_kind(a) == Some(*k))
+                && h.globals.iter().zip(&h.gkinds).all(|(g, k)| ad_kind(&it.globals[*g as usize]) == Some(*k))
         })?;
         Some((hit.ne.clone(), hit.globals.clone()))
     })
@@ -185,8 +185,8 @@ fn lookup(it: &Interp, mode: AdMode, f: &Value, primal: &[Value]) -> Option<(Rc<
 
 fn remember(it: &Interp, mode: AdMode, f: &Value, primal: &[Value], ne: &Rc<NativeEntry>, globals: &[u32]) {
     let Some(key) = fkey(f) else { return };
-    let kinds: Option<Vec<Kind>> = primal.iter().chain(captures(f)).map(Kind::of).collect();
-    let gkinds: Option<Vec<Kind>> = globals.iter().map(|g| Kind::of(&it.globals[*g as usize])).collect();
+    let kinds: Option<Vec<Kind>> = primal.iter().chain(captures(f)).map(ad_kind).collect();
+    let gkinds: Option<Vec<Kind>> = globals.iter().map(|g| ad_kind(&it.globals[*g as usize])).collect();
     let (Some(kinds), Some(gkinds)) = (kinds, gkinds) else { return };
     HITS.with(|h| {
         let mut h = h.borrow_mut();
@@ -266,7 +266,7 @@ fn compile(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value
 
 /// Is this data one argument of derivative code (`AdArgs` takes named tuples apart as well)?
 fn passed_whole(v: &Value) -> bool {
-    Kind::of(v).is_some() && !matches!(v, Value::NamedTuple(_))
+    ad_kind(v).is_some() && !matches!(v, Value::NamedTuple(_))
 }
 
 /// The values of the globals derivative code reads, structs field by field (`AdArgs`).

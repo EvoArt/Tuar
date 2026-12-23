@@ -1,0 +1,62 @@
+# A callee copies an array it writes and does not own, when it writes it: the caller's stays as it was
+function mk()
+    function w(X, i)
+        X[1, i] = 99
+        X[1, i] + 0.0
+    end
+    w
+end
+function f!(Y, X, w)
+    s = 0.0
+    for i in 1:3
+        Y[1] = i
+        s += w(X, i)
+    end
+    s
+end
+named_w(X, i) = (X[1, i] = 99; X[1, i] + 0.0)
+function g!(Y, X)
+    s = 0.0
+    for i in 1:3
+        Y[1] = i
+        s += named_w(X, i)
+    end
+    s
+end
+w = mk()
+for r in 1:2
+    X = ones(Int, 2, 3); Y = zeros(Int, 2)
+    println(f!(Y, X, w), " ", X, " ", Y)
+    X = ones(Int, 2, 3); Y = zeros(Int, 2)
+    println(g!(Y, X), " ", X, " ", Y)
+end
+
+# a path that does not write copies nothing, and no reference is left behind by an in-out call
+# (the matrix is 800 kB)
+mutable struct D
+    focal::Int
+end
+function rate_f!(X, d, i)
+    if d.focal == i
+        X[1, i] = 7
+    end
+    0.5
+end
+acc1!(X, d, i) = rate_f!(X, d, i)
+g1(X, d) = acc1!(X, d, 1)
+g2(X, d) = rate_f!(X, d, 1)
+function h!(X, d, which)
+    s = 0.0
+    for k in 1:5
+        X[2, 1] = k
+        s += which == 1 ? g1(X, d) : which == 2 ? g2(X, d) : acc1!(X, d, 1)
+    end
+    s
+end
+X = ones(Int, 100, 1000)
+for d in (D(-1), D(1)), which in 1:3
+    h!(X, d, which)
+    v = h!(X, d, which)
+    println(which, " ", v, " ", X[1, 1], " ", d.focal == 1 || @allocated(h!(X, d, which)) < 10_000)
+    X[1, 1] = 1
+end

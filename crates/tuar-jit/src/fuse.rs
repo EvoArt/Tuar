@@ -39,7 +39,7 @@ pub fn enabled() -> bool {
 fn elt_of(k: Kind) -> Option<Kind> {
     match k {
         Kind::VecF | Kind::MatF => Some(Kind::Float),
-        Kind::VecI => Some(Kind::Int),
+        Kind::VecI | Kind::MatI => Some(Kind::Int),
         Kind::VecB => Some(Kind::Bool),
         _ => None,
     }
@@ -49,7 +49,7 @@ fn elt_of(k: Kind) -> Option<Kind> {
 fn rank(k: Kind) -> u8 {
     match k {
         Kind::VecF | Kind::VecI | Kind::VecB => 1,
-        Kind::MatF => 2,
+        Kind::MatF | Kind::MatI => 2,
         _ => 0,
     }
 }

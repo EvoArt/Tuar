@@ -25,6 +25,13 @@ pub fn build(it: &Interp, lam: &Lambda) -> IResult<Func> {
     build_with(it, lam, false)
 }
 
+/// A function with a vararg parameter, called with `nvar` arguments in it: those arguments are
+/// parameters of their own, made a tuple on entry. (A tuple's words are its elements' words, so
+/// callers pass the arguments as they are.)
+pub fn build_varargs(it: &Interp, lam: &Lambda, nvar: usize) -> IResult<Func> {
+    build_passing(it, lam, false, false, &[], &[], lam, Some(nvar))
+}
+
 /// A closure's captured values are parameters after its own. `data`: build for derivative code
 /// (`ad`), which takes the non-constant globals the function reads as data arguments after those
 /// (`Func::globals`). Otherwise functions reading such globals are not compiled.
@@ -53,8 +60,8 @@ const AD_BUILD: &[(&str, &str)] = &[
 /// function: which variables the call changes depends on it. Without `kinds` they are refused.
 pub fn build_for(it: &Interp, lam: &Lambda, data: bool, ad: bool, kinds: &[Kind]) -> IResult<Func> {
     match &lam.with {
-        Some((f, names)) => build_passing(it, f, data, ad, names, kinds, lam),
-        None => build_passing(it, lam, data, ad, &[], kinds, lam),
+        Some((f, names)) => build_passing(it, f, data, ad, names, kinds, lam, None),
+        None => build_passing(it, lam, data, ad, &[], kinds, lam, None),
     }
 }
 
@@ -65,9 +72,14 @@ pub fn passes_functions(kinds: &[Kind]) -> bool {
 
 /// `passed`: keyword arguments that are given, as parameters after the captured values. `outer`:
 /// the function `lam`'s body is compiled as (`Lambda::with`), which says what is in-out.
-fn build_passing(it: &Interp, lam: &Lambda, data: bool, ad: bool, passed: &[Sym], kinds: &[Kind], outer: &Lambda) -> IResult<Func> {
-    if lam.vararg {
+fn build_passing(it: &Interp, lam: &Lambda, data: bool, ad: bool, passed: &[Sym], kinds: &[Kind], outer: &Lambda, nvar: Option<usize>) -> IResult<Func> {
+    if lam.vararg && (nvar.is_none() || lam.nparams == 0) {
         return bail("varargs");
+    }
+    // (an in-out `!` function with varargs: only if the varargs are not in-out, so the in-out
+    // parameters are arguments at the same positions)
+    if lam.vararg && lam.inout && (lam.nparams > 64 || it.inout_mask_of_lambda(lam) >> (lam.nparams - 1) != 0) {
+        return bail("in-out varargs");
     }
     let mut b = Builder {
         it,
@@ -103,6 +115,17 @@ fn build_passing(it: &Interp, lam: &Lambda, data: bool, ad: bool, passed: &[Sym]
     let entry = b.new_block();
     b.seal(entry);
     for i in 0..lam.nparams {
+        if lam.vararg && i + 1 == lam.nparams {
+            let mut ps = Vec::new();
+            for _ in 0..nvar.unwrap_or(0) {
+                let p = b.new_val(None);
+                b.blocks[0].params.push(p);
+                ps.push(p);
+            }
+            let t = b.push(Op::MkTuple(ps));
+            b.write(i as u32, entry, t);
+            continue;
+        }
         let p = b.new_val(Some(lam.slot_names[i].clone()));
         b.blocks[0].params.push(p);
         b.write(i as u32, entry, p);
@@ -403,7 +426,7 @@ impl<'a> Builder<'a> {
                     // a type passed as a value (`floor(Int, x)`); type bindings are constants
                     (v @ Value::Type(_), _) => self.lit(Lit::Const(tuar_vm::tier::const_id(v))),
                     // (derivative code takes a struct or named tuple field by field, `tuar_vm::tier::AdArgs`)
-                    (v, _) if self.globals.is_some() && (tuar_vm::tier::Kind::of(v).is_some() || matches!(v, Value::Range(_)) || matches!(v, Value::Arr(a) if a.dims.len() == 2 && matches!(a.data, tuar_vm::value::ArrData::I64(_) | tuar_vm::value::ArrData::Bool(_))) || matches!(v, Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_)) || tuar_vm::tier::is_ragged(v)) => {
+                    (v, _) if self.globals.is_some() && (tuar_vm::tier::ad_kind(v).is_some() || matches!(v, Value::Range(_)) || matches!(v, Value::Arr(a) if a.dims.len() == 2 && matches!(a.data, tuar_vm::value::ArrData::I64(_) | tuar_vm::value::ArrData::Bool(_))) || matches!(v, Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_)) || tuar_vm::tier::is_ragged(v)) => {
                         let gs = self.globals.as_ref().unwrap();
                         match gs.iter().find(|(x, _)| *x == g as u32) {
                             Some((_, p)) => *p,
@@ -595,7 +618,7 @@ impl<'a> Builder<'a> {
                     self.calls_user = true;
                     let site = self.ncalls;
                     self.ncalls += 1;
-                    return Ok(Some(self.push(Op::CallVal { f: g, args: xs, site })));
+                    return Ok(Some(self.push(Op::CallVal { f: g, args: xs, site, inout: false })));
                 };
                 // `@SVector [x, y, ...]`
                 if let (Value::Func(fid), [Arg { node: Vect(xs), splat: false }]) = (&fv, &args[..]) {
@@ -629,12 +652,56 @@ impl<'a> Builder<'a> {
                 if !kw.is_empty() {
                     return bail("keyword arguments");
                 }
+                if args.iter().any(|a| a.splat) {
+                    return bail("splatted arguments");
+                }
                 // (`g`: the closure called, for its captured values)
                 let (fv, g) = match callee_value(self.it, f) {
                     Some(fv) => (fv, None),
                     None => match self.passed_function(f) {
                         Some((fv, g)) => (fv, Some(g)),
-                        None => return bail(format!("call of a non-constant function{}", self.callee_desc(f))),
+                        None if self.ad => return bail(format!("call of a non-constant function{}", self.callee_desc(f))),
+                        None => {
+                            // a closure in a variable (`p! = s.f; p!(x, ...)`): its in-out set is known once
+                            // its kind is (`comptime::specialise`), so every variable argument gets a final
+                            if !after.is_empty() {
+                                return bail("in-out call of a non-constant function on a field or element");
+                            }
+                            let mut slots: Vec<Option<u32>> = vec![None; args.len()];
+                            for p in places.iter().filter(|p| p.pos < 64) {
+                                let LValue::Local(s) = p.lv else { return bail("in-out call on a global") };
+                                if slots.contains(&Some(s)) {
+                                    return bail("a variable passed to two in-out arguments");
+                                }
+                                slots[p.pos as usize] = Some(s);
+                            }
+                            let Some(g) = self.emit(f, true)? else { return Ok(None) };
+                            let mut xs: Vec<V> = Vec::with_capacity(args.len());
+                            for (a, s) in args.iter().zip(&slots) {
+                                if s.is_none() {
+                                    let Some(x) = self.emit(&a.node, true)? else { return Ok(None) };
+                                    xs.push(x);
+                                } else {
+                                    xs.push(0);
+                                }
+                            }
+                            for (k, s) in slots.iter().enumerate() {
+                                if let Some(s) = s {
+                                    xs[k] = self.read(*s, self.cur);
+                                }
+                            }
+                            self.calls_user = true;
+                            let site = self.ncalls;
+                            self.ncalls += 1;
+                            let r = self.push(Op::CallVal { f: g, args: xs, site, inout: true });
+                            for (k, s) in slots.iter().enumerate() {
+                                if let Some(s) = s {
+                                    let fin = self.push(Op::FinalAt(r, k as u32));
+                                    self.write(*s, self.cur, fin);
+                                }
+                            }
+                            return Ok(Some(r));
+                        }
                     },
                 };
                 let mask = match &fv {
@@ -642,9 +709,6 @@ impl<'a> Builder<'a> {
                     Value::Closure(c) => c.lambda.inout_own,
                     _ => 1,
                 };
-                if args.iter().any(|a| a.splat) {
-                    return bail("splatted arguments");
-                }
                 if after.iter().any(|(k, _)| mask >> k & 1 != 0) {
                     return bail("in-out argument that is a field or element");
                 }
@@ -657,9 +721,7 @@ impl<'a> Builder<'a> {
                     }
                     slots[p.pos as usize] = Some(s);
                 }
-                if slots[0].is_none() && mask & 1 != 0 {
-                    return bail("in-out call whose first argument is not a variable");
-                }
+                // (a first argument that is not a variable: T0 drops its final value too)
                 // T0's order: the other arguments, then the in-out variables
                 let mut xs: Vec<V> = Vec::with_capacity(args.len());
                 for (a, s) in args.iter().zip(&slots) {
@@ -850,6 +912,90 @@ impl<'a> Builder<'a> {
                 self.push(Op::MkClosure(lam.clone(), xs))
             }
             TypeVal(t) => self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Type(Rc::new(t.clone()))))),
+            // `root.f.g[i] = v`, `root.f.g = v` through a mutable struct `root` (inference checks
+            // it is one): the runtime's own nested assignment (`#mpath_set`, `#mfield_set`)
+            SetPath { root, steps, op } => {
+                use tuar_vm::lower::{PathOp, PathRoot, PathStep};
+                let mut fields = Vec::with_capacity(steps.len());
+                for st in steps {
+                    let PathStep::Field(f) = st else { return bail("nested assignment through an index") };
+                    fields.push(Value::Sym(f.clone()));
+                }
+                let (name, v, mut rest) = match &**op {
+                    PathOp::Index { idx, val, broadcast: false } => {
+                        let Some(v) = self.emit(val, true)? else { return Ok(None) };
+                        let Some(iv) = self.emit_all(&idx.iter().collect::<Vec<_>>())? else { return Ok(None) };
+                        ("#mpath_set", v, std::iter::once(v).chain(iv).collect::<Vec<_>>())
+                    }
+                    PathOp::Field { field, val } => {
+                        let Some(v) = self.emit(val, true)? else { return Ok(None) };
+                        let f = self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Sym(field.clone()))));
+                        ("#mfield_set", v, vec![f, v])
+                    }
+                    // `f!(root.f.g, ...)`: the call, then its final value written back
+                    PathOp::Call { f, rest, kw, places, .. } if kw.is_empty() && !fields.is_empty() && !rest.iter().any(|a| a.splat) => {
+                        let Some(fv) = callee_value(self.it, f) else { return bail(format!("call of a non-constant function{}", self.callee_desc(f))) };
+                        let mask = match &fv {
+                            Value::Func(fid) => self.it.inout_mask_ro(*fid),
+                            _ => 1,
+                        };
+                        if mask & !1 != 0 && places.iter().any(|p| p.pos < 64 && p.pos > 0 && mask >> p.pos & 1 != 0) {
+                            return bail("in-out call on a field with other in-out arguments");
+                        }
+                        let Some(mut xs) = self.emit_all(&rest.iter().map(|a| &a.node).collect::<Vec<_>>())? else { return Ok(None) };
+                        let r = match root {
+                            PathRoot::Var(LValue::Local(s)) => self.read(*s, self.cur),
+                            PathRoot::Value(n, _) => {
+                                let Some(r) = self.emit(n, true)? else { return Ok(None) };
+                                r
+                            }
+                            PathRoot::Var(_) => return bail("nested assignment into a global"),
+                        };
+                        let mut place = r;
+                        for fld in &fields {
+                            let Value::Sym(fld) = fld else { unreachable!() };
+                            place = self.push(Op::GetField(place, fld.clone()));
+                        }
+                        xs.insert(0, place);
+                        let res = self.call(fv, xs, true)?;
+                        if mask & 1 != 0 {
+                            let fin = self.push(Op::Final(res));
+                            let Value::Sym(last) = fields.pop().unwrap() else { unreachable!() };
+                            let lf = self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Sym(last))));
+                            let path = self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Tuple(Rc::new(fields)))));
+                            let Some(fid) = self.it.builtin_id("#mfield_set") else { return bail("nested assignment") };
+                            self.call(Value::Func(fid), vec![r, path, lf, fin], false)?;
+                        }
+                        return Ok(Some(res));
+                    }
+                    _ => return bail("nested assignment other than `x.f[i] = v`, `x.f.g = v` or `f!(x.f, ...)`"),
+                };
+                let r = match root {
+                    PathRoot::Var(LValue::Local(s)) => self.read(*s, self.cur),
+                    PathRoot::Value(n, _) => {
+                        let Some(r) = self.emit(n, true)? else { return Ok(None) };
+                        r
+                    }
+                    PathRoot::Var(_) => return bail("nested assignment into a global"),
+                };
+                let path = self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Tuple(Rc::new(fields)))));
+                let Some(fid) = self.it.builtin_id(name) else { return bail("nested assignment") };
+                rest.splice(0..0, [r, path]);
+                self.call(Value::Func(fid), rest, false)?;
+                v
+            }
+            SetField { obj, field, val, .. } => {
+                if self.it.builtin_id("setproperty!").is_some_and(|g| !self.it.fns[g as usize].methods.is_empty()) {
+                    return bail("field assignment with `setproperty!` methods");
+                }
+                let Some(v) = self.emit(val, true)? else { return Ok(None) };
+                let Some(o) = self.emit(obj, true)? else { return Ok(None) };
+                let f = self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Sym(field.clone()))));
+                let path = self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Tuple(Rc::new(Vec::new())))));
+                let Some(fid) = self.it.builtin_id("#mfield_set") else { return bail("field assignment") };
+                self.call(Value::Func(fid), vec![o, path, f, v], false)?;
+                v
+            }
             other => return bail(format!("unsupported construct {}", node_name(other))),
         }))
     }
@@ -1474,6 +1620,25 @@ impl<'a> Builder<'a> {
 
     fn emit_andor(&mut self, a: &Node, b: &Node, is_and: bool, want: bool) -> IResult<Option<V>> {
         let Some(av) = self.emit(a, true)? else { return Ok(None) };
+        if !want {
+            // `c && f!(x)` as a statement: a conditional, its value unused (so the right side
+            // need not be a Bool)
+            let rhs = self.new_block();
+            let merge = self.new_block();
+            if is_and {
+                self.br(av, rhs, vec![], merge, vec![]);
+            } else {
+                self.br(av, merge, vec![], rhs, vec![]);
+            }
+            self.seal(rhs);
+            self.cur = rhs;
+            if self.emit_branch(b, false)?.is_some() {
+                self.jump(merge, vec![]);
+            }
+            self.seal(merge);
+            self.cur = merge;
+            return Ok(Some(self.nothing()));
+        }
         let rhs = self.new_block();
         let merge = self.new_block();
         if !want {
@@ -2257,7 +2422,7 @@ impl Classes {
                     Op::SetIndex(a, ..) | Op::SetElt(a, ..) | Op::TypeAssert(a, _) | Op::Unique(a) | Op::Part(a, _) => c.union(*a, inst.dst),
                     // a tuple shares its arrays' buffers
                     Op::MkTuple(xs) | Op::MkNamed(_, xs) | Op::MkClosure(_, xs) => xs.iter().for_each(|x| c.union(*x, inst.dst)),
-                    Op::Call { args, inout: true, .. } => {
+                    Op::Call { args, inout: true, .. } | Op::CallVal { args, inout: true, .. } => {
                         call_args.insert(inst.dst, args);
                     }
                     Op::Final(call) => {
@@ -2305,6 +2470,10 @@ pub fn updated_params(f: &Func) -> Vec<bool> {
                 Op::Call { args, inout: true, .. } => {
                     args_of.insert(inst.dst, args);
                     Some(args[0])
+                }
+                Op::CallVal { args, inout: true, .. } => {
+                    args_of.insert(inst.dst, args);
+                    None
                 }
                 Op::FinalAt(call, k) => args_of.get(call).map(|a| a[*k as usize]),
                 op => op.updates(),

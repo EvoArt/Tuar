@@ -131,7 +131,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
     let ga = match tuar_vm::tier::AdArgs::data(&gvals) {
         Ok(ga) => ga,
         Err(why) => {
-            let bad = f.globals.iter().find(|g| Kind::of(&it.globals[**g as usize]).is_none()).map_or(String::new(), |g| format!(" `{}`", it.global_names[*g as usize]));
+            let bad = f.globals.iter().find(|g| tuar_vm::tier::ad_kind(&it.globals[**g as usize]).is_none()).map_or(String::new(), |g| format!(" `{}`", it.global_names[*g as usize]));
             return bail(if why.is_empty() { format!("the global{bad} has a type the JIT does not support") } else { why });
         }
     };

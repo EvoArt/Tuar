@@ -155,6 +155,118 @@ pub extern "C" fn jit_unique(a: *const Array) -> *const Array {
     Rc::into_raw(rc)
 }
 
+/// How far back from an array pointer (`Rc::into_raw`) its strong count is, the weak count
+/// following it, if `Rc`'s layout is the one native code's inline uniqueness check assumes
+/// (checked once; `None`: always call `jit_unique`).
+pub fn rc_count_offset() -> Option<i32> {
+    static OFF: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let a = Rc::new(Array { dims: vec![0], data: ArrData::F64(Vec::new()) });
+        let p = Rc::as_ptr(&a) as *const usize;
+        // SAFETY: reads within the `Rc` allocation's header, which precedes the value
+        let at = |b: usize| unsafe { *p.sub(b) };
+        let off = std::mem::size_of::<usize>();
+        let ok1 = at(2) == 1 && at(1) == 1;
+        let b = a.clone();
+        let w = Rc::downgrade(&a);
+        let ok2 = at(2) == 2 && at(1) == 2;
+        drop((b, w));
+        (ok1 && ok2 && std::mem::align_of::<Array>() <= off).then_some(2 * off as i32)
+    })
+}
+
+/// `root.f.g[i...] = v` in place (`#mpath_set`) when every value on the path is held only there:
+/// 1 if done, 0 if the runtime's general assignment must run (it copies on write, converts,
+/// raises). `root` is a mutable struct; `path` packs the steps (`codegen::mpath_code`): their
+/// count in bits 60..63, then 14 bits per step, a field index and (bits 12..13) what holds the
+/// field (0: the mutable struct, 1: a struct, 2: a named tuple). `float`: `v` is a Float64's bits.
+pub extern "C" fn jit_mpath_fast(root: u64, path: u64, v: u64, float: u64, nidx: u64, i1: i64, i2: i64) -> u64 {
+    use tuar_vm::value::StructVal;
+    // SAFETY: native code passes a live mutable struct's `RefCell` pointer
+    let cell = unsafe { &*(root as *const std::cell::RefCell<StructVal>) };
+    let Ok(b) = cell.try_borrow() else { return 0 };
+    let n = (path >> 60) as usize;
+    let step = |s: usize| ((path >> (14 * s)) & 0xfff) as usize;
+    let Some(mut v_at) = b.fields.get(step(0)) else { return 0 };
+    for s in 1..n {
+        let holder = (path >> (14 * s + 12)) & 3;
+        v_at = match (holder, v_at) {
+            (1, Value::Struct(sv)) if Rc::strong_count(sv) == 1 => match sv.fields.get(step(s)) {
+                Some(x) => x,
+                None => return 0,
+            },
+            (2, Value::NamedTuple(nt)) if Rc::strong_count(nt) == 1 => match nt.1.get(step(s)) {
+                Some(x) => x,
+                None => return 0,
+            },
+            _ => return 0,
+        };
+    }
+    let Value::Arr(a) = v_at else { return 0 };
+    if Rc::strong_count(a) != 1 || Rc::weak_count(a) != 0 {
+        return 0;
+    }
+    let lin = match (nidx, &a.dims[..]) {
+        (1, [d]) if i1 >= 1 && i1 as usize <= *d => i1 as usize - 1,
+        (2, [d1, d2]) if i1 >= 1 && i1 as usize <= *d1 && i2 >= 1 && i2 as usize <= *d2 => (i2 as usize - 1) * d1 + i1 as usize - 1,
+        _ => return 0,
+    };
+    let p = arr_data_ptr(a);
+    // SAFETY: `lin` is in bounds and the buffer is held only by this array, held only here
+    // (native code writes unique buffers through their data pointer in the same way)
+    match (&a.data, float != 0) {
+        (ArrData::F64(_), true) => unsafe { *(p as *mut f64).add(lin) = f64::from_bits(v) },
+        (ArrData::I64(_), false) => unsafe { *(p as *mut i64).add(lin) = v as i64 },
+        _ => return 0,
+    }
+    1
+}
+
+/// Does the place `path` (as `jit_mpath_fast`'s, every step a field) inside mutable struct
+/// `root` hold the value `#mfield_set` would write (the last of the call's arguments, as in
+/// `jit_call_rt`)? 1: it does, so the assignment changes nothing.
+pub extern "C" fn jit_mfield_same(root: u64, path: u64, d: *const RtDesc, words: *const u64) -> u64 {
+    use tuar_vm::value::StructVal;
+    thread_local!(static BUF: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) });
+    // SAFETY: native code passes a live mutable struct's `RefCell` pointer, the call site's
+    // descriptor and the words of its arguments
+    let (cell, d) = unsafe { (&*(root as *const std::cell::RefCell<StructVal>), &*d) };
+    if d.pending.is_some() || d.args.len() != 4 {
+        return 0;
+    }
+    let Ok(b) = cell.try_borrow() else { return 0 };
+    let n = (path >> 60) as usize;
+    let step = |s: usize| ((path >> (14 * s)) & 0xfff) as usize;
+    let Some(mut v_at) = b.fields.get(step(0)) else { return 0 };
+    for s in 1..n {
+        let holder = (path >> (14 * s + 12)) & 3;
+        v_at = match (holder, v_at) {
+            (1, Value::Struct(sv)) => match sv.fields.get(step(s)) {
+                Some(x) => x,
+                None => return 0,
+            },
+            (2, Value::NamedTuple(nt)) => match nt.1.get(step(s)) {
+                Some(x) => x,
+                None => return 0,
+            },
+            _ => return 0,
+        };
+    }
+    let k = d.args[3];
+    if !tuar_vm::tier::kinds_hold() && !fits(k, v_at) {
+        return 0;
+    }
+    let off: usize = d.args[..3].iter().map(|k| k.words()).sum();
+    BUF.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        buf.clear();
+        k.push_words(v_at, &mut buf);
+        // SAFETY: native code stored `k.words()` words for the value after the other arguments
+        let new = unsafe { std::slice::from_raw_parts(words.add(off), k.words()) };
+        (buf.len() == new.len() && buf[..] == *new) as u64
+    })
+}
+
 /// Address of the first element.
 pub extern "C" fn jit_data(a: *const Array) -> u64 {
     // SAFETY: `a` is a live array pointer.
@@ -277,6 +389,42 @@ fn unbox(v: Value, k: Kind, out: *mut u64) -> Result<(), Value> {
                 off += k.words();
             }
         }
+        (Kind::Func(_) | Kind::Const(_), v) => {
+            if !fits(k, &v) {
+                return Err(v);
+            }
+        }
+        (Kind::Rec(_), v @ Value::Struct(_)) => {
+            if !fits(k, &v) {
+                return Err(v);
+            }
+            let Value::Struct(s) = &v else { unreachable!() };
+            put(0, Rc::as_ptr(s) as u64);
+            // (native code holds it unreferenced: keep it alive until the outermost call returns)
+            tuar_vm::tier::pin(v);
+        }
+        (Kind::Closure(_), v @ Value::Closure(_)) => {
+            if !fits(k, &v) {
+                return Err(v);
+            }
+            let Value::Closure(c) = &v else { unreachable!() };
+            let xs: Vec<Value> = c.captures.to_vec();
+            let mut off = 0;
+            for (k, x) in k.elts().unwrap().iter().zip(xs) {
+                // SAFETY: the field's words lie within the value's
+                unbox(x, *k, unsafe { out.add(off) })?;
+                off += k.words();
+            }
+        }
+        (Kind::MRef(_), v @ Value::MStruct(_)) => {
+            if !fits(k, &v) {
+                return Err(v);
+            }
+            let Value::MStruct(m) = &v else { unreachable!() };
+            put(0, Rc::as_ptr(m) as u64);
+            // (native code holds it unreferenced: keep it alive until the outermost call returns)
+            tuar_vm::tier::pin(v);
+        }
         (Kind::SArr(_), Value::SArr(a)) if Kind::of(&Value::SArr(a.clone())) == Some(k) => {
             let mut ws = Vec::with_capacity(k.words());
             k.push_words(&Value::SArr(a), &mut ws);
@@ -287,11 +435,11 @@ fn unbox(v: Value, k: Kind, out: *mut u64) -> Result<(), Value> {
         (Kind::Bool, Value::Bool(b)) => put(0, b as u64),
         (Kind::Int, Value::Int(i)) => put(0, i as u64),
         (Kind::Float, Value::Float(x)) => put(0, x.to_bits()),
-        (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF, Value::Arr(mut a)) => {
+        (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI, Value::Arr(mut a)) => {
             // T0 makes some empty results `Vector{Any}`; compiled code has a concrete type
             if a.len() == 0 && matches!(a.data, ArrData::Any(_)) {
                 let data = match k {
-                    Kind::VecI => ArrData::I64(Vec::new()),
+                    Kind::VecI | Kind::MatI => ArrData::I64(Vec::new()),
                     Kind::VecB => ArrData::Bool(Vec::new()),
                     _ => ArrData::F64(Vec::new()),
                 };
@@ -322,11 +470,210 @@ fn fits(k: Kind, v: &Value) -> bool {
             let (ns, es) = tuar_vm::tier::ntuple_parts(id);
             *ns == nt.0[..] && es.iter().zip(nt.1.iter()).all(|(k, x)| fits(*k, x))
         }
-        (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF, Value::Arr(a)) => (a.len() == 0 && matches!(a.data, ArrData::Any(_))) || Kind::of(v) == Some(k),
+        (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI, Value::Arr(a)) => (a.len() == 0 && matches!(a.data, ArrData::Any(_))) || Kind::of(v) == Some(k),
         (Kind::Struct(def), Value::Struct(st)) => st.def == def,
-        (Kind::SArr(_), Value::SArr(_)) => Kind::of(v) == Some(k),
+        (Kind::Rec(id), Value::Struct(st)) => {
+            let (def, fs) = tuar_vm::tier::rec_parts(id);
+            st.def == def && fs.len() == st.fields.len() && fs.iter().zip(st.fields.iter()).all(|(k, x)| *k == tuar_vm::tier::DROPPED || fits(*k, x))
+        }
+        (Kind::SArr(_), Value::SArr(_)) | (Kind::MRef(_), Value::MStruct(_)) | (Kind::Closure(_), Value::Closure(_)) | (Kind::Const(_), _) => Kind::of(v) == Some(k),
+        (Kind::Func(f), Value::Func(g)) => f == *g,
         (Kind::Nothing, Value::Nothing) | (Kind::Bool, Value::Bool(_)) | (Kind::Int, Value::Int(_)) | (Kind::Float, Value::Float(_)) => true,
         _ => false,
+    }
+}
+
+/// How a field read writes a value of some kind as words, worked out when the read is compiled.
+pub enum Plan {
+    /// A known function, symbol, type or `nothing`: no words.
+    Unit,
+    Int,
+    Float,
+    Bool,
+    /// An array of this many dimensions with elements of kind Float, Int or Bool.
+    Arr(Kind, usize),
+    Rec,
+    MRef,
+    /// The elements of a tuple, named tuple or closure (its captured values).
+    Seq(Holder, Vec<Plan>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Holder {
+    Tuple,
+    Named,
+    Closure,
+}
+
+pub fn holder(k: Kind) -> Option<Holder> {
+    match k {
+        Kind::Tuple(_) => Some(Holder::Tuple),
+        Kind::NTuple(_) => Some(Holder::Named),
+        Kind::Closure(_) => Some(Holder::Closure),
+        _ => None,
+    }
+}
+
+impl Plan {
+    /// (`None`: left to `unbox`)
+    fn of(k: Kind) -> Option<Plan> {
+        Some(match k {
+            Kind::Nothing | Kind::Func(_) | Kind::Const(_) => Plan::Unit,
+            Kind::Int => Plan::Int,
+            Kind::Float => Plan::Float,
+            Kind::Bool => Plan::Bool,
+            Kind::VecF => Plan::Arr(Kind::Float, 1),
+            Kind::VecI => Plan::Arr(Kind::Int, 1),
+            Kind::VecB => Plan::Arr(Kind::Bool, 1),
+            Kind::MatF => Plan::Arr(Kind::Float, 2),
+            Kind::MatI => Plan::Arr(Kind::Int, 2),
+            Kind::Rec(_) => Plan::Rec,
+            Kind::MRef(_) => Plan::MRef,
+            Kind::Tuple(_) | Kind::NTuple(_) | Kind::Closure(_) => Plan::Seq(holder(k)?, k.elts()?.iter().map(|k| Plan::of(*k)).collect::<Option<_>>()?),
+            Kind::Struct(_) | Kind::SArr(_) => return None,
+        })
+    }
+
+    /// Is `v` laid out as this plan reads it? (That its kind is the expected one is known: what
+    /// may still differ is an empty array of another element type, which `unbox` converts.)
+    fn reads(&self, v: &Value) -> bool {
+        match (self, v) {
+            (Plan::Unit, _) | (Plan::Int, Value::Int(_)) | (Plan::Float, Value::Float(_)) | (Plan::Bool, Value::Bool(_)) | (Plan::Rec, Value::Struct(_)) | (Plan::MRef, Value::MStruct(_)) => true,
+            (Plan::Arr(e, n), Value::Arr(a)) => a.dims.len() == *n && matches!((e, &a.data), (Kind::Float, ArrData::F64(_)) | (Kind::Int, ArrData::I64(_)) | (Kind::Bool, ArrData::Bool(_))),
+            (Plan::Seq(_, ps), v) => parts_of(v).is_some_and(|xs| xs.len() == ps.len() && ps.iter().zip(xs).all(|(p, x)| p.reads(x))),
+            _ => false,
+        }
+    }
+
+    /// Write the words of `v` (`reads`) at `out`, with a reference to each array; how many.
+    ///
+    /// # Safety
+    /// `out` has room for the words of the plan's kind.
+    unsafe fn write(&self, v: &Value, out: *mut u64) -> usize {
+        // SAFETY: (caller)
+        unsafe {
+            match (self, v) {
+                (Plan::Int, Value::Int(i)) => *out = *i as u64,
+                (Plan::Float, Value::Float(x)) => *out = x.to_bits(),
+                (Plan::Bool, Value::Bool(b)) => *out = *b as u64,
+                (Plan::Arr(_, n), Value::Arr(a)) => {
+                    *out.add(1) = arr_data_ptr(a);
+                    for (i, d) in a.dims.iter().enumerate() {
+                        *out.add(2 + i) = *d as u64;
+                    }
+                    *out = Rc::into_raw(a.clone()) as u64;
+                    return 2 + n;
+                }
+                // (native code holds these unreferenced: kept alive until the outermost call returns)
+                (Plan::Rec, Value::Struct(s)) => {
+                    *out = Rc::as_ptr(s) as u64;
+                    tuar_vm::tier::pin(v.clone());
+                }
+                (Plan::MRef, Value::MStruct(m)) => {
+                    *out = Rc::as_ptr(m) as u64;
+                    tuar_vm::tier::pin(v.clone());
+                }
+                (Plan::Seq(_, ps), v) => {
+                    let mut off = 0;
+                    for (p, x) in ps.iter().zip(parts_of(v).unwrap_or(&[])) {
+                        off += p.write(x, out.add(off));
+                    }
+                    return off;
+                }
+                _ => return 0,
+            }
+        }
+        1
+    }
+}
+
+/// The elements of a tuple or named tuple, a closure's captured values.
+fn parts_of(v: &Value) -> Option<&[Value]> {
+    match v {
+        Value::Tuple(t) => Some(&t[..]),
+        Value::NamedTuple(nt) => Some(&nt.1[..]),
+        Value::Closure(c) => Some(&c.captures[..]),
+        _ => None,
+    }
+}
+
+/// A read of a field (or of one element of the tuple in it) of a struct held by reference.
+pub struct FieldPlan {
+    /// The struct is mutable (`Kind::MRef`), or not (`Kind::Rec`).
+    pub mutable: bool,
+    def: u32,
+    pub field: usize,
+    /// The field's kind.
+    pub kind: Kind,
+    pub part: Option<u32>,
+    /// `None`: always by `unbox`.
+    pub plan: Option<Plan>,
+    /// The struct this read gave last and the pin count then (`tier::pin_gen_at`): while that is
+    /// the count, it is still pinned.
+    pub pinned: std::cell::Cell<[u64; 2]>,
+}
+
+impl FieldPlan {
+    pub fn new(mutable: bool, def: u32, field: usize, kind: Kind, part: Option<u32>) -> FieldPlan {
+        let k = match part {
+            Some(j) => kind.elts().and_then(|es| es.get(j as usize).copied()),
+            None => Some(kind),
+        };
+        FieldPlan { mutable, def, field, kind, part, plan: k.and_then(Plan::of), pinned: std::cell::Cell::new([0, 0]) }
+    }
+}
+
+/// `x.f`, or element `part` of it, of a struct held by reference: its words at `out`, with a
+/// reference to each array in it. Raises if the field no longer holds a value of the kind the code
+/// was compiled for (an untyped field given a value of another type since).
+pub extern "C" fn jit_field(c: *mut JitCtx, site: u64, p: u64, plan: *const FieldPlan, out: *mut u64) {
+    use tuar_vm::value::StructVal;
+    // SAFETY: the plan made for this read; `p` is a live struct (an argument, or pinned)
+    let pl = unsafe { &*plan };
+    let borrowed;
+    let fields: &[Value] = if pl.mutable {
+        match unsafe { &*(p as *const std::cell::RefCell<StructVal>) }.try_borrow() {
+            Ok(s) => {
+                borrowed = s;
+                &borrowed.fields
+            }
+            Err(_) => {
+                ctx(c).raise(site as u32, "a mutable struct is being changed while compiled code reads it".into());
+                return;
+            }
+        }
+    } else {
+        unsafe { &(*(p as *const StructVal)).fields }
+    };
+    let whole = &fields[pl.field];
+    if let (Some(plan), true) = (&pl.plan, tuar_vm::tier::kinds_hold()) {
+        let v = match pl.part {
+            Some(j) => parts_of(whole).and_then(|xs| xs.get(j as usize)),
+            None => Some(whole),
+        };
+        if let Some(v) = v.filter(|v| plan.reads(v)) {
+            // SAFETY: native code reserved the words of the kind the plan was made from
+            unsafe { plan.write(v, out) };
+            if let Plan::Rec | Plan::MRef = plan {
+                pl.pinned.set(unsafe { [*out, *tuar_vm::tier::pin_gen_at()] });
+            }
+            return;
+        }
+    }
+    let r = match pl.part {
+        Some(j) if fits(pl.kind, whole) => {
+            let k = pl.kind.elts().expect("tuple-like field")[j as usize];
+            unbox(parts_of(whole).expect("tuple-like field")[j as usize].clone(), k, out)
+        }
+        Some(_) => Err(whole.clone()),
+        None => unbox(whole.clone(), pl.kind, out),
+    };
+    if let Err(v) = r {
+        // SAFETY: the context's interpreter is live while native code runs
+        let it = unsafe { &*(*c).interp };
+        let d = &it.types.structs[pl.def as usize];
+        let msg = format!("field `{}` of a `{}` now holds a {}, not the {} compiled code was made for", d.fields[pl.field], d.name, it.type_name_of(&v), pl.kind.name());
+        ctx(c).raise(site as u32, msg);
     }
 }
 
@@ -428,6 +775,9 @@ pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
         ("jit_set_final", jit_set_final as *const u8, "ii", ""),
         ("jit_drop_final", jit_drop_final as *const u8, "i", ""),
         ("jit_call_rt", jit_call_rt as *const u8, "iiiii", ""),
+        ("jit_mpath_fast", jit_mpath_fast as *const u8, "iiiiiii", "i"),
+        ("jit_mfield_same", jit_mfield_same as *const u8, "iiii", "i"),
+        ("jit_field", jit_field as *const u8, "iiiii", ""),
         ("jit_tape_grow_f", jit_tape_grow_f as *const u8, "i", ""),
         ("jit_tape_grow_i", jit_tape_grow_i as *const u8, "i", ""),
     ]

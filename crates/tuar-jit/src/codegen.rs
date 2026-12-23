@@ -45,9 +45,10 @@ fn kind_types(k: Kind) -> Vec<Type> {
         Kind::Int => vec![types::I64],
         Kind::Float => vec![types::F64],
         Kind::VecF | Kind::VecI | Kind::VecB => vec![types::I64; 3],
-        Kind::MatF => vec![types::I64; 4],
+        Kind::MatF | Kind::MatI => vec![types::I64; 4],
         Kind::Struct(def) => tuar_vm::tier::struct_layout(def).expect("struct layout").iter().flat_map(|f| kind_types(*f)).collect(),
         Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) => k.elts().unwrap().iter().flat_map(|e| kind_types(*e)).collect(),
+        Kind::Rec(_) | Kind::MRef(_) => vec![types::I64],
     }
 }
 
@@ -94,7 +95,7 @@ pub fn entry_sig(m: &dyn Module) -> Signature {
 /// Cranelift type of an array kind's elements.
 fn elt_type(k: Kind) -> Type {
     match k {
-        Kind::VecI => types::I64,
+        Kind::VecI | Kind::MatI => types::I64,
         Kind::VecB => types::I8,
         _ => types::F64,
     }
@@ -569,7 +570,8 @@ impl<'a, 'b> Gen<'a, 'b> {
             let ctx = self.ctx;
             self.call_helper("jit_drop_final", &[ctx]);
         }
-        if let Some(x) = u.set_final {
+        // (only an array goes back: any other in-out argument is the value passed in)
+        if let Some(x) = u.set_final.filter(|x| self.kind(*x).is_array()) {
             let rc = self.vals[x as usize][0];
             if u.final_inc {
                 self.call_helper("jit_inc", &[rc]);
@@ -610,7 +612,7 @@ impl<'a, 'b> Gen<'a, 'b> {
         let off: usize = elts[..i].iter().map(|k| k.words()).sum();
         let ws = self.vals[t as usize][off..off + e.words()].to_vec();
         for w in e.ref_words() {
-            self.call_helper("jit_inc", &[ws[w]]);
+            self.inc(ws[w]);
         }
         Ok(ws)
     }
@@ -698,13 +700,63 @@ impl<'a, 'b> Gen<'a, 'b> {
                 out
             }
             Op::Part(t, i) => self.part(*t, *i as usize)?,
+            Op::GetField(o, field) | Op::FieldPart(o, field, _) if matches!(self.kind(*o), Kind::MRef(_) | Kind::Rec(_)) => {
+                // a field of a struct held by reference (`rt::jit_field`)
+                let (def, fs) = match self.kind(*o) {
+                    Kind::MRef(id) => tuar_vm::tier::mref_parts(id),
+                    Kind::Rec(id) => tuar_vm::tier::rec_parts(id),
+                    _ => unreachable!(),
+                };
+                let i = self.it_fields(def).iter().position(|f| f == field).ok_or_else(|| Bail("field".into()))?;
+                let part = if let Op::FieldPart(_, _, j) = op { Some(*j) } else { None };
+                let k = match part {
+                    Some(j) => *fs[i].elts().and_then(|es| es.get(j as usize).copied()).as_ref().ok_or_else(|| Bail("element of a field".into()))?,
+                    None => fs[i],
+                };
+                let plan = crate::rt::FieldPlan::new(matches!(self.kind(*o), Kind::MRef(_)), def, i, fs[i], part);
+                // (never freed, like the code)
+                let plan: &'static crate::rt::FieldPlan = Box::leak(Box::new(plan));
+                let p = self.vals[*o as usize][0];
+                // read here when nothing stands in the way, else by the call
+                let cold = self.b.create_block();
+                let cont = self.b.create_block();
+                self.b.set_cold_block(cold);
+                let outs: Vec<Cv> = kind_types(k).into_iter().map(|t| self.b.append_block_param(cont, t)).collect();
+                if let Some(ws) = self.inline_field(p, plan, cold) {
+                    let args: Vec<BlockArg> = ws.into_iter().map(BlockArg::Value).collect();
+                    self.b.ins().jump(cont, &args);
+                } else {
+                    self.b.ins().jump(cold, &[]);
+                }
+                self.b.switch_to_block(cold);
+                let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (8 * k.words().max(1)) as u32, 3));
+                let outp = self.b.ins().stack_addr(types::I64, ss, 0);
+                let (ctx, site) = (self.ctx, self.site());
+                let pv = self.iconst(plan as *const crate::rt::FieldPlan as i64);
+                self.call_helper("jit_field", &[ctx, site, p, pv, outp]);
+                self.check_err(false);
+                let mut out = Vec::new();
+                for (j, t) in kind_types(k).into_iter().enumerate() {
+                    out.push(if t == types::I8 {
+                        let w = self.b.ins().stack_load(types::I64, types::I64, ss, 8 * j as i32);
+                        self.b.ins().ireduce(types::I8, w)
+                    } else {
+                        self.b.ins().stack_load(types::I64, t, ss, 8 * j as i32)
+                    });
+                }
+                let args: Vec<BlockArg> = out.into_iter().map(BlockArg::Value).collect();
+                self.b.ins().jump(cont, &args);
+                self.b.switch_to_block(cont);
+                outs
+            }
+            Op::FieldPart(..) => return Err(Bail("field access".into())),
             Op::GetField(o, field) => {
                 let Kind::Struct(def) = self.kind(*o) else { return Err(Bail("field access".into())) };
                 let i = self.it_fields(def).iter().position(|f| f == field).ok_or_else(|| Bail("field".into()))?;
                 // one word per field
                 vec![self.vals[*o as usize][i]]
             }
-            Op::Call { args, site, inout, .. } => {
+            Op::Call { args, site, inout, name, .. } => {
                 let kinds: Vec<Kind> = args.iter().map(|a| self.kind(*a)).collect();
                 let flat: Vec<Cv> = args.iter().flat_map(|a| self.vals[*a as usize].clone()).collect();
                 match self.spec.t.targets[*site as usize].ok_or_else(|| Bail("unresolved call".into()))? {
@@ -749,7 +801,11 @@ impl<'a, 'b> Gen<'a, 'b> {
                         vec![r]
                     }
                     Target::Intr(i) => self.emit_intr(i, &kinds, &flat)?,
-                    Target::Rt(fid) => self.emit_rt(RtFn::Builtin(fid), args, dst, *inout),
+                    Target::Rt(fid) => match (*inout, self.mpath_code(name, args, dst), self.mfield_code(name, args, dst)) {
+                        (false, Some((code, float)), _) => self.emit_mpath(fid, args, dst, code, float),
+                        (false, None, Some(code)) => self.emit_mfield(fid, args, dst, code),
+                        _ => self.emit_rt(RtFn::Builtin(fid), args, dst, *inout),
+                    },
                     Target::User { fid, m } => {
                         let sid = *self.map.get(&(fid, m, kinds)).ok_or_else(|| Bail("callee not inferred".into()))?;
                         let callee = &self.specs[sid];
@@ -881,29 +937,52 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let arr = self.new_array(rc, &[n]);
                 for (i, x) in xs.iter().enumerate() {
                     let v = self.val(*x);
-                    let stored = if k == Kind::VecI { v } else { self.to_f64(self.kind(*x), v) };
+                    let stored = if matches!(k, Kind::VecI | Kind::MatI) { v } else { self.to_f64(self.kind(*x), v) };
                     self.b.ins().store(MemFlagsData::trusted(), stored, arr[1], 8 * i as i32);
                 }
                 arr
             }
             Op::Inc(a) => {
                 for rc in self.refs(*a) {
-                    self.call_helper("jit_inc", &[rc]);
+                    self.inc(rc);
                 }
                 vec![]
             }
             Op::Dec(a) => {
                 for rc in self.refs(*a) {
-                    self.call_helper("jit_dec", &[rc]);
+                    self.dec(rc);
                 }
                 vec![]
             }
             Op::Unique(a) => {
                 let mut arr = self.vals[*a as usize].clone();
+                let Some(off) = crate::rt::rc_count_offset() else {
+                    let rc = self.call_helper("jit_unique", &[arr[0]])[0];
+                    let data = self.call_helper("jit_data", &[rc])[0];
+                    arr[0] = rc;
+                    arr[1] = data;
+                    return Ok(arr);
+                };
+                // inline: the only reference (strong and weak counts 1) is used as it is
+                let fl = MemFlagsData::trusted();
+                let s = self.b.ins().load(types::I64, fl, arr[0], -off);
+                let w = self.b.ins().load(types::I64, fl, arr[0], 8 - off);
+                let s1 = self.b.ins().bxor_imm_u(s, 1);
+                let w1 = self.b.ins().bxor_imm_u(w, 1);
+                let shared = self.b.ins().bor(s1, w1);
+                let cold = self.b.create_block();
+                let cont = self.b.create_block();
+                let rp = self.b.append_block_param(cont, types::I64);
+                let dp = self.b.append_block_param(cont, types::I64);
+                self.b.set_cold_block(cold);
+                self.b.ins().brif(shared, cold, &[], cont, &[BlockArg::Value(arr[0]), BlockArg::Value(arr[1])]);
+                self.b.switch_to_block(cold);
                 let rc = self.call_helper("jit_unique", &[arr[0]])[0];
                 let data = self.call_helper("jit_data", &[rc])[0];
-                arr[0] = rc;
-                arr[1] = data;
+                self.b.ins().jump(cont, &[BlockArg::Value(rc), BlockArg::Value(data)]);
+                self.b.switch_to_block(cont);
+                arr[0] = rp;
+                arr[1] = dp;
                 arr
             }
             Op::Push(a) => {
@@ -1027,6 +1106,295 @@ impl<'a, 'b> Gen<'a, 'b> {
         res
     }
 
+    /// `#mpath_set(root, path, v, i...)` that `jit_mpath_fast` can do: its packed path, and
+    /// whether the array holds Float64 (`v` is converted to it).
+    fn mpath_code(&self, name: &str, args: &[V], dst: V) -> Option<(i64, bool)> {
+        if name != "#mpath_set" || !(4..=5).contains(&args.len()) || self.kind(dst).words() != 0 {
+            return None;
+        }
+        let Some(Lit::Const(pid)) = self.consts[args[1] as usize] else { return None };
+        let Value::Tuple(fs) = tuar_vm::tier::const_value(pid) else { return None };
+        let (code, k) = self.pack_path(self.kind(args[0]), &fs)?;
+        let nidx = args.len() - 3;
+        let vk = self.kind(args[2]);
+        let float = match (k, nidx) {
+            (Kind::VecF, 1) | (Kind::MatF, 2) => true,
+            (Kind::VecI, 1) | (Kind::MatI, 2) => false,
+            _ => return None,
+        };
+        let ok_val = matches!((float, vk), (true, Kind::Float | Kind::Int | Kind::Bool) | (false, Kind::Int | Kind::Bool));
+        let ok_idx = args[3..].iter().all(|a| self.kind(*a) == Kind::Int);
+        (ok_val && ok_idx).then_some((code, float))
+    }
+
+    /// The fields `fs` (symbols) inside mutable struct kind `root`, packed for `jit_mpath_fast`
+    /// and `jit_mfield_same`, and the kind of the place they lead to.
+    fn pack_path(&self, root: Kind, fs: &[Value]) -> Option<(i64, Kind)> {
+        if fs.is_empty() || fs.len() > 4 {
+            return None;
+        }
+        let mut k = root;
+        let mut code: i64 = (fs.len() as i64) << 60;
+        for (s, f) in fs.iter().enumerate() {
+            let Value::Sym(f) = f else { return None };
+            let (holder, names, kinds): (i64, Vec<Sym>, std::rc::Rc<[Kind]>) = match k {
+                Kind::MRef(_) if s == 0 => {
+                    let (def, ks) = crate::infer::struct_parts(k)?;
+                    (0, self.fields[def as usize].clone(), ks)
+                }
+                Kind::Rec(_) => {
+                    let (def, ks) = crate::infer::struct_parts(k)?;
+                    (1, self.fields[def as usize].clone(), ks)
+                }
+                Kind::NTuple(id) => {
+                    let (ns, ks) = tuar_vm::tier::ntuple_parts(id);
+                    (2, ns.to_vec(), ks)
+                }
+                _ => return None,
+            };
+            let j = names.iter().position(|x| x == f)?;
+            if j >= 0x1000 || kinds[j] == tuar_vm::tier::DROPPED {
+                return None;
+            }
+            code |= ((j as i64) | holder << 12) << (14 * s);
+            k = kinds[j];
+        }
+        Some((code, k))
+    }
+
+    /// `#mfield_set(root, path, f, v)`: its packed path, if `jit_mfield_same` can look at it.
+    fn mfield_code(&self, name: &str, args: &[V], dst: V) -> Option<i64> {
+        if name != "#mfield_set" || args.len() != 4 || self.kind(dst).words() != 0 {
+            return None;
+        }
+        let Some(Lit::Const(pid)) = self.consts[args[1] as usize] else { return None };
+        let Value::Tuple(fs) = tuar_vm::tier::const_value(pid) else { return None };
+        let Some(Lit::Const(fid)) = self.consts[args[2] as usize] else { return None };
+        let f @ Value::Sym(_) = tuar_vm::tier::const_value(fid) else { return None };
+        let mut all = fs.to_vec();
+        all.push(f);
+        let (code, k) = self.pack_path(self.kind(args[0]), &all)?;
+        (k == self.kind(args[3])).then_some(code)
+    }
+
+    /// `#mfield_set` that does nothing when the field already holds the value (an in-out call's
+    /// final value written back, `f!(x.f, ...)`): only a different value goes to the runtime.
+    fn emit_mfield(&mut self, fid: u32, args: &[V], dst: V, code: i64) -> Vec<Cv> {
+        let kinds: Vec<Kind> = args.iter().map(|a| self.kind(*a)).collect();
+        let flat: Vec<Cv> = args.iter().flat_map(|a| self.vals[*a as usize].clone()).collect();
+        let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, (8 * flat.len().max(1)) as u32, 3));
+        for (i, v) in flat.iter().enumerate() {
+            let v = if self.b.func.dfg.value_type(*v) == types::I8 { self.b.ins().uextend(types::I64, *v) } else { *v };
+            self.b.ins().stack_store(types::I64, v, ss, 8 * i as i32);
+        }
+        let argp = self.b.ins().stack_addr(types::I64, ss, 0);
+        let dv = self.desc_value(RtDesc::new(RtFn::Builtin(fid), kinds, Kind::Nothing, false));
+        let root = self.vals[args[0] as usize][0];
+        let c = self.iconst(code);
+        let same = self.call_helper("jit_mfield_same", &[root, c, dv, argp])[0];
+        let cold = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.set_cold_block(cold);
+        self.b.ins().brif(same, cont, &[], cold, &[]);
+        self.b.switch_to_block(cold);
+        let r = self.emit_rt(RtFn::Builtin(fid), args, dst, false);
+        debug_assert!(r.is_empty());
+        self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(cont);
+        vec![]
+    }
+
+    /// Take a reference to the array at `rc`.
+    fn inc(&mut self, rc: Cv) {
+        match crate::rt::rc_count_offset() {
+            Some(off) => {
+                let fl = MemFlagsData::trusted();
+                let s = self.b.ins().load(types::I64, fl, rc, -off);
+                let s = self.b.ins().iadd_imm_s(s, 1);
+                self.b.ins().store(fl, s, rc, -off);
+            }
+            None => {
+                self.call_helper("jit_inc", &[rc]);
+            }
+        }
+    }
+
+    /// Release a reference to the array at `rc` (the last one: the runtime frees it).
+    fn dec(&mut self, rc: Cv) {
+        let Some(off) = crate::rt::rc_count_offset() else {
+            self.call_helper("jit_dec", &[rc]);
+            return;
+        };
+        let fl = MemFlagsData::trusted();
+        let s = self.b.ins().load(types::I64, fl, rc, -off);
+        let last = self.b.ins().icmp_imm_u(IntCC::Equal, s, 1);
+        let free = self.b.create_block();
+        let keep = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.ins().brif(last, free, &[], keep, &[]);
+        self.b.switch_to_block(keep);
+        let s = self.b.ins().iadd_imm_s(s, -1);
+        self.b.ins().store(fl, s, rc, -off);
+        self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(free);
+        self.call_helper("jit_dec", &[rc]);
+        self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(cont);
+    }
+
+    /// The words of a field of the struct at `p` (`rt::FieldPlan`), loaded here; to `slow` if the
+    /// struct is being written, its kinds may have changed, or a value is not laid out as
+    /// expected. `None`: not a read to make here.
+    fn inline_field(&mut self, p: Cv, plan: &'static crate::rt::FieldPlan, slow: Block) -> Option<Vec<Cv>> {
+        use crate::rt::{Holder, Plan};
+        fn leaves(p: &Plan) -> usize {
+            match p {
+                Plan::Seq(_, ps) => ps.iter().map(leaves).sum::<usize>() + 1,
+                Plan::Unit => 0,
+                _ => 1,
+            }
+        }
+        // (precompiled code does not hold structs by reference; its addresses are another process's)
+        if self.aot.is_some() {
+            return None;
+        }
+        let l = crate::layout::layout()?;
+        crate::rt::rc_count_offset()?;
+        let what = plan.plan.as_ref()?;
+        if leaves(what) > 8 {
+            return None;
+        }
+        let fl = MemFlagsData::trusted();
+        let flag = self.iconst(tuar_vm::value::kinds_changed_at() as i64);
+        let mut stop = self.b.ins().load(types::I64, fl, flag, 0);
+        let mut at = l.fields + l.vec_ptr;
+        if plan.mutable {
+            // (borrowed for writing: the count is negative)
+            let b = self.b.ins().load(types::I64, fl, p, l.cell_borrow);
+            let w = self.b.ins().sshr_imm_u(b, 63);
+            stop = self.b.ins().bor(stop, w);
+            at += l.cell_value;
+        }
+        self.go_if(stop, slow);
+        let fields = self.b.ins().load(types::I64, fl, p, at);
+        let mut place = (fields, plan.field as i32 * l.value);
+        let vec_of = |s: &mut Self, h: Holder, (base, off): (Cv, i32)| {
+            let (var, vec) = match h {
+                Holder::Tuple => (l.tuple, 0),
+                Holder::Named => (l.named, l.named_vec),
+                Holder::Closure => (l.closure, l.closure_vec),
+            };
+            let rc = s.b.ins().load(types::I64, fl, base, off + var);
+            s.b.ins().load(types::I64, fl, rc, l.rc + vec + l.vec_ptr)
+        };
+        if let Some(j) = plan.part {
+            let v = vec_of(self, crate::rt::holder(plan.kind)?, place);
+            place = (v, j as i32 * l.value);
+        }
+        let mut out = Vec::new();
+        let mut arrays = Vec::new();
+        let mut todo = vec![(what, place)];
+        while let Some((what, (base, off))) = todo.pop() {
+            match what {
+                Plan::Unit => {}
+                Plan::Int => out.push(self.b.ins().load(types::I64, fl, base, off + l.int)),
+                Plan::Float => out.push(self.b.ins().load(types::F64, fl, base, off + l.float)),
+                Plan::Bool => out.push(self.b.ins().load(types::I8, fl, base, off + l.bool)),
+                Plan::Arr(e, n) => {
+                    let e = match e {
+                        Kind::Float => 0,
+                        Kind::Int => 1,
+                        _ => 2,
+                    };
+                    let rc = self.b.ins().load(types::I64, fl, base, off + l.arr);
+                    let a = self.b.ins().iadd_imm_s(rc, l.rc as i64);
+                    // (an empty array of another type stands for one of this)
+                    let tag = self.b.ins().load(types::I64, fl, a, l.tag);
+                    let want = self.iconst(l.tags[e]);
+                    let other = self.b.ins().icmp(IntCC::NotEqual, tag, want);
+                    self.go_if(other, slow);
+                    out.push(a);
+                    out.push(self.b.ins().load(types::I64, fl, a, l.data_ptr[e]));
+                    let dims = self.b.ins().load(types::I64, fl, a, l.dims + l.vec_ptr);
+                    for d in 0..*n {
+                        out.push(self.b.ins().load(types::I64, fl, dims, 8 * d as i32));
+                    }
+                    arrays.push(a);
+                }
+                Plan::Rec | Plan::MRef => {
+                    // pinned already by the last read here?
+                    if plan.part.is_none() && !matches!(plan.plan, Some(Plan::Rec | Plan::MRef)) {
+                        return None;
+                    }
+                    let rc = self.b.ins().load(types::I64, fl, base, off + l.strct);
+                    let s = self.b.ins().iadd_imm_s(rc, l.rc as i64);
+                    let memo = self.iconst(plan.pinned.as_ptr() as i64);
+                    let last = self.b.ins().load(types::I64, fl, memo, 0);
+                    let then = self.b.ins().load(types::I64, fl, memo, 8);
+                    let gen_ = self.iconst(tuar_vm::tier::pin_gen_at() as i64);
+                    let now = self.b.ins().load(types::I64, fl, gen_, 0);
+                    let a = self.b.ins().bxor(last, s);
+                    let b = self.b.ins().bxor(then, now);
+                    let new = self.b.ins().bor(a, b);
+                    self.go_if(new, slow);
+                    out.push(s);
+                }
+                Plan::Seq(h, ps) => {
+                    if ps.iter().all(|p| matches!(p, Plan::Unit)) {
+                        continue;
+                    }
+                    let v = vec_of(self, *h, (base, off));
+                    todo.extend(ps.iter().enumerate().rev().map(|(i, p)| (p, (v, i as i32 * l.value))));
+                }
+            }
+        }
+        for a in arrays {
+            self.inc(a);
+        }
+        Some(out)
+    }
+
+    /// To block `to` (which takes no arguments) if `cond` is not 0, else on.
+    fn go_if(&mut self, cond: Cv, to: Block) {
+        let next = self.b.create_block();
+        self.b.ins().brif(cond, to, &[], next, &[]);
+        self.b.switch_to_block(next);
+    }
+
+    /// `#mpath_set` in place (`jit_mpath_fast`), the runtime's assignment when that cannot be.
+    fn emit_mpath(&mut self, fid: u32, args: &[V], dst: V, code: i64, float: bool) -> Vec<Cv> {
+        let root = self.vals[args[0] as usize][0];
+        let v = self.val(args[2]);
+        let vk = self.kind(args[2]);
+        let bits = match (float, vk) {
+            (true, Kind::Float) => self.b.ins().bitcast(types::I64, MemFlagsData::new(), v),
+            (true, _) => {
+                let w = if vk == Kind::Bool { self.b.ins().uextend(types::I64, v) } else { v };
+                let x = self.b.ins().fcvt_from_sint(types::F64, w);
+                self.b.ins().bitcast(types::I64, MemFlagsData::new(), x)
+            }
+            (false, Kind::Bool) => self.b.ins().uextend(types::I64, v),
+            (false, _) => v,
+        };
+        let nidx = args.len() - 3;
+        let i1 = self.val(args[3]);
+        let i2 = if nidx == 2 { self.val(args[4]) } else { self.iconst(1) };
+        let c = self.iconst(code);
+        let fl = self.iconst(float as i64);
+        let ni = self.iconst(nidx as i64);
+        let ok = self.call_helper("jit_mpath_fast", &[root, c, bits, fl, ni, i1, i2])[0];
+        let cold = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.set_cold_block(cold);
+        self.b.ins().brif(ok, cont, &[], cold, &[]);
+        self.b.switch_to_block(cold);
+        let r = self.emit_rt(RtFn::Builtin(fid), args, dst, false);
+        debug_assert!(r.is_empty());
+        self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(cont);
+        vec![]
+    }
+
     /// Words of a new array: (Rc pointer, data pointer, dims clamped at 0 as the helpers do).
     fn new_array(&mut self, rc: Cv, dims: &[Cv]) -> Vec<Cv> {
         let data = self.call_helper("jit_data", &[rc])[0];
@@ -1040,7 +1408,7 @@ impl<'a, 'b> Gen<'a, 'b> {
 
     fn arr_len(&mut self, k: Kind, arr: &[Cv]) -> Cv {
         match k {
-            Kind::MatF => self.b.ins().imul(arr[2], arr[3]),
+            Kind::MatF | Kind::MatI => self.b.ins().imul(arr[2], arr[3]),
             _ => arr[2],
         }
     }
@@ -1283,6 +1651,17 @@ impl<'a, 'b> Gen<'a, 'b> {
         use BinOp::*;
         if bin_kind(op, ka, kb).is_none() {
             return Err(Bail("binop".into()));
+        }
+        // a Bool in arithmetic: 0 or 1 (`bin_kind`)
+        if matches!(op, Add | Sub | Mul) && (ka == Kind::Bool || kb == Kind::Bool) {
+            let a = if ka == Kind::Bool { self.b.ins().uextend(types::I64, a) } else { a };
+            let b = if kb == Kind::Bool { self.b.ins().uextend(types::I64, b) } else { b };
+            let int = |k: Kind| if k == Kind::Bool { Kind::Int } else { k };
+            let bconst = match bconst {
+                Some(Lit::Bool(x)) => Some(Lit::Int(x as i64)),
+                c => c,
+            };
+            return self.emit_bin(op, (int(ka), a), (int(kb), b), bconst);
         }
         if ka == Kind::Int && kb == Kind::Int {
             return Ok(match op {

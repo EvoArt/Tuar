@@ -17,6 +17,7 @@ pub mod comptime;
 pub mod fuse;
 pub mod infer;
 pub mod ir;
+mod layout;
 pub mod rc;
 mod rt;
 
@@ -90,6 +91,8 @@ pub struct Jit {
     ad_map: HashMap<(usize, Vec<Kind>, AdMode), usize>,
     /// SSA IR per method (keyed by its lambda), or why it cannot be built.
     irs: HashMap<*const Lambda, Result<Rc<ir::Func>, String>>,
+    /// Functions with a vararg parameter, by the number of arguments in it.
+    irs_var: HashMap<(*const Lambda, usize), Result<Rc<ir::Func>, String>>,
     epoch: u32,
     helpers: HashMap<&'static str, FuncId>,
     fctx: FunctionBuilderContext,
@@ -173,6 +176,7 @@ impl Jit {
             map: HashMap::new(),
             ad_map: HashMap::new(),
             irs: HashMap::new(),
+            irs_var: HashMap::new(),
             epoch: u32::MAX,
             helpers,
             fctx: FunctionBuilderContext::new(),
@@ -212,7 +216,20 @@ impl Jit {
                 return Ok(sid);
             }
         }
-        let mut built = self.ir_of(it, &lam);
+        let mut built = if lam.vararg {
+            // (the arguments in the vararg parameter: what is left after the others and the captures)
+            match params.len().checked_sub(lam.nparams - 1 + lam.capture_slots.len()) {
+                Some(n) if lam.nparams >= 1 => {
+                    let t0 = std::time::Instant::now();
+                    let r = self.irs_var.entry((Rc::as_ptr(&lam), n)).or_insert_with(|| build::build_varargs(it, &lam, n).map(Rc::new).map_err(|Bail(why)| why)).clone();
+                    self.times[0] += t0.elapsed().as_secs_f64();
+                    r
+                }
+                _ => Err("call with too few arguments".to_string()),
+            }
+        } else {
+            self.ir_of(it, &lam)
+        };
         if built.is_err() && build::passes_functions(&params) {
             // (`f!(x)` of a parameter: built for the function it is here)
             if let Ok(f) = build::build_for(it, &lam, false, false, &params) {
@@ -466,14 +483,17 @@ impl Jit {
             }
             let s = &self.specs[sid];
             let tys = tys.as_deref().unwrap_or(&s.t.tys);
+            if let Some(nf) = ir::split_fields(&f, tys) {
+                f = Rc::new(nf);
+            }
             // owned-parameter mask of each call site's callee
-            let mut owned_at: HashMap<u32, Vec<bool>> = HashMap::new();
+            let mut owned_at: HashMap<u32, (Vec<bool>, bool)> = HashMap::new();
             for &b in &f.rpo {
                 for inst in &f.blocks[b as usize].insts {
                     if let ir::Op::Call { args, site, inout, .. } = &inst.op {
                         if let (Some(infer::Target::Rt(_)), true) = (s.t.targets[*site as usize], *inout) {
                             // `push!(x, ...)` and friends update `x` in place: handed over unique
-                            owned_at.insert(*site, vec![true]);
+                            owned_at.insert(*site, (vec![true], false));
                         }
                         if let Some(infer::Target::User { fid, m }) = s.t.targets[*site as usize] {
                             let kinds: Option<Vec<Kind>> = args
@@ -484,7 +504,8 @@ impl Jit {
                                 })
                                 .collect();
                             if let Some(callee) = kinds.and_then(|ks| self.map.get(&(fid, m, ks))) {
-                                owned_at.insert(*site, self.specs[*callee].owned.clone());
+                                // compiled code makes an owned argument unique when it writes it
+                                owned_at.insert(*site, (self.specs[*callee].owned.clone(), true));
                             }
                         }
                     }
@@ -604,6 +625,7 @@ impl Jit {
             self.ad_map.clear();
             self.ad_gkeys.clear();
             self.irs.clear();
+            self.irs_var.clear();
             self.folded.clear();
             self.epoch = it.epoch;
         }
@@ -616,7 +638,7 @@ impl Jit {
             Ok(a) => a,
             Err(why) if !why.is_empty() => return Err(why),
             Err(_) => {
-                let bad: Vec<String> = args.iter().filter(|a| Kind::of(a).is_none()).map(|a| it.type_name_of(a)).collect();
+                let bad: Vec<String> = args.iter().filter(|a| tuar_vm::tier::ad_kind(a).is_none()).map(|a| it.type_name_of(a)).collect();
                 return Err(format!("argument type {} is not supported by the JIT", bad.join(", ")));
             }
         };

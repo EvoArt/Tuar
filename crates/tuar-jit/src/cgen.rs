@@ -301,8 +301,9 @@ pub fn build(files: &[(String, String)], name: &str) -> Result<Lib, Vec<String>>
         let mut args = Vec::new();
         for (i, (_, k)) in e.params.iter().enumerate() {
             if k.is_array() && e.owned[i] {
-                // the function updates it: hand over a unique reference (the caller keeps its own)
-                let _ = writeln!(ex, "    jrt_inc(a{i});\n    a{i} = jrt_unique(a{i});");
+                // the function updates it: hand over a reference (the caller keeps its own; the
+                // function copies on write)
+                let _ = writeln!(ex, "    jrt_inc(a{i});");
             }
             args.push(format!("a{i}"));
         }
@@ -511,7 +512,7 @@ impl Types {
             Kind::Nothing | Kind::Bool | Kind::Func(_) | Kind::Const(_) => "uint8_t".into(),
             Kind::Int => "int64_t".into(),
             Kind::Float => "double".into(),
-            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF => "jarr *".into(),
+            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI => "jarr *".into(),
             Kind::Struct(def) => {
                 if self.structs.insert(def, ()).is_none() {
                     let layout = tuar_vm::tier::struct_layout(def).expect("struct layout");
@@ -538,6 +539,8 @@ impl Types {
             }
             // (laid out as the tuple of its elements)
             Kind::NTuple(id) => self.ctype(tuar_vm::tier::tuple_kind(&tuar_vm::tier::ntuple_parts(id).1)),
+            // (a pointer: the C backend reads no field of one)
+            Kind::Rec(_) | Kind::MRef(_) => "uint64_t".into(),
             Kind::SArr(id) => {
                 if self.fixed.insert(id) {
                     let elts = tuar_vm::tier::sarr_parts(id).1;
@@ -597,7 +600,7 @@ fn const_array(id: u32) -> String {
 
 fn elt_c(k: Kind) -> &'static str {
     match k {
-        Kind::VecI => "JRT_I",
+        Kind::VecI | Kind::MatI => "JRT_I",
         Kind::VecB => "JRT_B",
         _ => "JRT_F",
     }
@@ -605,7 +608,7 @@ fn elt_c(k: Kind) -> &'static str {
 
 fn elt_code(k: Kind) -> &'static str {
     match k {
-        Kind::VecI => "JRT_I64",
+        Kind::VecI | Kind::MatI => "JRT_I64",
         Kind::VecB => "JRT_BOOL",
         _ => "JRT_F64",
     }
@@ -650,6 +653,9 @@ fn emit_spec(jit: &Jit, it: &Interp, sid: usize, types: &mut Types) -> Result<(S
     }
     if s.inout > 1 {
         return Err(vec![(s.lam.line, "an in-out argument other than the first".into())]);
+    }
+    if s.lam.inout && !s.params[0].is_array() && s.params[0].has_refs() {
+        return Err(vec![(s.lam.line, "an in-out argument that holds arrays inside another value".into())]);
     }
     let ret = kind_of(s.t.ret);
     let rty = if s.lam.inout {
@@ -966,7 +972,7 @@ impl<'a> Em<'a> {
                 let t = self.types.ctype(Kind::Struct(*def));
                 self.set(dst, &format!("({t}){{{}}}", if vals.is_empty() { "0".into() } else { vals.join(", ") }));
             }
-            Op::CallVal { .. } | Op::BcastVal { .. } | Op::Bail(_) => self.unsupported("internal: code that was not specialised"),
+            Op::CallVal { .. } | Op::BcastVal { .. } | Op::Bail(_) | Op::FieldPart(..) => self.unsupported("internal: code that was not specialised"),
             Op::MkFixed(id, xs) => {
                 let t = self.cty(dst);
                 let float = tuar_vm::tier::sarr_parts(*id).1.first() == Some(&Kind::Float);

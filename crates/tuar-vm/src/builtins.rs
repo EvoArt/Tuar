@@ -2478,6 +2478,8 @@ fn b_setfield(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             };
             let Some(i) = pos else { return Err(it.err(format!("type {name} has no field {f}"))) };
             let v = if t[i] != Type::Any && !it.types.isa(&v, &t[i]) { convert_to(it, &t[i], v)? } else { v };
+            let was = crate::value::shape(&s.borrow().fields[i]);
+            crate::value::note_write(was, &v);
             s.borrow_mut().fields[i] = v.clone();
             Ok(v)
         }
@@ -6401,6 +6403,8 @@ pub fn register(it: &mut Interp) {
         ("#static", b_static),
         ("#getindex", b_getindex_rt),
         ("#matlit", b_matlit),
+        ("#mpath_set", |it, a, _| it.mpath_set(a, false)),
+        ("#mfield_set", |it, a, _| it.mpath_set(a, true)),
         ("setindex", b_setindex_copy),
         ("push", b_push_copy),
         ("uppercase", b_uppercase),

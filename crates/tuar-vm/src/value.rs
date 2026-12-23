@@ -123,6 +123,153 @@ pub enum Value {
     SArr(Rc<Array>),
 }
 
+thread_local! {
+    static SHAPE_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Not 0: a new shape epoch began since the outermost native call did (`tier::kinds_hold`).
+    static KINDS_CHANGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Where this thread's `KINDS_CHANGED` is: compiled code reads it.
+pub fn kinds_changed_at() -> *mut u64 {
+    KINDS_CHANGED.with(|k| k.as_ptr())
+}
+
+/// Changes whenever a write into a struct (or into what it holds) may have changed its type or
+/// kind: caches of either, keyed by object, hold only while it stays the same.
+pub fn shape_epoch() -> u64 {
+    SHAPE_EPOCH.with(|e| e.get())
+}
+
+/// A cheap summary of value `v`: two values with one shape give their container one type and one
+/// kind. (Scalars and arrays by what they are; symbols and functions by which they are; other
+/// objects by their address, which changes when they are replaced, not when written into.)
+pub fn shape(v: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = FastHasher::default();
+    std::mem::discriminant(v).hash(&mut h);
+    match v {
+        Value::Undef | Value::Nothing | Value::Missing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Char(_) | Value::Str(_) | Value::BigInt(_) | Value::BigFloat(_) => {}
+        Value::Fix(_, w) => w.hash(&mut h),
+        Value::Sym(s) => s.hash(&mut h),
+        Value::Func(f) => f.hash(&mut h),
+        Value::Arr(a) => {
+            std::mem::discriminant(&a.data).hash(&mut h);
+            a.dims.len().hash(&mut h);
+        }
+        Value::SArr(a) => {
+            std::mem::discriminant(&a.data).hash(&mut h);
+            a.dims.hash(&mut h);
+        }
+        Value::Range(r) => std::mem::discriminant(&**r).hash(&mut h),
+        Value::Tuple(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
+        Value::NamedTuple(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
+        Value::Pair(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
+        Value::Dict(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
+        Value::Cell(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
+        Value::Struct(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
+        Value::MStruct(x) => (Rc::as_ptr(x) as *const u8 as usize).hash(&mut h),
+        Value::Closure(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
+        Value::Type(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
+        Value::Foreign(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
+        Value::Ptr(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
+        Value::Val(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
+    }
+    h.finish()
+}
+
+/// A write put `after` where a value of shape `before` was (see [`shape_epoch`]).
+pub fn note_write(before: u64, after: &Value) {
+    if shape(after) != before {
+        SHAPE_EPOCH.with(|e| e.set(e.get() + 1));
+        KINDS_CHANGED.with(|k| k.set(1));
+    }
+}
+
+/// A fast hasher for the runtime's own small keys (addresses, codes, symbols): not for keys
+/// a program chooses.
+#[derive(Default, Clone, Copy)]
+pub struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(x as u64);
+    }
+    fn write_u16(&mut self, x: u16) {
+        self.write_u64(x as u64);
+    }
+    fn write_u8(&mut self, x: u8) {
+        self.write_u64(x as u64);
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+
+enum WeakObj {
+    S(std::rc::Weak<StructVal>),
+    M(std::rc::Weak<RefCell<StructVal>>),
+    N(std::rc::Weak<(Vec<Sym>, Vec<Value>)>),
+}
+
+/// Something worked out from a struct or named tuple (its kind, its type), kept per object while
+/// [`shape_epoch`] stays the same. (An entry holds the object weakly: its address is not reused
+/// while the entry is there.)
+pub struct ObjCache<T> {
+    epoch: u64,
+    map: FastMap<usize, (WeakObj, T)>,
+}
+
+impl<T: Clone> Default for ObjCache<T> {
+    fn default() -> Self {
+        ObjCache { epoch: 0, map: FastMap::default() }
+    }
+}
+
+impl<T: Clone> ObjCache<T> {
+    fn sync(&mut self) {
+        let e = shape_epoch();
+        if e != self.epoch || self.map.len() >= 4096 {
+            self.map.clear();
+            self.epoch = e;
+        }
+    }
+    pub fn get(&mut self, v: &Value) -> Option<T> {
+        self.sync();
+        let a = match v {
+            Value::Struct(s) => Rc::as_ptr(s) as usize,
+            Value::MStruct(m) => Rc::as_ptr(m) as *const u8 as usize,
+            Value::NamedTuple(t) => Rc::as_ptr(t) as usize,
+            _ => return None,
+        };
+        self.map.get(&a).map(|(_, t)| t.clone())
+    }
+    pub fn put(&mut self, v: &Value, t: T) {
+        self.sync();
+        let (a, w) = match v {
+            Value::Struct(s) => (Rc::as_ptr(s) as usize, WeakObj::S(Rc::downgrade(s))),
+            Value::MStruct(m) => (Rc::as_ptr(m) as *const u8 as usize, WeakObj::M(Rc::downgrade(m))),
+            Value::NamedTuple(t) => (Rc::as_ptr(t) as usize, WeakObj::N(Rc::downgrade(t))),
+            _ => return,
+        };
+        self.map.insert(a, (w, t));
+    }
+}
+
 /// The type of fixed-size array `a`.
 pub fn sarr_type(a: &Array) -> Type {
     Type::SArr(Some(a.dims.len() as u8), Some(a.dims.clone()), Some(Box::new(a.eltype())))
@@ -190,17 +337,26 @@ impl Closure {
         Closure { lambda, captures, kind: std::cell::Cell::new(0) }
     }
 
-    /// Identifies the code and the kinds of the captured values (which never change): 1 if
-    /// compiled code cannot hold some captured value, else the closure kind's number + 2.
+    /// Identifies the code and the kinds of the captured values: 1 if compiled code cannot hold
+    /// some captured value, else the closure kind's number + 2. Kept, except when a mutable struct
+    /// is captured: a write to one of its fields can change its kind.
     pub fn kind_id(&self) -> u32 {
-        if self.kind.get() == 0 {
-            let ks: Option<Vec<_>> = self.captures.iter().map(crate::tier::Kind::of).collect();
-            self.kind.set(match ks.map(|ks| crate::tier::closure_kind(&self.lambda, &ks)) {
-                Some(crate::tier::Kind::Closure(id)) => id + 2,
-                _ => 1,
-            });
+        if self.kind.get() != 0 {
+            return self.kind.get();
         }
-        self.kind.get()
+        let ks: Option<Vec<_>> = self.captures.iter().map(crate::tier::Kind::of).collect();
+        let keep = match &ks {
+            Some(ks) => !ks.iter().any(|k| k.holds_mref()),
+            None => !self.captures.iter().any(|v| matches!(v, Value::MStruct(_) | Value::Struct(_) | Value::Tuple(_) | Value::NamedTuple(_) | Value::Closure(_))),
+        };
+        let id = match ks.map(|ks| crate::tier::closure_kind(&self.lambda, &ks)) {
+            Some(crate::tier::Kind::Closure(id)) => id + 2,
+            _ => 1,
+        };
+        if keep {
+            self.kind.set(id);
+        }
+        id
     }
 
     pub fn kind(&self) -> Option<crate::tier::Kind> {

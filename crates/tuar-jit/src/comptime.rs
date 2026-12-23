@@ -225,7 +225,7 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
             _ => return None,
         },
         ("ndims", [Kind::VecF | Kind::VecI | Kind::VecB]) => Lit::Int(1),
-        ("ndims", [Kind::MatF]) => Lit::Int(2),
+        ("ndims", [Kind::MatF | Kind::MatI]) => Lit::Int(2),
         ("length" | "lastindex", [Kind::Tuple(id)]) => Lit::Int(tier::tuple_elts(*id).len() as i64),
         ("length" | "lastindex", [Kind::SArr(id)]) => Lit::Int(tier::sarr_parts(*id).1.len() as i64),
         ("ndims", [Kind::SArr(id)]) => Lit::Int(tier::sarr_parts(*id).0.len() as i64),
@@ -268,10 +268,19 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
             _ => return None,
         },
         // `haskey(nt, :a)` of a named tuple: optional parameters
-        ("haskey" | "hasproperty", [Kind::NTuple(id), Kind::Const(c)]) => match tier::const_value(*c) {
+        ("haskey", [Kind::NTuple(id), Kind::Const(c)]) => match tier::const_value(*c) {
             Value::Sym(s) => Lit::Bool(tier::ntuple_parts(*id).0.iter().any(|n| *n == s)),
             _ => return None,
         },
+        // (as `builtins::b_hasproperty`: the names of a named tuple, the fields of a struct)
+        ("hasproperty", [k, Kind::Const(c)]) => {
+            let Value::Sym(f) = tier::const_value(*c) else { return None };
+            Lit::Bool(match k {
+                Kind::NTuple(id) => tier::ntuple_parts(*id).0.contains(&f),
+                Kind::Struct(def) => it.types.structs[*def as usize].fields.contains(&f),
+                k => it.types.structs[infer::struct_parts(*k)?.0 as usize].fields.contains(&f),
+            })
+        }
         ("_empty_sum_ok", [Kind::Func(g)]) => Lit::Bool(tuar_vm::builtins::EMPTY_SUM_FNS.contains(&&*it.fns[*g as usize].name)),
         ("_empty_sum_ok", [Kind::Closure(_) | Kind::Const(_)]) => Lit::Bool(false),
         _ => {
@@ -500,7 +509,7 @@ impl Eval<'_> {
                 let xs = args.iter().map(get).collect::<Option<Vec<_>>>()?;
                 self.apply(f, xs, depth)?
             }
-            Op::CallVal { f, args, .. } => {
+            Op::CallVal { f, args, inout: false, .. } => {
                 let g = match get(f)?.kind() {
                     Kind::Closure(_) => return None,
                     k => tier::callable(k)?,
@@ -611,6 +620,11 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
     // a new one from elements (`infer::named_plan`)
     let named = |i: &Inst| match &i.op {
         Op::GetField(o, _) => matches!(t.tys.get(*o as usize), Some(Ty::K(Kind::NTuple(_)))),
+        // `nt[:a]`
+        Op::Index(o, idx) => match (t.tys.get(*o as usize), &idx[..]) {
+            (Some(Ty::K(Kind::NTuple(_))), [k]) => matches!(t.tys.get(*k as usize), Some(Ty::K(Kind::Const(_)))),
+            _ => false,
+        },
         Op::Call { f: g, args, site, inout: false, .. } => {
             t.targets.get(*site as usize).copied().flatten().is_none()
                 && matches!(t.tys.get(i.dst as usize), Some(Ty::K(Kind::NTuple(_))))
@@ -621,26 +635,31 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
         }
         _ => false,
     };
-    let end = |i: &Inst| match &i.op {
-        Op::Call { f: g, args, site, inout: false, .. } if args.len() == 1 && t.targets.get(*site as usize).copied().flatten().is_none() => match t.tys.get(args[0] as usize) {
-            Some(Ty::K(k)) => infer::tuple_end(it, g, &[*k]).map(|x| x.0),
-            _ => None,
-        },
-        _ => None,
-    };
     let on_fixed = |i: &Inst| fixed(i.dst) || i.op.operands().into_iter().any(fixed);
     // `x.name` meaning `getproperty(x, :name)` (`infer::derived_property`)
     // (needs only the object's type, so also while other values are still unknown)
     let derived = |i: &Inst| match &i.op {
         Op::GetField(o, fld) => match t.tys.get(*o as usize) {
             Some(Ty::K(Kind::Struct(def))) => infer::derived_property(it, *def, fld).is_some(),
+            Some(Ty::K(k)) => infer::struct_parts(*k).is_some_and(|(def, _)| infer::derived_property(it, def, fld).is_some()),
             _ => false,
         },
         _ => false,
     };
+    // `first(t)`, `Base.tail(t)`, `getfield(s, :f)`, ... (`infer::tuple_plan`)
+    let planned = |i: &Inst| match &i.op {
+        Op::Call { f: g, args, site, inout: false, .. } if t.targets.get(*site as usize).copied().flatten().is_none() => {
+            let ks = args.iter().map(|a| match t.tys.get(*a as usize) {
+                Some(Ty::K(k)) => Some(*k),
+                _ => None,
+            }).collect::<Option<Vec<_>>>()?;
+            infer::tuple_plan(it, g, &ks)
+        }
+        _ => None,
+    };
     let work = f.rpo.iter().any(|&b| {
         f.blocks[b as usize].insts.iter().any(|i| {
-            matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some() || unrolled(i) || matches!(i.op, Op::Len(a) | Op::Elt(a, _) if tuple(a)) || on_fixed(i) || derived(i) || named(i) || end(i).is_some()
+            matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some() || unrolled(i) || matches!(i.op, Op::Len(a) | Op::Elt(a, _) if tuple(a)) || on_fixed(i) || derived(i) || named(i) || planned(i).is_some()
         })
             || matches!(f.term(b), Term::Br(c, ..) if cond(c).is_some())
     });
@@ -706,23 +725,38 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
     }
     // direct calls
     let mut loops = Vec::new();
+    // in-out calls of a value: arguments the callee does not hand back, and their finals
+    let mut not_back: HashMap<(V, u32), V> = HashMap::new();
+    let mut fin_subst: HashMap<V, V> = HashMap::new();
     for &b in &s.f.rpo.clone() {
         let insts = std::mem::take(&mut s.f.blocks[b as usize].insts);
         let mut out = Vec::with_capacity(insts.len());
         for inst in insts {
             match inst.op {
                 Op::GetField(o, ref fld) if derived(&inst) => {
-                    let Some(Kind::Struct(def)) = s.kind(o) else { unreachable!() };
+                    let ok = s.kind(o).expect("inferred");
+                    let def = match ok {
+                        Kind::Struct(def) => def,
+                        k => infer::struct_parts(k).expect("struct").0,
+                    };
                     let (g, sk) = infer::derived_property(it, def, fld).expect("derived");
                     let Kind::Const(id) = sk else { unreachable!() };
                     let sv = s.emit(&mut out, &inst, Op::Const(Lit::Const(id)), sk);
-                    let target = infer::resolve(it, &g, &[Kind::Struct(def), sk])?;
+                    let target = infer::resolve(it, &g, &[ok, sk])?;
                     let site = s.f.ncalls;
                     s.f.ncalls += 1;
                     s.targets.push(Some(target));
                     let name = s.name(&g);
                     let mut i = inst.clone();
                     i.op = Op::Call { f: g, name, args: vec![o, sv], site, inout: false };
+                    out.push(i);
+                }
+                Op::Index(o, ref idx) if named(&inst) => {
+                    let (Some(Kind::NTuple(id)), Some(Kind::Const(c))) = (s.kind(o), s.kind(idx[0])) else { unreachable!() };
+                    let Value::Sym(fld) = tier::const_value(c) else { unreachable!() };
+                    let j = tier::ntuple_parts(id).0.iter().position(|n| *n == fld).expect("inferred field");
+                    let mut i = inst.clone();
+                    i.op = Op::Part(o, j as u32);
                     out.push(i);
                 }
                 Op::GetField(o, ref fld) if named(&inst) => {
@@ -732,9 +766,18 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
                     i.op = Op::Part(o, j as u32);
                     out.push(i);
                 }
-                Op::Call { ref args, .. } if end(&inst).is_some() => {
+                Op::Call { ref args, inout: false, site, .. } if t.targets.get(site as usize).copied().flatten().is_none() && planned(&inst).is_some() => {
+                    let (plan, _) = planned(&inst).unwrap();
                     let mut i = inst.clone();
-                    i.op = Op::Part(args[0], end(&inst).unwrap());
+                    i.op = match plan {
+                        infer::TuplePlan::Part(a, j) => Op::Part(args[a], j),
+                        infer::TuplePlan::Field(a, fld) => Op::GetField(args[a], fld),
+                        infer::TuplePlan::Sub(a, js) => {
+                            let es = s.kind(args[a]).expect("inferred").elts().expect("tuple");
+                            let xs = js.iter().map(|j| s.emit(&mut out, &inst, Op::Part(args[a], *j), es[*j as usize])).collect();
+                            Op::MkTuple(xs)
+                        }
+                    };
                     out.push(i);
                 }
                 Op::Call { f: ref g, ref args, .. } if named(&inst) => {
@@ -759,13 +802,29 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
                     i.op = Op::Call { f: fv, name, args: std::iter::once(g).chain(args.iter().copied()).collect(), site, inout: false };
                     out.push(i);
                 }
-                Op::CallVal { f: g, ref args, site } => {
-                    let (fv, mut xs) = (s.callee(g)?, args.clone());
+                Op::CallVal { f: g, ref args, site, inout } => {
+                    let (mut fv, mut xs) = (s.callee(g)?, args.clone());
+                    if inout {
+                        fv = infer::inout_callee(it, fv)?;
+                    }
+                    // `p!(x, ...)`: the finals of the arguments the callee does not hand back are
+                    // the arguments themselves
+                    let mask = if inout { infer::callee_inout(it, &fv) } else { 0 };
+                    if inout {
+                        for (k, a) in args.iter().enumerate() {
+                            if k >= 64 || mask >> k & 1 == 0 {
+                                not_back.insert((inst.dst, k as u32), *a);
+                            }
+                        }
+                    }
                     xs.extend(s.captured(g, &inst, &mut out));
                     let name = s.name(&fv);
                     let mut i = inst.clone();
-                    i.op = Op::Call { f: fv, name, args: xs, site, inout: false };
+                    i.op = Op::Call { f: fv, name, args: xs, site, inout: mask != 0 };
                     out.push(i);
+                }
+                Op::FinalAt(c, k) if not_back.contains_key(&(c, k)) => {
+                    fin_subst.insert(inst.dst, not_back[&(c, k)]);
                 }
                 Op::BcastVal { f: g, ref args, .. } => {
                     let fv = s.callee(g)?;
@@ -852,6 +911,7 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
         }
         s.f.blocks[b as usize].insts = out;
     }
+    crate::ad::apply_subst(&mut s.f, &fin_subst);
     let entry = std::mem::take(&mut s.entry);
     s.f.blocks[0].insts.splice(0..0, entry);
     for (b, dst, n) in loops.into_iter().rev() {

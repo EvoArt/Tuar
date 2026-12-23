@@ -1151,6 +1151,7 @@ impl Interp {
                     Type::Array(Some(e), Some(1)) if **e == Type::Int64 => Some(crate::tier::Kind::VecI),
                     Type::Array(Some(e), Some(1)) if **e == Type::Bool => Some(crate::tier::Kind::VecB),
                     Type::Array(Some(e), Some(2)) if **e == Type::Float64 => Some(crate::tier::Kind::MatF),
+                    Type::Array(Some(e), Some(2)) if **e == Type::Int64 => Some(crate::tier::Kind::MatI),
                     _ => None,
                 })
                 .collect()
@@ -1705,7 +1706,17 @@ impl Interp {
         let p = lam as *const Lambda;
         match self.fns.iter().position(|f| f.methods.iter().any(|m| Rc::as_ptr(&m.lambda) == p)) {
             Some(fid) => self.inout_mask_ro(fid as u32),
-            None => lam.inout_own | 1,
+            // a closure (`lambda_inout_mask`, without loading anything)
+            None => {
+                let mut m = lam.inout_own | 1;
+                for d in &lam.inout_deps {
+                    let cm = self.dep_fid(d.callee).map_or(u64::MAX, |h| self.inout_mask_ro(h));
+                    if d.pos < 64 && cm >> d.pos & 1 != 0 {
+                        m |= 1 << d.param;
+                    }
+                }
+                m
+            }
         }
     }
 
@@ -3006,6 +3017,30 @@ impl Interp {
         }
     }
 
+    /// `#mpath_set(root, fields, val, idx...)` and `#mfield_set(root, fields, field, val)`:
+    /// `root.f.g[idx...] = val` and `root.f.g.field = val` for a mutable struct `root` (`fields` a
+    /// tuple of the field names on the way), as `SetPath` does them. Compiled code's nested
+    /// assignments.
+    pub(crate) fn mpath_set(&mut self, a: &[Value], field: bool) -> R {
+        let (root, fs) = match a {
+            [r @ Value::MStruct(_), Value::Tuple(fs), ..] if a.len() >= 3 => (r, fs),
+            _ => return Err(self.err("nested assignment into a value that is not a mutable struct")),
+        };
+        let mut sv = Vec::with_capacity(fs.len());
+        for f in fs.iter() {
+            let Value::Sym(f) = f else { return Err(self.err("nested assignment: a field name is not a symbol")) };
+            sv.push(Step::Field(f.clone()));
+        }
+        let mut act = match (field, &a[2..]) {
+            (true, [Value::Sym(f), v]) => Act::Field(f.clone(), v.clone()),
+            (false, [v, idx @ ..]) => Act::Index(idx.to_vec(), v.clone(), false),
+            _ => return Err(self.err("nested assignment: wrong arguments")),
+        };
+        let mut cur = root.clone();
+        self.modify(&mut cur, &sv, &mut act)?;
+        Ok(Value::Nothing)
+    }
+
     fn eval_all(&mut self, ns: &[Node]) -> Result<Vec<Value>, Ctrl> {
         let mut out = Vec::with_capacity(ns.len());
         for n in ns {
@@ -3034,6 +3069,7 @@ impl Interp {
                 match (&mut *cur, pos) {
                     (Value::MStruct(s), Some(i)) => {
                         let s = s.clone();
+                        let was = crate::value::shape(&s.borrow().fields[i]);
                         let mut child = {
                             let mut b = s.borrow_mut();
                             let m = movable(&b.fields[i]);
@@ -3046,14 +3082,17 @@ impl Interp {
                             let t = t.clone();
                             child = crate::builtins::convert_to(self, &t, child)?;
                         }
+                        crate::value::note_write(was, &child);
                         s.borrow_mut().fields[i] = child;
                         r
                     }
                     (Value::Struct(s), Some(i)) => {
                         let m = movable(&s.fields[i]);
+                        let was = crate::value::shape(&s.fields[i]);
                         let sv = Rc::make_mut(s);
                         let mut child = if m { std::mem::replace(&mut sv.fields[i], Value::Nothing) } else { sv.fields[i].clone() };
                         let r = self.modify(&mut child, rest, act);
+                        crate::value::note_write(was, &child);
                         if let Value::Struct(s) = cur {
                             Rc::make_mut(s).fields[i] = child;
                         }
@@ -3061,10 +3100,11 @@ impl Interp {
                     }
                     (Value::NamedTuple(nt), _) if nt.0.iter().any(|k| k == f) => {
                         let i = nt.0.iter().position(|k| k == f).unwrap();
+                        let was = crate::value::shape(&nt.1[i]);
                         let mut child = std::mem::replace(&mut Rc::make_mut(nt).1[i], Value::Nothing);
                         let r = self.modify(&mut child, rest, act);
                         if let Value::NamedTuple(nt) = cur {
-                            Rc::make_mut(nt).1[i] = child;
+                            { crate::value::note_write(was, &child); Rc::make_mut(nt).1[i] = child; }
                         }
                         r
                     }
@@ -3104,10 +3144,11 @@ impl Interp {
                         if let [Value::Int(i)] = idx[..] {
                             if i >= 1 && uz(i) <= t.len() {
                                 let i = uz(i) - 1;
+                                let was = crate::value::shape(&t[i]);
                                 let mut child = std::mem::replace(&mut Rc::make_mut(t)[i], Value::Nothing);
                                 let r = self.modify(&mut child, rest, act);
                                 if let Value::Tuple(t) = cur {
-                                    Rc::make_mut(t)[i] = child;
+                                    { crate::value::note_write(was, &child); Rc::make_mut(t)[i] = child; }
                                 }
                                 return r;
                             }
@@ -3121,10 +3162,11 @@ impl Interp {
                             _ => None,
                         };
                         if let Some(i) = pos {
-                            let mut child = std::mem::replace(&mut Rc::make_mut(nt).1[i], Value::Nothing);
+                            let was = crate::value::shape(&nt.1[i]);
+                        let mut child = std::mem::replace(&mut Rc::make_mut(nt).1[i], Value::Nothing);
                             let r = self.modify(&mut child, rest, act);
                             if let Value::NamedTuple(nt) = cur {
-                                Rc::make_mut(nt).1[i] = child;
+                                { crate::value::note_write(was, &child); Rc::make_mut(nt).1[i] = child; }
                             }
                             return r;
                         }
@@ -3147,8 +3189,10 @@ impl Interp {
                     Value::Cell(c) if idx.is_empty() => {
                         let c = c.clone();
                         let m = movable(&c.v.borrow());
+                        let was = crate::value::shape(&c.v.borrow());
                         let mut child = if m { c.v.replace(Value::Nothing) } else { c.v.borrow().clone() };
                         let r = self.modify(&mut child, rest, act);
+                        crate::value::note_write(was, &child);
                         *c.v.borrow_mut() = child;
                         return r;
                     }
@@ -3725,6 +3769,8 @@ impl Interp {
                 };
                 let t = d.types[i].clone();
                 let v = crate::builtins::convert_to(self, &t, v)?;
+                let was = crate::value::shape(&s.borrow().fields[i]);
+                crate::value::note_write(was, &v);
                 s.borrow_mut().fields[i] = v.clone();
                 Ok(v)
             }
@@ -4489,29 +4535,113 @@ fn clone_params(p: &[crate::lower::ParamSpec]) -> Vec<crate::lower::ParamSpec> {
 /// an interned id with 15 in the top bits (functions with many parameters compile too).
 fn arg_key(args: &[Value]) -> u64 {
     if args.len() <= 4 {
-        return arg_key_packed(args);
+        let k = arg_key_packed(args);
+        if k != 0 || !args.iter().any(param_struct) {
+            return k;
+        }
     }
     if args.len() > 16 {
         return 0;
     }
     thread_local! {
-        static LONG_KEYS: std::cell::RefCell<std::collections::HashMap<(u8, [u16; 16]), u64>> = Default::default();
+        static LONG_KEYS: std::cell::RefCell<crate::value::FastMap<(u8, [u32; 16]), u64>> = Default::default();
     }
-    let mut codes = [0u16; 16];
-    for (i, chunk) in args.chunks(4).enumerate() {
-        let k = arg_key_packed(chunk);
-        if k == 0 {
-            return 0;
-        }
-        for j in 0..chunk.len() {
-            codes[4 * i + j] = ((k >> (16 * j)) & 0xffff) as u16;
-        }
+    // one code per argument: its packed code, or (a struct whose methods dispatch on its
+    // parameters) its type's interned id above the 16-bit codes
+    let mut codes = [0u32; 16];
+    for (i, a) in args.iter().enumerate() {
+        codes[i] = if param_struct(a) {
+            0x10000 + struct_type_id(a)
+        } else {
+            match arg_key_packed(std::slice::from_ref(a)) {
+                0 => return 0,
+                k => (k & 0xffff) as u32,
+            }
+        };
     }
     LONG_KEYS.with(|m| {
         let mut m = m.borrow_mut();
         let n = m.len() as u64;
         *m.entry((args.len() as u8, codes)).or_insert((15u64 << 60) | (n + 1))
     })
+}
+
+/// A parametric struct while some method dispatches on struct parameters: its definition does
+/// not tell the method, its type (`P{Int64}`, from the field values) does.
+fn param_struct(v: &Value) -> bool {
+    PARAM_DISPATCH.load(std::sync::atomic::Ordering::Relaxed) && has_params(v)
+}
+
+/// Does compiled code for these arguments depend on more than `arg_key` says: what the fields of
+/// a struct hold (two `EpidemicData`s with different rate closures must not share compiled code)?
+pub(crate) fn needs_fine_key(args: &[Value]) -> bool {
+    args.iter().any(|a| match a {
+        Value::MStruct(_) => true,
+        Value::Struct(s) => crate::tier::struct_layout(s.def).is_none(),
+        _ => false,
+    })
+}
+
+/// `arg_key` for a tier slot when `needs_fine_key`: structs by their type and kind (computing the
+/// kind looks at every field, so only calls that may run compiled code pay for it).
+pub(crate) fn arg_key_fine(args: &[Value]) -> u64 {
+    if args.len() > 16 {
+        return 0;
+    }
+    thread_local! {
+        static FINE: std::cell::RefCell<crate::value::FastMap<(u32, Option<crate::tier::Kind>), u32>> = Default::default();
+        static FINE_KEYS: std::cell::RefCell<crate::value::FastMap<(u8, [u32; 16]), u64>> = Default::default();
+    }
+    let mut codes = [0u32; 16];
+    for (i, a) in args.iter().enumerate() {
+        codes[i] = match a {
+            Value::Struct(_) | Value::MStruct(_) => {
+                let t = struct_type_id(a);
+                let k = crate::tier::Kind::of(a);
+                0x10000 + FINE.with(|m| {
+                    let mut m = m.borrow_mut();
+                    let n = m.len() as u32;
+                    *m.entry((t, k)).or_insert(n)
+                })
+            }
+            a if param_struct(a) => 0x10000 + struct_type_id(a),
+            a => match arg_key_packed(std::slice::from_ref(a)) {
+                0 => return 0,
+                k => (k & 0xffff) as u32,
+            },
+        };
+    }
+    FINE_KEYS.with(|m| {
+        let mut m = m.borrow_mut();
+        let n = m.len() as u64;
+        *m.entry((args.len() as u8, codes)).or_insert((14u64 << 60) | (n + 1))
+    })
+}
+
+/// Interned id of the type of struct `v` (kept per object: see `value::ObjCache`).
+fn struct_type_id(v: &Value) -> u32 {
+    thread_local! {
+        static TYPES: std::cell::RefCell<std::collections::HashMap<Type, u32>> = Default::default();
+        static CACHE: std::cell::RefCell<crate::value::ObjCache<u32>> = Default::default();
+    }
+    if let Some(id) = CACHE.with(|c| c.borrow_mut().get(v)) {
+        return id;
+    }
+    let t = match v {
+        Value::Struct(s) => crate::value::struct_type(s.def, &s.fields),
+        Value::MStruct(s) => {
+            let s = s.borrow();
+            crate::value::struct_type(s.def, &s.fields)
+        }
+        _ => unreachable!(),
+    };
+    let id = TYPES.with(|m| {
+        let mut m = m.borrow_mut();
+        let n = m.len() as u32;
+        *m.entry(t).or_insert(n)
+    });
+    CACHE.with(|c| c.borrow_mut().put(v, id));
+    id
 }
 
 fn arg_key_packed(args: &[Value]) -> u64 {
@@ -4524,7 +4654,6 @@ fn arg_key_packed(args: &[Value]) -> u64 {
             Value::Float(_) => 4,
             Value::Char(_) => 5,
             Value::Str(_) => 6,
-            Value::Sym(_) => 7,
             Value::Arr(a) => match (&a.data, a.dims.len()) {
                 (ArrData::F64(_), 1) => 8,
                 (ArrData::F64(_), 2) => 9,
@@ -4538,12 +4667,14 @@ fn arg_key_packed(args: &[Value]) -> u64 {
                 Range::Float { .. } => 15,
             },
             // functions, types and closures by which they are: compiled code is particular to them
-            Value::Func(_) | Value::Type(_) | Value::Val(_) | Value::Closure(_) => match crate::tier::Kind::of(a).map(crate::tier::kind_code) {
+            Value::Func(_) | Value::Type(_) | Value::Val(_) | Value::Sym(_) | Value::Closure(_) => match crate::tier::Kind::of(a).map(crate::tier::kind_code) {
                 Some(code) if code != 0 => code as u64,
                 _ => return 0,
             },
             // (methods on `P{Int}`: the struct does not tell the method)
             Value::Struct(_) | Value::MStruct(_) if PARAM_DISPATCH.load(std::sync::atomic::Ordering::Relaxed) && has_params(a) => return 0,
+            // (by definition: enough to choose the method; compiled code is particular to what the
+            // fields hold too, which `arg_key_fine` adds for the tier slot)
             Value::Struct(s) => 100 + s.def as u64,
             Value::MStruct(s) => 100 + s.borrow().def as u64,
             // tuples by their interned kind (one id per element-kind list)

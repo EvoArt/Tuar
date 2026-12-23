@@ -82,11 +82,14 @@ pub enum Op {
         inout: bool,
     },
     /// Call of a value (a parameter, a closure, ...): what it calls follows from its kind.
-    /// `comptime::specialise` turns it into a `Call` once the kind is known.
+    /// `comptime::specialise` turns it into a `Call` once the kind is known. `inout`: called as
+    /// `f!(...)`, with a `FinalAt` for every argument that is a variable (those the callee does
+    /// not hand back become the argument itself once the callee is known).
     CallVal {
         f: V,
         args: Vec<V>,
         site: u32,
+        inout: bool,
     },
     /// `f.(args...)` of a value `f` (becomes a `Bcast`, or a loop).
     BcastVal {
@@ -136,6 +139,9 @@ pub enum Op {
     NewStruct(u32, Vec<V>),
     /// `x.field` of a struct.
     GetField(V, Sym),
+    /// Element `i` of the tuple, named tuple or closure in `x.field`, `x` a struct held by
+    /// reference: only that element is read (`split_fields`).
+    FieldPart(V, Sym, u32),
     /// A tuple of the operands (`(a, b)`); takes a reference to arrays among them.
     MkTuple(Vec<V>),
     /// A named tuple with these names (`(; a = x, b = y)`), held as a tuple of the operands.
@@ -185,6 +191,7 @@ impl Op {
             | Op::Dec(a)
             | Op::Unique(a)
             | Op::GetField(a, _)
+            | Op::FieldPart(a, ..)
             | Op::Push(a)
             | Op::Part(a, _) => vec![*a],
             Op::NewVec { len, .. } => vec![*len],
@@ -212,6 +219,7 @@ impl Op {
             | Op::Dec(a)
             | Op::Unique(a)
             | Op::GetField(a, _)
+            | Op::FieldPart(a, ..)
             | Op::Push(a)
             | Op::Part(a, _) => *a = f(*a),
             Op::NewVec { len, .. } => *len = f(*len),
@@ -483,7 +491,7 @@ impl Func {
                     Op::Or(a, b) => format!("{} | {}", name(*a), name(*b)),
                     Op::Select(c, a, b) => format!("{} ? {} : {}", name(*c), name(*a), name(*b)),
                     Op::Call { name: f, args, inout, .. } => format!("call{} {f}({})", if *inout { " inout" } else { "" }, list(args)),
-                    Op::CallVal { f, args, .. } => format!("call {}({})", name(*f), list(args)),
+                    Op::CallVal { f, args, inout, .. } => format!("call{} {}({})", if *inout { " inout" } else { "" }, name(*f), list(args)),
                     Op::BcastVal { f, args, .. } => format!("broadcast {}.({})", name(*f), list(args)),
                     Op::MkClosure(lam, xs) => format!("closure {}[{}]", lam.name, list(xs)),
                     Op::Bail(why) => format!("unsupported: {why}"),
@@ -500,6 +508,7 @@ impl Func {
                     Op::VecLit(xs) => format!("[{}]", list(xs)),
                     Op::NewStruct(def, xs) => format!("new struct#{def}({})", list(xs)),
                     Op::GetField(a, fld) => format!("{}.{fld}", name(*a)),
+                    Op::FieldPart(a, fld, i) => format!("{}.{fld}[{}]", name(*a), i + 1),
                     Op::MkTuple(xs) => format!("({}{})", list(xs), if xs.len() == 1 { "," } else { "" }),
                     Op::MkNamed(ns, xs) => format!("(; {})", ns.iter().zip(xs).map(|(n, x)| format!("{n} = {}", name(*x))).collect::<Vec<_>>().join(", ")),
                     Op::MkFixed(_, xs) => format!("fixed[{}]", list(xs)),
@@ -547,4 +556,100 @@ impl Func {
         }
         out
     }
+}
+
+/// Reads of a tuple-like field of a struct held by reference that are only taken apart
+/// (`data.counts[:a]`, `s.fs[1]`) become reads of the elements used, where the field was read.
+pub fn split_fields(f: &Func, tys: &[crate::infer::Ty]) -> Option<Func> {
+    use crate::infer::Ty;
+    use tuar_vm::tier::Kind;
+    let kind = |v: V| match tys.get(v as usize) {
+        Some(Ty::K(k)) => Some(*k),
+        _ => None,
+    };
+    // the reads, with the elements used (`None`: used in another way)
+    let mut reads: std::collections::HashMap<V, Option<Vec<(u32, V)>>> = std::collections::HashMap::new();
+    for &b in &f.rpo {
+        for i in &f.blocks[b as usize].insts {
+            if let Op::GetField(o, _) = &i.op {
+                if matches!(kind(*o), Some(Kind::MRef(_) | Kind::Rec(_))) && matches!(kind(i.dst), Some(Kind::Tuple(_) | Kind::NTuple(_) | Kind::Closure(_))) {
+                    reads.insert(i.dst, Some(Vec::new()));
+                }
+            }
+        }
+    }
+    if reads.is_empty() {
+        return None;
+    }
+    for &b in &f.rpo {
+        let blk = &f.blocks[b as usize];
+        for i in &blk.insts {
+            if let Op::Part(t, j) = &i.op {
+                if let Some(Some(ps)) = reads.get_mut(t) {
+                    ps.push((*j, i.dst));
+                }
+            } else {
+                for v in i.op.operands() {
+                    if let Some(r) = reads.get_mut(&v) {
+                        *r = None;
+                    }
+                }
+            }
+            if let Some(r) = i.x0.and_then(|v| reads.get_mut(&v)) {
+                *r = None;
+            }
+        }
+        if let Some(t) = &blk.term {
+            let mut t = t.clone();
+            t.map_uses(&mut |v| {
+                if let Some(r) = reads.get_mut(&v) {
+                    *r = None;
+                }
+                v
+            });
+            for e in t.edges() {
+                for v in &e.args {
+                    if let Some(r) = reads.get_mut(v) {
+                        *r = None;
+                    }
+                }
+            }
+        }
+    }
+    reads.retain(|_, r| r.as_ref().is_some_and(|ps| !ps.is_empty()));
+    if reads.is_empty() {
+        return None;
+    }
+    let mut g = f.clone();
+    let mut subst = std::collections::HashMap::new();
+    for &b in &f.rpo {
+        let insts = std::mem::take(&mut g.blocks[b as usize].insts);
+        let mut out = Vec::with_capacity(insts.len());
+        for i in insts {
+            match &i.op {
+                Op::GetField(o, fld) if reads.contains_key(&i.dst) => {
+                    let mut got: Vec<(u32, V)> = Vec::new();
+                    for (j, d) in reads[&i.dst].as_ref().expect("retained") {
+                        match got.iter().find(|(k, _)| k == j) {
+                            Some((_, first)) => {
+                                subst.insert(*d, *first);
+                            }
+                            None => {
+                                got.push((*j, *d));
+                                let mut x = i.clone();
+                                x.dst = *d;
+                                x.op = Op::FieldPart(*o, fld.clone(), *j);
+                                out.push(x);
+                            }
+                        }
+                    }
+                }
+                Op::Part(t, _) if reads.contains_key(t) => {}
+                _ => out.push(i),
+            }
+        }
+        g.blocks[b as usize].insts = out;
+    }
+    crate::ad::apply_subst(&mut g, &subst);
+    Some(g)
 }

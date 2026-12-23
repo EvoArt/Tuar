@@ -266,6 +266,8 @@ const RT_NAMES: &[&str] = &[
     "oftype",
     "first",
     "last",
+    "#mpath_set",
+    "#mfield_set",
 ];
 
 /// Function or type a callee node refers to, if it is a compile-time constant.
@@ -283,6 +285,12 @@ pub fn callee_value(it: &Interp, f: &Node) -> Option<Value> {
 
 /// Resolve a call statically from the argument kinds.
 pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
+    resolve_call(it, fv, args, false)
+}
+
+/// `resolve` for a call that is in-out (`f!(...)`) or not: a `!` closure only in one that is
+/// (it hands back its in-out arguments, which a plain call would drop).
+pub fn resolve_call(it: &Interp, fv: &Value, args: &[Kind], inout: bool) -> IResult<Target> {
     let fid = match fv {
         Value::Func(fid) => *fid,
         Value::Type(t) => {
@@ -305,7 +313,10 @@ pub fn resolve(it: &Interp, fv: &Value, args: &[Kind]) -> IResult<Target> {
         // a closure: its captured values follow the arguments
         Value::Closure(c) => {
             let lam = &c.lambda;
-            if lam.vararg || lam.inout || args.len() != lam.nparams + lam.capture_slots.len() {
+            let n = lam.nparams + lam.capture_slots.len();
+            let bang_ok = !lam.inout || inout;
+            let ok = if lam.vararg { lam.nparams >= 1 && args.len() + 1 >= n && bang_ok } else { args.len() == n && bang_ok };
+            if !ok {
                 return bail("call of a closure with the wrong number of arguments");
             }
             return Ok(Target::User { fid: tuar_vm::tier::closure_fid(lam), m: 0 });
@@ -387,6 +398,11 @@ pub fn bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
     use BinOp::*;
     use Kind::*;
     let cmp = matches!(op, Lt | Le | Gt | Ge | Eq | Ne | Egal | NotEgal);
+    // `n + (s == 3)`: a Bool in `+`, `-`, `*` counts as 0 or 1 (as Julia promotes it to Int)
+    if matches!(op, Add | Sub | Mul) && (a == Bool || b == Bool) && matches!(a, Int | Float | Bool) && matches!(b, Int | Float | Bool) {
+        let int = |k: Kind| if k == Bool { Int } else { k };
+        return bin_kind(op, int(a), int(b));
+    }
     match (a, b) {
         (Int, Int) => Some(if cmp {
             Bool
@@ -461,21 +477,6 @@ pub fn fixed_bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
     Some(k)
 }
 
-/// `first(t)` and `last(t)` of a tuple: the element read, with its kind (`comptime::specialise`
-/// reads it with `Op::Part`).
-pub fn tuple_end(it: &Interp, f: &Value, ks: &[Kind]) -> Option<(u32, Kind)> {
-    let (Value::Func(fid), [k @ Kind::Tuple(_)]) = (f, ks) else { return None };
-    let func = it.fns.get(*fid as usize)?;
-    func.builtin?;
-    let es = k.elts()?;
-    let j = match &*func.name {
-        "first" => 0,
-        "last" => es.len().checked_sub(1)?,
-        _ => return None,
-    };
-    Some((j as u32, *es.get(j)?))
-}
-
 /// `merge(a, b, ...)` of named tuples (the built-in), `NamedTuple{names}(t)` with the names known:
 /// the names of the named tuple it gives, and where each element comes from (argument, element),
 /// with its kind. `comptime::specialise` writes it out with `Op::Part` and `Op::MkNamed`.
@@ -542,6 +543,73 @@ pub fn named_plan(it: &Interp, f: &Value, ks: &[Kind]) -> Option<(Vec<tuar_vm::v
     }
 }
 
+/// A call that reads parts of a tuple, named tuple or struct: written out by
+/// `comptime::specialise` as `Op::Part`s (`Op::GetField` for a mutable struct).
+#[derive(Clone, Debug)]
+pub enum TuplePlan {
+    /// Element `j` of argument `a` (`first(t)`, `getfield(s, :f)`, `nt[:f]`).
+    Part(usize, u32),
+    /// A tuple of these elements of argument `a` (`Base.tail(t)`, `Base.front(t)`).
+    Sub(usize, Vec<u32>),
+    /// Field `f` of struct argument `a` held by reference (`getfield(m, :f)`).
+    Field(usize, tuar_vm::value::Sym),
+}
+
+/// `tuple_plan`'s result kind (of a `Part` or `Sub` plan).
+fn tuple_plan_kind(p: &TuplePlan, ks: &[Kind]) -> Kind {
+    match p {
+        TuplePlan::Part(a, j) => ks[*a].elts().expect("tuple")[*j as usize],
+        TuplePlan::Sub(a, js) => {
+            let es = ks[*a].elts().expect("tuple");
+            tuar_vm::tier::tuple_kind(&js.iter().map(|j| es[*j as usize]).collect::<Vec<_>>())
+        }
+        TuplePlan::Field(..) => unreachable!("a field's kind comes with its plan (`tuple_plan`)"),
+    }
+}
+
+/// `first`, `last`, `Base.tail`, `Base.front` of a tuple; `getfield` of a struct or named tuple,
+/// `getproperty` and `getindex` of a named tuple, with a constant field name: the plan and its
+/// result kind.
+pub fn tuple_plan(it: &Interp, f: &Value, ks: &[Kind]) -> Option<(TuplePlan, Kind)> {
+    let Value::Func(fid) = f else { return None };
+    let func = it.fns.get(*fid as usize)?;
+    func.builtin?;
+    // (a user method of the generic function for these arguments takes precedence)
+    if !func.methods.is_empty() && it.dispatch_types(*fid, &ks.iter().map(|k| k.jtype()).collect::<Vec<_>>()).is_some() {
+        return None;
+    }
+    let sym = |k: Kind| match k {
+        Kind::Const(c) => match tuar_vm::tier::const_value(c) {
+            Value::Sym(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    };
+    let plan = match (&*func.name, ks) {
+        ("first", [Kind::Tuple(id)]) if !tuar_vm::tier::tuple_elts(*id).is_empty() => TuplePlan::Part(0, 0),
+        ("last", [Kind::Tuple(id)]) if !tuar_vm::tier::tuple_elts(*id).is_empty() => TuplePlan::Part(0, tuar_vm::tier::tuple_elts(*id).len() as u32 - 1),
+        ("tail", [Kind::Tuple(id)]) if !tuar_vm::tier::tuple_elts(*id).is_empty() => TuplePlan::Sub(0, (1..tuar_vm::tier::tuple_elts(*id).len() as u32).collect()),
+        ("front", [Kind::Tuple(id)]) if !tuar_vm::tier::tuple_elts(*id).is_empty() => TuplePlan::Sub(0, (0..tuar_vm::tier::tuple_elts(*id).len() as u32 - 1).collect()),
+        ("getfield" | "getproperty" | "getindex", [Kind::NTuple(id), k]) => {
+            let s = sym(*k)?;
+            let j = tuar_vm::tier::ntuple_parts(*id).0.iter().position(|n| *n == s)?;
+            TuplePlan::Part(0, j as u32)
+        }
+        ("getfield", [k0 @ (Kind::Rec(_) | Kind::MRef(_)), k]) => {
+            let s = sym(*k)?;
+            let (def, fs) = struct_parts(*k0)?;
+            let j = it.types.structs[def as usize].fields.iter().position(|n| *n == s)?;
+            if fs[j] == tuar_vm::tier::DROPPED {
+                return None;
+            }
+            return Some((TuplePlan::Field(0, s), fs[j]));
+        }
+        _ => return None,
+    };
+    let k = tuple_plan_kind(&plan, ks);
+    Some((plan, k))
+}
+
 /// A fixed-size array built by calling type `f` (`SVector(1.0, 2.0)`, `SA[...]`) on scalars or
 /// on one tuple of scalars: its kind.
 pub fn fixed_ctor(f: &Value, ks: &[Kind]) -> Option<Kind> {
@@ -578,6 +646,7 @@ pub fn fixed_ctor(f: &Value, ks: &[Kind]) -> Option<Kind> {
 pub fn elt_kind(k: Kind) -> Option<Kind> {
     match k {
         Kind::VecF | Kind::MatF => Some(Kind::Float),
+        Kind::MatI => Some(Kind::Int),
         Kind::VecI => Some(Kind::Int),
         Kind::VecB => Some(Kind::Bool),
         _ => None,
@@ -616,6 +685,45 @@ pub fn uniform_scalar(k: Kind) -> Option<Kind> {
 /// `x.name` for a struct without that field: `getproperty(x, :name)` if a method other than the
 /// generic one applies (Julia's derived properties, e.g. `cholesky(A).L`), as in the interpreter.
 /// The function, and the kind of the symbol argument.
+/// Definition and field kinds of a struct kind compiled code holds whole (`Rec`) or by reference
+/// (`MRef`).
+pub fn struct_parts(k: Kind) -> Option<(u32, Rc<[Kind]>)> {
+    match k {
+        Kind::Rec(id) => Some(tuar_vm::tier::rec_parts(id)),
+        Kind::MRef(id) => Some(tuar_vm::tier::mref_parts(id)),
+        _ => None,
+    }
+}
+
+/// Kind of field `name` of a value of kind `k` (a struct or named tuple), if compiled code holds it.
+fn field_kind(it: &Interp, k: Kind, name: &str) -> Option<Kind> {
+    let (names, kinds): (Vec<Rc<str>>, Rc<[Kind]>) = match k {
+        Kind::NTuple(id) => {
+            let (ns, ks) = tuar_vm::tier::ntuple_parts(id);
+            (ns.to_vec(), ks)
+        }
+        _ => {
+            let (def, ks) = struct_parts(k)?;
+            (it.types.structs[def as usize].fields.clone(), ks)
+        }
+    };
+    let k = kinds[names.iter().position(|f| &**f == name)?];
+    (k != tuar_vm::tier::DROPPED).then_some(k)
+}
+
+/// Kind of the place a `#mpath_set`/`#mfield_set` writes: the fields named by constant `path`
+/// (a tuple of symbols) inside `root`, a mutable struct.
+fn path_kind(it: &Interp, root: Kind, path: u32) -> Option<Kind> {
+    let Kind::MRef(_) = root else { return None };
+    let Value::Tuple(fs) = tuar_vm::tier::const_value(path) else { return None };
+    let mut k = root;
+    for f in fs.iter() {
+        let Value::Sym(f) = f else { return None };
+        k = field_kind(it, k, f)?;
+    }
+    Some(k)
+}
+
 pub fn derived_property(it: &Interp, def: u32, field: &str) -> Option<(Value, Kind)> {
     if it.types.structs[def as usize].fields.iter().any(|f| &**f == field) {
         return None;
@@ -666,6 +774,25 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
             bin_kind(BinOp::Mul, fixed(*a).unwrap().1, fixed(*b).unwrap().1).unwrap()
         }
         ("#getindex", [a, idx @ ..]) if fixed(*a).is_some() && idx.iter().all(|k| *k == Int) => fixed(*a).unwrap().1,
+        // nested assignments through a mutable struct: an element of an array (converted to its
+        // element type, so kinds stay), or a field given a value of the kind it holds
+        ("#mpath_set", [r, Const(p), v, idx @ ..]) if path_kind(it, *r, *p).is_some_and(|a| match a {
+            VecF | VecI | VecB => idx.len() == 1,
+            MatF | MatI => idx.len() == 1 || idx.len() == 2,
+            _ => false,
+        }) && matches!(v, Int | Float | Bool) && idx.iter().all(|k| *k == Int) => Nothing,
+        ("#mfield_set", [r, Const(p), Const(f), v]) if matches!(tuar_vm::tier::const_value(*f), Value::Sym(_)) => {
+            let Value::Sym(f) = tuar_vm::tier::const_value(*f) else { unreachable!() };
+            match path_kind(it, *r, *p) {
+                Some(k @ MRef(_)) => {
+                    if field_kind(it, k, &f) != Some(*v) {
+                        return bail(format!("field `{f}` given a {} (compiled code holds what it held)", v.name()));
+                    }
+                    Nothing
+                }
+                _ => return bail("field assignment into a value that is not a mutable struct"),
+            }
+        }
         ("mean" | "var" | "std" | "median" | "norm", [a]) if arr(*a) => Float,
         ("dot", [a, b]) if arr(*a) && arr(*b) && *a != VecB && *b != VecB => {
             if elt_kind(*a) == Some(Int) && elt_kind(*b) == Some(Int) {
@@ -701,10 +828,12 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("+" | "-" | "*" | "/" | "^", [a, b]) if jit.ad_fusing && BinOp::from_name(name).and_then(|op| bin_kind(op, *a, *b)).is_some() => bin_kind(BinOp::from_name(name).unwrap(), *a, *b).unwrap(),
         ("sort" | "reverse" | "copy" | "cumsum" | "cumprod", [a @ (VecF | VecI)]) => *a,
         ("copy", [MatF]) => MatF,
+        ("copy", [MatI]) => MatI,
         ("sort!" | "reverse!", [a @ (VecF | VecI)]) => *a,
         ("push!", [VecF, Int | Float]) | ("append!", [VecF, VecF | VecI]) => VecF,
         ("push!", [VecI, Int]) | ("append!", [VecI, VecI]) => VecI,
         ("fill!", [a @ (VecF | MatF), Int | Float]) => *a,
+        ("fill!", [a @ (VecI | MatI), Int]) => *a,
         ("fill!", [VecI, Int]) => VecI,
         ("default_rng", []) => match it.global_value("TaskLocalRNG") {
             Some(Value::Type(t)) => match **t {
@@ -713,6 +842,9 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
             },
             _ => return bail("TaskLocalRNG"),
         },
+        ("rand" | "randn" | "randexp", [MRef(id)]) if is_xoshiro(it, *id) => Float,
+        ("rand" | "randn" | "randexp", [MRef(id), Int]) if is_xoshiro(it, *id) => VecF,
+        ("rand", [MRef(id), Const(c)]) if is_xoshiro(it, *id) && scalar_type_kind(*c).is_some() => scalar_type_kind(*c).unwrap(),
         ("rand" | "randn" | "randexp", [Struct(def)]) if is_task_rng(it, *def) => Float,
         ("rand" | "randn" | "randexp", [Struct(def), Int]) if is_task_rng(it, *def) => VecF,
         ("rand", [Struct(def), Const(c)]) if is_task_rng(it, *def) && scalar_type_kind(*c).is_some() => scalar_type_kind(*c).unwrap(),
@@ -738,7 +870,7 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("_check_dom", [Bool, Const(_), v, Const(_)]) if num(*v) => Nothing,
         ("_check_arg", [Bool, Const(_), Const(_)]) => Nothing,
         ("size", [VecF | VecI]) => tuar_vm::tier::tuple_kind(&[Int]),
-        ("size", [MatF]) => tuar_vm::tier::tuple_kind(&[Int, Int]),
+        ("size", [MatF | MatI]) => tuar_vm::tier::tuple_kind(&[Int, Int]),
         ("extrema", [a @ (VecF | VecI)]) => tuar_vm::tier::tuple_kind(&[elt_kind(*a).unwrap(); 2]),
         ("findmax" | "findmin", [a @ (VecF | VecI)]) => tuar_vm::tier::tuple_kind(&[elt_kind(*a).unwrap(), Int]),
         ("_tmul", [VecF, VecF]) | ("_tmul", [VecF, MatF, VecF]) => Float,
@@ -786,12 +918,19 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("zeros" | "ones", [Const(c), Int]) if scalar_type_kind(*c) == Some(Float) => VecF,
         ("zeros" | "ones", [Const(c), Int]) if scalar_type_kind(*c) == Some(Int) => VecI,
         ("zeros" | "ones", [Const(c), Int, Int]) if scalar_type_kind(*c) == Some(Float) => MatF,
+        ("zeros" | "ones", [Const(c), Int, Int]) if scalar_type_kind(*c) == Some(Int) => MatI,
         // raises: the call never returns
         ("error", [Const(_)]) => return Ok(Ty::Bottom),
         ("print" | "println", _) => Nothing,
         _ => return bail(format!("builtin {name}({})", ks.iter().map(|k| k.name()).collect::<Vec<_>>().join(", "))),
     };
     Ok(Ty::K(k))
+}
+
+/// A `Xoshiro` (a mutable struct whose state the runtime's `rand` advances).
+fn is_xoshiro(it: &Interp, id: u32) -> bool {
+    let def = tuar_vm::tier::mref_parts(id).0;
+    matches!(it.global_value("Xoshiro"), Some(Value::Type(t)) if **t == tuar_vm::value::Type::Struct(def))
 }
 
 fn is_task_rng(it: &Interp, def: u32) -> bool {
@@ -821,6 +960,7 @@ fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Ki
             VecI => (1, Int),
             VecB => (1, Bool),
             MatF => (2, Float),
+            MatI => (2, Int),
             _ => return bail(format!("broadcast over {}", k.name())),
         };
         nd = nd.max(d);
@@ -854,6 +994,7 @@ fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Ki
         (1, Int) => VecI,
         (1, Bool) => VecB,
         (2, Float) => MatF,
+        (2, Int) => MatI,
         // `Normal.(μ, σ)` inside `logpdf.(Normal.(μ, σ), y)`: fused by `ad::expand_broadcasts`
         (1, Struct(_)) if jit.ad_fusing => return Ok(Ty::Bottom),
         (_, k) => return bail(format!("broadcast giving an array of {}", k.name())),
@@ -913,6 +1054,51 @@ impl Default for Cst {
     }
 }
 
+/// Is `v` the value of `param`, which holds arrays inside another value? It is if it only went
+/// through merges and in-out calls of user functions: those are compiled only if they do not
+/// change it either (`infer`).
+fn unchanged(it: &Interp, f: &Func, param: V, v: V) -> bool {
+    let mut seen = std::collections::HashSet::from([param]);
+    let mut todo = vec![v];
+    while let Some(v) = todo.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        let mut found = false;
+        for &b in &f.rpo {
+            let block = &f.blocks[b as usize];
+            if let Some(i) = block.params.iter().position(|p| *p == v) {
+                if b == 0 {
+                    return false;
+                }
+                found = true;
+                for &from in &f.rpo {
+                    todo.extend(f.term(from).edges().iter().filter(|e| e.to == b).map(|e| e.args[i]));
+                }
+                break;
+            }
+            let Some(inst) = block.insts.iter().find(|x| x.dst == v) else { continue };
+            let (call, k) = match &inst.op {
+                Op::Final(c) => (*c, 0),
+                Op::FinalAt(c, k) => (*c, *k as usize),
+                _ => return false,
+            };
+            let made = f.rpo.iter().flat_map(|b| &f.blocks[*b as usize].insts).find(|x| x.dst == call);
+            match made.map(|x| &x.op) {
+                Some(Op::Call { f: Value::Func(g), .. }) if it.fns[*g as usize].builtin.is_some() => return false,
+                Some(Op::Call { args, inout: true, .. } | Op::CallVal { args, inout: true, .. }) => todo.push(args[k]),
+                _ => return false,
+            }
+            found = true;
+            break;
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
 /// Infer a type for every value of `f` given the parameter kinds: a forward dataflow over the
 /// reachable blocks in reverse postorder, repeated to a fixpoint. Block parameters join the types
 /// of their arguments; a conflict makes the specialisation stay in T0. Values known at compile
@@ -920,12 +1106,20 @@ impl Default for Cst {
 /// specialisations; recursion is solved by the fixpoint in `lib.rs` (callees still being inferred
 /// contribute their current return-type guess).
 pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<Typed> {
-    if f.inout && params.first().is_some_and(|k| !k.is_array()) {
-        // `f!(x)` hands its final `x` back; only supported when `x` is an array updated in place
-        return bail("in-out function with a scalar first argument");
-    }
-    if params.iter().enumerate().take(64).any(|(k, p)| f.inout_more >> k & 1 != 0 && !p.is_array()) {
-        return bail("in-out function with an in-out argument that is not an array");
+    // `f!(x)` hands its final `x` back: an array updated in place, or a value compiled code
+    // cannot change (a scalar, a closure, a mutable struct, which is changed through its
+    // reference): that is the value passed in. A tuple that holds arrays is handed back only if
+    // the function never changes it (after an error, the caller keeps the value it passed)
+    let mask = f.inout_mask();
+    for (k, p) in params.iter().enumerate().take(64) {
+        if mask >> k & 1 == 0 || p.is_array() || !p.has_refs() {
+            continue;
+        }
+        let at = (mask & ((1u64 << k) - 1)).count_ones() as usize;
+        let param = f.blocks[0].params[k];
+        if f.rpo.iter().any(|&b| matches!(f.term(b), Term::Ret(_, x) if !x.get(at).is_some_and(|x| unchanged(it, f, param, *x)))) {
+            return bail("in-out function that changes an argument that holds arrays inside another value");
+        }
     }
     let mut t = Typed { tys: vec![Ty::Bottom; f.nvals as usize], ret: Ty::Bottom, targets: vec![None; f.ncalls as usize], cst: vec![Cst::Unk; f.nvals as usize], ret_cst: Cst::Unk, reach: Vec::new() };
     for (p, k) in f.blocks[0].params.iter().zip(params) {
@@ -936,7 +1130,7 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
     let mut finals = HashMap::new();
     for &b in &f.rpo {
         for inst in &f.blocks[b as usize].insts {
-            if let Op::Call { args, inout: true, .. } = &inst.op {
+            if let Op::Call { args, inout: true, .. } | Op::CallVal { args, inout: true, .. } = &inst.op {
                 for (k, a) in args.iter().enumerate() {
                     finals.insert((inst.dst, k as u32), *a);
                 }
@@ -1065,6 +1259,31 @@ pub fn tuple_elt(k: Kind, i: i64) -> IResult<Kind> {
 }
 
 /// Result type (and value, if known) of calling `fv` on values of kinds `ks` at call site `site`.
+/// What `f!(...)` calls when `f!` is the value `fv`: a closure not written with a `!` is called as
+/// the in-out function `Lambda::as_inout` makes of it, as T0 does.
+pub fn inout_callee(it: &Interp, fv: Value) -> IResult<Value> {
+    match &fv {
+        Value::Closure(c) if !c.lambda.inout => match tuar_vm::tier::inout_closure(&c.lambda, it.closure_inout_mask_ro(&c.lambda)) {
+            Some(l) => Ok(Value::Closure(std::rc::Rc::new(tuar_vm::value::Closure::new(l, Vec::new())))),
+            None => bail("in-out call of a closure with varargs or that calls itself"),
+        },
+        _ => Ok(fv),
+    }
+}
+
+/// The in-out set of calling `fv` (`inout_callee`) as `f!(...)` in compiled code (the callee
+/// specialisation's `inout`).
+pub fn callee_inout(it: &Interp, fv: &Value) -> u64 {
+    match fv {
+        Value::Func(fid) => it.inout_mask_ro(*fid),
+        Value::Closure(c) if c.lambda.inout => {
+            let n = c.lambda.nparams;
+            it.inout_mask_of_lambda(&c.lambda) & if n >= 64 { u64::MAX } else { (1u64 << n) - 1 } | 1
+        }
+        _ => 0,
+    }
+}
+
 fn call_ty(it: &Interp, jit: &mut Jit, fv: &Value, ks: Vec<Kind>, lits: &[Option<Lit>], site: u32, inout: bool, t: &mut Typed) -> IResult<(Ty, Cst)> {
     if !inout {
         if let Some(l) = comptime::fold_call(it, fv, &ks, lits) {
@@ -1072,11 +1291,7 @@ fn call_ty(it: &Interp, jit: &mut Jit, fv: &Value, ks: Vec<Kind>, lits: &[Option
             return Ok((Ty::K(comptime::lit_kind(l)), Cst::Lit(l)));
         }
     }
-    let target = match fv {
-        // `f!(x, ...)` of a closure (`tier::inout_closure`)
-        Value::Closure(c) if inout && ks.len() == c.lambda.nparams + c.lambda.capture_slots.len() => Target::User { fid: tuar_vm::tier::closure_fid(&c.lambda), m: 0 },
-        _ => resolve(it, fv, &ks)?,
-    };
+    let target = resolve_call(it, fv, &ks, inout)?;
     if inout && !matches!(target, Target::User { .. } | Target::Rt(_)) {
         return bail("in-out call of a built-in function");
     }
@@ -1116,7 +1331,8 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
                 t.targets[*site as usize] = None;
                 return Ok((Ty::K(k), Cst::Var));
             }
-            if let (false, Some((_, k))) = (*inout, tuple_end(it, f, &ks)) {
+            if let (false, Some((_, k))) = (*inout, tuple_plan(it, f, &ks)) {
+                // (`comptime::specialise` writes it out)
                 t.targets[*site as usize] = None;
                 return Ok((Ty::K(k), Cst::Var));
             }
@@ -1135,8 +1351,11 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
             }
             return call_ty(it, jit, f, ks, &ls, *site, *inout, t);
         }
-        Op::CallVal { f, args, site } => {
+        Op::CallVal { f, args, site, inout } => {
             let (Some(mut ks), Ty::K(fk)) = (kinds(t, args), t.tys[*f as usize]) else { return Ok((Ty::Bottom, Cst::Unk)) };
+            if *inout && !matches!(fk, Kind::Closure(_) | Kind::Func(_)) {
+                return bail(format!("in-out call of a value of type {}", fk.name()));
+            }
             if let Kind::Struct(_) = fk {
                 // `(o::T)(x...)`: a method of `#functor`, the object first (as T0)
                 let Some(g @ Value::Func(_)) = it.global_value("#functor").cloned() else { return bail("call of a struct that has no call method") };
@@ -1152,7 +1371,8 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
                 ks.extend(caps.iter().copied());
                 ls.extend(caps.iter().map(|k| comptime::kind_lit(*k)));
             }
-            return call_ty(it, jit, &fv, ks, &ls, *site, false, t);
+            let fv = if *inout { inout_callee(it, fv)? } else { fv };
+            return call_ty(it, jit, &fv, ks, &ls, *site, *inout && callee_inout(it, &fv) != 0, t);
         }
         _ => {}
     }
@@ -1209,7 +1429,7 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
         Op::TypeAssert(a, _) => c(a),
         Op::InBounds(a, rs) => match (t.tys[*a as usize], rs.len()) {
             (Ty::Bottom, _) => Cst::Unk,
-            (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF), 1 | 2) => Cst::Var,
+            (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF | Kind::MatI), 1 | 2) => Cst::Var,
             (Ty::K(Kind::SArr(_)), _) => Cst::Var,
             _ => Cst::Lit(Lit::Bool(true)),
         },
@@ -1270,6 +1490,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             Lit::Arr(_) => comptime::lit_kind(*l),
         }),
         Op::Bail(why) => return bail(why.to_string()),
+        Op::FieldPart(..) => unreachable!("made after inference (`ir::split_fields`)"),
         Op::Call { .. } | Op::CallVal { .. } => unreachable!("op_ty"),
         Op::MkClosure(lam, xs) => {
             if jit.is_aot() {
@@ -1357,6 +1578,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 (Ty::K(Kind::VecF), 1, Ty::K(Kind::Float | Kind::Int))
                 | (Ty::K(Kind::MatF), 1 | 2, Ty::K(Kind::Float | Kind::Int))
                 | (Ty::K(Kind::VecI), 1, Ty::K(Kind::Int))
+                | (Ty::K(Kind::MatI), 1 | 2, Ty::K(Kind::Int))
                 | (Ty::K(Kind::VecB), 1, Ty::K(Kind::Bool)) => ty(a),
                 _ => return bail("unsupported indexed assignment"),
             }
@@ -1367,7 +1589,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             }
             match (ty(a), rs.len()) {
                 (Ty::Bottom, _) => Ty::Bottom,
-                (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Bool),
+                (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF | Kind::MatI), 1 | 2) => Ty::K(Kind::Bool),
                 // the accesses it guards are unreachable (or they bail)
                 _ => Ty::K(Kind::Bool),
             }
@@ -1384,6 +1606,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 (Ty::K(Kind::Float), 1) => Ty::K(Kind::VecF),
                 (Ty::K(Kind::Int), 1) => Ty::K(Kind::VecI),
                 (Ty::K(Kind::Float), 2) => Ty::K(Kind::MatF),
+                (Ty::K(Kind::Int), 2) => Ty::K(Kind::MatI),
                 (Ty::K(k), n) => return bail(format!("{n}-d array of {}", k.name())),
             }
         }
@@ -1414,7 +1637,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 match (ty(x), fk) {
                     (Ty::Bottom, _) => return Ok(Ty::Bottom),
                     (Ty::K(Kind::Int | Kind::Float), Kind::Float) | (Ty::K(Kind::Int), Kind::Int) | (Ty::K(Kind::Bool), Kind::Bool) => {}
-                    (Ty::K(k), fk) if k == *fk && matches!(k, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF) => {}
+                    (Ty::K(k), fk) if k == *fk && matches!(k, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI) => {}
                     // (a struct given as data field by field, `ad::expand_struct_params`)
                     (Ty::K(k), fk) if jit.ad_fusing && k == *fk => {}
                     (Ty::K(k), _) => return bail(format!("struct field of type {} from {}", fk.name(), k.name())),
@@ -1440,6 +1663,21 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                     Some(l) if jit.ad_fusing || tuar_vm::tier::struct_layout(def).is_some() => Ty::K(l[i]),
                     _ => return bail(format!("struct {} with array fields", d.name)),
                 }
+            }
+            Ty::K(k @ (Kind::Rec(_) | Kind::MRef(_))) => {
+                let (def, fs) = struct_parts(k).unwrap();
+                if let Some((g, sym)) = derived_property(it, def, field) {
+                    // (`comptime::specialise` makes it the call)
+                    return elt_call(it, jit, &g, &[k, sym]);
+                }
+                let d = &it.types.structs[def as usize];
+                let Some(i) = d.fields.iter().position(|f| f == field) else {
+                    return bail(format!("type {} has no field {field}", d.name));
+                };
+                if fs[i] == tuar_vm::tier::DROPPED {
+                    return bail(format!("the field `{field}` of a {} holds a value of a type compiled code does not support", d.name));
+                }
+                Ty::K(fs[i])
             }
             Ty::K(Kind::NTuple(id)) => {
                 let (ns, es) = tuar_vm::tier::ntuple_parts(id);
@@ -1519,6 +1757,16 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
         Op::Index(a, _) if jit.ad_fusing && matches!(ty(a), Ty::Bottom | Ty::K(Kind::Struct(_))) => Ty::Bottom,
         Op::Elt(a, _) if jit.ad_fusing && matches!(ty(a), Ty::K(Kind::Struct(_))) => Ty::Bottom,
         Op::InBounds(a, _) if jit.ad_fusing && matches!(ty(a), Ty::K(Kind::Struct(_))) => Ty::K(Kind::Bool),
+        // `nt[:a]`: an element (`comptime::specialise` makes it a `Part`)
+        Op::Index(a, idx) if idx.len() == 1 && matches!(ty(a), Ty::K(Kind::NTuple(_))) && matches!(ty(&idx[0]), Ty::K(Kind::Const(_))) => {
+            let (Ty::K(Kind::NTuple(id)), Ty::K(Kind::Const(c))) = (ty(a), ty(&idx[0])) else { unreachable!() };
+            let Value::Sym(name) = tuar_vm::tier::const_value(c) else { return bail("named tuple indexed by a constant that is not a symbol") };
+            let (names, ks) = tuar_vm::tier::ntuple_parts(id);
+            match names.iter().position(|n| *n == name) {
+                Some(j) => Ty::K(ks[j]),
+                None => return bail(format!("named tuple has no field {name}")),
+            }
+        }
         Op::Index(a, idx) | Op::Elt(a, idx) => {
             ints(idx)?;
             match (ty(a), idx.len()) {
@@ -1532,7 +1780,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 // (`comptime::specialise`: a part, a chain of selects, or the runtime's `getindex`)
                 (Ty::K(k @ Kind::SArr(_)), n) if fixed(k).is_some_and(|(d, _)| n == 1 || n == d.len()) => Ty::K(fixed(k).unwrap().1),
                 (Ty::K(Kind::VecF), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Float),
-                (Ty::K(Kind::VecI), 1) => Ty::K(Kind::Int),
+                (Ty::K(Kind::VecI), 1) | (Ty::K(Kind::MatI), 1 | 2) => Ty::K(Kind::Int),
                 (Ty::K(Kind::VecB), 1) => Ty::K(Kind::Bool),
                 (Ty::Bottom, _) => Ty::Bottom,
                 _ => return bail("unsupported indexing"),
@@ -1545,6 +1793,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 (Ty::K(Kind::VecF), 1, Ty::K(Kind::Float | Kind::Int)) => true,
                 (Ty::K(Kind::MatF), 1 | 2, Ty::K(Kind::Float | Kind::Int)) => true,
                 (Ty::K(Kind::VecI), 1, Ty::K(Kind::Int)) => true,
+                (Ty::K(Kind::MatI), 1 | 2, Ty::K(Kind::Int)) => true,
                 (Ty::K(Kind::VecB), 1, Ty::K(Kind::Bool)) => true,
                 _ => false,
             };

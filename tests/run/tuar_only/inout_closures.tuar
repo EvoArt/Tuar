@@ -1,0 +1,86 @@
+# In-out calls of a function held in a variable or a field (`p! = s.f; p!(x, ...)`), compiled and not
+function rate_focal!(X, a, i, t)
+    old = X[t + 1, i]
+    X[t + 1, i] = a
+    p = 0.1 * (X[1, i] + X[t + 1, i])
+    X[t + 1, i] = old
+    p
+end
+function fill_r!(P, X, i, t)
+    for a in 1:2
+        P[a] = rate_focal!(X, a, i, t)
+    end
+    nothing
+end
+function make_rest()
+    function rest!(model, X, i, t)
+        cur = X[t, i]
+        w = zeros(2)
+        for s in 1:2
+            X[t, i] = s
+            w[s] = model.a * X[t, i]
+        end
+        X[t, i] = cur
+        w
+    end
+    rest!
+end
+struct Prop{F}
+    rest::F
+end
+function ff!(P, X, model, prop, i)
+    p_rest! = prop.rest
+    acc = 0.0
+    for t in 1:3
+        fill_r!(P, X, i, t)
+        w = p_rest!(model, X, i, t)
+        acc += w[1] + w[2] + P[1] + P[2]
+    end
+    acc
+end
+X = reshape(collect(1:20), 5, 4)
+P = zeros(2)
+prop = Prop(make_rest())
+for k in 1:3
+    println(round(ff!(P, X, (; a = 2.0), prop, 2); digits = 10))
+end
+println(X == reshape(collect(1:20), 5, 4))
+
+# which arguments come back depends on the function
+function mk()
+    function bump!(v, w, k)
+        v[k] += 1
+        w[k] += 10
+        v[1] + w[1]
+    end
+    plain(v, w, k) = (v2 = copy(v); v2[k] = 100; v2[k] + w[k])
+    bump!, plain
+end
+function run!(v, w, f!, g!)
+    s = 0
+    for k in 1:3
+        s += f!(v, w, k)
+        s += g!(v, w, k)
+    end
+    s
+end
+struct Box{F}
+    f::F
+end
+function via_field!(v, w, b)
+    h! = b.f
+    h!(v, w, 2)
+end
+f, g = mk()
+for r in 1:3
+    v = [1, 2, 3]; w = [0, 0, 0]
+    println(run!(v, w, f, g), " ", v, " ", w)
+    v2 = [5, 5]; w2 = [1, 1]
+    println(via_field!(v2, w2, Box(f)), " ", v2, " ", w2)
+end
+
+# a closure written without a `!`, called as `h!(v, ...)`: its first argument comes back
+for r in 1:3
+    v = [5, 5]; w = [1, 1]
+    println(via_field!(v, w, Box((a, b, k) -> (a[k] = 50; b[k] = 60; a[k] + b[k]))), " ", v, " ", w)
+end
