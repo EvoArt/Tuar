@@ -35,3 +35,6 @@ count_on(z::AbstractVector, b) = begin
     s
 end
 println(ForwardDiff.gradient(b -> sum(i * count_on(present[i], b) for i in 1:3), [1.0, 1.0]))
+# a vector of matrices
+Xs = [[1.0 2; 3 4], [5.0 6; 7 8; 9 10]]
+println(ForwardDiff.gradient(b -> sum(sum(Xs[k] * b) + size(Xs[k], 1) * b[1] + Xs[k][2, 1] * b[2] for k in eachindex(Xs)), [1.0, 1.0]))

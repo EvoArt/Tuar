@@ -436,10 +436,10 @@ impl AdArgs {
             Value::Struct(s) => s.clone(),
             Value::MStruct(s) => Rc::new(StructVal { def: s.borrow().def, fields: s.borrow().fields.clone() }),
             _ => {
-                if let Some((k, data, start)) = ragged(v) {
+                if let Some((k, fields)) = ragged(v) {
                     // (the caller loads the named definition and tries again)
                     let Some(def) = RAGGED.with(|r| r.get())[k] else { return Err(format!("derivative code needs the global `{}`", RAGGED_NAMES[k])) };
-                    return self.field(&Value::Struct(Rc::new(StructVal { def, fields: vec![data, start].into() })), depth + 1);
+                    return self.field(&Value::Struct(Rc::new(StructVal { def, fields: fields.into() })), depth + 1);
                 }
                 self.key.push(Kind::Func(u32::MAX));
                 return Ok(AdField::Dropped);
@@ -503,15 +503,15 @@ pub fn set_struct_ad_layout(def: u32, fields: Option<Vec<Kind>>) {
 pub fn clear_struct_layouts() {
     LAYOUTS.with(|l| l.borrow_mut().clear());
     AD_LAYOUTS.with(|l| l.borrow_mut().clear());
-    RAGGED.with(|r| r.set([None; 3]));
+    RAGGED.with(|r| r.set([None; 4]));
 }
 
 thread_local! {
-    /// The structs `_RaggedF`, `_RaggedI` and `_RaggedB` (stdlib/autodiff.tuar), once loaded.
-    static RAGGED: std::cell::Cell<[Option<u32>; 3]> = const { std::cell::Cell::new([None; 3]) };
+    /// The structs `_RaggedF`, `_RaggedI`, `_RaggedB` and `_RaggedM` (stdlib/autodiff.tuar), once loaded.
+    static RAGGED: std::cell::Cell<[Option<u32>; 4]> = const { std::cell::Cell::new([None; 4]) };
 }
 
-const RAGGED_NAMES: [&str; 3] = ["_RaggedF", "_RaggedI", "_RaggedB"];
+const RAGGED_NAMES: [&str; 4] = ["_RaggedF", "_RaggedI", "_RaggedB", "_RaggedM"];
 
 pub fn set_ragged(name: &str, def: u32) {
     if let Some(k) = RAGGED_NAMES.iter().position(|n| *n == name) {
@@ -523,14 +523,15 @@ pub fn set_ragged(name: &str, def: u32) {
     }
 }
 
-/// Is `v` a vector of vectors of numbers of one type?
+/// Is `v` a vector of vectors of numbers of one type, or of matrices?
 pub fn is_ragged(v: &Value) -> bool {
     ragged(v).is_some()
 }
 
 /// A vector of vectors of numbers given as data: which of `RAGGED_NAMES`, the elements end to
-/// end, and where each vector starts (and where the last ends).
-fn ragged(v: &Value) -> Option<(usize, Value, Value)> {
+/// end, where each vector starts (and where the last ends), and for matrices (their elements as
+/// Float64, as `plain_numbers`) their numbers of rows.
+fn ragged(v: &Value) -> Option<(usize, Vec<Value>)> {
     let Value::Arr(a) = v else { return None };
     let ArrData::Any(rows) = &a.data else { return None };
     if a.dims.len() != 1 || rows.v.is_empty() {
@@ -540,12 +541,27 @@ fn ragged(v: &Value) -> Option<(usize, Value, Value)> {
     start.push(1);
     let (mut fs, mut is, mut bs) = (Vec::new(), Vec::new(), Vec::new());
     let mut which = None;
+    let mut nrow = Vec::new();
     for r in &rows.v {
         let Value::Arr(r) = r else { return None };
-        if r.dims.len() != 1 {
+        if r.dims.len() == 2 {
+            nrow.push(r.dims[0] as i64);
+        } else if r.dims.len() != 1 {
             return None;
         }
         let k = match &r.data {
+            ArrData::I64(x) if r.dims.len() == 2 => {
+                fs.extend(x.iter().map(|i| *i as f64));
+                3
+            }
+            ArrData::Bool(x) if r.dims.len() == 2 => {
+                fs.extend(x.iter().map(|b| *b as u8 as f64));
+                3
+            }
+            ArrData::F64(x) if r.dims.len() == 2 => {
+                fs.extend_from_slice(x);
+                3
+            }
             ArrData::F64(x) => {
                 fs.extend_from_slice(x);
                 0
@@ -567,14 +583,18 @@ fn ragged(v: &Value) -> Option<(usize, Value, Value)> {
     }
     let k = which?;
     let data = match k {
-        0 => ArrData::F64(fs),
+        0 | 3 => ArrData::F64(fs),
         1 => ArrData::I64(is),
         _ => ArrData::Bool(bs),
     };
-    let vec = |data: ArrData, n: usize| Value::arr(Array { dims: vec![n], data });
+    let column = |data: ArrData, n: usize| Value::arr(Array { dims: vec![n], data });
     let n = start[start.len() - 1] as usize - 1;
     let m = start.len();
-    Some((k, vec(data, n), vec(ArrData::I64(start), m)))
+    let mut fields = vec![column(data, n), column(ArrData::I64(start), m)];
+    if k == 3 {
+        fields.push(column(ArrData::I64(nrow), m - 1));
+    }
+    Some((k, fields))
 }
 
 /// One word per field of an unboxable struct.

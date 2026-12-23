@@ -302,3 +302,11 @@ function getindex(r::_RaggedRow, j::Int)
     r.data[r.before + j]
 end
 getindex(v::_RaggedB, i::Int) = _RaggedRow(v.data, v.start[i] - 1, v.start[i + 1] - v.start[i])
+# ... and a vector of matrices
+struct _RaggedM
+    data::Vector{Float64}
+    start::Vector{Int}
+    rows::Vector{Int}
+end
+length(v::_RaggedM) = length(v.rows)
+getindex(v::_RaggedM, i::Int) = reshape(v.data[v.start[i]:v.start[i + 1] - 1], v.rows[i], v.rows[i] == 0 ? 0 : div(v.start[i + 1] - v.start[i], v.rows[i]))
