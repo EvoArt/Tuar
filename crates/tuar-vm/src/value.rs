@@ -862,6 +862,8 @@ impl TypeRegistry {
             Type::TypeSub(t) => format!("Type{{<:{}}}", self.type_name(t)),
             Type::FnOf(f) if self.colon == Some(*f) => "Colon".into(),
             Type::FnOf(_) => "Function".into(),
+            // (messages made without the program's types: `TypeRegistry::default()`)
+            Type::Struct(i) | Type::StructP(i, _) if *i as usize >= self.structs.len() => "struct".into(),
             Type::Struct(i) => self.structs[*i as usize].name.to_string(),
             Type::StructP(i, ps) => {
                 let ps: Vec<String> = ps.iter().map(|p| p.as_ref().map_or("Any".into(), |t| self.type_name(t))).collect();

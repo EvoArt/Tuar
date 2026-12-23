@@ -1,0 +1,13 @@
+# methods added to the constructors of built-in types
+struct Celsius
+    t::Float64
+end
+Base.Float64(c::Celsius) = c.t
+Base.Int(c::Celsius) = round(Int, c.t)
+Base.String(c::Celsius) = string(c.t, " C")
+Base.Tuple(c::Celsius) = (c.t, "C")
+Base.Bool(c::Celsius) = c.t > 0
+c = Celsius(21.6)
+println(Float64(c), " ", Int(c), " ", String(c), " ", Tuple(c), " ", Bool(c))
+println(Float64(3), " ", Int(4.0), " ", String("a"), " ", Tuple([1, 2]))
+println(sum(Float64.([c, Celsius(1.4)])))

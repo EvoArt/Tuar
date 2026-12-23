@@ -1,0 +1,16 @@
+CartesianIndex(1, 2) 1 2 (1, 2) 9
+2 2 (9, CartesianIndex(1, 2)) (1, CartesianIndex(2, 2))
+2 (5, 2)
+4 CartesianIndex(1, 1) CartesianIndex(2, 3) [3, 7, 9, 8]
+CartesianIndex(2, 3) CartesianIndex(2, 3) nothing
+[2, 3] [1, 2, 1, 2]
+[3 1 0; 1 -4 6]
+213 CartesianIndex(2, 1, 3) 6.5 6.5
+CartesianIndex(2, 3) true true
+46 (2, 3) CartesianIndex(1, 2) CartesianIndex(2, 1) 6
+3
+9 8
+true
+[1.0 4.0 0.0; 0.0 2.0 5.0; 0.0 0.0 3.0]
+(3, 3) 2
+truefalsetruetrue

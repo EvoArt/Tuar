@@ -743,6 +743,18 @@ impl Interp {
                         fid
                     }
                 }),
+                ref t if crate::builtins::to_methods(t).is_some() => {
+                    let to = crate::builtins::to_methods(t).unwrap();
+                    Ok(match self.fn_by_name.get(to) {
+                        Some(f) => *f,
+                        None => {
+                            let fid = self.fns.len() as u32;
+                            self.fns.push(Function::new(Rc::from(to), false));
+                            self.fn_by_name.insert(Rc::from(to), fid);
+                            fid
+                        }
+                    })
+                }
                 _ => Err(TuarError::new(format!("cannot add methods to type `{name}`"), line)),
             },
             Some(_) => Err(TuarError::new(format!("cannot define function `{name}`: it is already a variable"), line)),
@@ -2714,6 +2726,9 @@ impl Interp {
                         return Ok(a.get(uz(*k) - 1));
                     }
                 }
+                if let Some(iv) = self.cartesian(b, std::slice::from_ref(&i)) {
+                    return crate::index::getindex(b, &iv).map_err(|m| self.err(m));
+                }
                 return crate::index::getindex(b, std::slice::from_ref(&i)).map_err(|m| self.err(m));
             }
             let mut iv = Vec::with_capacity(idx.len());
@@ -2722,6 +2737,9 @@ impl Interp {
             }
             self.colon_indices(&mut iv);
             let b = &self.stack[self.base + s as usize];
+            if let Some(iv) = self.cartesian(b, &iv) {
+                return crate::index::getindex(b, &iv).map_err(|m| self.err(m));
+            }
             return crate::index::getindex(b, &iv).map_err(|m| self.err(m));
         }
         let b = self.eval(base)?;
@@ -2741,6 +2759,15 @@ impl Interp {
         {
             let i = self.eval(i)?;
             let line = self.line;
+            if is_cartesian(&i) {
+                let b = self.lv_slot(target).clone();
+                if let Some(iv) = self.cartesian(&b, std::slice::from_ref(&i)) {
+                    drop(b);
+                    let slot = self.lv_slot(target);
+                    crate::index::setindex(slot, &iv, v.clone(), broadcast).map_err(|m| Ctrl::Err(Box::new(TuarError::new(m, line))))?;
+                    return Ok(v);
+                }
+            }
             let slot = self.lv_slot(target);
             crate::index::setindex(slot, std::slice::from_ref(&i), v.clone(), broadcast).map_err(|m| Ctrl::Err(Box::new(TuarError::new(m, line))))?;
             return Ok(v);
@@ -2774,7 +2801,20 @@ impl Interp {
             r?;
             return Ok(v);
         }
-        crate::index::setindex(slot, &iv, v.clone(), broadcast).map_err(|m| Ctrl::Err(Box::new(TuarError::new(m, line))))?;
+        // `A[I, J] = S`, `A .= S` with an array of the program's or library's own type (a sparse
+        // or triangular matrix): its values
+        let vals = match &v {
+            Value::Struct(_) | Value::MStruct(_) if matches!(slot, Value::Arr(_)) && (broadcast || iv.iter().any(|i| !matches!(i, Value::Int(_)))) => self.array_like_values(&v)?,
+            _ => None,
+        };
+        if iv.iter().any(is_cartesian) {
+            let b = self.lv_slot(target).clone();
+            if let Some(x) = self.cartesian(&b, &iv) {
+                iv = x;
+            }
+        }
+        let slot = self.lv_slot(target);
+        crate::index::setindex(slot, &iv, vals.unwrap_or_else(|| v.clone()), broadcast).map_err(|m| Ctrl::Err(Box::new(TuarError::new(m, line))))?;
         Ok(v)
     }
 
@@ -2827,6 +2867,9 @@ impl Interp {
             _ => {
                 let mut iv = iv;
                 self.colon_indices(&mut iv);
+                if let Some(x) = self.cartesian(b, &iv) {
+                    iv = x;
+                }
                 crate::index::getindex(b, &iv).map_err(|m| self.err(m))
             }
         }
@@ -3140,7 +3183,11 @@ impl Interp {
                 Ok(v.clone())
             }
             Act::Broadcast(v) => {
-                crate::index::broadcast_assign(cur, v.clone()).map_err(|m| self.err(m))?;
+                let vals = match v {
+                    Value::Struct(_) | Value::MStruct(_) if matches!(cur, Value::Arr(_)) => self.array_like_values(v)?,
+                    _ => None,
+                };
+                crate::index::broadcast_assign(cur, vals.unwrap_or_else(|| v.clone())).map_err(|m| self.err(m))?;
                 Ok(v.clone())
             }
             Act::Call(f, args, kw, _, places, mask) => {
@@ -3282,8 +3329,55 @@ impl Interp {
             Value::Struct(_) | Value::MStruct(_) if !broadcast => self.setindex_struct(slot, idx, v),
             Value::Dict(d) => crate::dict::dict_set(self, d, &idx, v),
             Value::Cell(c) if idx.is_empty() => c.clone().set(self, v),
-            _ => crate::index::setindex(slot, &idx, v, broadcast).map_err(|m| self.err(m)),
+            _ => {
+                let idx = self.cartesian(slot, &idx).unwrap_or(idx);
+                crate::index::setindex(slot, &idx, v, broadcast).map_err(|m| self.err(m))
+            }
         }
+    }
+
+    /// The indices `iv` into the array `b` with every `CartesianIndex` written out, and an array of
+    /// them (`A[findall(A .> 0)]`) as positions (`None`: there are none, or one is out of bounds).
+    fn cartesian(&self, b: &Value, iv: &[Value]) -> Option<Vec<Value>> {
+        if !iv.iter().any(is_cartesian) {
+            return None;
+        }
+        let at = |v: &Value| -> Option<Vec<i64>> {
+            let Value::Struct(s) = v else { return None };
+            if &*self.types.structs[s.def as usize].name != "CartesianIndex" {
+                return None;
+            }
+            let Value::Tuple(t) = s.fields.first()? else { return None };
+            t.iter().map(|x| x.as_i64()).collect()
+        };
+        if let ([Value::Arr(ix)], Value::Arr(a)) = (iv, b) {
+            let mut pos = Vec::with_capacity(ix.len());
+            for k in 0..ix.len() {
+                let c = at(&ix.get(k))?;
+                if c.len() != a.dims.len() {
+                    return None;
+                }
+                let (mut p, mut stride) = (0, 1);
+                for (i, d) in c.iter().zip(a.dims.iter()) {
+                    if *i < 1 || *i > *d as i64 {
+                        return None;
+                    }
+                    p += (i - 1) * stride;
+                    stride *= *d as i64;
+                }
+                pos.push(p + 1);
+            }
+            let data = crate::value::ArrData::I64(pos);
+            return Some(vec![Value::arr(Array { dims: ix.dims.clone(), data })]);
+        }
+        let mut out = Vec::with_capacity(iv.len() + 1);
+        for v in iv {
+            match at(v) {
+                Some(c) => out.extend(c.into_iter().map(Value::Int)),
+                None => out.push(v.clone()),
+            }
+        }
+        Some(out)
     }
 
     /// `x.f = v` where `x` is in `slot`.
@@ -3506,8 +3600,12 @@ impl Interp {
                 let v = self.eval(val)?;
                 let lv = *target;
                 let line = self.line;
+                let vals = match &v {
+                    Value::Struct(_) | Value::MStruct(_) if matches!(self.lv_slot(lv), Value::Arr(_)) => self.array_like_values(&v)?,
+                    _ => None,
+                };
                 let slot = self.lv_slot(lv);
-                crate::index::broadcast_assign(slot, v.clone()).map_err(|m| Ctrl::Err(Box::new(TuarError::new(m, line))))?;
+                crate::index::broadcast_assign(slot, vals.unwrap_or_else(|| v.clone())).map_err(|m| Ctrl::Err(Box::new(TuarError::new(m, line))))?;
                 Ok(v)
             }
             Node::Destructure { targets, val } => {
@@ -4551,4 +4649,14 @@ fn has_foreign(args: &[Value], kw: &[(Sym, Value)]) -> bool {
 /// Does one of the standard library's files stand for the package `name`?
 pub fn stdlib_provides(name: &str) -> bool {
     STDLIB.iter().any(|(_, _, ms, _)| ms.contains(&name))
+}
+
+/// May `v` be a `CartesianIndex`, or an array of them (`Interp::cartesian` decides)?
+#[inline]
+fn is_cartesian(v: &Value) -> bool {
+    match v {
+        Value::Struct(_) => true,
+        Value::Arr(a) => matches!(a.data, crate::value::ArrData::Any(..)) && a.len() > 0 && matches!(a.get(0), Value::Struct(_)),
+        _ => false,
+    }
 }

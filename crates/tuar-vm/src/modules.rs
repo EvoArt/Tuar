@@ -274,7 +274,11 @@ impl Interp {
     /// The module a (possibly dotted) expression names: `M`, `A.B`.
     pub fn module_of_expr(&self, e: &Expr) -> Option<usize> {
         match e {
-            Expr::Sym(s) => self.find_module(s),
+            // (`const M = SomeModule`: another name for it)
+            Expr::Sym(s) => self.find_module(s).or_else(|| match self.global_value_in(s) {
+                Some(Value::Sym(_)) => self.module_aliases.get(s).copied(),
+                _ => None,
+            }),
             Expr::Node(h, a) if h == "." && a.len() == 2 => {
                 let outer = self.module_of_expr(&a[0])?;
                 let Expr::Node(ih, n) = &a[1] else { return None };

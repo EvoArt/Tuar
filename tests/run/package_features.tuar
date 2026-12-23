@@ -91,3 +91,14 @@ println(String(take!(buf)), " ", displaysize(IOContext(buf, :displaysize => (10,
 show(IOContext(stdout, :limit => 7), Coloured())
 println()
 println(all(==(C_NULL), Vector{Ptr{UInt8}}(undef, 2)) isa Bool)
+
+# `float` of a type
+println(float(Int), " ", float(Bool), " ", float(Float64), " ", float(UInt8), " ", float(promote_type(Int, Float64)))
+halves(x) = (T = float(typeof(x)); T(x) / 2)
+println(halves(3), " ", halves(1.5))
+
+# sums of Ints and Bools over a dimension are Ints
+P = [1 0 4; 2 1 5]
+println(sum(P; dims=1), " ", sum(P; dims=2), " ", vec(sum(P .> 0; dims=1)), " ", sum([1, 2, 3]; dims=1))
+println(sum(abs2, P; dims=2), " ", sum(P; dims=(1, 2)), " ", eltype(sum(P ./ 2; dims=1)), " ", sum(zeros(Int, 0, 2); dims=1))
+println(maximum(P; dims=1), " ", minimum(P; dims=2), " ", maximum(P .> 4; dims=2), " ", maximum(P ./ 2; dims=1), " ", maximum(abs, -P; dims=1))

@@ -1,0 +1,16 @@
+# another name for a module
+module Shapes
+struct Square
+    s::Float64
+end
+area(q::Square) = q.s^2
+const SIDES = 4
+end
+const S = Shapes
+f(x) = S.area(S.Square(x)) + S.SIDES
+println(f(3.0))
+println(S.SIDES, " ", S.area(S.Square(2.0)))
+function g(S)
+    return S.a + 1
+end
+println(g((a = 2,)))

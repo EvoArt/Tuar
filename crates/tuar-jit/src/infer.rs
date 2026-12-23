@@ -264,6 +264,8 @@ const RT_NAMES: &[&str] = &[
     "^",
     "unique",
     "oftype",
+    "first",
+    "last",
 ];
 
 /// Function or type a callee node refers to, if it is a compile-time constant.
@@ -457,6 +459,21 @@ pub fn fixed_bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
         _ => return None,
     };
     Some(k)
+}
+
+/// `first(t)` and `last(t)` of a tuple: the element read, with its kind (`comptime::specialise`
+/// reads it with `Op::Part`).
+pub fn tuple_end(it: &Interp, f: &Value, ks: &[Kind]) -> Option<(u32, Kind)> {
+    let (Value::Func(fid), [k @ Kind::Tuple(_)]) = (f, ks) else { return None };
+    let func = it.fns.get(*fid as usize)?;
+    func.builtin?;
+    let es = k.elts()?;
+    let j = match &*func.name {
+        "first" => 0,
+        "last" => es.len().checked_sub(1)?,
+        _ => return None,
+    };
+    Some((j as u32, *es.get(j)?))
 }
 
 /// `merge(a, b, ...)` of named tuples (the built-in), `NamedTuple{names}(t)` with the names known:
@@ -733,6 +750,9 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("diag", [MatF]) => VecF,
         ("unique", [a @ (VecF | VecI)]) => *a,
         ("oftype", [Float, Int | Float]) => Float,
+        // (`ad::ad_ops`)
+        ("first" | "last", [VecF | MatF]) if jit.ad_fusing => Float,
+        ("first" | "last", [VecI]) if jit.ad_fusing => Int,
         ("permutedims" | "adjoint" | "transpose", [MatF]) => MatF,
         ("_outer", [VecF, VecF]) => MatF,
         ("_rowsum", [MatF]) => VecF,
@@ -1093,6 +1113,10 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
             let ls = lits(t, args);
             if let (false, Some(k)) = (*inout, fixed_ctor(f, &ks)) {
                 // (`comptime::specialise` makes it an `Op::MkFixed`)
+                t.targets[*site as usize] = None;
+                return Ok((Ty::K(k), Cst::Var));
+            }
+            if let (false, Some((_, k))) = (*inout, tuple_end(it, f, &ks)) {
                 t.targets[*site as usize] = None;
                 return Ok((Ty::K(k), Cst::Var));
             }

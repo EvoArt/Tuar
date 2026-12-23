@@ -621,6 +621,13 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
         }
         _ => false,
     };
+    let end = |i: &Inst| match &i.op {
+        Op::Call { f: g, args, site, inout: false, .. } if args.len() == 1 && t.targets.get(*site as usize).copied().flatten().is_none() => match t.tys.get(args[0] as usize) {
+            Some(Ty::K(k)) => infer::tuple_end(it, g, &[*k]).map(|x| x.0),
+            _ => None,
+        },
+        _ => None,
+    };
     let on_fixed = |i: &Inst| fixed(i.dst) || i.op.operands().into_iter().any(fixed);
     // `x.name` meaning `getproperty(x, :name)` (`infer::derived_property`)
     // (needs only the object's type, so also while other values are still unknown)
@@ -633,7 +640,7 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
     };
     let work = f.rpo.iter().any(|&b| {
         f.blocks[b as usize].insts.iter().any(|i| {
-            matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some() || unrolled(i) || matches!(i.op, Op::Len(a) | Op::Elt(a, _) if tuple(a)) || on_fixed(i) || derived(i) || named(i)
+            matches!(i.op, Op::CallVal { .. } | Op::BcastVal { .. } | Op::MkClosure(..)) || known(i).is_some() || unrolled(i) || matches!(i.op, Op::Len(a) | Op::Elt(a, _) if tuple(a)) || on_fixed(i) || derived(i) || named(i) || end(i).is_some()
         })
             || matches!(f.term(b), Term::Br(c, ..) if cond(c).is_some())
     });
@@ -723,6 +730,11 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
                     let j = tier::ntuple_parts(id).0.iter().position(|n| n == fld).expect("inferred field");
                     let mut i = inst.clone();
                     i.op = Op::Part(o, j as u32);
+                    out.push(i);
+                }
+                Op::Call { ref args, .. } if end(&inst).is_some() => {
+                    let mut i = inst.clone();
+                    i.op = Op::Part(args[0], end(&inst).unwrap());
                     out.push(i);
                 }
                 Op::Call { f: ref g, ref args, .. } if named(&inst) => {

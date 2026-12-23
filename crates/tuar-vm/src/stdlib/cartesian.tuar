@@ -1,0 +1,56 @@
+# Indices of matrices and other arrays of several dimensions: `CartesianIndex` (what `argmax`,
+# `findmax`, `findall`, `findfirst`, ... give for them), `CartesianIndices` and `LinearIndices`.
+# The interpreter expands a `CartesianIndex` used as an index (`Interp::cartesian`).
+
+"""
+    CartesianIndex(i, j, k...)
+    CartesianIndex((i, j, k...))
+
+A position in an array of several dimensions: `A[CartesianIndex(2, 3)]` is `A[2, 3]`. `I[1]` is
+its first index and `Tuple(I)` all of them.
+"""
+struct CartesianIndex
+    I::Tuple
+    CartesianIndex(t::Tuple) = new(map(Int, t))
+end
+CartesianIndex(i::Integer, js::Integer...) = CartesianIndex((i, js...))
+_cartesian(t) = CartesianIndex(t)       # (for the built-in searches)
+
+Base.Tuple(c::CartesianIndex) = c.I
+Base.getindex(c::CartesianIndex, k::Integer) = c.I[k]
+Base.length(c::CartesianIndex) = length(c.I)
+Base.firstindex(c::CartesianIndex) = 1
+Base.lastindex(c::CartesianIndex) = length(c.I)
+Base.show(io::IO, c::CartesianIndex) = print(io, "CartesianIndex(", join(c.I, ", "), ")")
+Base.:(==)(a::CartesianIndex, b::CartesianIndex) = a.I == b.I
+Base.isless(a::CartesianIndex, b::CartesianIndex) = reverse(a.I) < reverse(b.I)
+Base.:(+)(a::CartesianIndex, b::CartesianIndex) = CartesianIndex(map(+, a.I, b.I))
+Base.:(-)(a::CartesianIndex, b::CartesianIndex) = CartesianIndex(map(-, a.I, b.I))
+Base.:(-)(a::CartesianIndex) = CartesianIndex(map(-, a.I))
+Base.:(*)(k::Integer, a::CartesianIndex) = CartesianIndex(map(i -> k * i, a.I))
+Base.min(a::CartesianIndex, b::CartesianIndex) = CartesianIndex(map(min, a.I, b.I))
+Base.max(a::CartesianIndex, b::CartesianIndex) = CartesianIndex(map(max, a.I, b.I))
+
+"""
+    CartesianIndices(A)
+    CartesianIndices((m, n...))
+    CartesianIndices((1:m, 2:n...))
+
+The `CartesianIndex` of every element of `A`, or of an array of that size or those ranges, as an
+array.
+"""
+CartesianIndices(A::AbstractArray) = CartesianIndices(size(A))
+function CartesianIndices(dims::Tuple)
+    rs = map(d -> d isa Integer ? (1:d) : d, dims)
+    out = [CartesianIndex(t) for t in vec(collect(Iterators.product(rs...)))]
+    return reshape(out, map(length, rs))
+end
+
+"""
+    LinearIndices(A)
+    LinearIndices((m, n...))
+
+The position of every element of `A` in the order of its columns, as an array of `A`'s size.
+"""
+LinearIndices(A::AbstractArray) = LinearIndices(size(A))
+LinearIndices(dims::Tuple) = reshape(collect(1:prod(dims)), dims)

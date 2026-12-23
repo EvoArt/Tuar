@@ -119,6 +119,18 @@ function sparse(J, m::Integer, n::Integer)
     k = min(m, n)
     return SparseMatrixCSC(Int(m), Int(n), [min(j, k + 1) for j in 1:n + 1], collect(1:k), fill(J.λ, k))
 end
+# `spdiagm(k => v, ...)`: `v` on diagonal `k`
+spdiagm(ds::Pair...) = (n = maximum(length(d.second) + abs(d.first) for d in ds); spdiagm(n, n, ds...))
+function spdiagm(m::Integer, n::Integer, ds::Pair...)
+    I, J = Int[], Int[]
+    V = reduce(vcat, [collect(d.second) for d in ds])
+    for d in ds
+        k = d.first
+        append!(I, (1:length(d.second)) .+ max(-k, 0))
+        append!(J, (1:length(d.second)) .+ max(k, 0))
+    end
+    return sparse(I, J, V, m, n)
+end
 spdiagm(v::AbstractVector) = (n = length(v); SparseMatrixCSC(n, n, collect(1:n + 1), collect(1:n), collect(v)))
 spzeros(m::Integer, n::Integer) = SparseMatrixCSC(Int(m), Int(n), ones(Int, n + 1), Int[], Float64[])
 spzeros(::Type{T}, m::Integer, n::Integer) where {T} = SparseMatrixCSC(Int(m), Int(n), ones(Int, n + 1), Int[], zeros(T, 0))

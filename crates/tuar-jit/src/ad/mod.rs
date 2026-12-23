@@ -506,6 +506,11 @@ fn ad_ops(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                     let one = new(f, &mut out, Op::Const(Lit::Float(1.0)));
                     Some(Op::Bin(BinOp::Mul, args[1], one))
                 }
+                Op::Call { f: Value::Func(fid), name, args, inout: false, .. } if matches!(&**name, "first" | "last") && args.len() == 1 && it.fns[*fid as usize].builtin.is_some() && kind(args[0]).is_some_and(array) => {
+                    let at = if &**name == "first" { Op::Const(Lit::Int(1)) } else { Op::Len(args[0]) };
+                    let i = new(f, &mut out, at);
+                    Some(Op::Index(args[0], vec![i]))
+                }
                 // `reduce(+, x)`: an operator called as a function
                 Op::Call { f: Value::Func(fid), name, args, site, inout: false } if args.len() == 2 && matches!(t.targets.get(*site as usize), Some(Some(Target::Rt(g))) if g == fid) => {
                     match (BinOp::from_name(name), kind(args[0]), kind(args[1])) {
@@ -544,7 +549,9 @@ fn changes(f: &Func, g: &Func) -> bool {
     let direct = |o: &Op| !matches!(o, Op::CallVal { .. } | Op::BcastVal { .. });
     // (a named tuple's field read becomes an element read)
     let field = |o: &Op| matches!(o, Op::GetField(..));
-    f.rpo != g.rpo || count(f) != count(g) || left(f, constant) != left(g, constant) || left(f, direct) != left(g, direct) || left(f, field) != left(g, field)
+    // (`first` of a tuple too)
+    let call = |o: &Op| matches!(o, Op::Call { .. });
+    f.rpo != g.rpo || count(f) != count(g) || left(f, constant) != left(g, constant) || left(f, direct) != left(g, direct) || left(f, field) != left(g, field) || left(f, call) != left(g, call)
 }
 
 /// Replace the call at `f.blocks[b].insts[k]` by a copy of `g`'s body: the block is split at the
@@ -1656,6 +1663,8 @@ pub fn builtin_name(it: &Interp, t: &Typed, op: &Op) -> Option<(String, Target)>
         (Target::Intr(infer::Intr::Math2(i)), _) => tuar_vm::builtins::MATH2[i].0.to_string(),
         (Target::Intr(infer::Intr::Math3(i)), _) => tuar_vm::builtins::MATH3[i].0.to_string(),
         (_, Value::Func(fid)) => it.fns[*fid as usize].name.to_string(),
+        // `Float64(x)`
+        (Target::Intr(infer::Intr::ToFloat), Value::Type(_)) => "Float64".to_string(),
         _ => return None,
     };
     Some((name, target))

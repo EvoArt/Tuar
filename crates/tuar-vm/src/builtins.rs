@@ -716,6 +716,20 @@ fn construct_static(it: &mut Interp, t: &Type, args: &mut Vec<Value>) -> R {
     Ok(Value::SArr(Rc::new(a)))
 }
 
+/// The function that holds the methods a program adds to the constructor of a built-in type
+/// (`Base.Float64(x::MyType) = ...`), which `construct` asks for a struct.
+pub fn to_methods(t: &Type) -> Option<&'static str> {
+    Some(match t {
+        Type::Float64 => "#toFloat64",
+        Type::Int64 => "#toInt64",
+        Type::Bool => "#toBool",
+        Type::String => "#toString",
+        Type::Symbol => "#toSymbol",
+        Type::Tuple(None) => "#toTuple",
+        _ => return None,
+    })
+}
+
 pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R {
     if let Type::SArr(..) = t {
         return construct_static(it, t, args);
@@ -724,6 +738,14 @@ pub fn construct(it: &mut Interp, t: &Type, args: &mut Vec<Value>, kw: Kw) -> R 
     for a in args.iter_mut() {
         if let Value::SArr(x) = a {
             *a = Value::Arr(x.clone());
+        }
+    }
+    // a method `Float64(x::MyType)` of the program or the library
+    if let ([v @ (Value::Struct(_) | Value::MStruct(_))], Some(name)) = (args.as_slice(), to_methods(t)) {
+        if let Some(f) = it.builtin_id(name) {
+            if it.dispatch_types(f, &[type_of_simple(v)]).is_some() {
+                return it.call_fid(f, args, kw, None);
+            }
         }
     }
     match t {
@@ -1753,6 +1775,10 @@ fn b_float(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         Value::Arr(_) | Value::Range(_) => {
             let d = dims_of(&a[0]);
             Ok(arr_f64(f64s(it, &a[0])?, d))
+        }
+        // `float(T)`: the type `float` of a `T` has
+        Value::Type(t) if matches!(**t, Type::Int64 | Type::Float64 | Type::Bool | Type::Fix(_) | Type::Integer | Type::Real) => {
+            Ok(Value::Type(Rc::new(Type::Float64)))
         }
         v => Ok(Value::Float(to_f64(it, v)?)),
     }
@@ -3664,12 +3690,55 @@ fn reduce_dims(it: &mut Interp, v: &Value, dim: usize, f: &dyn Fn(&mut Interp, V
     }
 }
 
+/// `sum(A; dims)` (from `init` 0) and `maximum`/`minimum` (no `init`) of a vector or matrix of Ints
+/// or Bools: sums are Ints, extremes have the elements' type.
+fn ints_dims(v: &Value, dim: usize, init: Option<i64>, op: fn(i64, i64) -> i64) -> Option<Value> {
+    let Value::Arr(a) = v else { return None };
+    let (m, n) = match a.dims[..] {
+        [m] if dim == 1 => (m, 1),
+        [m, n] if dim == 1 || dim == 2 => (m, n),
+        _ => return None,
+    };
+    let at = |i: usize| match &a.data {
+        ArrData::I64(d) => d[i],
+        ArrData::Bool(d) => d[i] as i64,
+        _ => 0,
+    };
+    if !matches!(a.data, ArrData::I64(_) | ArrData::Bool(_)) {
+        return None;
+    }
+    let (len, reduced) = if dim == 1 { (n, m) } else { (m, n) };
+    if init.is_none() && reduced == 0 {
+        return None;
+    }
+    let mut out: Vec<i64> = (0..len).map(|k| init.unwrap_or_else(|| at(if dim == 1 { k * m } else { k }))).collect();
+    for j in 0..n {
+        for i in 0..m {
+            let o = &mut out[if dim == 1 { j } else { i }];
+            *o = op(*o, at(i + j * m));
+        }
+    }
+    let dims = match (a.dims.len(), dim) {
+        (1, _) => vec![1],
+        (_, 1) => vec![1, n],
+        _ => vec![m, 1],
+    };
+    let data = match (&a.data, init) {
+        (ArrData::Bool(_), None) => ArrData::Bool(out.into_iter().map(|x| x != 0).collect()),
+        _ => ArrData::I64(out),
+    };
+    Some(Value::arr(Array { dims, data }))
+}
+
 fn b_sum(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     if many_dims(it, kw) {
         return by_dims(it, a, kw, "sum", Dims::Reduce).unwrap();
     }
     if let Some(d) = dims_kw(it, kw)? {
         let v = dims_input(it, a)?;
+        if let Some(s) = ints_dims(&v, d, Some(0), i64::wrapping_add) {
+            return Ok(s);
+        }
         return reduce_dims(it, &v, d, &|_, x| Ok(pairwise_sum(&x)));
     }
     if a.len() == 1 && kwarg(kw, "init").is_none() {
@@ -3780,6 +3849,9 @@ fn extreme(it: &mut Interp, a: &mut Vec<Value>, kw: Kw, name: &str, want_max: bo
             &|_, x| Ok(x.iter().cloned().fold(f64::INFINITY, f64::min))
         };
         let v = dims_input(it, a)?;
+        if let Some(r) = ints_dims(&v, d, None, if want_max { i64::max } else { i64::min }) {
+            return Ok(r);
+        }
         return reduce_dims(it, &v, d, f);
     }
     if let Some(v) = range_extreme(a, kw, want_max) {
@@ -3837,7 +3909,32 @@ fn b_extrema(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     Ok(Value::tuple(vec![lo, hi]))
 }
 
+/// The dimensions of the array that is the last argument, if it has several.
+fn many_dimensions(a: &[Value]) -> Vec<usize> {
+    match a.last() {
+        Some(Value::Arr(x)) if x.dims.len() != 1 => x.dims.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// Position `k` of an array: a `CartesianIndex` if it has several dimensions.
+fn position(it: &mut Interp, dims: &[usize], k: i64) -> R {
+    if dims.is_empty() {
+        return Ok(Value::Int(k));
+    }
+    let mut r = k - 1;
+    let ix = dims.iter().map(|d| {
+        let i = r % *d as i64;
+        r /= *d as i64;
+        Value::Int(i + 1)
+    });
+    let t = Value::tuple(ix.collect());
+    it.load_stdlib_name("_cartesian").map_err(|e| Ctrl::Err(Box::new(e)))?;
+    it.call_global("_cartesian", &mut vec![t])
+}
+
 fn arg_extreme(it: &mut Interp, a: &mut Vec<Value>, name: &str, want_max: bool, with_value: bool) -> R {
+    let dims = many_dimensions(a);
     let (vals, _) = mapped(it, a, name)?;
     if vals.is_empty() {
         return Err(it.err("ArgumentError: collection must be non-empty"));
@@ -3855,7 +3952,7 @@ fn arg_extreme(it: &mut Interp, a: &mut Vec<Value>, name: &str, want_max: bool, 
             bi = i;
         }
     }
-    let idx = Value::Int(bi as i64 + 1);
+    let idx = position(it, &dims, bi as i64 + 1)?;
     if with_value {
         return Ok(Value::tuple(vec![vals[bi].clone(), idx]));
     }
@@ -4147,21 +4244,29 @@ fn b_findfirst(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     if let Some(r) = find_substring(a, false) {
         return Ok(r);
     }
+    let dims = many_dimensions(a);
     let (m, idx) = find_pred(it, a, "findfirst")?;
-    Ok(m.iter().position(|b| *b).map(|i| Value::Int(idx[i])).unwrap_or(Value::Nothing))
+    m.iter().position(|b| *b).map_or(Ok(Value::Nothing), |i| position(it, &dims, idx[i]))
 }
 fn b_findlast(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if let Some(r) = find_substring(a, true) {
         return Ok(r);
     }
+    let dims = many_dimensions(a);
     let (m, idx) = find_pred(it, a, "findlast")?;
-    Ok(m.iter().rposition(|b| *b).map(|i| Value::Int(idx[i])).unwrap_or(Value::Nothing))
+    m.iter().rposition(|b| *b).map_or(Ok(Value::Nothing), |i| position(it, &dims, idx[i]))
 }
 fn b_findall(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     if let Some(r) = crate::regex::string_fn(it, "findall", a, kw) {
         return r;
     }
+    let dims = many_dimensions(a);
     let (m, idx) = find_pred(it, a, "findall")?;
+    if !dims.is_empty() {
+        let at: Vec<Value> = m.iter().zip(&idx).filter(|(b, _)| **b).map(|(_, i)| position(it, &dims, *i)).collect::<Result<_, _>>()?;
+        let n = at.len();
+        return Ok(Value::arr(Array::from_values(at, vec![n])));
+    }
     Ok(Value::arr(Array::vec_i64(m.iter().zip(&idx).filter(|(b, _)| **b).map(|(_, i)| *i).collect())))
 }
 

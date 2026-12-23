@@ -1,0 +1,29 @@
+# `first` and `last` of tuples and vectors in derivative code, and in compiled code
+pair(x) = (x^2, 3x, 7)
+f(x) = first(pair(x)) * last(pair(x)) + last((1.0, x))
+println(derivative(f, 2.0))          # 7 * 2x + 1
+
+g(v) = first(v) * last(v) + sum(abs2, v)
+println(gradient(g, [1.0, 2.0, 5.0]))
+h(v, k) = v[first(k)] * last(k)
+println(gradient(h, [1.0, 2.0, 5.0], [2, 4]))
+
+# through a branch and a loop that ends early
+function series(x)
+    s, t = 0.0, 1.0
+    for k in 1:50
+        t *= x / k
+        s += t
+        t < 1e-18 && break
+    end
+    return s, k_of(x)
+end
+k_of(x) = x > 1 ? 2.0 : 3.0
+println(round(derivative(x -> first(series(x)), 1.5) - exp(1.5); digits = 10) + 0.0)
+
+total(n) = (s = 0.0; for i in 1:n; s += first(pair(i / 2)) + last((i, 1.0)); end; s)
+println(total(10))
+
+# conversions
+conv(x) = (T = float(typeof(x)); T(x) * 2 + Float64(x)^2)
+println(derivative(conv, 3.0), " ", gradient(v -> Float64(v[1]) * v[2], [2.0, 5.0]))

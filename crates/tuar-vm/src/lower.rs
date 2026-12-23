@@ -383,7 +383,7 @@ impl Lambda {
 pub const KNOWN_MODULES: &[&str] = &[
     "Base", "Core", "Statistics", "LinearAlgebra", "Random", "Printf", "Main", "BenchmarkTools", "InteractiveUtils", "Distributions", "StatsFuns", "SpecialFunctions",
     "LogExpFunctions", "StatsBase", "CSV", "DataFrames", "GLM", "StatsModels", "StatsAPI", "PracticalBayesianRegression", "JuliaCall", "Threads", "Iterators", "Meta", "Sys", "StaticArrays",
-    "Test", "Docs", "GC", "Libdl", "Dates", "Base64", "Pkg", "PPL", "PracticalBayes", "Turing", "Tables", "Logging", "PDMats", "StableRNGs", "Downloads", "p7zip_jll", "DataAPI", "SparseArrays", "CHOLMOD", "ForwardDiff",
+    "Test", "Docs", "GC", "Libdl", "Dates", "Base64", "DelimitedFiles", "Pkg", "PPL", "PracticalBayes", "Turing", "Tables", "Logging", "PDMats", "StableRNGs", "Downloads", "p7zip_jll", "DataAPI", "SparseArrays", "CHOLMOD", "ForwardDiff",
 ];
 
 thread_local! {

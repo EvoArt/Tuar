@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 /// (file, modules accepted by `using`)
-const FILES: &[(&str, &[&str])] = &[("distributions.tuar", &["Distributions", "StatsFuns"]), ("linalg.tuar", &["LinearAlgebra"]), ("sparse.tuar", &["SparseArrays"]), ("dataframes.tuar", &["DataFrames", "CSV", "Tables"]), ("models.tuar", &["GLM", "StatsModels"]), ("display.tuar", &[]), ("brms.tuar", &["PracticalBayesianRegression", "brms"]), ("ppl.tuar", &["PPL", "PracticalBayes", "Turing"]), ("plotting.tuar", &[]), ("base.tuar", &[]), ("dates.tuar", &["Dates"]), ("base64.tuar", &["Base64"]), ("pkg.tuar", &["Pkg"]), ("intervals.tuar", &[]), ("splines.tuar", &[]), ("ml.tuar", &["ML"]), ("mltrees.tuar", &[]), ("mlnets.tuar", &[]), ("autodiff.tuar", &["ForwardDiff"]), ("test.tuar", &["Test"])];
+const FILES: &[(&str, &[&str])] = &[("distributions.tuar", &["Distributions", "StatsFuns"]), ("linalg.tuar", &["LinearAlgebra"]), ("sparse.tuar", &["SparseArrays"]), ("dataframes.tuar", &["DataFrames", "CSV", "Tables"]), ("models.tuar", &["GLM", "StatsModels"]), ("display.tuar", &[]), ("brms.tuar", &["PracticalBayesianRegression", "brms"]), ("ppl.tuar", &["PPL", "PracticalBayes", "Turing"]), ("plotting.tuar", &[]), ("base.tuar", &[]), ("cartesian.tuar", &[]), ("delimited.tuar", &["DelimitedFiles"]), ("dates.tuar", &["Dates"]), ("base64.tuar", &["Base64"]), ("pkg.tuar", &["Pkg"]), ("intervals.tuar", &[]), ("splines.tuar", &[]), ("ml.tuar", &["ML"]), ("mltrees.tuar", &[]), ("mlnets.tuar", &[]), ("autodiff.tuar", &["ForwardDiff"]), ("test.tuar", &["Test"])];
 
 fn sym(e: &Expr) -> Option<&str> {
     match e {

@@ -1,0 +1,125 @@
+# `using DelimitedFiles`: readdlm and writedlm.
+
+# The fields of a line: at every `delim` (at runs of white space when it is `nothing`), with a
+# field in double quotes taken whole.
+function _dlm_fields(line, delim, quotes)
+    quotes && occursin('"', line) || return delim === nothing ? split(line) : split(line, delim)
+    out = String[]
+    field = Char[]
+    inside = false          # between quotes
+    any_quote = false       # the field had quotes, so it counts even if it is empty
+    cs = collect(line)
+    k = 1
+    while k <= length(cs)
+        c = cs[k]
+        if inside
+            if c == '"' && k < length(cs) && cs[k + 1] == '"'
+                push!(field, '"')
+                k += 1
+            elseif c == '"'
+                inside = false
+            else
+                push!(field, c)
+            end
+        elseif c == '"' && isempty(field)
+            inside = any_quote = true
+        elseif delim === nothing ? isspace(c) : c == delim
+            if delim !== nothing || !isempty(field) || any_quote
+                push!(out, String(field))
+            end
+            field = Char[]
+            any_quote = false
+        else
+            push!(field, c)
+        end
+        k += 1
+    end
+    if delim !== nothing || !isempty(field) || any_quote
+        push!(out, String(field))
+    end
+    return out
+end
+
+# a cell of a table with text in it: an Int, a Bool, a Float64 or the text
+function _dlm_cell(s)
+    t = strip(s)
+    i = tryparse(Int, t)
+    i === nothing || return i
+    t == "true" && return true
+    t == "false" && return false
+    x = tryparse(Float64, t)
+    return x === nothing ? String(s) : x
+end
+
+"""
+    readdlm(file, [delim::Char, [T::Type]]; header = false, skipstart = 0, skipblanks = true,
+            quotes = true, comments = false, comment_char = '#')
+
+The table in a text file (a path, or an open file) as a matrix: of `Float64` if every cell is a
+number, else of numbers and strings; or of `T`. Fields are separated by `delim`, or by white
+space. With `header = true`, the matrix and the first row, as a 1-row matrix of strings.
+"""
+readdlm(file; kw...) = _readdlm(file, nothing, nothing; kw...)
+readdlm(file, delim::Char; kw...) = _readdlm(file, delim, nothing; kw...)
+readdlm(file, T::Type; kw...) = _readdlm(file, nothing, T; kw...)
+readdlm(file, delim::Char, T::Type; kw...) = _readdlm(file, delim, T; kw...)
+readdlm(file, delim::Char, T::Type, eol::Char; kw...) = _readdlm(file, delim, T; kw...)
+readdlm(file, delim::Char, eol::Char; kw...) = _readdlm(file, delim, nothing; kw...)
+
+function _readdlm(file, delim, T; header::Bool = false, skipstart::Integer = 0, skipblanks::Bool = true, quotes::Bool = true,
+                  comments::Bool = false, comment_char::Char = '#', use_mmap = false, dims = nothing)
+    rows = Any[]
+    for (k, line) in enumerate(readlines(file))
+        k > skipstart || continue
+        line = chomp(line)
+        if comments
+            c = findfirst(comment_char, line)
+            c === nothing || (line = line[1:prevind(line, c)])
+        end
+        (skipblanks || comments) && isempty(strip(line)) && continue
+        push!(rows, _dlm_fields(line, delim, quotes))
+    end
+    names = nothing
+    if header
+        isempty(rows) && throw(ArgumentError("missing header line in $file"))
+        names = [strip(s) for s in rows[1]]
+        rows = rows[2:end]
+    end
+    n = length(rows)
+    p = maximum(length.(rows); init = names === nothing ? 0 : length(names))
+    cell(i, j) = j <= length(rows[i]) ? rows[i][j] : ""
+    A = nothing
+    if T === nothing
+        x = [tryparse(Float64, strip(cell(i, j))) for i in 1:n, j in 1:p]
+        A = any(v -> v === nothing, x) ? Any[_dlm_cell(cell(i, j)) for i in 1:n, j in 1:p] : Float64[x[i, j] for i in 1:n, j in 1:p]
+    elseif T === Any
+        A = Any[_dlm_cell(cell(i, j)) for i in 1:n, j in 1:p]
+    elseif T <: AbstractString
+        A = String[String(cell(i, j)) for i in 1:n, j in 1:p]
+    else
+        for i in 1:n, j in 1:p
+            tryparse(T, strip(cell(i, j))) === nothing &&
+                throw(ErrorException("at row $i, column $j : ErrorException(\"file entry \\\"$(cell(i, j))\\\" cannot be converted to $T\")"))
+        end
+        A = [parse(T, strip(cell(i, j))) for i in 1:n, j in 1:p]
+    end
+    header || return A
+    return A, [j <= length(names) ? String(names[j]) : "" for i in 1:1, j in 1:p]
+end
+
+_dlm_quote(x) = string(x)
+_dlm_quote(x::AbstractString) = any(c -> c == '"' || c == '\n' || c == '\t' || c == ',', x) ? "\"" * replace(x, "\"" => "\"\"") * "\"" : x
+
+"""
+    writedlm(file, A, delim = '\\t')
+
+Write a vector (one element per line), a matrix or a collection of rows as text, to a path or an
+open file.
+"""
+writedlm(file::AbstractString, A, delim = '\t') = open(io -> writedlm(io, A, delim), file, "w")
+writedlm(io::IO, A::AbstractMatrix, delim = '\t') = foreach(i -> println(io, join([_dlm_quote(x) for x in A[i, :]], delim)), 1:size(A, 1))
+function writedlm(io::IO, A, delim = '\t')
+    for row in A
+        println(io, row isa Union{AbstractVector, Tuple} ? join([_dlm_quote(x) for x in row], delim) : _dlm_quote(row))
+    end
+end
