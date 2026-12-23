@@ -2,7 +2,7 @@
 //! precedence chain (lowest first):
 //!
 //! assignment → comma → pair → conditional → arrow → `||` → `&&` → comparison → `<|` → `|>`
-//! → range → plus → bitshift → times → rational → where → juxtapose → unary → power → decl
+//! → range → plus → times → rational → bitshift → where → juxtapose → unary → power → decl
 //! → call/postfix → atom
 use crate::expr::Expr;
 use crate::lexer::{is_word_op, tokenize, StrPart, Tok, Token};
@@ -617,16 +617,16 @@ impl Parser {
     }
 
     fn parse_plus(&mut self) -> PResult<Expr> {
-        self.parse_binary_level(Prec::Plus, &["+", "++"], Self::parse_shift)
+        self.parse_binary_level(Prec::Plus, &["+", "++"], Self::parse_times)
     }
     fn parse_shift(&mut self) -> PResult<Expr> {
-        self.parse_binary_level(Prec::Bitshift, &[], Self::parse_times)
+        self.parse_binary_level(Prec::Bitshift, &[], Self::parse_where)
     }
     fn parse_times(&mut self) -> PResult<Expr> {
         self.parse_binary_level(Prec::Times, &["*"], Self::parse_rational)
     }
     fn parse_rational(&mut self) -> PResult<Expr> {
-        self.parse_binary_level(Prec::Rational, &[], Self::parse_where)
+        self.parse_binary_level(Prec::Rational, &[], Self::parse_shift)
     }
 
     fn parse_where(&mut self) -> PResult<Expr> {

@@ -45,3 +45,9 @@ println(try withenv(() -> error("x"), "TUAR_T1" => 3) catch e; e.msg end, haskey
 # the matrix exponential; view as a function; DenseVector
 A = [0.0 1; -1 0]; println(exp(A) ≈ [cos(1) sin(1); -sin(1) cos(1)], exp(40A) ≈ [cos(40) sin(40); -sin(40) cos(40)], exp([1 0; 0 2]) ≈ [exp(1) 0; 0 exp(2)])
 B = [1 2 3; 4 5 6]; println(sum(view(B, 2, :)), collect(view(B, :, 2)), [1.0] isa DenseVector, "a\`b")
+# vectors in lexicographic order; chopprefix, chopsuffix
+println(isless([1, 2], [1, 3]), isless([1, 2, 0], [1, 2]), isless([1.0], [1.0, 2.0]), isless(["b"], ["a", "c"]), sort([[2, 1], [1, 5], [1]]))
+println(sort(["bB", "a", "Ab"]; by = s -> ([lowercase(c) for c in s], [isuppercase(c) for c in s])))
+println(chopsuffix("line\r", "\r"), "|", chopsuffix("abc", "x"), "|", chopprefix("été-1", "été"), "|", chopsuffix("abc", ""), "|", chopprefix("abc", "abc"), "|")
+println(chop("abcd"), chop("été"; head = 1, tail = 1), chop("a"; tail = 3), "|")
+println(nextpow(2, 9), " ", nextpow(2, 8), " ", nextpow(2, 1), " ", prevpow(2, 9), " ", prevpow(3, 27), " ", nextpow(2.5, 7))

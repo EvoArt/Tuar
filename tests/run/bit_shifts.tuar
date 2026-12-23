@@ -16,3 +16,6 @@ function find(v, x)
     0
 end
 v = collect(1:3:3000); println(sum(find(v, x) for x in 1:3000))
+# shifts bind tighter than `*` and `&`
+c = 5870623561924153
+println(c >> 7 & 15, " ", 3 * 2 << 2, " ", 1 << 2 + 1, " ", 7 & 12 >> 1)

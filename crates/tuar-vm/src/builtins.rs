@@ -461,6 +461,19 @@ pub fn isless(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
             }
             x.len() < y.len()
         }
+        // element by element, then the shorter first
+        (Value::Arr(x), Value::Arr(y)) if x.dims.len() == 1 && y.dims.len() == 1 => {
+            for i in 0..x.len().min(y.len()) {
+                let (p, q) = (x.get(i), y.get(i));
+                if isless(it, &p, &q)? {
+                    return Ok(true);
+                }
+                if isless(it, &q, &p)? {
+                    return Ok(false);
+                }
+            }
+            x.len() < y.len()
+        }
         _ => match (a.as_f64(), b.as_f64()) {
             (Some(x), Some(y)) => {
                 if x.is_nan() {

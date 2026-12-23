@@ -72,6 +72,25 @@ function read(c::Cmd, ::Type{String})
     code == 0 || c.ignorestatus || _cmdfailed(c, code)
     return out
 end
+function nextpow(a::Real, x::Real)
+    x > 0 && a > 1 || throw(DomainError((a, x), "nextpow needs a > 1 and x > 0"))
+    p = one(a)
+    while p < x
+        p *= a
+    end
+    p
+end
+function prevpow(a::Real, x::Real)
+    x >= 1 && a > 1 || throw(DomainError((a, x), "prevpow needs a > 1 and x >= 1"))
+    p = one(a)
+    while p * a <= x
+        p *= a
+    end
+    p
+end
+chop(s::AbstractString; head::Integer = 0, tail::Integer = 1) = String(collect(s)[head + 1:max(head, length(s) - tail)])
+chopprefix(s::AbstractString, p::AbstractString) = startswith(s, p) ? chop(s; head = length(p), tail = 0) : s
+chopsuffix(s::AbstractString, p::AbstractString) = !isempty(p) && endswith(s, p) ? chop(s; tail = length(p)) : s
 readchomp(c::Cmd) = chomp(read(c, String))
 success(c::Cmd) = _run(c.exec, true, false, true)[1] == 0
 
