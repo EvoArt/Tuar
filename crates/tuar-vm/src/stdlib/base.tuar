@@ -290,7 +290,12 @@ function dropdims(A; dims)
 end
 
 __precompile__(x = true) = nothing
-catch_backtrace() = []
+# `catch_backtrace()` (a builtin) gives (function, file, line) tuples
+function show_backtrace(io::IO, bt)
+    for (k, (f, file, line)) in enumerate(bt)
+        print(io, "\n [", k, "] ", f, "\n   @ ", file, ":", line)
+    end
+end
 
 # paths (paths.rs)
 joinpath(parts...) = _path(:join, map(string, parts)...)
@@ -403,6 +408,13 @@ nthreads() = 1
 threadid() = 1
 
 showerror(io::IO, e) = print(io, _error_text(e))
+function showerror(io::IO, e, bt; backtrace = true)
+    showerror(io, e)
+    if backtrace && !isempty(bt)
+        print(io, "\nStacktrace:")
+        show_backtrace(io, bt)
+    end
+end
 
 # small functions
 _iswindows() = _os_name() == "windows"

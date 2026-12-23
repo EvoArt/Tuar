@@ -97,6 +97,10 @@ pub struct Interp {
     depth: usize,
     /// The running closure of a `self_ref` local function (`Node::SelfClosure`).
     self_closure: Value,
+    /// The stack frames of the error last caught by `try`/`catch` (`catch_backtrace()`).
+    pub caught: Vec<Frame>,
+    /// `depth` inside the running top-level statement (its thunk).
+    top_depth: usize,
     pub line: u32,
     pub epoch: u32,
     pub rng: crate::rng::Xoshiro,
@@ -229,6 +233,8 @@ impl Interp {
             base: 0,
             depth: 0,
             self_closure: Value::Nothing,
+            caught: Vec::new(),
+            top_depth: 1,
             line: 0,
             epoch: 0,
             rng: crate::rng::Xoshiro::from_seed(42),
@@ -654,7 +660,10 @@ impl Interp {
                     lw.lower_thunk(s, line)?
                 };
                 let lam = Rc::new(lam);
-                match self.invoke(&lam, &mut Vec::new(), &[], &[], 0) {
+                let saved_top = std::mem::replace(&mut self.top_depth, self.depth + 1);
+                let r = self.invoke(&lam, &mut Vec::new(), &[], &[], 0);
+                self.top_depth = saved_top;
+                match r {
                     Ok(v) => Ok(v),
                     Err(Ctrl::Err(e)) => Err(*e),
                     Err(Ctrl::Return(v)) => Ok(v),
@@ -2061,45 +2070,61 @@ impl Interp {
         }))
     }
 
-    /// A builtin called with a program's own array type: when it has no method for it (`sum(d)`,
-    /// `d'`, `d[1:2, :]`), it gets the elements as an ordinary array.
+    /// A builtin called with a program's own array type (`is_array_like`): Julia's generic
+    /// `AbstractArray` methods see its elements, so the builtin gets them as an ordinary array.
+    /// Builtins about the value itself (`USER_ARRAY_AS_IS`) get it as it is, and its elements only
+    /// when they have no method for it (`d[1:2, :]`); in-place `f!` builtins always as it is.
     #[inline(never)]
     fn call_builtin_array_like(&mut self, fid: u32, b: Builtin, args: &mut Vec<Value>, kw: &[(Sym, Value)]) -> R {
-        let shape = matches!(&*self.fns[fid as usize].name, "size" | "length" | "ndims" | "axes" | "eachindex" | "firstindex" | "lastindex" | "isempty");
-        if shape {
+        let name = self.fns[fid as usize].name.clone();
+        if name.ends_with('!') && &*name != "!" || name.starts_with('#') {
+            return b(self, args, kw);
+        }
+        if matches!(&*name, "size" | "length" | "ndims" | "axes" | "eachindex" | "firstindex" | "lastindex" | "isempty") {
             if let Some(r) = self.array_like_shape(fid, args)? {
                 return Ok(r);
             }
         }
-        let saved = args.clone();
-        // (arrays are equal when their elements are, whatever their types)
-        if matches!(&*self.fns[fid as usize].name, "==" | "!=" | "isequal") {
-            for a in args.iter_mut() {
-                if let Some(x) = self.array_like_values(a)? {
-                    *a = x;
-                }
-            }
-            return b(self, args, kw);
+        if let ("eltype", [Value::Struct(_) | Value::MStruct(_)]) = (&*name, &args[..]) {
+            let def = match &args[0] {
+                Value::Struct(s) => s.def,
+                Value::MStruct(s) => s.borrow().def,
+                _ => unreachable!(),
+            };
+            let elt = match self.types.builtin_super_of(true, def) {
+                Some(Type::Array(Some(e), _)) => *e,
+                _ => Type::Any,
+            };
+            return Ok(Value::Type(Rc::new(elt)));
         }
-        let e = match b(self, args, kw) {
-            Err(Ctrl::Err(e)) if e.msg.starts_with("MethodError") && !self.fns[fid as usize].name.ends_with('!') => e,
-            r => return r,
-        };
-        let mut conv = Vec::with_capacity(saved.len());
+        let mut failed = None;
+        if USER_ARRAY_AS_IS.contains(&&*name) {
+            let saved = args.clone();
+            match b(self, args, kw) {
+                Err(Ctrl::Err(e)) if e.msg.starts_with("MethodError") => failed = Some(e),
+                r => return r,
+            }
+            *args = saved;
+        }
+        // (`x in v`: only the collection)
+        let first = matches!(&*name, "in" | "∈" | "∉") as usize;
+        let shows = matches!(&*name, "print" | "println" | "show" | "display" | "repr" | "string" | "sprint" | "printstyled" | "write");
         let mut any = false;
-        for v in saved {
-            match self.array_like_values(&v)? {
-                Some(a) => {
-                    any = true;
-                    conv.push(a);
-                }
-                None => conv.push(v),
+        for i in first..args.len() {
+            // (a type with a `show` method of its own is printed by it)
+            if shows && self.is_array_like(&args[i]) && self.has_method("show", &[Type::Any, type_of_simple(&args[i])]) {
+                continue;
+            }
+            if let Some(a) = self.array_like_values(&args[i])? {
+                args[i] = a;
+                any = true;
             }
         }
-        if !any {
-            return Err(Ctrl::Err(e));
+        match failed {
+            _ if any => self.call_fid(fid, args, kw, None),
+            Some(e) => Err(Ctrl::Err(e)),
+            None => b(self, args, kw),
         }
-        self.call_fid(fid, &mut conv, kw, None)
     }
 
     #[inline(never)]
@@ -2857,6 +2882,13 @@ impl Interp {
                 let fid = self.builtin_fid("getindex");
                 let mut args = vec![b.clone()];
                 args.extend(iv);
+                // `x[2:3]`, `x[[1, 3]]`, `x[:]` on the program's own `AbstractArray` with no method for
+                // them: Julia's generic `getindex`, on its elements (only integer indices reach its own)
+                if self.is_array_like(b) && args[1..].iter().any(|i| !matches!(i, Value::Int(_) | Value::Fix(..))) && self.dispatch(fid, &args) == NO_METHOD {
+                    if let Some(a) = self.array_like_values(b)? {
+                        return self.getindex_value(&a, args.split_off(1));
+                    }
+                }
                 self.colon_values(&mut args[1..]);
                 self.call_fid(fid, &mut args, &[], None)
             }
@@ -3616,6 +3648,12 @@ impl Interp {
                 r
             }
             Node::SelfClosure => Ok(self.self_closure.clone()),
+            Node::SiblingClosure(g, i) => {
+                let (Value::Closure(c), Some(lams)) = (&self.self_closure, g.lams.get()) else {
+                    return Err(self.err("internal error: local function group used outside its members"));
+                };
+                Ok(Value::Closure(Rc::new(Closure::new(lams[*i as usize].clone(), c.captures.clone()))))
+            }
             Node::MakeClosure { lam, captures } => {
                 let mut caps = Vec::with_capacity(captures.len());
                 for c in captures {
@@ -3678,6 +3716,11 @@ impl Interp {
                 let r = self.eval(body);
                 let r = match (r, catch) {
                     (Err(Ctrl::Err(e)), Some(catch)) => {
+                        self.caught.clone_from(&e.trace);
+                        if self.depth == self.top_depth {
+                            let file = self.file_sym();
+                            self.caught.push((Rc::from("top-level scope"), self.line, file));
+                        }
                         if let Some(v) = var {
                             let ev = match e.value.clone() {
                                 Some(v) => v,
@@ -4181,7 +4224,7 @@ impl Interp {
                             if a == -1 {
                                 return Ok(Value::Int(if b % 2 == 0 { 1 } else { -1 }));
                             }
-                            return Err(self.err(format!("DomainError with {b}:\nCannot raise an integer x to a negative power {b}.\nConvert input to float.")));
+                            return Err(self.err(neg_pow_error(b)));
                         }
                         Value::Int(a.wrapping_pow(b as u32))
                     }
@@ -4279,26 +4322,33 @@ impl Interp {
             frames.push((Rc::from("top-level scope"), e.line, Rc::from(self.file.as_str())));
         }
         s.push_str("\nStacktrace:");
-        // consecutive identical frames (deep recursion) are shown once, as Julia does
+        for (k, (name, file, line)) in self.trace_rows(&frames).iter().enumerate() {
+            s.push_str(&format!("\n [{}] {name}\n   @ {file}:{line}", k + 1));
+        }
+        s
+    }
+
+    /// Stack frames as printed: (function, file, line). Consecutive identical frames (deep
+    /// recursion) are shown once, as Julia does.
+    pub fn trace_rows(&self, frames: &[Frame]) -> Vec<(String, String, u32)> {
+        let mut rows = Vec::new();
         let mut i = 0;
-        let mut k = 0;
         while i < frames.len() {
             let mut n = 1;
             while i + n < frames.len() && frames[i + n] == frames[i] {
                 n += 1;
             }
             let (name, line, file) = &frames[i];
-            k += 1;
             let rep = if n > 1 { format!(" (repeats {n} times)") } else { String::new() };
             let file = if !file.is_empty() {
                 file.to_string()
             } else {
                 self.stdlib_file_of(name, *line).map_or_else(|| self.file.to_string(), |f| format!("stdlib/{f}"))
             };
-            s.push_str(&format!("\n [{k}] {name}{rep}\n   @ {file}:{line}"));
+            rows.push((format!("{name}{rep}"), file, *line));
             i += n;
         }
-        s
+        rows
     }
 
     /// The standard-library file of a stack frame: one whose loaded statement defines `name` and
@@ -4403,6 +4453,14 @@ fn float_fast(op: BinOp, a: f64, b: f64) -> Option<Value> {
 }
 
 /// Julia's `x^n` for integer n (compensated power by squaring).
+/// Julia's DomainError for a computed negative power of an integer (`x^p` with `p < 0` not a literal).
+pub fn neg_pow_error(p: impl std::fmt::Display) -> String {
+    format!(
+        "DomainError with {p}:\nCannot raise an integer x to a negative power {p}.\nMake x or {p} a float by adding a zero decimal (e.g., 2.0^{p} or 2^{p}.0 instead of 2^{p})or write 1/x^{q}, float(x)^{p}, x^float({p}) or (x//1)^{p}.",
+        q = p.to_string().trim_start_matches('-')
+    )
+}
+
 pub fn pow_int(x: f64, n: i64) -> f64 {
     crate::jmath::pow_int(x, n)
 }
@@ -4756,6 +4814,16 @@ fn is_missing_call(k: u8, args: &[Value]) -> bool {
 const STATIC_KEEPS: &[&str] = &[
     "+", "-", "*", "/", "\\", "map", "inv", "transpose", "adjoint", "reverse", "sort", "cumsum", "cumprod", "abs", "zero", "one", "vcat", "hcat", "copy", "normalize", "cross",
     "setindex", "push", "#static", "round", "floor", "ceil", "kron", "diag",
+];
+
+/// Builtins that take a program's own array type (`Interp::is_array_like`) as the value it is, not as its elements:
+/// identity, type and field queries, the `AbstractArray` interface itself, and keys or elements of
+/// other containers. (In-place `f!` builtins also do.)
+const USER_ARRAY_AS_IS: &[&str] = &[
+    "typeof", "isa", "===", "!==", "≡", "objectid", "isbits", "isimmutable", "sizeof", "summary", "deepcopy", "hash", "fill", "Pair", "=>", "Ref",
+    "tuple", "identity", "typeassert", "convert", "get", "getkey", "haskey", "error", "throw", "nameof", "fieldnames", "propertynames", "fieldcount",
+    "getfield", "getproperty", "hasfield", "hasproperty", "Some", "something", "ifelse", "isnothing", "ismissing", "size", "getindex", "iterate",
+    "IndexStyle",
 ];
 
 /// Builtins that take any value as it is (printing, types, identity, containers): they get

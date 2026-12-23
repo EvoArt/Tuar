@@ -98,6 +98,13 @@ pub struct CallCache {
     pub t0: Cell<bool>,
 }
 
+/// The lambdas of a group of local functions that call each other (`Node::SiblingClosure`), set
+/// once the last of them is lowered. Every member has the same captures, in the same order.
+#[derive(Default)]
+pub struct SiblingGroup {
+    pub lams: std::cell::OnceCell<Vec<Rc<Lambda>>>,
+}
+
 pub enum Node {
     Const(Value),
     Local(u32),
@@ -151,6 +158,9 @@ pub enum Node {
     MakeClosure { lam: Rc<Lambda>, captures: Vec<Node> },
     /// The running closure, in the body of a local function that calls itself.
     SelfClosure,
+    /// Local function `i` of the running closure's group (local functions that call each other,
+    /// see `Lowerer::lower_block`): made from the running closure's captures, which all members share.
+    SiblingClosure(Rc<SiblingGroup>, u32),
     StrCat(Vec<Node>),
     /// `f.(args...)` / `a .+ b`
     Broadcast { f: Box<Node>, op: Option<BinOp>, args: Vec<Node>, kw: Vec<(Sym, Node)> },
@@ -586,6 +596,8 @@ struct FnScope {
     /// A local function's own name, and whether its body uses it (see `Lambda::self_ref`).
     self_name: Option<String>,
     self_used: bool,
+    /// The names of the group of local functions this one belongs to (`Node::SiblingClosure`).
+    group: Option<(Rc<SiblingGroup>, Rc<[String]>)>,
     /// Variables assigned only inside `for`/`while`/`let` bodies: in Julia each is local to
     /// its block, so a closure defined outside those blocks cannot see it.
     loop_only: HashSet<String>,
@@ -607,6 +619,7 @@ impl FnScope {
             self_used: false,
             loop_only: HashSet::new(),
             hard_depth: 0,
+            group: None,
         }
     }
     fn new_slot(&mut self, name: &str) -> u32 {
@@ -644,6 +657,8 @@ pub struct Lowerer<'a> {
     views: bool,
     /// The name of the local function whose lambda is lowered next (`FnScope::self_name`).
     next_self: Option<String>,
+    /// The group of the local function lowered next (`FnScope::group`).
+    next_group: Option<(Rc<SiblingGroup>, Rc<[String]>)>,
     /// Global variables indexed by an expression with `end`: `#base<n>` -> global.
     base_globals: HashMap<String, u32>,
 }
@@ -662,7 +677,7 @@ fn err<T>(line: u32, msg: impl Into<String>) -> LResult<T> {
 
 impl<'a> Lowerer<'a> {
     pub fn new(it: &'a mut Interp) -> Self {
-        Lowerer { it, fns: Vec::new(), line: 0, views: false, next_self: None, base_globals: HashMap::new() }
+        Lowerer { it, fns: Vec::new(), line: 0, views: false, next_self: None, next_group: None, base_globals: HashMap::new() }
     }
 
     fn cur(&mut self) -> &mut FnScope {
@@ -710,6 +725,7 @@ impl<'a> Lowerer<'a> {
         let toplevel_parent = self.fns.is_empty();
         let mut sc = FnScope::new(false);
         sc.self_name = self.next_self.take();
+        sc.group = self.next_group.take();
         sc.ret = ret.cloned();
         sc.kwrest = kwparams.iter().find_map(|(k, _)| k.strip_suffix("...").map(String::from));
         for p in params {
@@ -883,6 +899,13 @@ impl<'a> Lowerer<'a> {
             self.fns[depth - 1].self_used = true;
             return Ok(Node::SelfClosure);
         }
+        if let Some((g, names)) = &self.fns[depth - 1].group {
+            if let Some(i) = names.iter().position(|n| n == name) {
+                let node = Node::SiblingClosure(g.clone(), i as u32);
+                self.fns[depth - 1].self_used = true;
+                return Ok(node);
+            }
+        }
         if let Some(g) = self.base_globals.get(name) {
             return Ok(Node::Global(*g));
         }
@@ -892,7 +915,10 @@ impl<'a> Lowerer<'a> {
         // search enclosing functions
         let mut found = None;
         for i in (0..depth - 1).rev() {
-            if self.fns[i].lookup(name).is_some() || self.fns[i].self_name.as_deref() == Some(name) {
+            if self.fns[i].lookup(name).is_some()
+                || self.fns[i].self_name.as_deref() == Some(name)
+                || self.fns[i].group.as_ref().is_some_and(|(_, names)| names.iter().any(|n| n == name))
+            {
                 found = Some(i);
                 break;
             }
@@ -1210,14 +1236,86 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_block(&mut self, a: &[Expr]) -> LResult<Node> {
+        let group = match self.fns.last() {
+            Some(f) if !f.toplevel => local_fn_group(a),
+            _ => None,
+        };
         let mut out = Vec::with_capacity(a.len());
-        for x in a {
-            out.push(self.lower(x)?);
+        match group {
+            None => {
+                for x in a {
+                    out.push(self.lower(x)?);
+                }
+            }
+            Some(members) => self.lower_fn_group(a, &members, &mut out)?,
         }
         if out.len() == 1 {
             return Ok(out.pop().unwrap());
         }
         Ok(Node::Block(out))
+    }
+
+    /// A block whose local functions call each other: `ev(k) = ... od(k - 1)`, then `od(k) = ...`.
+    /// A closure captures by value when it is made, so `ev` cannot capture `od`, which does not
+    /// exist yet. Instead the functions `members` (statement index, name) form a group: in a
+    /// member's body, another member's name makes that closure from the running closure's
+    /// captures (`Node::SiblingClosure`). So every member captures the union of what the members
+    /// capture, in one order, and no closure holds another (no reference cycle). A captured
+    /// variable assigned between the members is read when the first member is made, so it is an
+    /// error there (as for any closure that captures a variable assigned later).
+    fn lower_fn_group(&mut self, a: &[Expr], members: &[(usize, String)], out: &mut Vec<Node>) -> LResult<()> {
+        let names: Rc<[String]> = members.iter().map(|(_, n)| n.clone()).collect();
+        let group = Rc::new(SiblingGroup::default());
+        let mut pending = Vec::new();
+        for (i, x) in a.iter().enumerate() {
+            if !members.iter().any(|(j, _)| *j == i) {
+                out.push(self.lower(x)?);
+                continue;
+            }
+            let (lhs, rhs) = local_fn_parts(x).expect("group member is a local function definition");
+            let line = self.line;
+            let mut sig = parse_signature(lhs, line)?;
+            let name = sig.name.clone();
+            let prelude = static_params(&mut sig.params, &sig.where_vars, &sig.kwtypes, rhs);
+            let body = with_prelude(prelude, rhs);
+            self.next_self = Some(name.to_string());
+            self.next_group = Some((group.clone(), names.clone()));
+            let (lam, _) = self.lower_lambda_ret(&name, &sig.params, &sig.kwparams, &body, sig.ret.as_ref(), line)?;
+            let lv = self.lvalue(&name)?;
+            pending.push((out.len(), lv, lam));
+            out.push(Node::Const(Value::Nothing));
+        }
+        let mut union: Vec<Sym> = Vec::new();
+        for (_, _, lam) in &pending {
+            for s in &lam.capture_slots {
+                let n = &lam.slot_names[*s as usize];
+                if !union.contains(n) {
+                    union.push(n.clone());
+                }
+            }
+        }
+        let mut lams = Vec::new();
+        for (pos, lv, mut lam) in pending {
+            let mut slots = Vec::with_capacity(union.len());
+            for n in &union {
+                let s = match lam.capture_slots.iter().find(|s| &lam.slot_names[**s as usize] == n) {
+                    Some(s) => *s,
+                    None => {
+                        lam.slot_names.push(n.clone());
+                        lam.nslots = lam.slot_names.len();
+                        (lam.slot_names.len() - 1) as u32
+                    }
+                };
+                slots.push(s);
+            }
+            lam.capture_slots = slots;
+            let lam = Rc::new(lam);
+            lams.push(lam.clone());
+            let captures = union.iter().map(|n| self.read_var(n)).collect::<LResult<Vec<_>>>()?;
+            out[pos] = self.set(lv, Node::MakeClosure { lam, captures });
+        }
+        let _ = group.lams.set(lams);
+        Ok(())
     }
 
     fn lower_args(&mut self, a: &[Expr]) -> LResult<(Vec<Arg>, Vec<(Sym, Node)>)> {
@@ -1804,7 +1902,11 @@ impl<'a> Lowerer<'a> {
                 if args.len() == 2 {
                     if let Some(op) = BinOp::from_name(name) {
                         let fid = self.it.builtin_fid(op.name());
-                        return Ok(Node::Bin(op, fid, Box::new(self.lower(&args[0])?), Box::new(self.lower(&args[1])?)));
+                        let rhs = match lit_neg_pow(name, &args[1]) {
+                            Some(c) => Node::Const(c),
+                            None => self.lower(&args[1])?,
+                        };
+                        return Ok(Node::Bin(op, fid, Box::new(self.lower(&args[0])?), Box::new(rhs)));
                     }
                 }
                 if args.len() > 2 && (name == "+" || name == "*") {
@@ -2232,7 +2334,14 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_broadcast_op(&mut self, base: &str, args: &[Expr]) -> LResult<Node> {
-        let largs = args.iter().map(|x| self.lower(x)).collect::<LResult<Vec<_>>>()?;
+        let largs = args
+            .iter()
+            .enumerate()
+            .map(|(i, x)| match lit_neg_pow(base, x).filter(|_| i == 1 && args.len() == 2) {
+                Some(c) => Ok(Node::Const(c)),
+                None => self.lower(x),
+            })
+            .collect::<LResult<Vec<_>>>()?;
         let op = if largs.len() == 2 { BinOp::from_name(base) } else { None };
         let fnode = self.read_var(base)?;
         Ok(Node::Broadcast { f: Box::new(fnode), op, args: largs, kw: vec![] })
@@ -2688,7 +2797,7 @@ impl<'a> Lowerer<'a> {
                         vec![
                             block(vec![set(sym("#ts"), Expr::call("_testset_begin", vec![title]))]),
                             block(vec![
-                                Expr::node("try", vec![block(vec![inner]), sym("#tse"), block(vec![Expr::call("_testset_error", vec![sym("#ts"), sym("#tse"), file.clone(), ln.clone()])])]),
+                                Expr::node("try", vec![block(vec![inner]), sym("#tse"), block(vec![Expr::call("_testset_error", vec![sym("#ts"), sym("#tse"), file.clone(), ln.clone(), Expr::call("catch_backtrace", vec![])])])]),
                                 Expr::call("_testset_end", vec![sym("#ts")]),
                             ]),
                         ],
@@ -3304,6 +3413,58 @@ pub(crate) fn collect_lhs(lhs: &Expr, out: &mut Vec<String>) {
             let _ = a;
         }
         _ => {}
+    }
+}
+
+/// The signature and body of a local function definition statement (`f(x) = ...`, `function f(x) ... end`).
+fn local_fn_parts(e: &Expr) -> Option<(&Expr, &Expr)> {
+    match e {
+        Expr::Node(h, a) if (h == "=" || h == "function") && a.len() == 2 && (a[0].is_head("call") || a[0].is_head("where")) => {
+            Some((&a[0], &a[1]))
+        }
+        _ => None,
+    }
+}
+
+/// The local functions of a block that must form a group (`Lowerer::lower_fn_group`): those from the
+/// first one whose body names a local function defined after it in the block. None if no local function
+/// refers forward, or if a name is defined twice (a group member is one closure).
+fn local_fn_group(a: &[Expr]) -> Option<Vec<(usize, String)>> {
+    let defs: Vec<(usize, String, &Expr)> = a
+        .iter()
+        .enumerate()
+        .filter_map(|(i, x)| {
+            let (lhs, rhs) = local_fn_parts(x)?;
+            Some((i, parse_signature(lhs, 0).ok()?.name.to_string(), rhs))
+        })
+        .collect();
+    if defs.len() < 2 {
+        return None;
+    }
+    let first = defs.iter().enumerate().position(|(k, (_, _, body))| defs[k + 1..].iter().any(|(_, n, _)| mentions_sym(body, n)))?;
+    let names: Vec<&String> = defs.iter().map(|(_, n, _)| n).collect();
+    if (1..names.len()).any(|k| names[..k].contains(&names[k])) {
+        return None;
+    }
+    Some(defs[first..].iter().map(|(i, n, _)| (*i, n.clone())).collect())
+}
+
+fn mentions_sym(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Sym(s) => s == name,
+        Expr::Node(_, a) => a.iter().any(|x| mentions_sym(x, name)),
+        _ => false,
+    }
+}
+
+/// `x ^ -n` with a literal negative integer: Julia's `literal_pow` makes it `float(x)^-n` for an integer
+/// `x` (`2^-1 == 0.5`), where a computed negative power of an integer is a DomainError. The exponent
+/// becomes the float `-n.0`: integers then give the float power, and floats are unchanged, since an
+/// integral float exponent takes the integer-power path in T0 (`jmath::pow`) and in compiled code.
+fn lit_neg_pow(op: &str, e: &Expr) -> Option<Value> {
+    match e {
+        Expr::Int(n) if op == "^" && *n < 0 && *n > -(1 << 53) => Some(Value::Float(*n as f64)),
+        _ => None,
     }
 }
 

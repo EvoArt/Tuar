@@ -54,11 +54,11 @@ function _testset_begin(name)
 end
 
 # an exception thrown in a test set's body outside any `@test`
-function _testset_error(ts, err, file, line)
+function _testset_error(ts, err, file, line, bt = [])
     ts.error += 1
     println(ts.name, ": Error During Test at ", file, ":", line)
     println("  Got exception outside of a @test")
-    println("  ", sprint(showerror, err))
+    println("  ", replace(sprint(showerror, err, bt), "\n" => "\n  "))
     nothing
 end
 

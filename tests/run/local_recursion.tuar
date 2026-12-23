@@ -45,3 +45,36 @@ function shadow()
     r
 end
 println(shadow())
+
+# local functions that call each other (mutual recursion), with captured variables
+function parity(n)
+    ev(k) = k == 0 ? true : od(k - 1)
+    od(k) = k == 0 ? false : ev(k - 1)
+    (ev(n), od(n))
+end
+println(parity(7), " ", parity(10))
+
+function alternate(xs, bonus)
+    function take_sum(v, acc)
+        isempty(v) && return acc
+        return take_prod(v[2:end], acc + v[1])
+    end
+    function take_prod(v, acc)
+        isempty(v) && return acc + bonus
+        return take_sum(v[2:end], acc * v[1])
+    end
+    g = x -> take_sum(x, 0)
+    map(g, [xs, xs[1:2], Int[]])
+end
+println(alternate([1, 2, 3, 4], 10))
+
+# three in a cycle, a later helper that uses them, and one escaping the function
+function cycle3(n)
+    a(k) = k <= 0 ? 0 : 1 + b(k - 1)
+    b(k) = k <= 0 ? 0 : 2 + c(k - 1)
+    c(k) = k <= 0 ? 0 : 3 + a(k - 1)
+    twice(k) = 2 * a(k)
+    (twice(n), b)
+end
+r, bf = cycle3(5)
+println(r, " ", bf(4), " ", map(bf, 0:3))

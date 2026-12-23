@@ -1842,7 +1842,7 @@ pub fn node_name(n: &Node) -> &'static str {
         Release(..) => "block",
         MakeClosure { .. } => "closure",
         CCall(_) => "ccall",
-        SelfClosure => "recursive local function",
+        SelfClosure | SiblingClosure(..) => "recursive local function",
         StrCat(_) => "string interpolation",
         Broadcast { .. } | BroadcastAssign { .. } => "broadcast",
         Destructure { .. } => "destructuring",

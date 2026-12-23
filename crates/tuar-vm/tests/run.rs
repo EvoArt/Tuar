@@ -150,6 +150,11 @@ fn mutation_warnings() {
     one("g(x) = foreach(v -> v[1] = 0, x)\n", "this function changes its argument `v`");
     one("function f(x)\n y = @view x[1:2]\n y[1] = 0\n x\nend\n", "`y` is a view");
     one("f(d::Dict) = (d[1] = 2; length(d))\n", "argument `d`");
+    // writes through a view passed to a `!` function
+    one("function fit(y, order)\n sort!(view(order, 1:2))\n y\nend\n", "`fit` changes its argument `order`");
+    one("function fit(y, order)\n sort!(@view order[1:2])\n y\nend\n", "argument `order`");
+    one("function fit(y, order)\n @views reverse!(order[2:end])\n y\nend\n", "argument `order`");
+    one("function g(a)\n sort!(view(a, 1:2))\n nothing\nend\n", "Rename it `g!`");
     // writes through a field of a value that is not shared, seen when they happen
     one("struct D\n agg::NamedTuple\nend\nbump(rng, d) = (d.agg.n[1] += 1; nothing)\nbump(1, D((; n = [0, 0])))\n", "`d.agg.n` in place, but `d` is an immutable `D`");
     one("f(x, nt) = (nt.v[1] = 5; nothing)\nf(1, (; v = [1, 2]))\n", "`nt` is a NamedTuple");
@@ -161,12 +166,15 @@ fn mutation_warnings() {
         "function f!(a, n)\n a[1] = n\nend\n",
         // a `!` function writes back every argument it changes
         "function f!(x, y)\n y[1] = x[1]\n x\nend\n",
+        "function fit!(y, order)\n sort!(view(order, 1:2))\n y\nend\n",
         "mutable struct P\n n::Int\nend\nfunction step(p)\n p.n += 1\n nothing\nend\n",
         "function f(a)\n b = copy(a)\n b[1] = 0\n b\nend\n",
         "function f(a)\n a = copy(a)\n a[1] = 0\n sum(a)\nend\n",
         "f(r) = (r[] += 1; nothing)\n",
         "struct W\n v\nend\nfunction W(n::Int, v)\n v[1] = n\n W(v)\nend\n",
         "function f(x)\n y = @view x[1:2]\n sum(y)\nend\n",
+        "function fit!(order, y)\n sort!(view(order, 1:2))\n order\nend\n",
+        "function f(x)\n sum(view(x, 1:2))\nend\n",
         // the operator `!` is not an in-out `f!` function
         "f(s1, s2) = s1 && !s2\n",
         "function h(x)\n y = !x\n y\nend\n",

@@ -368,7 +368,7 @@ fn pow(it: &mut Interp, x: &Value, y: &Value) -> R {
         if b.is_one() {
             return Ok(x.clone());
         }
-        return Err(it.err(format!("DomainError with {e}:\nCannot raise an integer x to a negative power {e}.\nConvert input to float.")));
+        return Err(it.err(crate::interp::neg_pow_error(e)));
     }
     match x {
         Value::Fix(a, w) => {

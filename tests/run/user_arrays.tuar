@@ -1,0 +1,54 @@
+# The program's own AbstractArray subtypes: with `size` and `getindex`, Julia's generic
+# array functions, iteration, broadcasting and printing see their elements
+using Statistics
+struct Squares <: AbstractVector{Int}
+    n::Int
+end
+Base.size(s::Squares) = (s.n,)
+Base.getindex(s::Squares, i::Int) = i^2
+s = Squares(5)
+println(length(s), " ", s[2], " ", sum(s), " ", collect(s), " ", maximum(s), " ", eltype(s), " ", s isa AbstractVector)
+println(map(x -> x + 1, s), " ", [x for x in s if isodd(x)], " ", s .+ 1, " ", sqrt.(s), " ", s .* s)
+println(first(s), " ", last(s), " ", s[end], " ", s[2:3], " ", s[[1, 5]], " ", s[:], " ", lastindex(s), " ", firstindex(s))
+println(sort(s; rev = true), " ", findfirst(==(9), s), " ", 9 in s, " ", 10 in s, " ", Vector(s), " ", reverse(s), " ", prod(s))
+println(collect(zip(s, 1:5)), " ", collect(enumerate(s))[2], " ", filter(iseven, s), " ", s == [1, 4, 9, 16, 25], " ", vcat(s, [0]))
+println(mean(s), " ", median(s), " ", cumsum(s), " ", extrema(s), " ", round(std(s); digits = 6))
+println(s, " ", string(s), " ", repr(s))
+total = 0
+for x in s
+    global total += x
+end
+println(total)
+
+# a matrix with a two-index getindex
+struct Grid <: AbstractMatrix{Float64}
+    m::Int
+    n::Int
+end
+Base.size(g::Grid) = (g.m, g.n)
+Base.getindex(g::Grid, i::Int, j::Int) = 10.0 * i + j
+g = Grid(2, 3)
+println(sum(g), " ", collect(g), " ", size(g), " ", length(g), " ", sum(g; dims = 1), " ", g[2, 3], " ", ndims(g), " ", lastindex(g, 2))
+println(g * [1.0, 1.0, 1.0])
+
+# mutable, with setindex!; functions taking AbstractVector
+mutable struct Buf <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(b::Buf) = size(b.data)
+Base.getindex(b::Buf, i::Int) = b.data[i]
+Base.setindex!(b::Buf, v, i::Int) = (b.data[i] = v)
+b = Buf([3.0, 1.0, 2.0])
+b[2] = 5.0
+println(b, " ", sum(b), " ", sort(b), " ", b isa AbstractVector{Float64}, " ", typeof(b))
+f(v::AbstractVector) = sum(x -> 2x, v)
+function total_of(v)
+    t = zero(eltype(v))
+    for i in eachindex(v)
+        t += v[i]
+    end
+    t
+end
+println(f(b), " ", f(s), " ", total_of(b), " ", total_of(s))
+t = (s, 1)
+println(t[1] === s, " ", s in [s], " ", typeof(s))

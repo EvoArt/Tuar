@@ -73,7 +73,7 @@ pub extern "C" fn jit_powi(c: *mut JitCtx, site: u64, a: i64, b: i64) -> i64 {
         if a == -1 {
             return if b % 2 == 0 { 1 } else { -1 };
         }
-        ctx(c).raise(site as u32, format!("DomainError with {b}:\nCannot raise an integer x to a negative power {b}.\nConvert input to float."));
+        ctx(c).raise(site as u32, tuar_vm::interp::neg_pow_error(b));
         return 0;
     }
     a.wrapping_pow(b as u32)

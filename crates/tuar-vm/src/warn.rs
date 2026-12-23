@@ -154,7 +154,18 @@ impl Check<'_> {
                                 self.field_writes.push(root.to_string());
                             }
                         }
-                        if let Some(Expr::Sym(x)) = rest.iter().find(|x| !x.is_head("parameters")) {
+                        // `f!(x)`, and `f!(view(x, i))`, `f!(@view x[i])`, `@views f!(x[i:j])`,
+                        // which write back to `x`
+                        let arg = rest.iter().find(|x| !x.is_head("parameters"));
+                        let root = match arg {
+                            Some(e) => match view_of(e) {
+                                Some(v) => v.first(),
+                                None if views && e.is_head("ref") && e.args()[1..].iter().any(is_slice) => e.args().first(),
+                                None => Some(e),
+                            },
+                            None => None,
+                        };
+                        if let Some(Expr::Sym(x)) = root {
                             // a standard-library function that changes arrays (a user's may be
                             // given a mutable struct)
                             let base = match self.it.global_value(f) {

@@ -264,8 +264,10 @@ int64_t jrt_powi(jctx *c, const char *fn, const char *file, int line, int64_t a,
     if (b < 0) {
         if (a == 1) return 1;
         if (a == -1) return b % 2 == 0 ? 1 : -1;
-        jrt_raise(c, fn, file, line, "DomainError with %" PRId64 ":\nCannot raise an integer x to a negative power %" PRId64 ".\nConvert input to float.", (int64_t)b,
-                  (int64_t)b);
+        jrt_raise(c, fn, file, line, "DomainError with %" PRId64 ":\nCannot raise an integer x to a negative power %" PRId64
+                  ".\nMake x or %" PRId64 " a float by adding a zero decimal (e.g., 2.0^%" PRId64 " or 2^%" PRId64
+                  ".0 instead of 2^%" PRId64 ")or write 1/x^%" PRId64 ", float(x)^%" PRId64 ", x^float(%" PRId64 ") or (x//1)^%" PRId64 ".",
+                  (int64_t)b, (int64_t)b, (int64_t)b, (int64_t)b, (int64_t)b, (int64_t)b, (int64_t)-b, (int64_t)b, (int64_t)b, (int64_t)b);
         return 0;
     }
     /* wrapping power by squaring (Rust's wrapping_pow on the low 32 bits of b, as the JIT) */

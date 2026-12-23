@@ -2864,6 +2864,15 @@ fn io_err(it: &Interp, what: &str, path: &str, e: std::io::Error) -> Ctrl {
     it.err(format!("SystemError: {what} \"{path}\": {e}"))
 }
 
+/// `catch_backtrace()`: the frames of the error last caught, as (function, file, line) tuples
+/// (Julia gives instruction pointers; `Base.show_backtrace` and `showerror(io, e, bt)` print either).
+fn b_catch_backtrace(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    nargs(it, "catch_backtrace", a, 0, 0)?;
+    let rows = it.trace_rows(&it.caught.clone());
+    let v: Vec<Value> = rows.into_iter().map(|(f, file, line)| Value::tuple(vec![Value::str(&f), Value::str(&file), Value::Int(line as i64)])).collect();
+    Ok(Value::arr(Array::vec_any(v)))
+}
+
 pub(crate) fn read_text_file(it: &Interp, name: &str, path: &str) -> Result<String, Ctrl> {
     use std::io::ErrorKind;
     use std::path::Path;
@@ -6270,6 +6279,7 @@ pub fn register(it: &mut Interp) {
         ("isvalid", b_isvalid),
         ("textwidth", b_textwidth),
         ("tempname", b_tempname),
+        ("catch_backtrace", b_catch_backtrace),
         ("tempdir", b_tempdir),
         ("isfile", b_isfile),
         ("_abspath", b_abspath),
