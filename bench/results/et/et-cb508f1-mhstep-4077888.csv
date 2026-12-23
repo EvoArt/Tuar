@@ -1,0 +1,15 @@
+side,size,workload,ms,note
+julia,toy,loglik_plus_obs,0.293,value=-1292.737844
+julia,toy,iffbs_sweep,12.9299,prev_after1=0.5723
+julia,toy,iffbs_mh_sweep,8.3609,
+julia,toy,gradient_forwarddiff,0.3908,g1=163.524513
+tuar,toy,loglik_plus_obs,1.1688,value=-1292.737844
+tuar,toy,iffbs_sweep,54.7247,prev_after1=0.5673
+tuar,toy,iffbs_mh_sweep,38.3965,
+julia,badger,loglik_plus_obs,18.999,value=-51432.110482
+julia,badger,iffbs_sweep,1640.9212,prev_after1=0.7336
+julia,badger,iffbs_mh_sweep,949.0184,
+julia,badger,gradient_forwarddiff,23.9453,g1=-754.920775
+tuar,badger,loglik_plus_obs,80.5901,value=-51432.110482
+tuar,badger,iffbs_sweep,6117.141,prev_after1=0.7319
+tuar,badger,iffbs_mh_sweep,3980.6377,
