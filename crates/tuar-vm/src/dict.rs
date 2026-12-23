@@ -731,9 +731,9 @@ fn b_get(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             None => it.call_value(&a[0].clone(), &mut Vec::new(), &[]),
         };
     }
-    // an IO property (`get(io, :color, false)`): Tuar's standard streams have none set
-    if matches!(&a[0], Value::Sym(s) if matches!(&**s, "stdout" | "stderr")) {
-        return Ok(a.pop().unwrap());
+    // an IO property (`get(io, :color, false)`), set by an IOContext
+    if crate::builtins::is_io(it, &a[0]) {
+        return Ok(crate::builtins::io_property(&a[0], &a[1]).unwrap_or_else(|| a.pop().unwrap()));
     }
     Ok(match lookup(it, "get", &a[0].clone(), &a[1].clone())? {
         Some(v) => v,

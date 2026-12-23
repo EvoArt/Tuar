@@ -1021,6 +1021,11 @@ impl Interp {
             crate::tier::set_ragged(&name, sid);
         }
         if let Some(t) = builtin_super {
+            if let (Type::Array(..), Some(p)) = (&t, a[1].args().get(1).filter(|s| s.is_head("curly")).and_then(|s| s.args().get(1)).and_then(Expr::as_sym)) {
+                if let Some(k) = params.iter().position(|(q, _)| q == p) {
+                    self.types.super_elt.insert(sid, k);
+                }
+            }
             self.types.builtin_super.insert((true, sid), t);
         }
         let ctor = self.fns.len() as u32;
@@ -1036,6 +1041,8 @@ impl Interp {
                         Some("Vector" | "Matrix" | "Array" | "AbstractVector" | "AbstractMatrix" | "AbstractArray" | "Set") if is_p(&b[1]) => Some(ParamOf::Elt),
                         Some("Dict" | "AbstractDict") if is_p(&b[1]) => Some(ParamOf::Key),
                         Some("Dict" | "AbstractDict") if b.len() > 2 && is_p(&b[2]) => Some(ParamOf::Val),
+                        Some("Union" | "Tuple" | "NamedTuple" | "Pair" | "Ref" | "Ptr" | "Dict" | "AbstractDict") => None,
+                        Some(_) => b[1..].iter().position(is_p).map(ParamOf::Nth),
                         _ => None,
                     },
                     _ => None,
@@ -1045,7 +1052,7 @@ impl Interp {
                 }
             }
         }
-        set_struct_params(sid, (0..params.len()).map(|k| convs.iter().find(|c| c.0 == k).map(|c| (c.1, c.2))).collect());
+        set_struct_params(sid, (0..params.len()).map(|k| convs.iter().filter(|c| c.0 == k).min_by_key(|c| matches!(c.2, ParamOf::Nth(_))).map(|c| (c.1, c.2))).collect());
         set_struct_conversions(sid, convs);
         let n = fields.len();
         let lam = Lambda {

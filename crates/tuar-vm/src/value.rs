@@ -582,6 +582,8 @@ pub enum ParamOf {
     Elt,
     Key,
     Val,
+    /// A field of another parametric struct (`S::SparseMatrixCSC{T, Int}`): its parameter of this number.
+    Nth(usize),
 }
 
 thread_local! {
@@ -633,6 +635,7 @@ pub fn struct_type(def: u32, fields: &[Value]) -> Type {
                 (ParamOf::Elt, Type::Array(Some(e), _)) => Some(*e),
                 (ParamOf::Elt | ParamOf::Key, Type::Param(_, ps)) => ps.first().cloned().flatten(),
                 (ParamOf::Val, Type::Param(_, ps)) => ps.get(1).cloned().flatten(),
+                (ParamOf::Nth(n), Type::StructP(_, ps)) => ps.get(n).cloned().flatten(),
                 _ => None,
             }
         })
@@ -770,6 +773,8 @@ pub struct TypeRegistry {
     /// Built-in abstract supertypes of user types (`struct S <: AbstractString`,
     /// `abstract type A <: Real`), by (is a struct, id).
     pub builtin_super: std::collections::HashMap<(bool, u32), Type>,
+    /// Structs declared `S{..., T, ...} <: AbstractArray{T}`: which parameter is the element type.
+    pub super_elt: std::collections::HashMap<u32, usize>,
     /// The function `:`, whose type is called `Colon`.
     pub colon: Option<u32>,
 }
@@ -1015,6 +1020,19 @@ impl TypeRegistry {
                 false
             }
             // a user type under a built-in abstract type
+            // (`struct M{T} <: AbstractMatrix{T}`: with the element type, where it is known)
+            (Type::Struct(i) | Type::StructP(i, _), Type::Array(Some(e), n)) if self.super_elt.contains_key(i) => {
+                let elt = match a {
+                    Type::StructP(_, ps) => ps.get(self.super_elt[i]).cloned().flatten(),
+                    _ => None,
+                };
+                let Some(Type::Array(_, m)) = self.builtin_super_of(true, *i) else { return false };
+                match elt {
+                    Some(x) => self.subtype(&Type::Array(Some(Box::new(x)), m), b),
+                    // not recorded: a bound does not exclude
+                    None => matches!(**e, Type::TypeSub(_)) && self.subtype(&Type::Array(None, m), &Type::Array(None, *n)),
+                }
+            }
             (Type::Struct(i) | Type::StructP(i, _), _) if !self.builtin_super.is_empty() => self.builtin_super_of(true, *i).is_some_and(|t| self.subtype(&t, b)),
             (Type::Abstract(i), _) if !self.builtin_super.is_empty() => self.builtin_super_of(false, *i).is_some_and(|t| self.subtype(&t, b)),
             _ => false,

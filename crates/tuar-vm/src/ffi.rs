@@ -766,7 +766,7 @@ fn pointer_arg(it: &mut Interp, k: usize, t: &Type, v: &mut Value, sc: &mut Scra
             }
             let (p, ct) = materialize(it, a, &to, sc)?;
             // (pointers C stores into an array of strings are not read back)
-            if !matches!(ct, CType::Ptr(_)) {
+            if !matches!(ct, CType::Ptr(_)) || a.eltype() != Type::String {
                 wb.push(WriteBack::new(k, p, ct, a.len()));
             }
             Ok(p as usize)

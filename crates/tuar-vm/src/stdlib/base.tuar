@@ -136,6 +136,10 @@ LinearIndices(A::AbstractArray) = reshape(collect(1:length(A)), size(A))
 LinearIndices(dims::Tuple) = (d = Tuple([x isa Integer ? x : length(x) for x in dims]); reshape(collect(1:prod(d)), d))
 # (rows, columns) of the terminal; output that is not a terminal counts as 24 × 80, as in Julia
 function displaysize(io = nothing)
+    if io isa IOBuffer
+        set = get(io, :displaysize, nothing)
+        set === nothing || return set
+    end
     w = _display_width()
     return parse(Int, get(ENV, "LINES", "24")), w > 10000 ? parse(Int, get(ENV, "COLUMNS", "80")) : w
 end
@@ -152,9 +156,6 @@ isreal(x::Number) = true
 # every Tuar array is indexed from 1
 has_offset_axes(A...) = false
 require_one_based_indexing(A...) = true
-# IO properties (`:compact`, `:limit`) are only set by an IOContext, which Tuar does not have
-# (on IOBuffer only: Tuar's `IO` accepts any value)
-get(io::IOBuffer, key::Symbol, default) = default
 issorted(v; lt = isless, by = identity, rev::Bool = false) = all(i -> !(rev ? lt(by(v[i]), by(v[i + 1])) : lt(by(v[i + 1]), by(v[i]))), 1:length(v) - 1)
 # in-out: the caller's vector becomes `v`'s final value
 function unique!(v::AbstractVector)
@@ -717,3 +718,6 @@ function withenv(f, kvs...)
     end
 end
 _setenv(k, v) = v === nothing ? (haskey(ENV, k) && delete!(ENV, k); nothing) : (ENV[k] = string(v); nothing)
+
+# `cglobal((:name, lib), T)`: a pointer to a C global variable
+cglobal(x::Tuple, T = Nothing) = Ptr{T}(Libdl.dlsym(Libdl.dlopen(x[2]), x[1]))

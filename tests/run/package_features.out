@@ -19,3 +19,13 @@ truefalsetruefalse[[1], [1, 5], [2, 1]]
 line|abc|-1|abc||
 abct|
 16 8 1 8 27 15.625
+233 255 31 -3 7 nothing nothing nothing
+numbers strings other numbers
+truefalsetrue
+[1;;](1, 1)[1 2][1 3; 2 4][1.0 2.0](2, 1)[1 3; 2 4]
+"hi"
+Float64 String
+plain1 red1 red2
+red5plain51x (10, 20) 0
+plain7
+true

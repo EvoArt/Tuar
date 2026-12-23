@@ -51,3 +51,43 @@ println(sort(["bB", "a", "Ab"]; by = s -> ([lowercase(c) for c in s], [isupperca
 println(chopsuffix("line\r", "\r"), "|", chopsuffix("abc", "x"), "|", chopprefix("été-1", "été"), "|", chopsuffix("abc", ""), "|", chopprefix("abc", "abc"), "|")
 println(chop("abcd"), chop("été"; head = 1, tail = 1), chop("a"; tail = 3), "|")
 println(nextpow(2, 9), " ", nextpow(2, 8), " ", nextpow(2, 1), " ", prevpow(2, 9), " ", prevpow(3, 27), " ", nextpow(2.5, 7))
+# parse with a base
+println(tryparse(Int, "00e9"; base=16), " ", parse(Int, "ff"; base=16), " ", parse(Int, "0x1f"), " ", parse(Int, "-0b11"), " ", parse(Int, "+7"), " ", tryparse(Int, "--7"), " ", tryparse(Int, "12"; base=2), " ", tryparse(Int, ""))
+# array types of the program: dispatch on the element type
+struct Column{T} <: AbstractVector{T}
+    v::Vector{T}
+end
+Base.size(m::Column) = size(m.v)
+Base.getindex(m::Column, i::Int) = m.v[i]
+kind(x::AbstractVector{<:Real}) = "numbers"
+kind(x::AbstractVector{<:AbstractString}) = "strings"
+kind(x) = "other"
+println(kind(Column([1.0])), " ", kind(Column(["a"])), " ", kind(Column([[1]])), " ", kind([1]))
+println(Column([1]) isa AbstractVector{Int}, Column([1]) isa AbstractVector{Float64}, Column([1]) isa AbstractVector)
+# `;;` separates columns; a buffer of bytes
+println([1;;], size([1;;]), [1;;2], [1;2;;3;4], Float64[1;;2], size([[1, 2];;]), [[1, 2];;[3, 4]])
+println(repr(read(IOBuffer(UInt8[0x68, 0x69]), String)))
+# a type parameter that shows only inside another parametric type
+struct Inner{A, B}
+    a::A
+    b::Vector{B}
+end
+struct Outer{T}
+    name::String
+    inner::Inner{Int, T}
+end
+par(::Outer{T}) where {T} = T
+println(par(Outer("x", Inner(1, [2.0]))), " ", par(Outer("x", Inner(1, ["a"]))))
+# properties of a stream
+struct Coloured end
+Base.show(io::IO, ::Coloured) = print(io, get(io, :color, false) ? "red" : "plain", get(io, :limit, 1))
+println(sprint(show, Coloured()), " ", sprint(show, Coloured(); context = :color => true), " ", sprint(show, Coloured(); context = (:color => true, :limit => 2)))
+buf = IOBuffer()
+ctx = IOContext(buf, :color => true, :limit => 5)
+show(ctx, Coloured())
+show(IOContext(ctx, :color => false), Coloured())
+print(ctx, 1, "x")
+println(String(take!(buf)), " ", displaysize(IOContext(buf, :displaysize => (10, 20))), " ", get(buf, :color, 0))
+show(IOContext(stdout, :limit => 7), Coloured())
+println()
+println(all(==(C_NULL), Vector{Ptr{UInt8}}(undef, 2)) isa Bool)

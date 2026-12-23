@@ -1474,6 +1474,9 @@ impl Parser {
         // rows: whitespace separates columns, `;`/newline separates rows
         let mut rows: Vec<Vec<Expr>> = vec![vec![first]];
         let mut saw_row_sep = false;
+        // the `;`s before each row after the first: `;;` starts a column, `;;;` a slice
+        let mut seps: Vec<usize> = Vec::new();
+        let mut dim = 1;
         loop {
             let t = self.hold(self.pos);
             match t.tok.clone() {
@@ -1483,17 +1486,23 @@ impl Parser {
                 }
                 Tok::Semi | Tok::Newline => {
                     let mut semi = matches!(t.tok, Tok::Semi);
+                    let (mut run, mut level) = (semi as usize, 1);
                     self.pos += 1;
                     while matches!(self.toks[self.pos].tok, Tok::Newline | Tok::Semi) {
-                        semi |= matches!(self.toks[self.pos].tok, Tok::Semi);
+                        let s = matches!(self.toks[self.pos].tok, Tok::Semi);
+                        semi |= s;
+                        run = if s { run + 1 } else { 0 };
+                        level = level.max(run);
                         self.pos += 1;
                     }
+                    dim = dim.max(level);
                     if matches!(self.toks[self.pos].tok, Tok::RBracket) {
                         // `[1:3;]` is a vcat
                         saw_row_sep |= semi;
                         continue;
                     }
                     saw_row_sep = true;
+                    seps.push(level);
                     rows.push(vec![self.parse_eq_star()?]);
                 }
                 Tok::Eof => return self.err("unexpected end of input in `[...]`"),
@@ -1509,6 +1518,39 @@ impl Parser {
                 return Ok(Expr::node("vect", row));
             }
             return Ok(Expr::node("hcat", row));
+        }
+        if dim > 1 {
+            if rows.iter().any(|r| r.len() > 1) {
+                return self.err("cannot mix space and ;; separators in an array expression");
+            }
+            let mut items: Vec<Expr> = rows.into_iter().map(|mut r| r.pop().unwrap()).collect();
+            // group what each lower separator joins: `[1; 2;; 3]` is (ncat 2 (nrow 1 1 2) 3)
+            for d in 1..dim {
+                let mut out: Vec<Vec<Expr>> = Vec::new();
+                let mut rest = Vec::new();
+                for (k, x) in items.into_iter().enumerate() {
+                    match k.checked_sub(1).map(|k| seps[k]) {
+                        Some(s) if s == d => out.last_mut().unwrap().push(x),
+                        s => {
+                            rest.extend(s);
+                            out.push(vec![x]);
+                        }
+                    }
+                }
+                items = out
+                    .into_iter()
+                    .map(|mut g| {
+                        if g.len() == 1 {
+                            return g.pop().unwrap();
+                        }
+                        g.insert(0, Expr::Int(d as i64));
+                        Expr::node("nrow", g)
+                    })
+                    .collect();
+                seps = rest;
+            }
+            items.insert(0, Expr::Int(dim as i64));
+            return Ok(Expr::node("ncat", items));
         }
         let items = rows
             .into_iter()

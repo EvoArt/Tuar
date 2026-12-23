@@ -1494,6 +1494,17 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(Node::VCat(rows))
             }
+            // `[a; b;; c; d]`: columns
+            "ncat" => {
+                if !matches!(a[0], Expr::Int(2)) {
+                    return err(line, "arrays of three or more dimensions (`;;;`) are not supported");
+                }
+                let cols = a[1..]
+                    .iter()
+                    .map(|c| if c.is_head("nrow") { Ok(Node::VCat(c.args()[1..].iter().map(|x| Ok(vec![self.lower(x)?])).collect::<LResult<_>>()?)) } else { self.lower(c) })
+                    .collect::<LResult<Vec<_>>>()?;
+                Ok(Node::HCat(cols))
+            }
             "comprehension" => self.lower_generator(&a[0]),
             "generator" | "flatten" => self.lower_generator(whole),
             "typed_comprehension" => {
@@ -1502,7 +1513,7 @@ impl<'a> Lowerer<'a> {
                 let fid = self.it.builtin_fid("#typed_array");
                 Ok(Node::Call { f: Box::new(Node::Const(Value::Func(fid))), args: vec![Arg { node: t, splat: false }, Arg { node: c, splat: false }], kw: vec![], cache: CallCache::default() })
             }
-            "typed_hcat" | "typed_vcat" => {
+            "typed_hcat" | "typed_vcat" | "typed_ncat" => {
                 let t = self.lower(&a[0])?;
                 let inner = Expr::Node(h[6..].to_string(), a[1..].to_vec());
                 let c = self.lower(&inner)?;

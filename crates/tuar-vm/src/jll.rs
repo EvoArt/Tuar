@@ -31,7 +31,9 @@ fn pick<'a>(sections: &'a [Section], name: &str) -> Option<&'a Section> {
         }
         // builds that differ in the compiler's ABI: Julia 1.10 and later use these
         let mut score = 0;
-        for (k, want) in [("libgfortran_version", "5"), ("cxxstring_abi", "cxx11")] {
+        // (and Julia's default MPI, for libraries built once for each)
+        let mpi = if cfg!(windows) { "microsoftmpi" } else { "mpich" };
+        for (k, want) in [("libgfortran_version", "5"), ("cxxstring_abi", "cxx11"), ("mpi", mpi)] {
             if let Some(v) = get(s, k) {
                 score += if v.starts_with(want) { 1 } else { -1 };
             }
@@ -82,6 +84,9 @@ fn triplet(s: &Section) -> String {
     }
     if let Some(v) = get("cxxstring_abi") {
         t += &format!("-{v}");
+    }
+    if let Some(v) = get("mpi") {
+        t += &format!("-mpi+{v}");
     }
     t
 }

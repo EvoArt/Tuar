@@ -228,10 +228,53 @@ fn iobuffer_def(it: &Interp) -> u32 {
     }
 }
 
+/// `IOContext(io, :color => true, ...)`: an IOBuffer whose first field is the stream it writes
+/// to, and whose second is its properties, a tuple of pairs (the last one set wins).
+fn b_iocontext(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.is_empty() || !is_io(it, &a[0]) {
+        return Err(no_method(it, "IOContext", a));
+    }
+    let io = a.remove(0);
+    let mut props = Vec::new();
+    for x in a.drain(..) {
+        match &x {
+            Value::Pair(_) => props.push(x),
+            // the properties of another stream
+            _ if is_io(it, &x) => props.extend(io_properties(&x)),
+            _ => return Err(it.err("MethodError: IOContext takes a stream, then `:key => value` pairs or another stream")),
+        }
+    }
+    let ctx = new_iobuffer(it);
+    if let Value::MStruct(m) = &ctx {
+        m.borrow_mut().fields[0] = io;
+        m.borrow_mut().fields[1] = Value::tuple(props);
+    }
+    Ok(ctx)
+}
+
+/// All properties set on `io`, the innermost stream's first.
+fn io_properties(io: &Value) -> Vec<Value> {
+    let Value::MStruct(m) = io else { return Vec::new() };
+    let m = m.borrow();
+    let Value::Tuple(ps) = &m.fields[1] else { return Vec::new() };
+    let mut out = io_properties(&m.fields[0]);
+    out.extend(ps.iter().cloned());
+    out
+}
+
+/// `get(io, :key, default)`
+pub(crate) fn io_property(io: &Value, key: &Value) -> Option<Value> {
+    io_properties(io).into_iter().rev().find_map(|p| match p {
+        Value::Pair(p) if egal(&p.0, key) => Some(p.1.clone()),
+        _ => None,
+    })
+}
+
 fn take_iobuffer(io: &Value) -> String {
     match io {
         Value::MStruct(s) => match &s.borrow().fields[0] {
             Value::Str(s) => s.to_string(),
+            inner @ Value::MStruct(_) => take_iobuffer(inner),
             _ => String::new(),
         },
         _ => String::new(),
@@ -247,6 +290,13 @@ pub(crate) fn is_io(it: &Interp, v: &Value) -> bool {
 }
 
 fn io_write(it: &mut Interp, io: &Value, s: &str) {
+    // an IOContext: to the stream it wraps
+    if let Value::MStruct(m) = io {
+        let inner = m.borrow().fields[0].clone();
+        if !matches!(inner, Value::Str(_)) {
+            return io_write(it, &inner, s);
+        }
+    }
     match io {
         Value::MStruct(m) => {
             let mut b = m.borrow_mut();
@@ -608,6 +658,7 @@ fn filled(t: &Type, dims: Vec<usize>, v: f64) -> Array {
         Type::Any => ArrData::Any(AnyVec::typed(vec![if v == 0.0 { Value::Nothing } else { Value::Float(v) }; n], t)),
         Type::Union(ts) if ts.contains(&Type::Missing) => ArrData::Any(AnyVec::typed(vec![Value::Missing; n], t)),
         Type::Union(ts) if ts.contains(&Type::Nothing) => ArrData::Any(AnyVec::typed(vec![Value::Nothing; n], t)),
+        Type::Param(Gen::Ptr, _) => ArrData::Any(AnyVec::typed(vec![crate::ffi::ptr_value(0, t.clone()); n], t)),
         _ => ArrData::Any(AnyVec::typed(vec![Value::Undef; n], t)),
     };
     Array { dims, data }
@@ -2012,8 +2063,17 @@ fn b_repr(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 
 fn b_iobuffer(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let b = new_iobuffer(it);
-    if let ([Value::Str(s)], Value::MStruct(m)) = (a.as_slice(), &b) {
-        m.borrow_mut().fields[0] = Value::Str(s.clone());
+    // text: a string, or bytes that hold one
+    let text = match a.as_slice() {
+        [Value::Str(s)] => Some(Value::Str(s.clone())),
+        [Value::Arr(x)] if x.eltype() == Type::Fix(IW::U8) => match String::from_utf8(array_bytes(x)) {
+            Ok(s) => Some(Value::str(&s)),
+            Err(_) => return Err(it.err("ArgumentError: IOBuffer holds text in Tuar: these bytes are not valid UTF-8")),
+        },
+        _ => None,
+    };
+    if let (Some(s), Value::MStruct(m)) = (text, &b) {
+        m.borrow_mut().fields[0] = s;
     }
     Ok(b)
 }
@@ -2028,14 +2088,26 @@ fn b_take(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     Ok(Value::str(&s))
 }
 
-fn b_sprint(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_sprint(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     // sprint(f, args...) = String(f(io, args...))
     if a.is_empty() {
         return Err(no_method(it, "sprint", a));
     }
     let f = a.remove(0);
     let io = new_iobuffer(it);
-    let mut args = vec![io.clone()];
+    // `context`: a pair, a tuple of them, or a stream
+    let to = match kwarg(kw, "context") {
+        None | Some(Value::Nothing) => io.clone(),
+        Some(c) => {
+            let mut v = vec![io.clone()];
+            match c {
+                Value::Tuple(ps) => v.extend(ps.iter().cloned()),
+                c => v.push(c.clone()),
+            }
+            b_iocontext(it, &mut v, &[])?
+        }
+    };
+    let mut args = vec![to];
     args.extend(a.drain(..));
     it.call_value(&f, &mut args, &[])?;
     Ok(Value::str(&take_iobuffer(&io)))
@@ -5653,12 +5725,31 @@ fn b_repeat(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     }
 }
 
-fn b_parse(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+fn b_parse(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "parse", a, 2, 2)?;
     let Value::Type(t) = &a[0] else { return Err(no_method(it, "parse", a)) };
     let s = str_arg(it, &a[1], "parse")?.trim().to_string();
     match **t {
-        Type::Int64 => s.parse::<i64>().map(Value::Int).map_err(|_| it.err(format!("ArgumentError: invalid base 10 digit in \"{s}\""))),
+        Type::Int64 => {
+            let given = match kwarg(kw, "base") {
+                Some(Value::Int(b @ 2..=36)) => Some(*b as u32),
+                None => None,
+                Some(_) => return Err(it.err("ArgumentError: invalid base: base must be between 2 and 36")),
+            };
+            // without a base, the prefixes of literals: "0x1f", "0b11", "0o17"
+            let (neg, digits) = match s.strip_prefix('-') {
+                Some(r) => (true, r),
+                None => (false, s.strip_prefix('+').unwrap_or(&s)),
+            };
+            let (base, digits) = match (given, digits.get(..2)) {
+                (None, Some("0x")) => (16, &digits[2..]),
+                (None, Some("0b")) => (2, &digits[2..]),
+                (None, Some("0o")) => (8, &digits[2..]),
+                (b, _) => (b.unwrap_or(10), digits),
+            };
+            let ok = digits.chars().all(|c| c.is_digit(base));
+            i64::from_str_radix(&format!("{}{digits}", if neg { "-" } else { "" }), base).ok().filter(|_| ok).map(Value::Int).ok_or_else(|| it.err(format!("ArgumentError: invalid base {base} digit in \"{s}\"")))
+        }
         Type::Float64 => s.parse::<f64>().map(Value::Float).map_err(|_| it.err(format!("ArgumentError: cannot parse \"{s}\" as Float64"))),
         Type::Bool => match s.as_str() {
             "true" => Ok(Value::Bool(true)),
@@ -6004,6 +6095,7 @@ pub fn register(it: &mut Interp) {
         ("repr", b_repr),
         ("take!", b_take),
         ("sprint", b_sprint),
+        ("IOContext", b_iocontext),
         ("@printf", b_printf),
         ("@sprintf", b_sprintf),
         ("_sprintf", b_sprintf),
