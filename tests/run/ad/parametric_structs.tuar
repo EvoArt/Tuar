@@ -23,3 +23,20 @@ function f(p)
 end
 println(ForwardDiff.gradient(f, [1.0, 2.0]))
 println(ForwardDiff.gradient(p -> p[1] > 5 ? oftype(p[1], -Inf) : p[1] * oftype(p[2], 3), [1.0, 2.0]))
+# optional entries of a named tuple
+function opt(pars, x)
+    k = haskey(pars, :k) ? pars.k : 2.0
+    e = hasproperty(pars, :e) ? pars.e : zeros(length(pars.b))
+    return k * sum(pars.b .* x) + sum(abs2, e)
+end
+println(gradient(b -> opt((; b), [1.0, 2.0]), [3.0, 4.0]))
+println(gradient(b -> opt((; b, k = 5.0, e = b), [1.0, 2.0]), [3.0, 4.0]))
+# a vector as a row
+rowf(x) = sum(abs2, [1.0 2.0; 3.0 4.0] .* permutedims(x))
+println(gradient(rowf, [1.0, 2.0]), " ", jvp(rowf, [1.0, 2.0], [1.0, 1.0]))
+# named tuples of arrays as data: a global, an argument, a captured variable
+th = (; s = [2.0, 3.0], r = 0.5)
+println(gradient(b -> th.s[2] * th.r * b[1], [1.0]), " ", gradient((b, t) -> t.s[1] * b[1], [1.0], th))
+let u = (; s = [4.0], r = 2.0)
+    println(gradient(b -> u.s[1] * u.r * b[1], [1.0]))
+end

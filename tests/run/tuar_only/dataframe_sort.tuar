@@ -1,0 +1,14 @@
+# sorting tables by columns
+using DataFrames
+df = DataFrame(g = [2, 1, 2, 1], x = [1.5, 0.5, 0.5, 2.5], s = ["a", "b", "c", "d"])
+println(sort(df, :g).s, sort(df, [:g, :x]).s, sort(df, [:g, :x]; rev = [false, true]).s, sort(df, :x; rev = true).s)
+println(sort(df).s, sortperm(df, ["x", "g"]))
+function f(d)
+    e = copy(d)
+    sort!(e, [:x, :g])
+    e.s
+end
+println(f(df), df.s)
+sort!(df, :s; rev = true)
+println(df.s, nrow(df), names(df))
+println(sort!([3, 1, 2]))

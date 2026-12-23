@@ -315,6 +315,24 @@ end
 hcat(df::DataFrame, other::DataFrame) = DataFrame([df._names; other._names], Any[df._cols; other._cols], Any[df._miss; other._miss])
 
 # `insertcols!(df, 1, :a => v)`: new columns at a position (at the end without one)
+# The row order that sorts `df` by `cols` (the first column first); `rev`: one value, or one per column.
+function sortperm(df::DataFrame, cols = names(df); rev = false, by = identity)
+    ks = cols isa AbstractVector ? cols : cols isa Tuple ? collect(cols) : [cols]
+    rs = rev isa AbstractVector ? rev : fill(rev, length(ks))
+    length(rs) == length(ks) || throw(ArgumentError("sort: rev has $(length(rs)) values for $(length(ks)) columns"))
+    p = collect(1:nrow(df))
+    for k in length(ks):-1:1
+        p = p[sortperm(df[!, ks[k]][p]; rev = rs[k], by = by)]
+    end
+    return p
+end
+sort(df::DataFrame, cols = names(df); rev = false, by = identity) = df[sortperm(df, cols; rev = rev, by = by), :]
+# in-out: the caller's table becomes `df`'s final value
+function sort!(df::DataFrame, cols = names(df); rev = false, by = identity)
+    df = sort(df, cols; rev = rev, by = by)
+    df
+end
+
 function insertcols!(df::DataFrame, at::Integer, ps::Pair...)
     ns = copy(df._names)
     cs = copy(df._cols)

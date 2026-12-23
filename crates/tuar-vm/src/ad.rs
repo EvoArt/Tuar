@@ -215,7 +215,7 @@ fn call(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value], 
     let mut args = Vec::with_capacity(primal.len() + 1 + caps.len() + globals.len());
     args.push(primal[0].clone());
     args.extend(seed);
-    if primal.iter().chain(caps.iter()).all(|v| Kind::of(v).is_some()) {
+    if primal.iter().chain(caps.iter()).all(passed_whole) {
         args.extend(primal[1..].iter().cloned());
         args.extend(caps.iter().cloned());
     } else {
@@ -256,7 +256,7 @@ fn compile(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value
     let (lam, closure, mut all) = target(it, name, f, primal)?;
     let (ne, globals) = derive(it, name, mode, &lam, closure, &all)?;
     // structs given as data go field by field (`AdArgs`)
-    if !all.iter().all(|v| Kind::of(v).is_some()) {
+    if !all.iter().all(passed_whole) {
         all = crate::tier::AdArgs::of(&all).map_err(|why| it.err(format!("{name}: {why}")))?.values;
     }
     // non-constant globals the function reads: data, read now
@@ -264,10 +264,15 @@ fn compile(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value
     Ok((ne, all))
 }
 
+/// Is this data one argument of derivative code (`AdArgs` takes named tuples apart as well)?
+fn passed_whole(v: &Value) -> bool {
+    Kind::of(v).is_some() && !matches!(v, Value::NamedTuple(_))
+}
+
 /// The values of the globals derivative code reads, structs field by field (`AdArgs`).
 fn globals_data(it: &Interp, name: &str, globals: &[u32]) -> Result<Vec<Value>, Ctrl> {
     let vs: Vec<Value> = globals.iter().map(|g| it.globals[*g as usize].clone()).collect();
-    if vs.iter().all(|v| Kind::of(v).is_some()) {
+    if vs.iter().all(passed_whole) {
         return Ok(vs);
     }
     Ok(crate::tier::AdArgs::data(&vs).map_err(|why| it.err(format!("{name}: {why}")))?.values)

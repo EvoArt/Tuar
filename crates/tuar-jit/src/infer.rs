@@ -736,7 +736,7 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("permutedims" | "adjoint" | "transpose", [MatF]) => MatF,
         ("_outer", [VecF, VecF]) => MatF,
         ("_rowsum", [MatF]) => VecF,
-        ("adjoint" | "transpose", [VecF]) => MatF,
+        ("adjoint" | "transpose" | "permutedims", [VecF]) => MatF,
         ("_unbcast", [VecF | MatF, v @ (VecF | MatF)]) => *v,
         ("_bcastto", [Float | VecF | MatF, d @ (VecF | MatF)]) => *d,
         ("_reshapeas", [VecF | MatF, k @ (VecF | MatF)]) => *k,

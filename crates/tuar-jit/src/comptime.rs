@@ -267,6 +267,11 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
             Value::Val(p) => value_lit(p.value())?,
             _ => return None,
         },
+        // `haskey(nt, :a)` of a named tuple: optional parameters
+        ("haskey" | "hasproperty", [Kind::NTuple(id), Kind::Const(c)]) => match tier::const_value(*c) {
+            Value::Sym(s) => Lit::Bool(tier::ntuple_parts(*id).0.iter().any(|n| *n == s)),
+            _ => return None,
+        },
         ("_empty_sum_ok", [Kind::Func(g)]) => Lit::Bool(tuar_vm::builtins::EMPTY_SUM_FNS.contains(&&*it.fns[*g as usize].name)),
         ("_empty_sum_ok", [Kind::Closure(_) | Kind::Const(_)]) => Lit::Bool(false),
         _ => {
