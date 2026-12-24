@@ -125,7 +125,7 @@ fn c_print(lib: &Lib, k: Kind, e: &str, out: &mut String) {
             out.push_str(if elts.len() == 1 { "    fputs(\",)\", stdout);\n" } else { "    fputs(\")\", stdout);\n" });
         }
         // (fixed-size arrays, named tuples, integer matrices and structs with other fields are not exported: `aot::kind_ser`)
-        Kind::Func(_) | Kind::Const(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) | Kind::MatI | Kind::Rec(_) | Kind::MRef(_) => {}
+        Kind::Func(_) | Kind::Const(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) | Kind::MatI | Kind::Arr3F | Kind::Arr3I | Kind::Rec(_) | Kind::MRef(_) => {}
     }
 }
 

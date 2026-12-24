@@ -70,6 +70,13 @@ pub extern "C" fn jit_raise_bounds(c: *mut JitCtx, site: u64, a: *const Array, n
     ctx(c).raise(site as u32, tuar_vm::index::bounds_err(arr, &idx));
 }
 
+/// Out-of-bounds `a[i, j, k]`.
+pub extern "C" fn jit_raise_bounds3(c: *mut JitCtx, site: u64, a: *const Array, i: i64, j: i64, k: i64) {
+    // SAFETY: as `jit_raise_bounds`
+    let arr = unsafe { &*a };
+    ctx(c).raise(site as u32, tuar_vm::index::bounds_err(arr, &[Value::Int(i), Value::Int(j), Value::Int(k)]));
+}
+
 pub extern "C" fn jit_powi(c: *mut JitCtx, site: u64, a: i64, b: i64) -> i64 {
     if b < 0 {
         if a == 1 {
@@ -479,11 +486,11 @@ fn unbox(v: Value, k: Kind, out: *mut u64) -> Result<(), Value> {
         (Kind::Bool, Value::Bool(b)) => put(0, b as u64),
         (Kind::Int, Value::Int(i)) => put(0, i as u64),
         (Kind::Float, Value::Float(x)) => put(0, x.to_bits()),
-        (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI, Value::Arr(mut a)) => {
+        (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I, Value::Arr(mut a)) => {
             // T0 makes some empty results `Vector{Any}`; compiled code has a concrete type
             if a.len() == 0 && matches!(a.data, ArrData::Any(_)) {
                 let data = match k {
-                    Kind::VecI | Kind::MatI => ArrData::I64(Vec::new()),
+                    Kind::VecI | Kind::MatI | Kind::Arr3I => ArrData::I64(Vec::new()),
                     Kind::VecB => ArrData::Bool(Vec::new()),
                     _ => ArrData::F64(Vec::new()),
                 };
@@ -514,7 +521,7 @@ fn fits(k: Kind, v: &Value) -> bool {
             let (ns, es) = tuar_vm::tier::ntuple_parts(id);
             *ns == nt.0[..] && es.iter().zip(nt.1.iter()).all(|(k, x)| fits(*k, x))
         }
-        (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI, Value::Arr(a)) => (a.len() == 0 && matches!(a.data, ArrData::Any(_))) || Kind::of(v) == Some(k),
+        (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I, Value::Arr(a)) => (a.len() == 0 && matches!(a.data, ArrData::Any(_))) || Kind::of(v) == Some(k),
         (Kind::Struct(def), Value::Struct(st)) => st.def == def,
         (Kind::Rec(id), Value::Struct(st)) => {
             let (def, fs) = tuar_vm::tier::rec_parts(id);
@@ -571,6 +578,8 @@ impl Plan {
             Kind::VecB => Plan::Arr(Kind::Bool, 1),
             Kind::MatF => Plan::Arr(Kind::Float, 2),
             Kind::MatI => Plan::Arr(Kind::Int, 2),
+            Kind::Arr3F => Plan::Arr(Kind::Float, 3),
+            Kind::Arr3I => Plan::Arr(Kind::Int, 3),
             Kind::Rec(_) => Plan::Rec,
             Kind::MRef(_) => Plan::MRef,
             Kind::Tuple(_) | Kind::NTuple(_) | Kind::Closure(_) => Plan::Seq(holder(k)?, k.elts()?.iter().map(|k| Plan::of(*k)).collect::<Option<_>>()?),
@@ -799,6 +808,7 @@ pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
         ("jit_raise_domain", jit_raise_domain as *const u8, "iiif", ""),
         ("jit_raise_fixed", jit_raise_fixed as *const u8, "iiii", ""),
         ("jit_raise_bounds", jit_raise_bounds as *const u8, "iiiiii", ""),
+        ("jit_raise_bounds3", jit_raise_bounds3 as *const u8, "iiiiii", ""),
         ("jit_powi", jit_powi as *const u8, "iiii", "i"),
         ("jit_powf", jit_powf as *const u8, "iiff", "f"),
         ("jit_pow_fi", jit_pow_fi as *const u8, "fi", "f"),

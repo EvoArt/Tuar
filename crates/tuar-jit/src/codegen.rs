@@ -46,6 +46,7 @@ fn kind_types(k: Kind) -> Vec<Type> {
         Kind::Float => vec![types::F64],
         Kind::VecF | Kind::VecI | Kind::VecB => vec![types::I64; 3],
         Kind::MatF | Kind::MatI => vec![types::I64; 4],
+        Kind::Arr3F | Kind::Arr3I => vec![types::I64; 5],
         Kind::Struct(def) => tuar_vm::tier::struct_layout(def).expect("struct layout").iter().flat_map(|f| kind_types(*f)).collect(),
         Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) => k.elts().unwrap().iter().flat_map(|e| kind_types(*e)).collect(),
         Kind::Rec(_) | Kind::MRef(_) => vec![types::I64],
@@ -95,7 +96,7 @@ pub fn entry_sig(m: &dyn Module) -> Signature {
 /// Cranelift type of an array kind's elements.
 fn elt_type(k: Kind) -> Type {
     match k {
-        Kind::VecI | Kind::MatI => types::I64,
+        Kind::VecI | Kind::MatI | Kind::Arr3I => types::I64,
         Kind::VecB => types::I8,
         _ => types::F64,
     }
@@ -1560,6 +1561,10 @@ impl<'a, 'b> Gen<'a, 'b> {
     fn arr_len(&mut self, k: Kind, arr: &[Cv]) -> Cv {
         match k {
             Kind::MatF | Kind::MatI => self.b.ins().imul(arr[2], arr[3]),
+            Kind::Arr3F | Kind::Arr3I => {
+                let n = self.b.ins().imul(arr[2], arr[3]);
+                self.b.ins().imul(n, arr[4])
+            }
             _ => arr[2],
         }
     }
@@ -1573,14 +1578,25 @@ impl<'a, 'b> Gen<'a, 'b> {
             let col = self.b.ins().imul(j0, arr[2]);
             lin = self.b.ins().iadd(lin, col);
         }
+        if idx.len() > 2 {
+            let p = self.plane(arr, idx[2]);
+            lin = self.b.ins().iadd(lin, p);
+        }
         let off = elt_offset(self, k, lin);
         self.b.ins().iadd(arr[1], off)
     }
 
+    /// Elements before the `k`th matrix of a 3-d array.
+    fn plane(&mut self, arr: &[Cv], k: Cv) -> Cv {
+        let k0 = self.b.ins().iadd_imm_s(k, -1);
+        let n = self.b.ins().imul(arr[2], arr[3]);
+        self.b.ins().imul(k0, n)
+    }
+
     /// Bounds-checked address of `arr[idx...]` (1-based).
     fn elt_addr(&mut self, k: Kind, arr: &[Cv], idx: &[Cv]) -> Cv {
-        let lin;
-        let ok;
+        let mut lin;
+        let mut ok;
         if idx.len() == 1 {
             let len = self.arr_len(k, arr);
             lin = self.b.ins().iadd_imm_s(idx[0], -1);
@@ -1594,10 +1610,20 @@ impl<'a, 'b> Gen<'a, 'b> {
             let col = self.b.ins().imul(j0, arr[2]);
             lin = self.b.ins().iadd(i0, col);
         }
-        let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
-        let n = self.iconst(idx.len() as i64);
-        let j = if idx.len() > 1 { idx[1] } else { self.iconst(0) };
-        self.raise_if(bad, "jit_raise_bounds", &[arr[0], n, idx[0], j]);
+        if let [i, j, k] = *idx {
+            let k0 = self.b.ins().iadd_imm_s(k, -1);
+            let okk = self.b.ins().icmp(IntCC::UnsignedLessThan, k0, arr[4]);
+            ok = self.b.ins().band(ok, okk);
+            let p = self.plane(arr, k);
+            lin = self.b.ins().iadd(lin, p);
+            let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+            self.raise_if(bad, "jit_raise_bounds3", &[arr[0], i, j, k]);
+        } else {
+            let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+            let n = self.iconst(idx.len() as i64);
+            let j = if idx.len() > 1 { idx[1] } else { self.iconst(0) };
+            self.raise_if(bad, "jit_raise_bounds", &[arr[0], n, idx[0], j]);
+        }
         let off = elt_offset(self, k, lin);
         self.b.ins().iadd(arr[1], off)
     }

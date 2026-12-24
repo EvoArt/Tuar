@@ -302,12 +302,22 @@ pub fn resolve_call(it: &Interp, fv: &Value, args: &[Kind], inout: bool) -> IRes
                 (Type::Float64, [Kind::Int | Kind::Float]) => Ok(Target::Intr(Intr::ToFloat)),
                 (Type::Int64, [Kind::Int]) | (Type::Bool, [Kind::Bool]) => Ok(Target::Intr(Intr::Id)),
                 // structs with array fields are built only while flattening for AD (`NewStruct` bails otherwise)
-                (Type::Struct(id), _) if tuar_vm::tier::struct_ad_layout(*id).is_some() => {
+                (Type::Struct(id), _) => {
                     // the method for these arguments (outer constructors such as `Normal(μ)`)
                     let ctor = it.types.structs[*id as usize].ctor;
                     let tys: Vec<Type> = args.iter().map(|k| k.jtype()).collect();
                     match it.dispatch_types(ctor, &tys) {
                         Some(m) => Ok(Target::User { fid: ctor, m }),
+                        None => bail(format!("no constructor method {}({})", it.types.type_name(t), args.iter().map(|k| k.name()).collect::<Vec<_>>().join(", "))),
+                    }
+                }
+                // `P{T}(xs...)`: one value per field makes the object (`builtins::new_param`)
+                (Type::StructP(id, ps), _) if tuar_vm::tier::param_args_fit(*id, ps, args) => {
+                    let d = &it.types.structs[*id as usize];
+                    let f = if args.len() == d.fields.len() { d.newf } else { d.ctor };
+                    let tys: Vec<Type> = args.iter().map(|k| k.jtype()).collect();
+                    match it.dispatch_types(f, &tys) {
+                        Some(m) => Ok(Target::User { fid: f, m }),
                         None => bail(format!("no constructor method {}({})", it.types.type_name(t), args.iter().map(|k| k.name()).collect::<Vec<_>>().join(", "))),
                     }
                 }
@@ -461,12 +471,28 @@ pub fn fixed(k: Kind) -> Option<(Rc<[usize]>, Kind)> {
     }
 }
 
+/// `==` or `!=` of two tuples of scalars of one length: compared element by element
+/// (`comptime::fixed_op`).
+pub fn tuples_compare(op: BinOp, a: Kind, b: Kind) -> bool {
+    let scalar = |k: &Kind| matches!(k, Kind::Int | Kind::Float | Kind::Bool);
+    match (a, b) {
+        (Kind::Tuple(x), Kind::Tuple(y)) if matches!(op, BinOp::Eq | BinOp::Ne) => {
+            let (x, y) = (tuar_vm::tier::tuple_elts(x), tuar_vm::tier::tuple_elts(y));
+            !x.is_empty() && x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| scalar(p) && scalar(q) && bin_kind(op, *p, *q).is_some())
+        }
+        _ => false,
+    }
+}
+
 /// Result kind of an operator on fixed-size arrays (`comptime::specialise` expands it into
 /// operations on the elements): `+`/`-` of equal shapes, scaling, matrix products.
 pub fn fixed_bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
     use BinOp::*;
     let num = |k: Kind| matches!(k, Kind::Int | Kind::Float);
     let arr = |k: Kind| fixed(k).filter(|(_, e)| num(*e));
+    if tuples_compare(op, a, b) {
+        return Some(Kind::Bool);
+    }
     let k = match (op, arr(a), arr(b)) {
         (Add | Sub, Some((d, x)), Some((d2, y))) if d == d2 => tuar_vm::tier::sarr_kind(&d, bin_kind(op, x, y)?),
         (Eq | Ne, Some((d, _)), Some((d2, _))) if d == d2 => Kind::Bool,
@@ -664,8 +690,8 @@ pub fn fixed_ctor(f: &Value, ks: &[Kind]) -> Option<Kind> {
 /// Element kind of an array kind.
 pub fn elt_kind(k: Kind) -> Option<Kind> {
     match k {
-        Kind::VecF | Kind::MatF => Some(Kind::Float),
-        Kind::MatI => Some(Kind::Int),
+        Kind::VecF | Kind::MatF | Kind::Arr3F => Some(Kind::Float),
+        Kind::MatI | Kind::Arr3I => Some(Kind::Int),
         Kind::VecI => Some(Kind::Int),
         Kind::VecB => Some(Kind::Bool),
         _ => None,
@@ -786,6 +812,8 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
     let num = |k: Kind| matches!(k, Int | Float);
     let arr = |k: Kind| elt_kind(k).is_some();
     let k = match (name, ks) {
+        // (a struct built in derivative code: `ad::objects`)
+        ("#mpath_set" | "#mfield_set", [Struct(_), ..]) if jit.ad_fusing => Nothing,
         _ if inout != tuar_vm::lower::is_inout(name) => return bail(format!("in-out call of builtin {name}")),
         // Julia sums Bools with `+`, which gives an Int
         ("sum", [VecB]) => Int,
@@ -895,6 +923,10 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("_check_arg", [Bool, Const(_), Const(_)]) => Nothing,
         ("size", [VecF | VecI]) => tuar_vm::tier::tuple_kind(&[Int]),
         ("size", [MatF | MatI]) => tuar_vm::tier::tuple_kind(&[Int, Int]),
+        ("size", [Arr3F | Arr3I]) => tuar_vm::tier::tuple_kind(&[Int; 3]),
+        ("copy", [k @ (Arr3F | Arr3I)]) => *k,
+        ("zeros" | "ones", [Int, Int, Int]) => Arr3F,
+        ("fill!", [k @ Arr3F, Int | Float]) | ("fill!", [k @ Arr3I, Int]) => *k,
         ("extrema", [a @ (VecF | VecI)]) => tuar_vm::tier::tuple_kind(&[elt_kind(*a).unwrap(); 2]),
         ("findmax" | "findmin", [a @ (VecF | VecI)]) => tuar_vm::tier::tuple_kind(&[elt_kind(*a).unwrap(), Int]),
         ("_tmul", [VecF, VecF]) | ("_tmul", [VecF, MatF, VecF]) => Float,
@@ -1504,7 +1536,7 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
         Op::TypeAssert(a, _) => c(a),
         Op::InBounds(a, rs) => match (t.tys[*a as usize], rs.len()) {
             (Ty::Bottom, _) => Cst::Unk,
-            (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF | Kind::MatI), 1 | 2) => Cst::Var,
+            (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF | Kind::MatI), 1 | 2) | (Ty::K(Kind::Arr3F | Kind::Arr3I), 1 | 3) => Cst::Var,
             (Ty::K(Kind::SArr(_)), _) => Cst::Var,
             _ => Cst::Lit(Lit::Bool(true)),
         },
@@ -1658,6 +1690,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 | (Ty::K(Kind::MatF), 1 | 2, Ty::K(Kind::Float | Kind::Int))
                 | (Ty::K(Kind::VecI), 1, Ty::K(Kind::Int))
                 | (Ty::K(Kind::MatI), 1 | 2, Ty::K(Kind::Int))
+                | (Ty::K(Kind::Arr3F), 1 | 3, Ty::K(Kind::Float | Kind::Int))
+                | (Ty::K(Kind::Arr3I), 1 | 3, Ty::K(Kind::Int))
                 | (Ty::K(Kind::VecB), 1, Ty::K(Kind::Bool)) => ty(a),
                 _ => return bail("unsupported indexed assignment"),
             }
@@ -1668,7 +1702,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             }
             match (ty(a), rs.len()) {
                 (Ty::Bottom, _) => Ty::Bottom,
-                (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF | Kind::MatI), 1 | 2) => Ty::K(Kind::Bool),
+                (Ty::K(Kind::VecF | Kind::VecI | Kind::VecB), 1) | (Ty::K(Kind::MatF | Kind::MatI), 1 | 2) | (Ty::K(Kind::Arr3F | Kind::Arr3I), 1 | 3) => Ty::K(Kind::Bool),
                 // the accesses it guards are unreachable (or they bail)
                 _ => Ty::K(Kind::Bool),
             }
@@ -1709,6 +1743,21 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
         }
         Op::NewStruct(def, xs) => {
             let layout = if jit.ad_fusing { tuar_vm::tier::struct_ad_layout(*def) } else { tuar_vm::tier::struct_layout(*def) };
+            let layout = match layout {
+                // (one with other fields: as the values it is built from)
+                None if jit.ad_fusing => {
+                    let mut ks = Vec::with_capacity(xs.len());
+                    for (x, ft) in xs.iter().zip(&it.types.structs[*def as usize].types) {
+                        match ty(x) {
+                            Ty::Bottom => return Ok(Ty::Bottom),
+                            Ty::K(Kind::Int) if *ft == Type::Float64 => ks.push(Kind::Float),
+                            Ty::K(k) => ks.push(k),
+                        }
+                    }
+                    Some(tuar_vm::tier::add_ad_layout(*def, ks))
+                }
+                l => l,
+            };
             let Some(layout) = layout else {
                 return bail(format!("struct {} (fields must be declared Float64, Int64 or Bool, and immutable)", it.types.structs[*def as usize].name));
             };
@@ -1716,7 +1765,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 match (ty(x), fk) {
                     (Ty::Bottom, _) => return Ok(Ty::Bottom),
                     (Ty::K(Kind::Int | Kind::Float), Kind::Float) | (Ty::K(Kind::Int), Kind::Int) | (Ty::K(Kind::Bool), Kind::Bool) => {}
-                    (Ty::K(k), fk) if k == *fk && matches!(k, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI) => {}
+                    (Ty::K(k), fk) if k == *fk && matches!(k, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I) => {}
                     // (a struct given as data field by field, `ad::expand_struct_params`)
                     (Ty::K(k), fk) if jit.ad_fusing && k == *fk => {}
                     (Ty::K(k), _) => return bail(format!("struct field of type {} from {}", fk.name(), k.name())),
@@ -1858,8 +1907,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 },
                 // (`comptime::specialise`: a part, a chain of selects, or the runtime's `getindex`)
                 (Ty::K(k @ Kind::SArr(_)), n) if fixed(k).is_some_and(|(d, _)| n == 1 || n == d.len()) => Ty::K(fixed(k).unwrap().1),
-                (Ty::K(Kind::VecF), 1) | (Ty::K(Kind::MatF), 1 | 2) => Ty::K(Kind::Float),
-                (Ty::K(Kind::VecI), 1) | (Ty::K(Kind::MatI), 1 | 2) => Ty::K(Kind::Int),
+                (Ty::K(Kind::VecF), 1) | (Ty::K(Kind::MatF), 1 | 2) | (Ty::K(Kind::Arr3F), 1 | 3) => Ty::K(Kind::Float),
+                (Ty::K(Kind::VecI), 1) | (Ty::K(Kind::MatI), 1 | 2) | (Ty::K(Kind::Arr3I), 1 | 3) => Ty::K(Kind::Int),
                 (Ty::K(Kind::VecB), 1) => Ty::K(Kind::Bool),
                 (Ty::Bottom, _) => Ty::Bottom,
                 _ => return bail("unsupported indexing"),
@@ -1873,6 +1922,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 (Ty::K(Kind::MatF), 1 | 2, Ty::K(Kind::Float | Kind::Int)) => true,
                 (Ty::K(Kind::VecI), 1, Ty::K(Kind::Int)) => true,
                 (Ty::K(Kind::MatI), 1 | 2, Ty::K(Kind::Int)) => true,
+                (Ty::K(Kind::Arr3F), 1 | 3, Ty::K(Kind::Float | Kind::Int)) => true,
+                (Ty::K(Kind::Arr3I), 1 | 3, Ty::K(Kind::Int)) => true,
                 (Ty::K(Kind::VecB), 1, Ty::K(Kind::Bool)) => true,
                 _ => false,
             };

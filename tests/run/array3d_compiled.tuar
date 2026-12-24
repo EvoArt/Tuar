@@ -1,0 +1,71 @@
+# 3-d arrays in compiled functions: reading, writing, sizes, bounds
+function total(a)
+    s = zero(eltype(a))
+    for k in 1:size(a, 3), j in 1:size(a, 2), i in 1:size(a, 1)
+        s += a[i, j, k] * (i + 10j + 100k)
+    end
+    s
+end
+function linear(a)
+    s = 0
+    for i in 1:length(a)
+        s += i * a[i]
+    end
+    s
+end
+function sweep!(a, x)
+    for k in axes(a, 3), i in axes(a, 1)
+        a[i, 2, k] += x
+        a[i, 1, k] = a[i, 2, k] - i
+    end
+    a
+end
+function build(n)
+    a = zeros(n, 2, 3)
+    for i in 1:n, j in 1:2, k in 1:3
+        a[i, j, k] = i + j * k
+    end
+    a
+end
+function alongk(a, i, j)
+    s = 0.0
+    for k in 1:size(a, 3)
+        s += a[i, j, k]
+    end
+    s
+end
+struct Counts
+    n::Array{Int,3}
+    w::Array{Float64,3}
+end
+weigh(c, i, j, k) = c.n[i, j, k] * c.w[i, j, k]
+function weighall(c)
+    s = 0.0
+    for k in 1:size(c.n, 3), j in 1:size(c.n, 2), i in 1:size(c.n, 1)
+        s += weigh(c, i, j, k)
+    end
+    s
+end
+get3(a, i, j, k) = a[i, j, k]
+
+ai = [i + 2j - k for i in 1:4, j in 1:3, k in 1:5]
+af = [i + 0.5j - 0.25k for i in 1:4, j in 1:3, k in 1:5]
+for _ in 1:3
+    println(total(ai), " ", total(af))
+    println(linear(ai), " ", linear(af))
+    b = copy(af)
+    sweep!(b, 1)
+    println(sum(b), " ", sum(af), " ", b[4, 1, 5], " ", b[4, 2, 5])
+    c = copy(ai)
+    sweep!(c, 2)
+    println(sum(c), " ", c[1, 1, 1], " ", sum(ai))
+    println(sum(build(4)), " ", size(build(2)), " ", alongk(af, 2, 3))
+    println(weighall(Counts(ai, af)))
+end
+for ix in ((5, 1, 1), (1, 4, 1), (1, 1, 6), (0, 1, 1), (1, 1, 0))
+    try
+        println(get3(af, ix...))
+    catch e
+        println(typeof(e))
+    end
+end

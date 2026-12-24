@@ -435,7 +435,7 @@ impl<'a> Builder<'a> {
                     // a type passed as a value (`floor(Int, x)`); type bindings are constants
                     (v @ Value::Type(_), _) => self.lit(Lit::Const(tuar_vm::tier::const_id(v))),
                     // (derivative code takes a struct or named tuple field by field, `tuar_vm::tier::AdArgs`)
-                    (v, _) if self.globals.is_some() && (tuar_vm::tier::ad_kind(v).is_some() || matches!(v, Value::Range(_)) || matches!(v, Value::Arr(a) if a.dims.len() == 2 && matches!(a.data, tuar_vm::value::ArrData::I64(_) | tuar_vm::value::ArrData::Bool(_))) || matches!(v, Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_)) || tuar_vm::tier::is_ragged(v)) => {
+                    (v, _) if self.globals.is_some() && (tuar_vm::tier::ad_kind(v).is_some() || matches!(v, Value::Range(_)) || matches!(v, Value::Arr(a) if a.dims.len() == 2 && matches!(a.data, tuar_vm::value::ArrData::I64(_) | tuar_vm::value::ArrData::Bool(_))) || matches!(v, Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_)) || matches!(v, Value::Closure(_) | Value::Arr(_)) && tuar_vm::tier::Kind::of(v).is_some() || tuar_vm::tier::is_ragged(v)) => {
                         let gs = self.globals.as_ref().unwrap();
                         match gs.iter().find(|(x, _)| *x == g as u32) {
                             Some((_, p)) => *p,
@@ -1362,7 +1362,10 @@ impl<'a> Builder<'a> {
             ds.remove(0);
         }
         // (a first argument whose type only inference knows: `infer::TuplePlan::Fill`)
-        if name != "fill" && dims.len() == args.len() && !self.ad && !self.surely_int(ds[0]) {
+        if name != "fill" && dims.len() == args.len() && (!self.ad || ds.len() > 1) && !self.surely_int(ds[0]) {
+            return Ok(Some(Some(self.call(fv.clone(), ds, false)?)));
+        }
+        if ds.len() == 3 && name != "fill" && dims.len() == args.len() {
             return Ok(Some(Some(self.call(fv.clone(), ds, false)?)));
         }
         if ds.len() > 2 {

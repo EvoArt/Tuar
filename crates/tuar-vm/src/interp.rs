@@ -1166,6 +1166,8 @@ impl Interp {
                     Type::Array(Some(e), Some(1)) if **e == Type::Bool => Some(crate::tier::Kind::VecB),
                     Type::Array(Some(e), Some(2)) if **e == Type::Float64 => Some(crate::tier::Kind::MatF),
                     Type::Array(Some(e), Some(2)) if **e == Type::Int64 => Some(crate::tier::Kind::MatI),
+                    Type::Array(Some(e), Some(3)) if **e == Type::Float64 => Some(crate::tier::Kind::Arr3F),
+                    Type::Array(Some(e), Some(3)) if **e == Type::Int64 => Some(crate::tier::Kind::Arr3I),
                     _ => None,
                 })
                 .collect()

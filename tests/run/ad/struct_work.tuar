@@ -1,0 +1,176 @@
+# Structs built in a differentiated function and written to (work buffers, counters): each gradient
+# against central differences. Then data the models hand over: 3-d arrays, closures in globals.
+mutable struct Work
+    a::Vector{Float64}
+    b::Vector{Float64}
+    n::Float64
+end
+function step!(w, p)
+    for i in 1:length(w.a)
+        w.b[i] = w.a[i] * p
+    end
+    w.a, w.b = w.b, w.a
+    w.n += sum(w.a)
+    nothing
+end
+function buffers(x)
+    w = Work([x[1], x[2]], zeros(2), 0.0)
+    for t in 1:3
+        step!(w, x[1])
+    end
+    w.n
+end
+mutable struct Counter
+    n
+end
+function branches(x)
+    c = Counter(x[1])
+    for t in 1:4
+        if t % 2 == 0
+            c.n *= x[2]
+        elseif c.n > 100
+            return c.n
+        end
+    end
+    c.n + 1
+end
+struct Buf{T}
+    a::Vector{T}
+    r::Matrix{T}
+end
+Buf(::Type{T}, n) where {T} = Buf{T}(zeros(T, n), zeros(T, n, n))
+function bump!(w::Buf{T}, x) where {T}
+    for i in eachindex(w.a)
+        w.a[i] += x[i]
+        w.r[i, 1] = w.a[i] * x[1]
+    end
+    nothing
+end
+function parametric(x)
+    w = Buf(eltype(x), 2)
+    for t in 1:3
+        bump!(w, x)
+    end
+    sum(w.a) + sum(w.r)
+end
+# a vector read from a field is a copy: later writes do not change it
+function copies(x)
+    w = Work([x[1], x[2]], zeros(2), 0.0)
+    old = w.a
+    w.a[1] = x[2]^2
+    w.a[2] *= 3
+    sum(old) * w.a[1] + w.a[2]
+end
+mutable struct Outer
+    w::Work
+    s::Float64
+end
+function nested(x)
+    o = Outer(Work([x[1]], [x[2]], 0.0), 1.0)
+    for t in 1:3
+        o.w.a[1] += o.w.b[1] * o.s
+        o.w.n += o.w.a[1]
+        o.s = o.w.n / 2
+    end
+    o.s * o.w.n
+end
+function in_loop(x)
+    s = 0.0
+    for t in 1:3
+        w = Work([x[1] * t, x[2]], zeros(2), s)
+        step!(w, x[2])
+        s = w.n
+    end
+    s
+end
+# `f!(w.a, ...)` and an Int stored in a Float64 field
+scale!(v, k) = (for i in eachindex(v); v[i] *= k; end; v)
+function calls(x)
+    w = Work([x[1], x[2]], [1.0, 2.0], 0)
+    scale!(w.a, x[2])
+    copyto!(w.b, w.a)
+    w.n = 2
+    w.n * w.b[1] + w.b[2]
+end
+function central(f, x)
+    g = zeros(2)
+    for i in 1:2
+        h = [1.0e-6 * (j == i) for j in 1:2]
+        g[i] = (f(x + h) - f(x - h)) / 2.0e-6
+    end
+    g
+end
+for f in (buffers, branches, parametric, copies, nested, in_loop, calls)
+    x = [0.5, 2.0]
+    v, g = value_and_gradient(f, x)
+    println(f, " ", v ≈ f(x), " ", round.(g, digits=6), " ", maximum(abs.(g - central(f, x))) < 1e-5)
+end
+
+# only the fields of such a struct can be used, and data cannot be written to
+function whole(x)
+    c = Counter(x[1])
+    d = x[1] > 0 ? c : Counter(x[2])
+    d.n += 1
+    d.n
+end
+function writes(x, w)
+    w.n = x[1]
+    w.n^2
+end
+given = Work([1.0], [1.0], 1.0)
+for f in (whole, x -> writes(x, given))
+    try
+        println(value_and_gradient(f, [0.5, 2.0]))
+    catch e
+        println("refused")
+    end
+end
+println(given.n)
+
+# 3-d arrays as data
+counts = [i + j * k for i in 1:2, j in 1:3, k in 1:4]
+weights = [0.5i - 0.1j * k for i in 1:2, j in 1:3, k in 1:4]
+function threeway(x, n, w)
+    s = 0.0
+    for k in 1:size(n, 3), j in 1:size(n, 2), i in 1:size(n, 1)
+        s += n[i, j, k] * log(x[i]) + w[i, j, k] * x[1] * x[2]
+    end
+    s + length(n) * x[1]
+end
+g = value_and_gradient(x -> threeway(x, counts, weights), [0.5, 2.0])[2]
+println(round.(g, digits=6), " ", maximum(abs.(g - central(x -> threeway(x, counts, weights), [0.5, 2.0]))) < 1e-5)
+nt = (; n = counts, w = weights)
+println(value_and_gradient(x -> threeway(x, nt.n, nt.w), [0.5, 2.0])[2] == g)
+
+# a closure held in a variable, comparing tuples, a branch that cannot be differentiated
+function make(d, X, k)
+    function h(θ)
+        size(X) == (length(d), 2) || return 0.0
+        s = 0.0
+        for i in 1:size(X, 1)
+            s += θ[1] * X[i, 1] * d[i] + θ[2]^k
+        end
+        s
+    end
+    h
+end
+h = make([1.0, 2.0], [1 2; 3 4], 2)
+println(value_and_gradient(v -> h(v) + 1, [3.0, 2.0]))
+function pairs_or_not(x, n)
+    if n > 3
+        s = 0.0
+        for (a, b) in Dict(1 => 2)
+            s += a * x[1]
+        end
+        return s
+    end
+    x[1]^2 + n
+end
+m = 2
+println(value_and_gradient(x -> pairs_or_not(x, m), [3.0]))
+m = 5
+try
+    println(value_and_gradient(x -> pairs_or_not(x, m), [3.0]))
+catch e
+    println(occursin("cannot differentiate", sprint(showerror, e)))
+end

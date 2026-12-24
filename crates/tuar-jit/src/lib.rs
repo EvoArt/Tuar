@@ -109,6 +109,10 @@ pub struct Jit {
     pub(crate) ad_args: Vec<tuar_vm::tier::AdArg>,
     /// Building a derivative whose data structs are passed by reference (`AdArgs`).
     pub(crate) ad_refs: bool,
+    /// Building derivative code in which a branch that cannot be compiled raises if it is taken
+    /// (`ad::raise_from`), and the functions that need it.
+    pub(crate) ad_raise: bool,
+    ad_raises: std::collections::HashSet<(usize, AdMode)>,
     /// The derivatives (lambda, mode) that need it.
     ad_by_ref: std::collections::HashSet<(usize, AdMode)>,
     /// Per derivative's spec: the `AdArgs` key of the globals it reads.
@@ -194,6 +198,8 @@ impl Jit {
             ad_fusing: false,
             ad_args: Vec::new(),
             ad_refs: false,
+            ad_raise: false,
+            ad_raises: Default::default(),
             ad_by_ref: Default::default(),
             ad_gkeys: HashMap::new(),
             dump: std::env::var("TUAR_JIT_LOG").is_ok_and(|v| v == "ir"),
@@ -700,6 +706,7 @@ impl Jit {
             self.ad_map.clear();
             self.ad_gkeys.clear();
             self.ad_by_ref.clear();
+            self.ad_raises.clear();
             self.irs.clear();
             self.irs_var.clear();
             self.folded.clear();
@@ -711,7 +718,37 @@ impl Jit {
     /// Structs in the data go field by field, which lets the code use fields of any type it can
     /// convert; where that does not work (two values of one type with fields of different kinds,
     /// say) they go by reference, as to other compiled code.
+    ///
+    /// If neither works because of a branch that cannot be compiled, the code is made without
+    /// that branch: taking it is an error.
     fn derive(&mut self, it: &mut Interp, lam: &Rc<Lambda>, closure: bool, mode: AdMode, args: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), String> {
+        let lkey = (Rc::as_ptr(lam) as usize, mode);
+        self.check_epoch(it);
+        if !self.ad_raises.contains(&lkey) {
+            match self.derive_by(it, lam, closure, mode, args) {
+                Err(why) if !why.contains("global `") => {
+                    self.ad_raise = true;
+                    let r = self.derive_by(it, lam, closure, mode, args);
+                    self.ad_raise = false;
+                    return match r {
+                        Ok(r) => {
+                            self.ad_raises.insert(lkey);
+                            Ok(r)
+                        }
+                        Err(w) if w.contains("global `") => Err(w),
+                        Err(_) => Err(why),
+                    };
+                }
+                r => return r,
+            }
+        }
+        self.ad_raise = true;
+        let r = self.derive_by(it, lam, closure, mode, args);
+        self.ad_raise = false;
+        r
+    }
+
+    fn derive_by(&mut self, it: &mut Interp, lam: &Rc<Lambda>, closure: bool, mode: AdMode, args: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), String> {
         let lkey = (Rc::as_ptr(lam) as usize, mode);
         self.check_epoch(it);
         self.ad_refs = self.ad_by_ref.contains(&lkey);

@@ -512,7 +512,7 @@ impl Types {
             Kind::Nothing | Kind::Bool | Kind::Func(_) | Kind::Const(_) => "uint8_t".into(),
             Kind::Int => "int64_t".into(),
             Kind::Float => "double".into(),
-            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI => "jarr *".into(),
+            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I => "jarr *".into(),
             Kind::Struct(def) => {
                 if self.structs.insert(def, ()).is_none() {
                     let layout = tuar_vm::tier::struct_layout(def).expect("struct layout");
@@ -600,7 +600,7 @@ fn const_array(id: u32) -> String {
 
 fn elt_c(k: Kind) -> &'static str {
     match k {
-        Kind::VecI | Kind::MatI => "JRT_I",
+        Kind::VecI | Kind::MatI | Kind::Arr3I => "JRT_I",
         Kind::VecB => "JRT_B",
         _ => "JRT_F",
     }
@@ -608,7 +608,7 @@ fn elt_c(k: Kind) -> &'static str {
 
 fn elt_code(k: Kind) -> &'static str {
     match k {
-        Kind::VecI | Kind::MatI => "JRT_I64",
+        Kind::VecI | Kind::MatI | Kind::Arr3I => "JRT_I64",
         Kind::VecB => "JRT_BOOL",
         _ => "JRT_F64",
     }

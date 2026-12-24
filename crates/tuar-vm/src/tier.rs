@@ -32,6 +32,10 @@ pub enum Kind {
     MatF,
     /// `Matrix{Int64}`
     MatI,
+    /// `Array{Float64, 3}`
+    Arr3F,
+    /// `Array{Int64, 3}`
+    Arr3I,
     /// A known function (a compile-time constant, no run-time representation).
     Func(u32),
     /// Another compile-time constant (a type, a string, ...), by index into the constant pool
@@ -382,6 +386,39 @@ pub fn add_ad_arg_layouts(a: &AdArgs) -> Result<(), String> {
     })
 }
 
+/// The layout of a struct that the derivative being built makes itself, from its fields' kinds.
+pub fn add_ad_layout(def: u32, kinds: Vec<Kind>) -> Rc<[Kind]> {
+    let l: Rc<[Kind]> = Rc::from(kinds);
+    let none = vec![false; l.len()];
+    ARG_LAYOUTS.with(|m| m.borrow_mut().insert(def, (l.clone(), Rc::from(none))));
+    l
+}
+
+/// Type parameter `i` of a struct held as `Kind::Struct`, from its fields' kinds (as
+/// `value::struct_type` finds it from their values).
+pub fn struct_param(def: u32, i: usize) -> Option<Type> {
+    use crate::value::ParamOf;
+    let (field, how) = (*crate::value::struct_params(def)?.get(i)?)?;
+    match (how, struct_ad_layout(def)?.get(field)?.jtype()) {
+        (ParamOf::Type, t) => Some(t),
+        (ParamOf::Elt, Type::Array(Some(e), _)) => Some(*e),
+        _ => None,
+    }
+}
+
+/// Does `P{ps...}(args...)` build the object from the arguments as they are?
+pub fn param_args_fit(def: u32, ps: &[Option<Type>], args: &[Kind]) -> bool {
+    use crate::value::ParamOf;
+    crate::value::struct_conversions(def).iter().all(|(k, i, how)| match (ps.get(*k).cloned().flatten(), args.get(*i)) {
+        (Some(t), Some(a)) => match (how, a.jtype()) {
+            (ParamOf::Type, u) => t == u,
+            (ParamOf::Elt, Type::Array(Some(e), _)) => *e == t,
+            _ => true,
+        },
+        _ => true,
+    })
+}
+
 pub fn clear_ad_arg_layouts() {
     ARG_LAYOUTS.with(|l| l.borrow_mut().clear())
 }
@@ -451,7 +488,7 @@ pub fn plain_numbers(v: &Value) -> Option<Value> {
 pub fn ad_kind(v: &Value) -> Option<Kind> {
     fn plain(k: Kind) -> bool {
         match k {
-            Kind::Rec(_) | Kind::MRef(_) | Kind::MatI => false,
+            Kind::Rec(_) | Kind::MRef(_) | Kind::MatI | Kind::Arr3F | Kind::Arr3I => false,
             k => k.elts().is_none_or(|es| es.iter().all(|e| plain(*e))),
         }
     }
@@ -467,7 +504,7 @@ pub fn ad_by_ref(params: &[Kind]) -> bool {
 /// Is `k` a kind that `ad_kind` never gives: a struct by reference or an integer matrix, or a
 /// tuple or closure with one?
 fn holds_ref(k: Kind) -> bool {
-    matches!(k, Kind::Rec(_) | Kind::MRef(_) | Kind::MatI) || k.elts().is_some_and(|es| es.iter().any(|e| holds_ref(*e)))
+    matches!(k, Kind::Rec(_) | Kind::MRef(_) | Kind::MatI | Kind::Arr3F | Kind::Arr3I) || k.elts().is_some_and(|es| es.iter().any(|e| holds_ref(*e)))
 }
 
 impl AdArgs {
@@ -813,6 +850,8 @@ impl Kind {
                 (ArrData::Bool(_), 1) => Kind::VecB,
                 (ArrData::F64(_), 2) => Kind::MatF,
                 (ArrData::I64(_), 2) => Kind::MatI,
+                (ArrData::F64(_), 3) => Kind::Arr3F,
+                (ArrData::I64(_), 3) => Kind::Arr3I,
                 _ => return None,
             },
             Value::Struct(st) if struct_layout(st.def).is_some() => Kind::Struct(st.def),
@@ -904,13 +943,14 @@ impl Kind {
             Kind::Bool | Kind::Int | Kind::Float => 1,
             Kind::VecF | Kind::VecI | Kind::VecB => 3,
             Kind::MatF | Kind::MatI => 4,
+            Kind::Arr3F | Kind::Arr3I => 5,
             Kind::Struct(def) => struct_layout(def).map_or(0, |l| l.len()),
             Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) => self.elts().unwrap().iter().map(|k| k.words()).sum(),
             Kind::Rec(_) | Kind::MRef(_) => 1,
         }
     }
     pub fn is_array(self) -> bool {
-        matches!(self, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI)
+        matches!(self, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I)
     }
     /// Does the flattened value hold array references (an array, or a tuple or closure with one
     /// inside)?
@@ -949,6 +989,8 @@ impl Kind {
             Kind::VecB => Type::Array(Some(Box::new(Type::Bool)), Some(1)),
             Kind::MatF => Type::Array(Some(Box::new(Type::Float64)), Some(2)),
             Kind::MatI => Type::Array(Some(Box::new(Type::Int64)), Some(2)),
+            Kind::Arr3F => Type::Array(Some(Box::new(Type::Float64)), Some(3)),
+            Kind::Arr3I => Type::Array(Some(Box::new(Type::Int64)), Some(3)),
             Kind::Func(f) => Type::FnOf(f),
             Kind::Closure(_) => Type::Function,
             Kind::Const(id) => match const_value(id) {
@@ -978,6 +1020,8 @@ impl Kind {
             Kind::VecB => "Vector{Bool}",
             Kind::MatF => "Matrix{Float64}",
             Kind::MatI => "Matrix{Int64}",
+            Kind::Arr3F => "Array{Float64, 3}",
+            Kind::Arr3I => "Array{Int64, 3}",
             Kind::Func(_) => "Function",
             Kind::Const(_) => "constant",
             Kind::Closure(_) => "closure",
@@ -1042,7 +1086,7 @@ impl Kind {
             Kind::Bool => Value::Bool(w[0] & 0xff != 0),
             Kind::Int => Value::Int(w[0] as i64),
             Kind::Float => Value::Float(f64::from_bits(w[0])),
-            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI => {
+            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I => {
                 let p = w[0] as *const Array;
                 // SAFETY: (caller) a live array pointer holding a reference for us if `take`
                 unsafe {

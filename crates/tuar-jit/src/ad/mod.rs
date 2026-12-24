@@ -16,6 +16,7 @@
 //! Hessian-vector products are reverse mode applied to the forward-mode function. The generated
 //! functions are ordinary SSA: they go through type inference, reference counting and Cranelift
 //! like any other specialisation, and are cached per method, argument kinds and mode.
+mod objects;
 pub mod fwd;
 pub mod rev;
 mod rules;
@@ -33,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Rounds of inlining before giving up (a recursive function never runs out of calls).
-const MAX_ROUNDS: usize = 40;
+const MAX_ROUNDS: usize = 200;
 /// Calls inlined into one derivative before giving up.
 const MAX_INLINED: usize = 5000;
 
@@ -64,6 +65,7 @@ fn derive_in(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &[K
         return bail(format!("cannot differentiate with respect to a {}", kx.name()));
     }
     let flat = flatten(jit, it, lam, closure, kinds)?;
+    objects::check_data(it, &flat)?;
     let kinds = &flat.kinds[..];
     let ret = match flat.t.ret {
         Ty::K(k) => k,
@@ -179,7 +181,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         Ok(ga) => ga,
         Err(why) => {
             let bad = f.globals.iter().find(|g| tuar_vm::tier::ad_kind(&it.globals[**g as usize]).is_none()).map_or(String::new(), |g| format!(" `{}`", it.global_names[*g as usize]));
-            return bail(if why.is_empty() { format!("the global{bad} has a type the JIT does not support") } else { why });
+            return bail(if why.is_empty() { format!("the global variable{bad} has a type the JIT does not support") } else { why });
         }
     };
     tuar_vm::tier::add_ad_arg_layouts(&ga).map_err(infer::Bail)?;
@@ -189,6 +191,8 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
     }
     args.extend(ga.args);
     expand_struct_params(&mut f, &args);
+    let mut data = HashSet::new();
+    args.iter().for_each(|a| struct_types(a, &mut data));
     let kinds = &kinds[..];
     if f.blocks[0].params.len() != kinds.len() {
         return bail("wrong number of arguments");
@@ -198,9 +202,18 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
     let mut cache: HashMap<(*const Lambda, usize, Vec<Kind>), Rc<Func>> = HashMap::new();
     let mut inlined = 0;
     let mut rounds = 0;
+    // why the first of the branches that end in an error could not be compiled
+    let mut raised: Option<String> = None;
     loop {
         if ad_defs(it, &mut f, None)? {
             continue;
+        }
+        // a branch that could not be compiled raises if it is taken
+        for b in f.rpo.clone().into_iter().filter(|_| jit.ad_raise) {
+            if let Some((k, why)) = f.blocks[b as usize].insts.iter().enumerate().find_map(|(k, i)| if let Op::Bail(w) = &i.op { Some((k, w.clone())) } else { None }) {
+                raise_from(it, &mut f, b, k, &why)?;
+                raised.get_or_insert(why.to_string());
+            }
         }
         jit.ad_fusing = true;
         let t = infer::infer(it, jit, &f, kinds);
@@ -250,6 +263,10 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             continue;
         }
         if calls.is_empty() {
+            if remove_trivial_params(&mut f) || objects::replace(it, &mut f, &t, &data)? {
+                f.compute_rpo();
+                continue;
+            }
             if remove_trivial_params(&mut f) | split_params(&mut f, &t) | scalar_replace(it, &mut f, &t)? {
                 continue;
             }
@@ -299,6 +316,9 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             for b in &mut f.blocks {
                 b.insts.retain(|i| !matches!(&i.op, Op::NewStruct(def, _) if tuar_vm::tier::struct_layout(*def).is_none()));
             }
+            if let (Ty::Bottom, Some(why)) = (t.ret, raised) {
+                return bail(why);
+            }
             return Ok(Flat { f, t, kinds: kinds.to_vec() });
         }
         rounds += 1;
@@ -322,7 +342,17 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
                         Some(n) => build::build_varargs_ad(it, &clam, n),
                         None => build::build_for(it, &clam, false, true, &[]).or_else(|e| if key.2.is_empty() { Err(e) } else { build::build_for(it, &clam, false, true, &key.2) }),
                     };
-                    let g = Rc::new(g.map_err(|e| infer::Bail(format!("{}: {}", clam.name, e.0)))?);
+                    let g = match g {
+                        Ok(g) => Rc::new(g),
+                        // (called in a branch: the others may be all that is needed)
+                        Err(e) if jit.ad_raise && avoidable(&f, b) => {
+                            let why = format!("{}: {}", clam.name, e.0);
+                            raise_from(it, &mut f, b, k, &why)?;
+                            raised.get_or_insert(why);
+                            continue;
+                        }
+                        Err(e) => return bail(format!("{}: {}", clam.name, e.0)),
+                    };
                     cache.insert(key, g.clone());
                     g
                 }
@@ -334,6 +364,65 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             inlined += 1;
         }
         f.compute_rpo();
+    }
+}
+
+/// Can the function return without running block `b`?
+fn avoidable(f: &Func, b: B) -> bool {
+    let mut seen = vec![false; f.blocks.len()];
+    seen[b as usize] = true;
+    let mut todo = if b == 0 { vec![] } else { vec![0] };
+    while let Some(x) = todo.pop() {
+        if std::mem::replace(&mut seen[x as usize], true) {
+            continue;
+        }
+        if matches!(f.term(x), Term::Ret(..)) {
+            return true;
+        }
+        todo.extend(f.term(x).edges().iter().map(|e| e.to));
+    }
+    false
+}
+
+/// End block `b` at its instruction `k` with an error.
+fn raise_from(it: &Interp, f: &mut Func, b: B, k: usize, why: &str) -> IResult<()> {
+    let Some(g @ Value::Func(_)) = it.global_value("error").cloned() else { return bail(why.to_string()) };
+    // (the caller loads the library that defines it and tries again)
+    if why.contains("derivative code needs the global") {
+        return bail(why.to_string());
+    }
+    let line = f.blocks[b as usize].insts[k].line;
+    let (m, r) = (f.new_val(None), f.new_val(None));
+    let msg = Lit::Const(tuar_vm::tier::const_id(&Value::str(&format!("cannot differentiate the branch taken here: {why}"))));
+    let site = f.ncalls;
+    f.ncalls += 1;
+    let blk = &mut f.blocks[b as usize];
+    blk.insts.truncate(k);
+    blk.insts.push(Inst::new(m, Op::Const(msg), line));
+    blk.insts.push(Inst::new(r, Op::Call { f: g, name: Rc::from("error"), args: vec![m], site, inout: false }, line));
+    blk.term = Some(Term::Unreachable);
+    f.compute_rpo();
+    Ok(())
+}
+
+/// The types of the structs in `a`.
+fn struct_types(a: &tuar_vm::tier::AdArg, out: &mut HashSet<u32>) {
+    use tuar_vm::tier::{AdArg, AdField};
+    fn go(fs: &[AdField], out: &mut HashSet<u32>) {
+        for f in fs {
+            if let AdField::Struct(d, _) = f {
+                out.insert(*d);
+            }
+            if let AdField::Struct(_, g) | AdField::Named(_, g) = f {
+                go(g, out);
+            }
+        }
+    }
+    if let AdArg::Struct(d, _) = a {
+        out.insert(*d);
+    }
+    if let AdArg::Struct(_, g) | AdArg::Named(_, g) = a {
+        go(g, out);
     }
 }
 
@@ -1393,9 +1482,8 @@ pub fn is_arr(k: Option<Kind>) -> bool {
     matches!(k, Some(Kind::VecF | Kind::MatF))
 }
 
-/// Activity: `varied` values depend on the active parameters, `useful` ones influence the
-/// result. Only values that are both need derivative code.
-pub fn activity(f: &Func, tys: &[Ty], active_params: &[V]) -> Vec<bool> {
+/// The values that depend on the parameters `active_params` (and can carry a derivative).
+pub fn varied(f: &Func, tys: &[Ty], active_params: &[V]) -> Vec<bool> {
     let n = f.nvals as usize;
     let diff = |v: V| matches!(tys.get(v as usize), Some(Ty::K(k)) if diff_kind(*k));
     let mut varied = vec![false; n];
@@ -1425,6 +1513,15 @@ pub fn activity(f: &Func, tys: &[Ty], active_params: &[V]) -> Vec<bool> {
             break;
         }
     }
+    varied
+}
+
+/// Activity: `varied` values depend on the active parameters, `useful` ones influence the
+/// result. Only values that are both need derivative code.
+pub fn activity(f: &Func, tys: &[Ty], active_params: &[V]) -> Vec<bool> {
+    let n = f.nvals as usize;
+    let diff = |v: V| matches!(tys.get(v as usize), Some(Ty::K(k)) if diff_kind(*k));
+    let varied = varied(f, tys, active_params);
     let mut useful = vec![false; n];
     for &b in &f.rpo {
         if let Term::Ret(v, _) = f.term(b) {

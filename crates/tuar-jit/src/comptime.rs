@@ -233,6 +233,7 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
         },
         ("ndims", [Kind::VecF | Kind::VecI | Kind::VecB]) => Lit::Int(1),
         ("ndims", [Kind::MatF | Kind::MatI]) => Lit::Int(2),
+        ("ndims", [Kind::Arr3F | Kind::Arr3I]) => Lit::Int(3),
         ("length" | "lastindex", [Kind::Tuple(id)]) => Lit::Int(tier::tuple_elts(*id).len() as i64),
         ("length" | "lastindex", [Kind::SArr(id)]) => Lit::Int(tier::sarr_parts(*id).1.len() as i64),
         ("ndims", [Kind::SArr(id)]) => Lit::Int(tier::sarr_parts(*id).0.len() as i64),
@@ -268,6 +269,17 @@ pub fn fold_call(it: &Interp, f: &Value, ks: &[Kind], lits: &[Option<Lit>]) -> O
                 i if i == dims.len() => type_lit(elts.first()?.jtype()),
                 _ => Lit::Int(elts.len() as i64),
             }
+        }
+        // `f(w::W{T}) where T` of a struct built in derivative code
+        ("#typeparam", [Kind::Struct(d), Kind::Int]) => {
+            let Some(Lit::Int(i)) = lits.get(1).copied().flatten() else { return None };
+            type_lit(tier::struct_param(*d, usize::try_from(i).ok()?)?)
+        }
+        // `P{T}`, for a struct `P` and a known type `T` (as `builtins::b_apply_type`)
+        ("#apply_type", [h, ps @ ..]) if matches!(ty_of(*h), Some(Type::Struct(_))) => {
+            let Some(Type::Struct(id)) = ty_of(*h) else { unreachable!() };
+            let ps: Vec<Option<Type>> = ps.iter().map(|k| ty_of(*k).map(Some)).collect::<Option<_>>()?;
+            type_lit(if tuar_vm::value::struct_params(id).is_some() { Type::StructP(id, ps) } else { Type::Struct(id) })
         }
         // `f(::Val{N}) where N`
         ("#typeparam", [Kind::Const(c), _]) => match tier::const_value(*c) {
@@ -649,7 +661,11 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
         }
         _ => false,
     };
-    let on_fixed = |i: &Inst| fixed(i.dst) || i.op.operands().into_iter().any(fixed) || tuple_sum(i);
+    let tuple_eq = |i: &Inst| match &i.op {
+        Op::Bin(op, a, b) => matches!((t.tys.get(*a as usize), t.tys.get(*b as usize)), (Some(Ty::K(x)), Some(Ty::K(y))) if infer::tuples_compare(*op, *x, *y)),
+        _ => false,
+    };
+    let on_fixed = |i: &Inst| fixed(i.dst) || i.op.operands().into_iter().any(fixed) || tuple_sum(i) || tuple_eq(i);
     // `t[i]` of a tuple whose index is not known when the code is built (`free`, as opposed to an
     // index that may still turn out to be constant)
     let free = |i: &Inst| match &i.op {
@@ -1191,7 +1207,7 @@ impl Spec<'_> {
                 };
                 Op::MkFixed(id.unwrap(), xs)
             }
-            Op::Bin(op @ (BinOp::Eq | BinOp::Ne), a, b) if fx(self, *a).is_some() && fx(self, *b).is_some() => {
+            Op::Bin(op @ (BinOp::Eq | BinOp::Ne), a, b) if fx(self, *a).is_some() && fx(self, *b).is_some() || self.kind(*a).zip(self.kind(*b)).is_some_and(|(x, y)| infer::tuples_compare(*op, x, y)) => {
                 let (ps, qs) = (self.elements(out, at, *a), self.elements(out, at, *b));
                 let mut acc = self.bin(out, at, BinOp::Eq, ps[0], qs[0])?;
                 for (p, q) in ps[1..].iter().zip(&qs[1..]) {
