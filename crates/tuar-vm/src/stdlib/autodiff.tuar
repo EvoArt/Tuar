@@ -152,6 +152,11 @@ _ad_hcat(a, b, c, d, e) = _ad_hcat(_ad_hcat(a, b, c, d), e)
 _ad_hcat(a, b, c, d, e, f) = _ad_hcat(_ad_hcat(a, b, c, d), _ad_hcat(e, f))
 
 _ad_colon(a, b) = [k for k in a:b]
+# the values of `NamedTuple{names}(v)`, n names
+function _ad_named_values(v, n)
+    length(v) == n || error("ArgumentError: wrong number of values for the named tuple")
+    return v
+end
 _ad_colon(a, s, b) = [a + (k - 1) * s for k in 1:max(0, div(b - a, s) + 1)]
 _ad_head(v, n) = v[_ad_colon(1, n)]
 _ad_diff(v::AbstractVector) = [v[i + 1] - v[i] for i in 1:(length(v) - 1)]
