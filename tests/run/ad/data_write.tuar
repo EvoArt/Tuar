@@ -1,0 +1,27 @@
+# a value that depends on x stored in a struct's field: the derivative cannot follow it there, so
+# it is an error (it was silently left out)
+mutable struct Cache
+    last::Float64
+end
+c = Cache(0.0)
+function through_cache(x, c)
+    c.last = x[1] * x[2]
+    c.last + x[1]
+end
+println(through_cache([3.0, 2.0], c))
+try
+    println(value_and_gradient(x -> through_cache(x, c), [3.0, 2.0]))
+catch e
+    println(occursin("cannot differentiate", sprint(showerror, e)))
+end
+# reading such a struct is fine, and so is storing what does not depend on x
+mutable struct Count
+    n::Int
+    scale::Float64
+end
+k = Count(0, 2.0)
+function counted(x, k)
+    k.n = 4
+    k.scale * x[1]^2 + x[2]
+end
+println(value_and_gradient(x -> counted(x, k), [3.0, 2.0]))
