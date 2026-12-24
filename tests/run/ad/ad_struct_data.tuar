@@ -36,7 +36,7 @@ println(gradient(θ -> ll(θ, d), [0.5, 1.5]))
 println(hessian(θ -> ll2(θ, o), [0.5, 1.5]))
 println(gradient(ll, [0.5, 1.5], d))
 try
-    gradient(θ -> θ[1] * o.d.r[], [0.5, 1.5])
+    println(gradient(θ -> θ[1] * o.d.r[], [0.5, 1.5]))
 catch e
     println(sprint(showerror, e))
 end

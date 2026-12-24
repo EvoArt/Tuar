@@ -136,8 +136,7 @@ pub fn hash(v: &Value, h: u64) -> u64 {
             hash(&names, hash(&Value::tuple(nt.1.clone()), h))
         }
         Value::Struct(s) => s.fields.iter().rev().fold(hash_int(s.def as u64, h), |h, x| hash(x, h)),
-        Value::MStruct(s) => hash_object(Rc::as_ptr(s) as *const u8 as u64, h),
-        Value::Cell(c) => hash_object(Rc::as_ptr(c) as *const u8 as u64, h),
+        Value::MStruct(s) | Value::Cell(s) => hash_object(Rc::as_ptr(s) as *const u8 as u64, h),
         Value::Closure(c) => hash_object(Rc::as_ptr(c) as *const u8 as u64, h),
         Value::Func(f) => hash_object(*f as u64, h),
         Value::Nothing => hash_object(1, h),
@@ -437,18 +436,11 @@ impl Dict {
 
 // ------------------------------------------------------------------------------------- Ref
 
-/// `Ref(x)`: a shared mutable cell.
-pub struct CellVal {
-    pub t: Type,
-    pub v: RefCell<Value>,
-}
-
-impl CellVal {
-    pub fn set(&self, it: &mut Interp, v: Value) -> Result<(), Ctrl> {
-        let v = convert_to(it, &self.t, v)?;
-        *self.v.borrow_mut() = v;
-        Ok(())
-    }
+/// `c[] = v`.
+pub fn cell_set(it: &mut Interp, c: &RefCell<StructVal>, v: Value) -> Result<(), Ctrl> {
+    let v = convert_to(it, &crate::value::cell_type(c), v)?;
+    crate::value::cell_put(c, v);
+    Ok(())
 }
 
 // -------------------------------------------------------------------------------- operations
@@ -611,7 +603,7 @@ pub fn construct(it: &mut Interp, g: Gen, ps: &[Option<Type>], args: &mut Vec<Va
                 (None, None) => return Err(no_method(it, "Ref", &[])),
             };
             let t = t.unwrap_or_else(|| type_of(&v));
-            Ok(Value::Cell(Rc::new(CellVal { t, v: RefCell::new(v) })))
+            Ok(crate::value::new_cell(t, v))
         }
         Gen::Set => {
             nargs(it, "Set", args, 0, 1)?;

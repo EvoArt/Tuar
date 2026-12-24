@@ -383,6 +383,16 @@ pub fn resolve_call(it: &Interp, fv: &Value, args: &[Kind], inout: bool) -> IRes
             Intr::ToInt(["floor", "ceil", "round", "trunc"].iter().position(|n| *n == name).unwrap() as u8, fid)
         }
         _ if RT_NAMES.contains(&name) => return Ok(Target::Rt(fid)),
+        ("getfield", [k, f]) => {
+            let field = match f {
+                Kind::Const(c) => match tuar_vm::tier::const_value(*c) {
+                    Value::Sym(s) => format!("field `{s}`"),
+                    _ => "not a name".to_string(),
+                },
+                _ => "a name that is not constant".to_string(),
+            };
+            return bail(format!("getfield of a {} ({field})", it.types.type_name(&k.jtype())));
+        }
         _ => return bail(format!("builtin {name}")),
     };
     Ok(Target::Intr(intr))
@@ -645,6 +655,15 @@ pub fn tuple_plan(it: &Interp, f: &Value, ks: &[Kind]) -> Option<(TuplePlan, Kin
             let (def, fs) = struct_parts(*k0)?;
             let j = it.types.structs[def as usize].fields.iter().position(|n| *n == s)?;
             if fs[j] == tuar_vm::tier::DROPPED {
+                return None;
+            }
+            return Some((TuplePlan::Field(0, s), fs[j]));
+        }
+        ("getfield", [Kind::Struct(def), k]) => {
+            let s = sym(*k)?;
+            let fs = tuar_vm::tier::struct_ad_layout(*def)?;
+            let j = it.types.structs[*def as usize].fields.iter().position(|n| *n == s)?;
+            if tuar_vm::tier::ad_arg_dropped(*def, j) {
                 return None;
             }
             return Some((TuplePlan::Field(0, s), fs[j]));
@@ -1276,6 +1295,19 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
                             changed = true;
                         }
                         None => {
+                            // (`ad::joins`: the ways that bring `nothing` get a copy of the block)
+                            if jit.ad_fusing && [t.tys[p], t.tys[a]].contains(&Ty::K(Kind::Nothing)) {
+                                let at = f.blocks[e.to as usize].params.iter().position(|x| *x as usize == p).unwrap();
+                                let mut from = Vec::new();
+                                for &q in f.rpo.iter().filter(|q| reach[**q as usize]) {
+                                    for (k, o) in f.term(q).edges().into_iter().enumerate() {
+                                        if o.to == e.to && t.tys[o.args[at] as usize] == Ty::K(Kind::Nothing) {
+                                            from.push((q, k));
+                                        }
+                                    }
+                                }
+                                jit.ad_nothing = Some((f as *const Func as usize, e.to, from));
+                            }
                             return bail(match f.var[p].as_deref() {
                                 Some(name) if !name.starts_with('#') => {
                                     format!("variable `{name}` changes type")
@@ -1438,6 +1470,11 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
                     return Ok((Ty::K(tuar_vm::tier::ntuple_kind(&names, &vec![k; names.len()])), Cst::Var));
                 }
             }
+            // (`ad::ad_ops` writes it out)
+            if jit.ad_fusing && !*inout && crate::ad::written_out(it, f, call_name(op), &ks)? {
+                t.targets[*site as usize] = None;
+                return Ok((Ty::Bottom, Cst::Unk));
+            }
             if !*inout {
                 if let Some(per) = comptime::unroll_args(it, f, &ks, &ls) {
                     let ty = unrolled_ty(it, jit, ks[0], per)?;
@@ -1466,6 +1503,13 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
             if let (false, Some((_, k))) = (*inout, tuple_plan(it, &fv, &ks)) {
                 t.targets[*site as usize] = None;
                 return Ok((Ty::K(k), Cst::Var));
+            }
+            // (`ad::ad_ops` makes it a direct call, and writes that out)
+            if let (true, false, Value::Func(fid)) = (jit.ad_fusing, *inout, &fv) {
+                if crate::ad::written_out(it, &fv, &it.fns[*fid as usize].name, &ks)? {
+                    t.targets[*site as usize] = None;
+                    return Ok((Ty::Bottom, Cst::Unk));
+                }
             }
             let mut ls = lits(t, args);
             if let Kind::Closure(_) = fk {
@@ -1740,6 +1784,28 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 }
             }
             Ty::K(if all_int { Kind::VecI } else { Kind::VecF })
+        }
+        // a `Ref` made in derivative code: which definition stands for it depends on what it holds
+        Op::NewStruct(tuar_vm::value::REF_DEF, xs) => {
+            let (x, t) = match (ty(&xs[0]), ty(&xs[1])) {
+                (Ty::K(x), Ty::K(t)) => (x, t),
+                _ => return Ok(Ty::Bottom),
+            };
+            let of = match t {
+                Kind::Const(c) => match tuar_vm::tier::const_value(c) {
+                    Value::Type(t) => Some((*t).clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let x = match (of, x) {
+                (Some(Type::Float64), Kind::Int) => Kind::Float,
+                (Some(t), _) if t != Type::Any && t != x.jtype() => return bail(format!("a `Ref` of another type than its value ({})", x.name())),
+                _ => x,
+            };
+            let Some(def) = tuar_vm::tier::ref_ad_def(&[x, t]) else { return bail("too many types of `Ref`") };
+            tuar_vm::tier::add_ad_layout(def, vec![x, t]);
+            Ty::K(Kind::Struct(def))
         }
         Op::NewStruct(def, xs) => {
             let layout = if jit.ad_fusing { tuar_vm::tier::struct_ad_layout(*def) } else { tuar_vm::tier::struct_layout(*def) };

@@ -8,7 +8,7 @@
 use crate::host::uz;
 use crate::interp::{Ctrl, Interp, R};
 use crate::lower::Lambda;
-use crate::tier::{AdMode, Kind, NativeEntry, ad_by_ref, ad_kind};
+use crate::tier::{AdForm, AdMode, Kind, NativeEntry, ad_kind};
 use crate::value::*;
 use std::rc::Rc;
 
@@ -139,8 +139,8 @@ struct Hit {
     epoch: u32,
     /// Kinds of the primal arguments, then of a closure's captured values.
     kinds: Vec<Kind>,
-    /// Its data is passed by reference (`ad_by_ref`).
-    refs: bool,
+    /// How its data is passed.
+    refs: AdForm,
     ne: Rc<NativeEntry>,
     globals: Vec<u32>,
     gkinds: Vec<Kind>,
@@ -162,6 +162,11 @@ fn fkey(f: &Value) -> Option<usize> {
     }
 }
 
+/// The kind of data `v` passed whole.
+fn kind_in(form: AdForm, v: &Value) -> Option<Kind> {
+    if form == AdForm::Refs { Kind::of(v) } else { ad_kind(v) }
+}
+
 fn captures(f: &Value) -> &[Value] {
     match f {
         Value::Closure(c) => &c.captures,
@@ -179,8 +184,8 @@ fn lookup(it: &Interp, mode: AdMode, f: &Value, primal: &[Value]) -> Option<(Rc<
                 && h.mode == mode
                 && h.epoch == it.epoch
                 && h.kinds.len() == primal.len() + caps.len()
-                && primal.iter().chain(caps).zip(&h.kinds).all(|(a, k)| (if h.refs { Kind::of(a) } else { ad_kind(a) }) == Some(*k))
-                && h.globals.iter().zip(&h.gkinds).all(|(g, k)| (if h.refs { Kind::of(&it.globals[*g as usize]) } else { ad_kind(&it.globals[*g as usize]) }) == Some(*k))
+                && primal.iter().chain(caps).zip(&h.kinds).all(|(a, k)| kind_in(h.refs, a) == Some(*k))
+                && h.globals.iter().zip(&h.gkinds).all(|(g, k)| kind_in(h.refs, &it.globals[*g as usize]) == Some(*k))
         })?;
         Some((hit.ne.clone(), hit.globals.clone()))
     })
@@ -188,8 +193,8 @@ fn lookup(it: &Interp, mode: AdMode, f: &Value, primal: &[Value]) -> Option<(Rc<
 
 fn remember(it: &Interp, mode: AdMode, f: &Value, primal: &[Value], ne: &Rc<NativeEntry>, globals: &[u32]) {
     let Some(key) = fkey(f) else { return };
-    let refs = ad_by_ref(&ne.params);
-    let of = if refs { Kind::of } else { ad_kind };
+    let refs = ne.form.get();
+    let of = |v: &Value| kind_in(refs, v);
     let kinds: Option<Vec<Kind>> = primal.iter().chain(captures(f)).map(of).collect();
     let gkinds: Option<Vec<Kind>> = globals.iter().map(|g| of(&it.globals[*g as usize])).collect();
     let (Some(kinds), Some(gkinds)) = (kinds, gkinds) else { return };
@@ -220,7 +225,7 @@ fn call(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value], 
     let mut args = Vec::with_capacity(primal.len() + 1 + caps.len() + globals.len());
     args.push(primal[0].clone());
     args.extend(seed);
-    let refs = ad_by_ref(&ne.params);
+    let refs = ne.form.get();
     if primal.iter().chain(caps.iter()).all(passed_whole) {
         args.extend(primal[1..].iter().cloned());
         args.extend(caps.iter().cloned());
@@ -262,7 +267,7 @@ fn compile(it: &mut Interp, name: &str, mode: AdMode, f: &Value, primal: &[Value
     let (lam, closure, mut all) = target(it, name, f, primal)?;
     let (ne, globals) = derive(it, name, mode, &lam, closure, &all)?;
     // structs given as data go field by field (`AdArgs`)
-    let refs = ad_by_ref(&ne.params);
+    let refs = ne.form.get();
     if !all.iter().all(passed_whole) {
         all = crate::tier::AdArgs::of(&all, refs).map_err(|why| it.err(format!("{name}: {why}")))?.values;
     }
@@ -277,7 +282,7 @@ fn passed_whole(v: &Value) -> bool {
 }
 
 /// The values of the globals derivative code reads, structs field by field (`AdArgs`).
-fn globals_data(it: &Interp, name: &str, globals: &[u32], refs: bool) -> Result<Vec<Value>, Ctrl> {
+fn globals_data(it: &Interp, name: &str, globals: &[u32], refs: AdForm) -> Result<Vec<Value>, Ctrl> {
     let vs: Vec<Value> = globals.iter().map(|g| it.globals[*g as usize].clone()).collect();
     if vs.iter().all(passed_whole) {
         return Ok(vs);

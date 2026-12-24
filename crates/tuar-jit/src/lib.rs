@@ -32,7 +32,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use infer::{Bail, IResult, Ty, Typed};
 use tuar_vm::interp::Interp;
 use tuar_vm::lower::Lambda;
-use tuar_vm::tier::{AdMode, EntryFn, JitBackend, Kind, NativeEntry};
+use tuar_vm::tier::{AdForm, AdMode, EntryFn, JitBackend, Kind, NativeEntry};
 use tuar_vm::value::{Sym, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -108,13 +108,16 @@ pub struct Jit {
     /// (`tuar_vm::tier::AdArgs`; `ad::flatten` rebuilds the structs).
     pub(crate) ad_args: Vec<tuar_vm::tier::AdArg>,
     /// Building a derivative whose data structs are passed by reference (`AdArgs`).
-    pub(crate) ad_refs: bool,
+    pub(crate) ad_refs: AdForm,
     /// Building derivative code in which a branch that cannot be compiled raises if it is taken
     /// (`ad::raise_from`), and the functions that need it.
     pub(crate) ad_raise: bool,
+    /// Where inference of derivative code last stopped because `nothing` met a value of another
+    /// type: the function (its address), the block, and the edges into it that bring `nothing`.
+    pub(crate) ad_nothing: Option<(usize, ir::B, Vec<(ir::B, usize)>)>,
     ad_raises: std::collections::HashSet<(usize, AdMode)>,
     /// The derivatives (lambda, mode) that need it.
-    ad_by_ref: std::collections::HashSet<(usize, AdMode)>,
+    ad_by_ref: std::collections::HashMap<(usize, AdMode), AdForm>,
     /// Per derivative's spec: the `AdArgs` key of the globals it reads.
     ad_gkeys: HashMap<usize, Vec<Kind>>,
     dump: bool,
@@ -197,8 +200,9 @@ impl Jit {
             log: std::env::var("TUAR_JIT_LOG").is_ok_and(|v| !v.is_empty() && v != "0"),
             ad_fusing: false,
             ad_args: Vec::new(),
-            ad_refs: false,
+            ad_refs: AdForm::Fields,
             ad_raise: false,
+            ad_nothing: None,
             ad_raises: Default::default(),
             ad_by_ref: Default::default(),
             ad_gkeys: HashMap::new(),
@@ -334,7 +338,7 @@ impl Jit {
         let name = self.sig_desc(sid);
         let s = &mut self.specs[sid];
         s.func = Some(id);
-        s.entry = Some(Rc::new(NativeEntry { entry, params: s.params.clone(), owned: s.owned.clone(), ret, inout: a.inout, name }));
+        s.entry = Some(Rc::new(NativeEntry { entry, params: s.params.clone(), owned: s.owned.clone(), ret, inout: a.inout, name, form: Default::default() }));
         self.map.insert((fid, m, params.to_vec()), sid);
         Some(sid)
     }
@@ -690,7 +694,7 @@ impl Jit {
             };
             let name = self.sig_desc(sid);
             let s = &mut self.specs[sid];
-            s.entry = Some(Rc::new(NativeEntry { entry, params: s.params.clone(), owned: s.owned.clone(), ret, inout: s.inout, name }));
+            s.entry = Some(Rc::new(NativeEntry { entry, params: s.params.clone(), owned: s.owned.clone(), ret, inout: s.inout, name, form: Default::default() }));
             s.state = SpecState::Compiled;
         }
         Ok(())
@@ -751,35 +755,40 @@ impl Jit {
     fn derive_by(&mut self, it: &mut Interp, lam: &Rc<Lambda>, closure: bool, mode: AdMode, args: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), String> {
         let lkey = (Rc::as_ptr(lam) as usize, mode);
         self.check_epoch(it);
-        self.ad_refs = self.ad_by_ref.contains(&lkey);
-        if !self.ad_refs {
+        self.ad_refs = self.ad_by_ref.get(&lkey).copied().unwrap_or_default();
+        if self.ad_refs == AdForm::Fields {
             match self.derive_as(it, lam, closure, mode, args) {
                 // (a definition to load first: the caller does, and tries again)
                 Err(why) if !why.contains("global `") => {
-                    self.ad_refs = true;
-                    let r = self.derive_as(it, lam, closure, mode, args);
-                    self.ad_refs = false;
-                    return match r {
-                        Ok(r) if tuar_vm::tier::ad_by_ref(&r.0.params) => {
-                            self.ad_by_ref.insert(lkey);
-                            Ok(r)
-                        }
-                        Ok(_) => Err(why),
-                        Err(w) if w.contains("global `") => Err(w),
-                        Err(w) => {
-                            if self.log {
-                                eprintln!("[jit] derivative of {} with data by reference: {w}", lam.name);
+                    let mut mixed = None;
+                    for form in [AdForm::Mixed, AdForm::Refs] {
+                        self.ad_refs = form;
+                        let r = self.derive_as(it, lam, closure, mode, args);
+                        self.ad_refs = AdForm::Fields;
+                        match r {
+                            Ok(r) if r.0.params.iter().any(|k| tuar_vm::tier::holds_ref(*k)) => {
+                                self.ad_by_ref.insert(lkey, form);
+                                return Ok(r);
                             }
-                            // (the second form has no such limit, so its reason is the one to give)
-                            Err(if why.contains("two values of one struct type") { w } else { why })
+                            Ok(_) => {}
+                            Err(w) if w.contains("global `") => return Err(w),
+                            Err(w) => {
+                                if self.log {
+                                    eprintln!("[jit] derivative of {} with data passed as {form:?}: {w}", lam.name);
+                                }
+                                mixed.get_or_insert(w);
+                            }
                         }
-                    };
+                    }
+                    // (limits of the first form only: the reason the second gives is the one that matters)
+                    let limit = why.contains("two values of one struct type") || why.contains("a write to a field of a");
+                    return Err(mixed.filter(|_| limit).unwrap_or(why));
                 }
                 r => return r,
             }
         }
         let r = self.derive_as(it, lam, closure, mode, args);
-        self.ad_refs = false;
+        self.ad_refs = AdForm::Fields;
         if r.is_err() {
             self.ad_by_ref.remove(&lkey);
         }
@@ -865,7 +874,11 @@ impl Jit {
         });
         self.ad_map.insert(key, sid);
         match self.finish_root(it, sid, true) {
-            Ok(sid) => self.specs[sid].entry.clone().map(|e| (e, globals)).ok_or_else(|| "not compiled".to_string()),
+            Ok(sid) => {
+                let e = self.specs[sid].entry.clone().ok_or_else(|| "not compiled".to_string())?;
+                e.form.set(refs);
+                Ok((e, globals))
+            }
             Err(Bail(why)) => Err(format!("derivative code does not compile: {why}")),
         }
     }

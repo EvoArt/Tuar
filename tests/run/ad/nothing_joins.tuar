@@ -1,0 +1,59 @@
+# `nothing` or a value, chosen by a branch and tested later; named tuples chosen by a branch.
+check(name, f, x) = begin
+    g = value_and_gradient(f, x)[2]
+    h = 1e-6
+    fd = (f(x + h) - f(x - h)) / 2h
+    println(name, ": ", isapprox(g, fd; rtol = 1e-5, atol = 1e-8), " ", round(g; digits = 4))
+end
+pair(r, t) = iseven(t) ? (; stay = 1.0, go = 0.0) : (; stay = 1 - r, go = r)
+lazy(r, t) = iseven(t) ? nothing : pair(r, t)
+function chain(w, r, n)
+    a, b = 0.9, 0.1
+    for t in 1:n
+        s = w(r, t)
+        s === nothing && continue
+        a, b = a * s.stay, a * s.go + b
+    end
+    log(a) + b^2
+end
+check("named tuples", r -> chain(pair, r, 6), 0.15)
+check("nothing", r -> chain(lazy, r, 6), 0.15)
+
+# values computed beside the choice and used after the test
+function beside(x, t)
+    w = t > 2 ? nothing : x^2
+    y = sin(x) * t
+    z = w === nothing ? y : y * w
+    z + (w === nothing ? 1.0 : w)
+end
+check("beside", x -> beside(x, 1) + beside(x, 2) + beside(x, 3), 0.7)
+check("chosen by x", x -> (w = x > 1 ? nothing : 3x; w === nothing ? x^3 : w * x), 0.7)
+check("chosen by x, other way", x -> (w = x > 1 ? nothing : 3x; w === nothing ? x^3 : w * x), 1.7)
+
+# passed on through calls, two at once, and in a loop inside
+weight(x, t) = t % 3 == 0 ? nothing : (x, 1 - x)
+norm1(w) = w === nothing ? nothing : promote(w...)
+step1(a, w) = w === nothing ? a : map(*, a, w)
+function filter1(x, n)
+    a = (0.5, 0.5)
+    ll = 0.0
+    for t in 1:n
+        s = lazy(x, t)
+        a = s === nothing ? a : (a[1] * s.stay, a[1] * s.go + a[2])
+        a = step1(a, norm1(weight(x, t)))
+        z = a[1] + a[2]
+        ll += log(z)
+        a = map(v -> v / z, a)
+    end
+    ll
+end
+check("filter", x -> filter1(x, 7), 0.3)
+check("isnothing", x -> (w = x > 1 ? nothing : [x, 2x]; isnothing(w) ? x : sum(abs2, w)), 0.7)
+check("something later", x -> (s = 0.0; for t in 1:4; w = t == 2 ? nothing : x * t; if w !== nothing; s += w^2; end; end; s), 0.7)
+# `nothing` until a value is found
+check("found in a loop", x -> (w = nothing; for t in 1:4; if t == 3; w = x * t; end; end; w === nothing ? 0.0 : w^2), 0.7)
+# built-ins reached as values, and conversions
+nt = (; f = identity, d = (; a = 2.0, b = 3))
+check("identity", x -> nt.f(x)^2, 0.7)
+check("convert", x -> sum(map(v -> convert(Float64, v), (x, 2x, 1)))^2, 0.7)
+check("values", x -> sum(values((; σ = x, τ = 2x)))^2, 0.7)

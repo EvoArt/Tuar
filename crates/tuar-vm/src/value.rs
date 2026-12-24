@@ -107,7 +107,8 @@ pub enum Value {
     /// `Ptr{T}`, `Cstring` (`ffi.rs`)
     Ptr(Rc<crate::ffi::PtrVal>),
     /// `Ref(x)`: a shared cell.
-    Cell(Rc<crate::dict::CellVal>),
+    /// (Laid out as a mutable struct of definition [`REF_DEF`], so that compiled code takes it as one.)
+    Cell(Rc<RefCell<StructVal>>),
     Struct(Rc<StructVal>),
     /// `mutable struct`: shared, reference semantics (opt-in).
     MStruct(Rc<RefCell<StructVal>>),
@@ -165,7 +166,7 @@ pub fn shape(v: &Value) -> u64 {
         Value::NamedTuple(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
         Value::Pair(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
         Value::Dict(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
-        Value::Cell(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
+        Value::Cell(x) => (Rc::as_ptr(x) as *const u8 as usize).hash(&mut h),
         Value::Struct(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
         Value::MStruct(x) => (Rc::as_ptr(x) as *const u8 as usize).hash(&mut h),
         Value::Closure(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
@@ -252,7 +253,7 @@ impl<T: Clone> ObjCache<T> {
         self.sync();
         let a = match v {
             Value::Struct(s) => Rc::as_ptr(s) as usize,
-            Value::MStruct(m) => Rc::as_ptr(m) as *const u8 as usize,
+            Value::MStruct(m) | Value::Cell(m) => Rc::as_ptr(m) as *const u8 as usize,
             Value::NamedTuple(t) => Rc::as_ptr(t) as usize,
             _ => return None,
         };
@@ -262,7 +263,7 @@ impl<T: Clone> ObjCache<T> {
         self.sync();
         let (a, w) = match v {
             Value::Struct(s) => (Rc::as_ptr(s) as usize, WeakObj::S(Rc::downgrade(s))),
-            Value::MStruct(m) => (Rc::as_ptr(m) as *const u8 as usize, WeakObj::M(Rc::downgrade(m))),
+            Value::MStruct(m) | Value::Cell(m) => (Rc::as_ptr(m) as *const u8 as usize, WeakObj::M(Rc::downgrade(m))),
             Value::NamedTuple(t) => (Rc::as_ptr(t) as usize, WeakObj::N(Rc::downgrade(t))),
             _ => return,
         };
@@ -778,6 +779,46 @@ pub fn struct_conversions(def: u32) -> Rc<Vec<(usize, usize, ParamOf)>> {
     CONVS.with(|p| p.borrow().get(def as usize).cloned().unwrap_or_default())
 }
 
+/// The struct definition of a `Ref`: its value ([`REF_FIELD`]) and its element type.
+pub const REF_DEF: u32 = 0;
+/// Definitions like it, one for each type of `Ref` in one derivative (`tier::ref_ad_def`).
+pub const REF_DEFS: u32 = 32;
+/// The name of the field with a `Ref`'s value.
+pub const REF_FIELD: &str = "#ref";
+
+pub fn new_cell(t: Type, v: Value) -> Value {
+    Value::Cell(Rc::new(RefCell::new(StructVal { def: REF_DEF, fields: vec![v, Value::Type(Rc::new(t))] })))
+}
+
+pub fn cell_get(c: &RefCell<StructVal>) -> Value {
+    c.borrow().fields[0].clone()
+}
+
+pub fn cell_type(c: &RefCell<StructVal>) -> Type {
+    match &c.borrow().fields[1] {
+        Value::Type(t) => (**t).clone(),
+        _ => Type::Any,
+    }
+}
+
+/// `c[] = v`, `v` already of its type.
+pub fn cell_put(c: &RefCell<StructVal>, v: Value) {
+    let old = {
+        let mut b = c.borrow_mut();
+        note_write(shape(&b.fields[0]), &v);
+        std::mem::replace(&mut b.fields[0], v)
+    };
+    drop(old);
+}
+
+/// Define the structs of `REF_DEF` (the first definitions).
+pub fn define_refs(types: &mut TypeRegistry) {
+    assert!(types.structs.is_empty());
+    for _ in 0..REF_DEFS {
+        types.structs.push(StructDef { name: Rc::from("Ref"), fields: vec![Rc::from(REF_FIELD), Rc::from("#type")], types: vec![Type::Any, Type::Any], mutable: true, supertype: None, ctor: 0, newf: 0 });
+    }
+}
+
 /// The type of a struct with these fields (`P{Int64}` for `P(1)`).
 pub fn struct_type(def: u32, fields: &[Value]) -> Type {
     let Some(ps) = struct_params(def) else { return Type::Struct(def) };
@@ -890,7 +931,7 @@ pub fn type_of_simple(v: &Value) -> Type {
         Value::Missing => Type::Missing,
         Value::Pair(p) => Type::Param(Gen::Pair, vec![Some(type_of_simple(&p.0)), Some(type_of_simple(&p.1))]),
         Value::Dict(d) => d.ty(),
-        Value::Cell(c) => Type::Param(Gen::Ref, vec![Some(c.t.clone())]),
+        Value::Cell(c) => Type::Param(Gen::Ref, vec![Some(cell_type(c))]),
         Value::Ptr(p) => p.t.clone(),
         Value::Bool(_) => Type::Bool,
         Value::Int(_) => Type::Int64,
@@ -1288,9 +1329,10 @@ impl TypeRegistry {
             Value::Pair(p) => self.show_pair(p, None, out),
             Value::Dict(d) => self.show_dict(d, true, out),
             Value::Cell(c) => {
-                out.push_str(&self.type_name(&Type::Param(Gen::Ref, vec![Some(c.t.clone())])));
+                let t = cell_type(c);
+                out.push_str(&self.type_name(&Type::Param(Gen::Ref, vec![Some(t.clone())])));
                 out.push('(');
-                self.show_ctx(&c.v.borrow(), Some(&c.t), out);
+                self.show_ctx(&cell_get(c), Some(&t), out);
                 out.push(')');
             }
             Value::Ptr(p) => {

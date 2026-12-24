@@ -467,11 +467,11 @@ fn unbox(v: Value, k: Kind, out: *mut u64) -> Result<(), Value> {
                 off += k.words();
             }
         }
-        (Kind::MRef(_), v @ Value::MStruct(_)) => {
+        (Kind::MRef(_), v @ (Value::MStruct(_) | Value::Cell(_))) => {
             if !fits(k, &v) {
                 return Err(v);
             }
-            let Value::MStruct(m) = &v else { unreachable!() };
+            let (Value::MStruct(m) | Value::Cell(m)) = &v else { unreachable!() };
             put(0, Rc::as_ptr(m) as u64);
             // (native code holds it unreferenced: keep it alive until the outermost call returns)
             tuar_vm::tier::pin(v);
@@ -527,7 +527,7 @@ fn fits(k: Kind, v: &Value) -> bool {
             let (def, fs) = tuar_vm::tier::rec_parts(id);
             st.def == def && fs.len() == st.fields.len() && fs.iter().zip(st.fields.iter()).all(|(k, x)| *k == tuar_vm::tier::DROPPED || fits(*k, x))
         }
-        (Kind::SArr(_), Value::SArr(_)) | (Kind::MRef(_), Value::MStruct(_)) | (Kind::Closure(_), Value::Closure(_)) | (Kind::Const(_), _) => Kind::of(v) == Some(k),
+        (Kind::SArr(_), Value::SArr(_)) | (Kind::MRef(_), Value::MStruct(_) | Value::Cell(_)) | (Kind::Closure(_), Value::Closure(_)) | (Kind::Const(_), _) => Kind::of(v) == Some(k),
         (Kind::Func(f), Value::Func(g)) => f == *g,
         (Kind::Nothing, Value::Nothing) | (Kind::Bool, Value::Bool(_)) | (Kind::Int, Value::Int(_)) | (Kind::Float, Value::Float(_)) => true,
         _ => false,
@@ -591,7 +591,7 @@ impl Plan {
     /// may still differ is an empty array of another element type, which `unbox` converts.)
     fn reads(&self, v: &Value) -> bool {
         match (self, v) {
-            (Plan::Unit, _) | (Plan::Int, Value::Int(_)) | (Plan::Float, Value::Float(_)) | (Plan::Bool, Value::Bool(_)) | (Plan::Rec, Value::Struct(_)) | (Plan::MRef, Value::MStruct(_)) => true,
+            (Plan::Unit, _) | (Plan::Int, Value::Int(_)) | (Plan::Float, Value::Float(_)) | (Plan::Bool, Value::Bool(_)) | (Plan::Rec, Value::Struct(_)) | (Plan::MRef, Value::MStruct(_) | Value::Cell(_)) => true,
             (Plan::Arr(e, n), Value::Arr(a)) => a.dims.len() == *n && matches!((e, &a.data), (Kind::Float, ArrData::F64(_)) | (Kind::Int, ArrData::I64(_)) | (Kind::Bool, ArrData::Bool(_))),
             (Plan::Seq(_, ps), v) => parts_of(v).is_some_and(|xs| xs.len() == ps.len() && ps.iter().zip(xs).all(|(p, x)| p.reads(x))),
             _ => false,
@@ -622,7 +622,7 @@ impl Plan {
                     *out = Rc::as_ptr(s) as u64;
                     tuar_vm::tier::pin(v.clone());
                 }
-                (Plan::MRef, Value::MStruct(m)) => {
+                (Plan::MRef, Value::MStruct(m) | Value::Cell(m)) => {
                     *out = Rc::as_ptr(m) as u64;
                     tuar_vm::tier::pin(v.clone());
                 }

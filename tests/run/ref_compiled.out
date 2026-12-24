@@ -1,0 +1,11 @@
+1.167499e6 1000
+1.502167e6 2000
+250251.0 250251.0 250251.0 Base.RefValue{Float64}(250251.0)
+250278.5 250278.5 true false
+Base.RefValue{Float64} true Base.RefValue{Any}(1) Base.RefValue{Any}
+nothing 1 2.5 [1, 2] s nothing 1 2.5 [1, 2] s nothing 1 2.5 [1, 2] s nothing
+1500 2000
+3.0 Base.RefValue{Float64}(3.0)
+201
+UndefRefError
+false true

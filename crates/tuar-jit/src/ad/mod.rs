@@ -16,6 +16,7 @@
 //! Hessian-vector products are reverse mode applied to the forward-mode function. The generated
 //! functions are ordinary SSA: they go through type inference, reference counting and Cranelift
 //! like any other specialisation, and are cached per method, argument kinds and mode.
+mod joins;
 mod objects;
 pub mod fwd;
 pub mod rev;
@@ -202,6 +203,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
     let mut cache: HashMap<(*const Lambda, usize, Vec<Kind>), Rc<Func>> = HashMap::new();
     let mut inlined = 0;
     let mut rounds = 0;
+    let mut copies = 0;
     // why the first of the branches that end in an error could not be compiled
     let mut raised: Option<String> = None;
     loop {
@@ -216,8 +218,15 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             }
         }
         jit.ad_fusing = true;
+        jit.ad_nothing = None;
         let t = infer::infer(it, jit, &f, kinds);
         jit.ad_fusing = false;
+        if let (true, Some((of, b, from))) = (t.is_err() && copies < joins::MAX_COPIES, jit.ad_nothing.take()) {
+            if of == &f as *const Func as usize && joins::copy_block(&mut f, b, &from) {
+                copies += 1;
+                continue;
+            }
+        }
         let t = t?;
         if ad_defs(it, &mut f, Some(&t))? || ad_ops(it, &mut f, &t)? {
             continue;
@@ -227,6 +236,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             f.blocks[*b as usize].insts.iter().any(|i| match &i.op {
                 // an `ntuple` or `map` to unroll
                 Op::Call { f: g, site, .. } if t.targets[*site as usize].is_none() && crate::comptime::unrolled_name(it, g).is_some() => t.tys[i.dst as usize] == Ty::Bottom,
+                Op::Call { f: g, name, args, site, inout: false, .. } if t.targets[*site as usize].is_none() && args.iter().map(|a| if let Some(Ty::K(k)) = t.tys.get(*a as usize) { Some(*k) } else { None }).collect::<Option<Vec<_>>>().is_some_and(|ks| matches!(written_out(it, g, name, &ks), Ok(true))) => true,
                 Op::Call { site, .. } | Op::CallVal { site, .. } => {
                     let returns = match t.targets[*site as usize] {
                         Some(Target::User { .. }) => true,
@@ -571,6 +581,45 @@ fn named_from_tuple(f: &mut Func) -> bool {
     any
 }
 
+/// Is this a call that `ad_ops` writes out: one with splatted arguments, `all(f, t)` or `any(f, t)` of a
+/// tuple or named tuple, a `map` or `reduce` of tuples, `identity`, `values`
+/// of a named tuple, or `convert` between numbers?
+pub fn written_out(it: &Interp, f: &Value, name: &str, ks: &[Kind]) -> IResult<bool> {
+    if let Some(which) = name.strip_prefix("#splat") {
+        for (k, s) in ks[1..].iter().zip(which.bytes()) {
+            if s == b'1' && !matches!(k, Kind::Tuple(_) | Kind::NTuple(_)) {
+                return bail(format!("splatted arguments: a {} (only a tuple's length is known)", k.name()));
+            }
+        }
+        return Ok(true);
+    }
+    let Value::Func(fid) = f else { return Ok(false) };
+    let builtin = it.fns[*fid as usize].builtin.is_some();
+    let tuple = |k: &Kind| matches!(k, Kind::Tuple(_) | Kind::NTuple(_));
+    let function = |k: &Kind| matches!(k, Kind::Func(_) | Kind::Closure(_) | Kind::Const(_));
+    match (name, ks) {
+        ("identity", [_]) if builtin => return Ok(true),
+        ("values", [Kind::NTuple(_) | Kind::Tuple(_)]) if builtin => return Ok(true),
+        ("convert", [Kind::Const(c), k]) if builtin => return Ok(matches!(tuar_vm::tier::const_value(*c), Value::Type(t) if conversion(&t, *k))),
+        ("_ad_map", [g, ts @ ..]) if function(g) && !ts.is_empty() && ts.iter().all(tuple) => {
+            let n = |k: &Kind| k.elts().map_or(0, |e| e.len());
+            if ts.iter().any(|t| n(t) != n(&ts[0])) {
+                return bail("map of tuples of different lengths");
+            }
+            return Ok(true);
+        }
+        ("_ad_reduce", [g, t]) if function(g) && tuple(t) => return Ok(t.elts().is_some_and(|e| !e.is_empty())),
+        ("_ad_reduce_init", [g, t, _]) if function(g) && tuple(t) => return Ok(true),
+        _ => {}
+    }
+    Ok(builtin && matches!(name, "all" | "any") && matches!(ks, [Kind::Func(_) | Kind::Closure(_), Kind::Tuple(_) | Kind::NTuple(_)]))
+}
+
+/// Is `convert(t, x)`, for `x` of kind `k`, the call `t(x)`?
+fn conversion(t: &Type, k: Kind) -> bool {
+    matches!(t, Type::Float64 | Type::Int64 | Type::Bool) && matches!(k, Kind::Float | Kind::Int | Kind::Bool)
+}
+
 /// Operations that inference accepts in derivative code only, rewritten once their types are
 /// known: Bools in arithmetic as 0 and 1, the negation of an array, a Bool vector as an index,
 /// operators that are methods of a struct (`μ + σ * TDist(ν)`, `A + λ * I`), and `push!` and
@@ -584,6 +633,19 @@ fn ad_ops(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
         Some(g @ Value::Func(_)) => Ok(g.clone()),
         _ => bail(format!("derivative code needs the global `{name}`")),
     };
+    // a call of the value `g`, of kind `k`
+    fn call_val(f: &mut Func, g: V, k: Option<Kind>, args: Vec<V>, it: &Interp) -> Op {
+        let site = f.ncalls;
+        f.ncalls += 1;
+        match k {
+            Some(Kind::Func(fid)) => Op::Call { f: Value::Func(fid), name: it.fns[fid as usize].name.clone(), args, site, inout: false },
+            Some(Kind::Const(c)) => match tuar_vm::tier::const_value(c) {
+                Value::Type(t) => Op::Call { name: Rc::from(it.types.type_name(&t)), f: Value::Type(t), args, site, inout: false },
+                _ => Op::CallVal { f: g, args, site, inout: false },
+            },
+            _ => Op::CallVal { f: g, args, site, inout: false },
+        }
+    }
     let scalar = |k: Kind| matches!(k, Kind::Bool | Kind::Int | Kind::Float);
     let array = |k: Kind| matches!(k, Kind::VecF | Kind::VecI | Kind::MatF);
     let mut any = false;
@@ -638,6 +700,117 @@ fn ad_ops(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                     Some(Kind::Struct(_)) => Some(call(f, global("-")?, "-", vec![*x])),
                     _ => None,
                 },
+                Op::Call { f: h, name, args, site, inout: false } if t.targets[*site as usize].is_none() && args.iter().all(|a| kind(*a).is_some()) && written_out(it, h, name, &args.iter().filter_map(|a| kind(*a)).collect::<Vec<_>>())? => {
+                    let parts = |v: V| kind(v).and_then(Kind::elts).map_or(0, |e| e.len() as u32);
+                    if &**name == "identity" {
+                        finals.insert(inst.dst, args[0]);
+                        any = true;
+                        continue;
+                    }
+                    if &**name == "convert" {
+                        Some(call_val(f, args[0], kind(args[0]), vec![args[1]], it))
+                    } else if &**name == "values" {
+                        if let Some(Kind::Tuple(_)) = kind(args[0]) {
+                            finals.insert(inst.dst, args[0]);
+                            any = true;
+                            continue;
+                        }
+                        let ys = (0..parts(args[0])).map(|j| new(f, &mut out, Op::Part(args[0], j))).collect();
+                        Some(Op::MkTuple(ys))
+                    } else if let Some(which) = name.strip_prefix("#splat") {
+                        let mut xs = Vec::new();
+                        for (a, s) in args[1..].iter().zip(which.bytes()) {
+                            if s == b'1' {
+                                for j in 0..parts(*a) {
+                                    xs.push(new(f, &mut out, Op::Part(*a, j)));
+                                }
+                            } else {
+                                xs.push(*a);
+                            }
+                        }
+                        let site = f.ncalls;
+                        f.ncalls += 1;
+                        Some(match kind(args[0]) {
+                            Some(Kind::Nothing) => Op::MkTuple(xs),
+                            Some(Kind::Func(fid)) => {
+                                let (g, name) = (Value::Func(fid), it.fns[fid as usize].name.clone());
+                                // (these take any number of arguments)
+                                if matches!(&*name, "+" | "*" | "min" | "max") && it.fns[fid as usize].builtin.is_some() && xs.len() > 2 {
+                                    let mut acc = xs[0];
+                                    for x in &xs[1..xs.len() - 1] {
+                                        let c = call(f, g.clone(), &name, vec![acc, *x]);
+                                        acc = new(f, &mut out, c);
+                                    }
+                                    call(f, g, &name, vec![acc, xs[xs.len() - 1]])
+                                } else {
+                                    Op::Call { f: g, name, args: xs, site, inout: false }
+                                }
+                            }
+                            Some(Kind::Const(c)) => match tuar_vm::tier::const_value(c) {
+                                Value::Type(t) => Op::Call { name: Rc::from(it.types.type_name(&t)), f: Value::Type(t), args: xs, site, inout: false },
+                                _ => return bail("splatted arguments to a value that is not a function"),
+                            },
+                            _ => Op::CallVal { f: args[0], args: xs, site, inout: false },
+                        })
+                    } else if &**name == "_ad_map" {
+                        let ts = &args[1..];
+                        let ys: Vec<V> = (0..parts(ts[0]))
+                            .map(|j| {
+                                let xs = ts.iter().map(|t| new(f, &mut out, Op::Part(*t, j))).collect();
+                                let c = call_val(f, args[0], kind(args[0]), xs, it);
+                                new(f, &mut out, c)
+                            })
+                            .collect();
+                        Some(match kind(ts[0]) {
+                            Some(Kind::NTuple(id)) => Op::MkNamed(tuar_vm::tier::ntuple_parts(id).0, ys),
+                            _ => Op::MkTuple(ys),
+                        })
+                    } else if name.starts_with("_ad_reduce") {
+                        let t = args[1];
+                        let mut from = 0;
+                        let mut acc = match args.get(2) {
+                            Some(init) => *init,
+                            None => {
+                                from = 1;
+                                new(f, &mut out, Op::Part(t, 0))
+                            }
+                        };
+                        for j in from..parts(t) {
+                            let x = new(f, &mut out, Op::Part(t, j));
+                            let c = call_val(f, args[0], kind(args[0]), vec![acc, x], it);
+                            acc = new(f, &mut out, c);
+                        }
+                        finals.insert(inst.dst, acc);
+                        any = true;
+                        continue;
+                    } else {
+                        let (g, x) = (args[0], args[1]);
+                        let all = &**name == "all";
+                        let mut acc = None;
+                        for j in 0..parts(x) {
+                            let y = new(f, &mut out, Op::Part(x, j));
+                            let site = f.ncalls;
+                            f.ncalls += 1;
+                            let y = new(f, &mut out, Op::CallVal { f: g, args: vec![y], site, inout: false });
+                            acc = Some(match acc {
+                                None => y,
+                                Some(a) => new(f, &mut out, if all { Op::And(a, y) } else { Op::Or(a, y) }),
+                            });
+                        }
+                        match acc {
+                            Some(a) => {
+                                finals.insert(inst.dst, a);
+                                any = true;
+                                continue;
+                            }
+                            None => Some(Op::Const(Lit::Bool(all))),
+                        }
+                    }
+                }
+                Op::CallVal { f: g, args, site, inout: false } if t.targets[*site as usize].is_none() && args.iter().all(|a| kind(*a).is_some()) => match kind(*g) {
+                    Some(Kind::Func(fid)) if written_out(it, &Value::Func(fid), &it.fns[fid as usize].name, &args.iter().filter_map(|a| kind(*a)).collect::<Vec<_>>())? => Some(call_val(f, *g, kind(*g), args.clone(), it)),
+                    _ => None,
+                },
                 // `ntuple(g, Val(n))`: a call for each element (its type follows once `g` is inlined)
                 Op::Call { f: h, args, site, inout: false, .. } if t.targets[*site as usize].is_none() && crate::comptime::unrolled_name(it, h) == Some("ntuple") => {
                     let ks: Option<Vec<Kind>> = args.iter().map(|a| kind(*a)).collect();
@@ -679,6 +852,10 @@ fn ad_ops(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                         },
                         _ => None,
                     },
+                    _ => None,
+                },
+                Op::NewStruct(tuar_vm::value::REF_DEF, xs) => match kind(inst.dst) {
+                    Some(Kind::Struct(def)) => Some(Op::NewStruct(def, xs.clone())),
                     _ => None,
                 },
                 Op::Len(a) if matches!(kind(*a), Some(Kind::Struct(_))) => Some(call(f, global("length")?, "length", vec![*a])),
@@ -1311,12 +1488,12 @@ pub fn apply_subst(f: &mut Func, subst: &HashMap<V, V>) {
     }
 }
 
-/// Block parameters holding a fixed-size array or a tuple (carried by a loop, or given by either
+/// Block parameters holding a fixed-size array, a tuple or a named tuple (carried by a loop, or given by either
 /// branch of an `if`) become one parameter per element, from which the block builds the value
 /// again: `scalar_replace` then reads the elements directly. Returns whether there were any.
 fn split_params(f: &mut Func, t: &Typed) -> bool {
     let parts = |v: V| match t.tys.get(v as usize) {
-        Some(Ty::K(k @ (Kind::SArr(_) | Kind::Tuple(_)))) => k.elts().filter(|e| !e.is_empty()).map(|e| (*k, e.len())),
+        Some(Ty::K(k @ (Kind::SArr(_) | Kind::Tuple(_) | Kind::NTuple(_)))) => k.elts().filter(|e| !e.is_empty()).map(|e| (*k, e.len())),
         _ => None,
     };
     let mut any = false;
@@ -1336,7 +1513,11 @@ fn split_params(f: &mut Func, t: &Typed) -> bool {
             };
             let xs: Vec<V> = (0..*n).map(|_| f.new_val(None)).collect();
             new.extend(&xs);
-            build.push(Inst::new(*p, if let Kind::SArr(id) = k { Op::MkFixed(*id, xs) } else { Op::MkTuple(xs) }, line));
+            build.push(Inst::new(*p, match k {
+                Kind::SArr(id) => Op::MkFixed(*id, xs),
+                Kind::NTuple(id) => Op::MkNamed(tuar_vm::tier::ntuple_parts(*id).0, xs),
+                _ => Op::MkTuple(xs),
+            }, line));
         }
         let blk = &mut f.blocks[b as usize];
         blk.params = new;

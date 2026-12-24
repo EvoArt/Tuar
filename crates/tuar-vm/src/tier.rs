@@ -449,6 +449,7 @@ pub enum AdField {
 /// AD's scalar replacement then turns the field reads into those parameters. A mutable struct's
 /// fields are read on each call.
 pub struct AdArgs {
+    mixed: bool,
     pub args: Vec<AdArg>,
     /// The values passed, and their kinds.
     pub values: Vec<Value>,
@@ -495,33 +496,39 @@ pub fn ad_kind(v: &Value) -> Option<Kind> {
     Kind::of(v).filter(|k| plain(*k))
 }
 
-/// Was derivative code with parameters of these kinds made for data passed by reference
-/// (`AdArgs`)?
-pub fn ad_by_ref(params: &[Kind]) -> bool {
-    params.iter().any(|k| holds_ref(*k))
-}
-
 /// Is `k` a kind that `ad_kind` never gives: a struct by reference or an integer matrix, or a
 /// tuple or closure with one?
-fn holds_ref(k: Kind) -> bool {
+pub fn holds_ref(k: Kind) -> bool {
     matches!(k, Kind::Rec(_) | Kind::MRef(_) | Kind::MatI | Kind::Arr3F | Kind::Arr3I) || k.elts().is_some_and(|es| es.iter().any(|e| holds_ref(*e)))
+}
+
+/// How derivative code is given its data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AdForm {
+    /// Structs field by field, read before the code runs: it cannot write to them.
+    #[default]
+    Fields,
+    /// Mutable structs and `Ref`s by reference (so that writes to them are made), the others
+    /// field by field.
+    Mixed,
+    /// All structs by reference, as compiled code takes them.
+    Refs,
 }
 
 impl AdArgs {
     /// `x` first, as it is; then the data. An empty error: a value compiled code cannot take.
-    pub fn of(args: &[Value], refs: bool) -> Result<AdArgs, String> {
-        Self::build(args, 1, refs)
+    pub fn of(args: &[Value], form: AdForm) -> Result<AdArgs, String> {
+        Self::build(args, 1, form)
     }
 
     /// Data only (the globals derivative code reads).
-    pub fn data(args: &[Value], refs: bool) -> Result<AdArgs, String> {
-        Self::build(args, 0, refs)
+    pub fn data(args: &[Value], form: AdForm) -> Result<AdArgs, String> {
+        Self::build(args, 0, form)
     }
 
-    // `refs`: structs in the data are passed by reference, as compiled code takes them, not
-    // field by field
-    fn build(args: &[Value], first_data: usize, refs: bool) -> Result<AdArgs, String> {
-        let mut a = AdArgs { args: Vec::new(), values: Vec::new(), kinds: Vec::new(), key: Vec::new(), layouts: std::collections::HashMap::new() };
+    fn build(args: &[Value], first_data: usize, form: AdForm) -> Result<AdArgs, String> {
+        let refs = form == AdForm::Refs;
+        let mut a = AdArgs { mixed: form == AdForm::Mixed, args: Vec::new(), values: Vec::new(), kinds: Vec::new(), key: Vec::new(), layouts: std::collections::HashMap::new() };
         for (i, v) in args.iter().enumerate() {
             if refs && i >= first_data {
                 let plain = if Kind::of(v).is_none() { plain_numbers(v) } else { None };
@@ -545,6 +552,7 @@ impl AdArgs {
             match (i >= first_data, a.field(v, 0)?) {
                 (true, AdField::Struct(def, fs)) => a.args.push(AdArg::Struct(def, fs)),
                 (true, AdField::Named(names, fs)) => a.args.push(AdArg::Named(names, fs)),
+                (true, AdField::Leaf(k)) if a.mixed => a.args.push(AdArg::Leaf(k)),
                 _ => return Err(String::new()),
             }
         }
@@ -568,16 +576,47 @@ impl AdArgs {
         }
         let plain = plain_numbers(v);
         let v = plain.as_ref().unwrap_or(v);
-        if let Some(k) = ad_kind(v) {
+        let by_ref = |k: &Kind| self.mixed && matches!(k, Kind::MRef(_) | Kind::Arr3F | Kind::Arr3I);
+        if let Some(k) = ad_kind(v).or_else(|| Kind::of(v).filter(by_ref)) {
             self.values.push(v.clone());
             self.kinds.push(k);
             self.key.push(k);
             return Ok(AdField::Leaf(k));
         }
+        if let Value::Cell(c) = v {
+            if depth > 8 {
+                return Err("data nested too deeply".into());
+            }
+            let at = self.key.len();
+            self.key.push(Kind::Nothing);
+            let (x, t) = (crate::value::cell_get(c), crate::value::cell_type(c));
+            let x = self.field(&x, depth + 1)?;
+            let t = Value::Type(Rc::new(t));
+            let kt = Kind::Const(const_id(&t));
+            self.values.push(t);
+            self.kinds.push(kt);
+            self.key.push(kt);
+            let dropped = vec![matches!(x, AdField::Dropped), false];
+            let ks = vec![if dropped[0] { Kind::Nothing } else { ad_field_kind(&x) }, kt];
+            let def = ref_ad_def(&ks).ok_or("too many types of `Ref`")?;
+            self.key[at] = Kind::Const(u32::MAX - def);
+            match self.layouts.get(&def) {
+                Some((k0, d0)) if *k0 != ks || *d0 != dropped => return Err("two values of one struct type with fields of different types".into()),
+                _ => {
+                    self.layouts.insert(def, (ks, dropped));
+                }
+            }
+            return Ok(AdField::Struct(def, vec![x, AdField::Leaf(kt)]));
+        }
         let st = match v {
             Value::Struct(s) => s.clone(),
             Value::MStruct(s) => Rc::new(StructVal { def: s.borrow().def, fields: s.borrow().fields.clone() }),
             _ => {
+                if let Some((ks, cols)) = tuple_columns(v) {
+                    let Some(i) = tuples_def(&ks) else { return Err("too many types of arrays of tuples".into()) };
+                    let Some(def) = TUPLE_DEFS.with(|r| r.borrow()[i]) else { return Err(format!("derivative code needs the global `_Tuples{}`", i + 1)) };
+                    return self.field(&Value::Struct(Rc::new(StructVal { def, fields: vec![cols] })), depth + 1);
+                }
                 if let Some((k, fields)) = ragged(v) {
                     // (the caller loads the named definition and tries again)
                     let Some(def) = RAGGED.with(|r| r.get())[k] else { return Err(format!("derivative code needs the global `{}`", RAGGED_NAMES[k])) };
@@ -615,6 +654,28 @@ impl AdArgs {
     }
 }
 
+/// Derivative code has one layout for each struct definition: the definition that stands for a
+/// `Ref` with a value of this kind and this type there. (`None`: all are taken.)
+pub fn ref_ad_def(kinds: &[Kind]) -> Option<u32> {
+    thread_local! {
+        static DEFS: std::cell::RefCell<Vec<Vec<Kind>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    DEFS.with(|d| {
+        let mut d = d.borrow_mut();
+        let i = d.iter().position(|k| k == kinds).unwrap_or_else(|| {
+            d.push(kinds.to_vec());
+            d.len() - 1
+        });
+        let def = REF_DEF + 1 + i as u32;
+        (def < REF_DEFS).then_some(def)
+    })
+}
+
+/// Is `def` one of `ref_ad_def`'s?
+pub fn is_ref_def(def: u32) -> bool {
+    def < REF_DEFS
+}
+
 /// The kind of a value given as data field by field (`AdArgs`).
 pub fn ad_field_kind(f: &AdField) -> Kind {
     match f {
@@ -646,6 +707,7 @@ pub fn clear_struct_layouts() {
     LAYOUTS.with(|l| l.borrow_mut().clear());
     AD_LAYOUTS.with(|l| l.borrow_mut().clear());
     RAGGED.with(|r| r.set([None; 4]));
+    TUPLE_DEFS.with(|t| *t.borrow_mut() = [None; N_TUPLES]);
 }
 
 thread_local! {
@@ -663,6 +725,71 @@ pub fn set_ragged(name: &str, def: u32) {
             r.set(x);
         });
     }
+}
+
+const N_TUPLES: usize = 12;
+
+thread_local! {
+    /// The structs `_Tuples1` ... (stdlib/autodiff.tuar), once loaded: each stands for the vectors
+    /// or matrices of one tuple type.
+    static TUPLE_DEFS: std::cell::RefCell<[Option<u32>; N_TUPLES]> = const { std::cell::RefCell::new([None; N_TUPLES]) };
+    static TUPLE_KINDS: std::cell::RefCell<Vec<Vec<Kind>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn set_tuples(name: &str, def: u32) {
+    if let Some(i) = name.strip_prefix("_Tuples").and_then(|n| n.parse::<usize>().ok()).filter(|i| (1..=N_TUPLES).contains(i)) {
+        TUPLE_DEFS.with(|t| t.borrow_mut()[i - 1] = Some(def));
+    }
+}
+
+fn tuples_def(ks: &[Kind]) -> Option<usize> {
+    TUPLE_KINDS.with(|t| {
+        let mut t = t.borrow_mut();
+        let i = t.iter().position(|k| k == ks).unwrap_or_else(|| {
+            t.push(ks.to_vec());
+            t.len() - 1
+        });
+        (i < N_TUPLES).then_some(i)
+    })
+}
+
+/// A vector or matrix of tuples of numbers, all of one type: the kinds of the columns, and the
+/// columns, an array of each element's values. (Integers in a matrix as Float64, as
+/// `plain_numbers`.)
+fn tuple_columns(v: &Value) -> Option<(Vec<Kind>, Value)> {
+    let Value::Arr(a) = v else { return None };
+    let ArrData::Any(rows) = &a.data else { return None };
+    let Value::Tuple(first) = rows.v.first()? else { return None };
+    let kinds = first.iter().map(|x| Kind::of(x).filter(|k| matches!(k, Kind::Int | Kind::Float | Kind::Bool))).collect::<Option<Vec<_>>>()?;
+    if a.dims.len() > 2 || kinds.is_empty() {
+        return None;
+    }
+    let mut cols: Vec<Vec<Value>> = kinds.iter().map(|_| Vec::with_capacity(rows.v.len())).collect();
+    for r in &rows.v {
+        let Value::Tuple(t) = r else { return None };
+        if t.len() != kinds.len() {
+            return None;
+        }
+        for ((x, k), c) in t.iter().zip(&kinds).zip(&mut cols) {
+            if Kind::of(x) != Some(*k) {
+                return None;
+            }
+            c.push(x.clone());
+        }
+    }
+    let cols: Vec<Value> = cols
+        .into_iter()
+        .map(|c| {
+            let c = Value::arr(Array::from_values(c, a.dims.clone()));
+            plain_numbers(&c).unwrap_or(c)
+        })
+        .collect();
+    Some((cols.iter().map(ad_kind).collect::<Option<Vec<_>>>()?, Value::tuple(cols)))
+}
+
+/// Is `v` an array of tuples that derivative code takes?
+pub fn is_tuples(v: &Value) -> bool {
+    tuple_columns(v).is_some()
 }
 
 /// Is `v` a vector of vectors of numbers of one type, or of matrices?
@@ -857,7 +984,7 @@ impl Kind {
             Value::Struct(st) if struct_layout(st.def).is_some() => Kind::Struct(st.def),
             // (structs of other structs and arrays, named tuples: worked out once per object,
             // while no write changes what it holds)
-            Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_) if MREF_DEPTH.with(|c| c.get()) == 0 => {
+            Value::Struct(_) | Value::MStruct(_) | Value::Cell(_) | Value::NamedTuple(_) if MREF_DEPTH.with(|c| c.get()) == 0 => {
                 thread_local! {
                     static CACHE: std::cell::RefCell<ObjCache<Option<Kind>>> = Default::default();
                 }
@@ -868,7 +995,7 @@ impl Kind {
                 CACHE.with(|c| c.borrow_mut().put(v, k));
                 return k;
             }
-            Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_) => return Kind::of_struct(v),
+            Value::Struct(_) | Value::MStruct(_) | Value::Cell(_) | Value::NamedTuple(_) => return Kind::of_struct(v),
             Value::Tuple(t) => tuple_kind(&t.iter().map(Kind::of).collect::<Option<Vec<_>>>()?),
             Value::Sym(_) => Kind::Const(const_id(v)),
             Value::SArr(a) if a.len() <= SARR_MAX => match &a.data {
@@ -888,7 +1015,7 @@ impl Kind {
     fn of_struct(v: &Value) -> Option<Kind> {
         Some(match v {
             Value::Struct(st) => rec_kind(st.def, &st.fields.iter().map(|x| Kind::of(x).unwrap_or(DROPPED)).collect::<Vec<_>>(), struct_type(st.def, &st.fields)),
-            Value::MStruct(m) => {
+            Value::MStruct(m) | Value::Cell(m) => {
                 let d = MREF_DEPTH.with(|c| c.get());
                 if d >= 3 {
                     return None;
@@ -897,7 +1024,7 @@ impl Kind {
                 let s = m.borrow();
                 let fs: Vec<Kind> = s.fields.iter().map(|x| Kind::of(x).unwrap_or(DROPPED)).collect();
                 MREF_DEPTH.with(|c| c.set(d));
-                mref_kind(s.def, &fs, struct_type(s.def, &s.fields))
+                mref_kind(s.def, &fs, type_of_simple(v))
             }
             Value::NamedTuple(nt) => ntuple_kind(&nt.0, &nt.1.iter().map(Kind::of).collect::<Option<Vec<_>>>()?),
             _ => return None,
@@ -997,6 +1124,16 @@ impl Kind {
                 Value::Type(t) => Type::TypeOf(Box::new((*t).clone())),
                 v => type_of_simple(&v),
             },
+            Kind::Struct(def) if is_ref_def(def) => {
+                let t = struct_ad_layout(def).and_then(|l| match l[1] {
+                    Kind::Const(t) => match const_value(t) {
+                        Value::Type(t) => Some((*t).clone()),
+                        _ => None,
+                    },
+                    _ => Some(l[0].jtype()),
+                });
+                Type::Param(crate::value::Gen::Ref, vec![t])
+            }
             Kind::Struct(def) => Type::Struct(def),
             Kind::Tuple(id) => Type::Tuple(Some(tuple_elts(id).iter().map(|k| k.jtype()).collect())),
             Kind::NTuple(_) => Type::NamedTuple,
@@ -1049,7 +1186,7 @@ impl Kind {
             }
             (Kind::Struct(_), Value::Struct(st)) => struct_words(st, words),
             (Kind::Rec(_), Value::Struct(st)) => words.push(Rc::as_ptr(st) as u64),
-            (Kind::MRef(_), Value::MStruct(m)) => words.push(Rc::as_ptr(m) as u64),
+            (Kind::MRef(_), Value::MStruct(m) | Value::Cell(m)) => words.push(Rc::as_ptr(m) as u64),
             (Kind::Tuple(id), Value::Tuple(t)) => {
                 for (k, x) in tuple_elts(id).iter().zip(t.iter()) {
                     k.push_words(x, words);
@@ -1107,13 +1244,14 @@ impl Kind {
                 };
                 Value::SArr(Rc::new(Array { dims: dims.to_vec(), data }))
             }
-            Kind::MRef(_) => {
+            Kind::MRef(id) => {
                 // (borrowed: always a new reference)
                 let p = w[0] as *const std::cell::RefCell<StructVal>;
                 // SAFETY: (caller) a live mutable struct pointer (an argument or pinned)
                 unsafe {
                     Rc::increment_strong_count(p);
-                    Value::MStruct(Rc::from_raw(p))
+                    let m = Rc::from_raw(p);
+                    if mref_parts(id).0 == REF_DEF { Value::Cell(m) } else { Value::MStruct(m) }
                 }
             }
             Kind::Rec(_) => {
@@ -1176,7 +1314,7 @@ pub fn pin(v: Value) {
         let mut p = p.borrow_mut();
         // (the same object read again and again in a loop)
         let same = |x: &Value| match (x, &v) {
-            (Value::MStruct(a), Value::MStruct(b)) => Rc::ptr_eq(a, b),
+            (Value::MStruct(a), Value::MStruct(b)) | (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
             (Value::Struct(a), Value::Struct(b)) => Rc::ptr_eq(a, b),
             _ => false,
         };
@@ -1205,6 +1343,8 @@ pub struct NativeEntry {
     pub inout: u64,
     /// Signature, e.g. `f(::Float64)` (profiler, logs).
     pub name: String,
+    /// Derivative code: how its data is passed.
+    pub form: std::cell::Cell<AdForm>,
 }
 
 /// Shared state between the interpreter and native code. `err` must stay the first field: native

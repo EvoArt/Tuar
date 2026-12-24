@@ -44,7 +44,7 @@ pub fn broadcast_kw(it: &mut Interp, f: &Value, op: Option<BinOp>, mut args: Vec
     }
     // `Ref(x)`: `x` itself for every element
     if args.iter().any(|a| matches!(a, Value::Cell(_))) {
-        let inner = |a: &Value| if let Value::Cell(c) = a { Some(c.v.borrow().clone()) } else { None };
+        let inner = |a: &Value| if let Value::Cell(c) = a { Some(crate::value::cell_get(c)) } else { None };
         if args.iter().all(|a| matches!(a, Value::Cell(_)) || shape_of(a).is_none()) {
             let mut plain: Vec<Value> = args.iter().map(|a| inner(a).unwrap_or_else(|| a.clone())).collect();
             return match (op, plain.len()) {

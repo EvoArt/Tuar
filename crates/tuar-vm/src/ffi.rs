@@ -591,7 +591,7 @@ impl WriteBack {
         }
         let at = |i: usize| unsafe { load(&self.ct, self.p.add(i * size)) };
         match v {
-            Value::Cell(c) => c.clone().set(it, at(0))?,
+            Value::Cell(c) => crate::dict::cell_set(it, &c.clone(), at(0))?,
             Value::MStruct(s) => {
                 if let Value::Struct(x) = at(0) {
                     s.borrow_mut().fields = x.fields.clone();
@@ -742,10 +742,10 @@ fn pointer_arg(it: &mut Interp, k: usize, t: &Type, v: &mut Value, sc: &mut Scra
     let no_c = |it: &Interp, m: String| it.err(format!("ccall: {m}"));
     match v {
         Value::Cell(c) if !is_cstring => {
-            let et = if to == Type::Nothing { c.t.clone() } else { to };
+            let et = if to == Type::Nothing { crate::value::cell_type(c) } else { to };
             let ct = pointee_ctype(it, &et).map_err(|m| no_c(it, m))?;
             let p = sc.alloc(ct.size());
-            let x = c.v.borrow().clone();
+            let x = crate::value::cell_get(c);
             if !matches!(x, Value::Undef) {
                 unsafe { store(it, &ct, &x, p, sc)? };
             }

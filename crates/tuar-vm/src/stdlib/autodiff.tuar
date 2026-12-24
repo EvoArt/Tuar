@@ -260,6 +260,12 @@ function _ad_reduce(f, v)
     end
     s
 end
+function _ad_reduce_init(f, v, s)
+    for i in 1:length(v)
+        s = f(s, v[i])
+    end
+    s
+end
 function _ad_accumulate(f, v)
     y = zeros(length(v))
     s = float(v[1])
@@ -315,3 +321,102 @@ struct _RaggedM
 end
 length(v::_RaggedM) = length(v.rows)
 getindex(v::_RaggedM, i::Int) = reshape(v.data[v.start[i]:v.start[i + 1] - 1], v.rows[i], v.rows[i] == 0 ? 0 : div(v.start[i + 1] - v.start[i], v.rows[i]))
+
+# A vector or matrix of tuples given as data (`tier::tuple_columns`): an array of each element's
+# values. One struct for each type of tuple in a program.
+struct _Tuples1
+    cols
+end
+length(v::_Tuples1) = length(v.cols[1])
+size(v::_Tuples1) = size(v.cols[1])
+size(v::_Tuples1, d::Int) = size(v.cols[1], d)
+getindex(v::_Tuples1, i::Int) = map(c -> c[i], v.cols)
+getindex(v::_Tuples1, i::Int, j::Int) = map(c -> c[i, j], v.cols)
+struct _Tuples2
+    cols
+end
+length(v::_Tuples2) = length(v.cols[1])
+size(v::_Tuples2) = size(v.cols[1])
+size(v::_Tuples2, d::Int) = size(v.cols[1], d)
+getindex(v::_Tuples2, i::Int) = map(c -> c[i], v.cols)
+getindex(v::_Tuples2, i::Int, j::Int) = map(c -> c[i, j], v.cols)
+struct _Tuples3
+    cols
+end
+length(v::_Tuples3) = length(v.cols[1])
+size(v::_Tuples3) = size(v.cols[1])
+size(v::_Tuples3, d::Int) = size(v.cols[1], d)
+getindex(v::_Tuples3, i::Int) = map(c -> c[i], v.cols)
+getindex(v::_Tuples3, i::Int, j::Int) = map(c -> c[i, j], v.cols)
+struct _Tuples4
+    cols
+end
+length(v::_Tuples4) = length(v.cols[1])
+size(v::_Tuples4) = size(v.cols[1])
+size(v::_Tuples4, d::Int) = size(v.cols[1], d)
+getindex(v::_Tuples4, i::Int) = map(c -> c[i], v.cols)
+getindex(v::_Tuples4, i::Int, j::Int) = map(c -> c[i, j], v.cols)
+struct _Tuples5
+    cols
+end
+length(v::_Tuples5) = length(v.cols[1])
+size(v::_Tuples5) = size(v.cols[1])
+size(v::_Tuples5, d::Int) = size(v.cols[1], d)
+getindex(v::_Tuples5, i::Int) = map(c -> c[i], v.cols)
+getindex(v::_Tuples5, i::Int, j::Int) = map(c -> c[i, j], v.cols)
+struct _Tuples6
+    cols
+end
+length(v::_Tuples6) = length(v.cols[1])
+size(v::_Tuples6) = size(v.cols[1])
+size(v::_Tuples6, d::Int) = size(v.cols[1], d)
+getindex(v::_Tuples6, i::Int) = map(c -> c[i], v.cols)
+getindex(v::_Tuples6, i::Int, j::Int) = map(c -> c[i, j], v.cols)
+struct _Tuples7
+    cols
+end
+length(v::_Tuples7) = length(v.cols[1])
+size(v::_Tuples7) = size(v.cols[1])
+size(v::_Tuples7, d::Int) = size(v.cols[1], d)
+getindex(v::_Tuples7, i::Int) = map(c -> c[i], v.cols)
+getindex(v::_Tuples7, i::Int, j::Int) = map(c -> c[i, j], v.cols)
+struct _Tuples8
+    cols
+end
+length(v::_Tuples8) = length(v.cols[1])
+size(v::_Tuples8) = size(v.cols[1])
+size(v::_Tuples8, d::Int) = size(v.cols[1], d)
+getindex(v::_Tuples8, i::Int) = map(c -> c[i], v.cols)
+getindex(v::_Tuples8, i::Int, j::Int) = map(c -> c[i, j], v.cols)
+struct _Tuples9
+    cols
+end
+length(v::_Tuples9) = length(v.cols[1])
+size(v::_Tuples9) = size(v.cols[1])
+size(v::_Tuples9, d::Int) = size(v.cols[1], d)
+getindex(v::_Tuples9, i::Int) = map(c -> c[i], v.cols)
+getindex(v::_Tuples9, i::Int, j::Int) = map(c -> c[i, j], v.cols)
+struct _Tuples10
+    cols
+end
+length(v::_Tuples10) = length(v.cols[1])
+size(v::_Tuples10) = size(v.cols[1])
+size(v::_Tuples10, d::Int) = size(v.cols[1], d)
+getindex(v::_Tuples10, i::Int) = map(c -> c[i], v.cols)
+getindex(v::_Tuples10, i::Int, j::Int) = map(c -> c[i, j], v.cols)
+struct _Tuples11
+    cols
+end
+length(v::_Tuples11) = length(v.cols[1])
+size(v::_Tuples11) = size(v.cols[1])
+size(v::_Tuples11, d::Int) = size(v.cols[1], d)
+getindex(v::_Tuples11, i::Int) = map(c -> c[i], v.cols)
+getindex(v::_Tuples11, i::Int, j::Int) = map(c -> c[i, j], v.cols)
+struct _Tuples12
+    cols
+end
+length(v::_Tuples12) = length(v.cols[1])
+size(v::_Tuples12) = size(v.cols[1])
+size(v::_Tuples12, d::Int) = size(v.cols[1], d)
+getindex(v::_Tuples12, i::Int) = map(c -> c[i], v.cols)
+getindex(v::_Tuples12, i::Int, j::Int) = map(c -> c[i, j], v.cols)

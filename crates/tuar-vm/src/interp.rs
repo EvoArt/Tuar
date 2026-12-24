@@ -284,6 +284,7 @@ impl Interp {
             finalizers: Default::default(),
         };
         crate::tier::clear_struct_layouts();
+        crate::value::define_refs(&mut it.types);
         crate::builtins::register(&mut it);
         for (names, k) in [(crate::builtins::LIFT_MISSING, 1), (crate::builtins::REDUCE_MISSING, 2)] {
             for n in names {
@@ -1045,6 +1046,9 @@ impl Interp {
         set_supertype(true, sid, supertype);
         if name.starts_with("_Ragged") {
             crate::tier::set_ragged(&name, sid);
+        }
+        if name.starts_with("_Tuples") {
+            crate::tier::set_tuples(&name, sid);
         }
         if let Some(t) = builtin_super {
             if let (Type::Array(..), Some(p)) = (&t, a[1].args().get(1).filter(|s| s.is_head("curly")).and_then(|s| s.args().get(1)).and_then(Expr::as_sym)) {
@@ -2925,7 +2929,7 @@ impl Interp {
             Value::Type(t) => crate::builtins::typed_vector(self, &t.clone(), iv),
             Value::Dict(d) => crate::dict::dict_get(self, d, &iv),
             Value::Cell(c) if iv.is_empty() => {
-                let v = c.v.borrow().clone();
+                let v = crate::value::cell_get(c);
                 if let Value::Undef = v {
                     return Err(self.err("UndefRefError: access to undefined reference"));
                 }
@@ -3083,6 +3087,14 @@ impl Interp {
     /// tuple of the field names on the way), as `SetPath` does them. Compiled code's nested
     /// assignments.
     pub(crate) fn mpath_set(&mut self, a: &[Value], field: bool) -> R {
+        // (`r[] = v` of a `Ref`)
+        if let ([Value::Cell(c), Value::Tuple(fs), Value::Sym(f), v], true) = (a, field)
+            && fs.is_empty()
+            && &**f == crate::value::REF_FIELD
+        {
+            crate::dict::cell_set(self, c, v.clone())?;
+            return Ok(Value::Nothing);
+        }
         let (root, fs) = match a {
             [r @ Value::MStruct(_), Value::Tuple(fs), ..] if a.len() >= 3 => (r, fs),
             _ => return Err(self.err("nested assignment into a value that is not a mutable struct")),
@@ -3249,12 +3261,14 @@ impl Interp {
                     }
                     Value::Cell(c) if idx.is_empty() => {
                         let c = c.clone();
-                        let m = movable(&c.v.borrow());
-                        let was = crate::value::shape(&c.v.borrow());
-                        let mut child = if m { c.v.replace(Value::Nothing) } else { c.v.borrow().clone() };
+                        let (was, mut child) = {
+                            let mut b = c.borrow_mut();
+                            let m = movable(&b.fields[0]);
+                            (crate::value::shape(&b.fields[0]), if m { std::mem::replace(&mut b.fields[0], Value::Nothing) } else { b.fields[0].clone() })
+                        };
                         let r = self.modify(&mut child, rest, act);
                         crate::value::note_write(was, &child);
-                        *c.v.borrow_mut() = child;
+                        c.borrow_mut().fields[0] = child;
                         return r;
                     }
                     _ => {}
@@ -3433,7 +3447,7 @@ impl Interp {
         match slot {
             Value::Struct(_) | Value::MStruct(_) if !broadcast => self.setindex_struct(slot, idx, v),
             Value::Dict(d) => crate::dict::dict_set(self, d, &idx, v),
-            Value::Cell(c) if idx.is_empty() => c.clone().set(self, v),
+            Value::Cell(c) if idx.is_empty() => crate::dict::cell_set(self, &c.clone(), v),
             _ => {
                 let idx = self.cartesian(slot, &idx).unwrap_or(idx);
                 crate::index::setindex(slot, &idx, v, broadcast).map_err(|m| self.err(m))
@@ -3852,7 +3866,7 @@ impl Interp {
                 Err(self.err(format!("setfield!: immutable struct of type {name} cannot be changed (use `mutable struct`, or build a new value)")))
             }
             Value::Cell(c) if &**field == "x" => {
-                c.set(self, v.clone())?;
+                crate::dict::cell_set(self, c, v.clone())?;
                 Ok(v)
             }
             other => {
@@ -4204,7 +4218,7 @@ impl Interp {
             }
             Value::Pair(p) if field == "first" => Ok(p.0.clone()),
             Value::Pair(p) if field == "second" => Ok(p.1.clone()),
-            Value::Cell(c) if field == "x" => Ok(c.v.borrow().clone()),
+            Value::Cell(c) if field == "x" => Ok(crate::value::cell_get(c)),
             Value::NamedTuple(nt) => match nt.0.iter().position(|f| &**f == field) {
                 Some(i) => Ok(nt.1[i].clone()),
                 None => Err(self.err(format!("type NamedTuple has no field {field}"))),

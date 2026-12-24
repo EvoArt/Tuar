@@ -187,7 +187,7 @@ fn collect_custom(it: &mut Interp, v: &Value, map: &mut std::collections::HashMa
             }
         }
         Value::Cell(c) => {
-            let x = c.v.borrow().clone();
+            let x = crate::value::cell_get(c);
             collect_custom(it, &x, map, false)?;
         }
         _ => {}
@@ -6429,6 +6429,9 @@ pub fn register(it: &mut Interp) {
         ("#matlit", b_matlit),
         ("#mpath_set", |it, a, _| it.mpath_set(a, false)),
         ("#mfield_set", |it, a, _| it.mpath_set(a, true)),
+        // (derivative code only: `ad::written_out`)
+        ("#splat", |it, _, _| Err(it.err("internal: #splat"))),
+        ("differentiating", |_, _, _| Ok(Value::Bool(false))),
         ("setindex", b_setindex_copy),
         ("push", b_push_copy),
         ("uppercase", b_uppercase),

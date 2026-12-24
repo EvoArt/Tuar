@@ -1,0 +1,18 @@
+splat true [0.5, 1.5] true
+splat 2 true [6.25, 7.5] true
+tuple true [1.5, 4.5] true
+closure true [1.5, 2.25] true
+all true [3.0, 0.0] true
+any true [1.5, 2.25] true
+map true [3.0, 4.5] true
+map named true [3.0, 3.0] true
+reduce true [3.5, 3.25] true
+reduce 2 true [2.0, 4.0] true
+tasks true [3.5, 3.5] true
+spans true [12.0, 3.0] true
+pairs true [4.25, 7.25] true
+stores true [22.0, 23.0] true
+[10.0, 20.0]
+steps true [6.375, 12.9375] true
+3
+false [2.0, 0.0]

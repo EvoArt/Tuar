@@ -400,6 +400,23 @@ impl<'a> Builder<'a> {
         if args.iter().any(|a| a.splat) {
             return bail("splatted arguments");
         }
+        self.emit_args_all(args)
+    }
+
+    /// `g(a, t...)` (`g`: `nothing` for the tuple of the arguments): written out by `ad::ad_ops`, once
+    /// it is known what `t` is. The name says which arguments are splatted.
+    fn emit_splat(&mut self, g: V, args: &[Arg]) -> IResult<Option<V>> {
+        let Some(mut xs) = self.emit_args_all(args)? else { return Ok(None) };
+        let name: String = args.iter().map(|a| if a.splat { '1' } else { '0' }).collect();
+        let Some(fid) = self.it.builtin_id("#splat") else { return bail("splatted arguments") };
+        xs.insert(0, g);
+        let site = self.ncalls;
+        self.ncalls += 1;
+        self.calls_user = true;
+        Ok(Some(self.push(Op::Call { f: Value::Func(fid), name: Rc::from(format!("#splat{name}")), args: xs, site, inout: false })))
+    }
+
+    fn emit_args_all(&mut self, args: &[Arg]) -> IResult<Option<Vec<V>>> {
         self.emit_all(&args.iter().map(|a| &a.node).collect::<Vec<_>>())
     }
 
@@ -435,7 +452,7 @@ impl<'a> Builder<'a> {
                     // a type passed as a value (`floor(Int, x)`); type bindings are constants
                     (v @ Value::Type(_), _) => self.lit(Lit::Const(tuar_vm::tier::const_id(v))),
                     // (derivative code takes a struct or named tuple field by field, `tuar_vm::tier::AdArgs`)
-                    (v, _) if self.globals.is_some() && (tuar_vm::tier::ad_kind(v).is_some() || matches!(v, Value::Range(_)) || matches!(v, Value::Arr(a) if a.dims.len() == 2 && matches!(a.data, tuar_vm::value::ArrData::I64(_) | tuar_vm::value::ArrData::Bool(_))) || matches!(v, Value::Struct(_) | Value::MStruct(_) | Value::NamedTuple(_)) || matches!(v, Value::Closure(_) | Value::Arr(_)) && tuar_vm::tier::Kind::of(v).is_some() || tuar_vm::tier::is_ragged(v)) => {
+                    (v, _) if self.globals.is_some() && (tuar_vm::tier::ad_kind(v).is_some() || matches!(v, Value::Range(_)) || matches!(v, Value::Arr(a) if a.dims.len() == 2 && matches!(a.data, tuar_vm::value::ArrData::I64(_) | tuar_vm::value::ArrData::Bool(_))) || matches!(v, Value::Struct(_) | Value::MStruct(_) | Value::Cell(_) | Value::NamedTuple(_)) || matches!(v, Value::Closure(_) | Value::Arr(_)) && tuar_vm::tier::Kind::of(v).is_some() || tuar_vm::tier::is_ragged(v) || tuar_vm::tier::is_tuples(v)) => {
                         let gs = self.globals.as_ref().unwrap();
                         match gs.iter().find(|(x, _)| *x == g as u32) {
                             Some((_, p)) => *p,
@@ -603,6 +620,17 @@ impl<'a> Builder<'a> {
                             return Ok(Some(self.call(g, xs, false)?));
                         }
                     }
+                    // `reduce(f, x; init)`
+                    if let (true, Some(Value::Func(fid)), [(k, init)], 2, true) = (self.ad, callee_value(self.it, f), &kw[..], args.len(), args.iter().all(|a| !a.splat)) {
+                        let func = &self.it.fns[fid as usize];
+                        if &**k == "init" && matches!(&*func.name, "reduce" | "foldl") && func.builtin.is_some() && plain(self.it, func) {
+                            let Some(mut xs) = self.emit_args(args)? else { return Ok(None) };
+                            let Some(v) = self.emit(init, true)? else { return Ok(None) };
+                            xs.push(v);
+                            let g = self.global_fn("_ad_reduce_init")?;
+                            return Ok(Some(self.call(g, xs, false)?));
+                        }
+                    }
                     // a function with one method for this number of arguments
                     if let (true, Some(Value::Func(fid)), true) = (self.ad, callee_value(self.it, f), args.iter().all(|a| !a.splat)) {
                         let names: Vec<Sym> = kw.iter().map(|k| k.0.clone()).collect();
@@ -639,6 +667,20 @@ impl<'a> Builder<'a> {
                     Some(fv) => self.ad_def(&fv, args)?.or(Some(fv)),
                     None => None,
                 };
+                if self.ad && args.iter().any(|a| a.splat) {
+                    let g = match &fv {
+                        Some(Value::Func(fid)) => self.lit(Lit::Func(*fid)),
+                        Some(v) => match self.constant(v) {
+                            Some(g) => g,
+                            None => return bail("splatted arguments"),
+                        },
+                        None => match self.emit(f, true)? {
+                            Some(g) => g,
+                            None => return Ok(None),
+                        },
+                    };
+                    return self.emit_splat(g, args);
+                }
                 let Some(fv) = fv else {
                     // a parameter, a closure, ...: what it calls follows from its kind
                     let Some(g) = self.emit(f, true)? else { return Ok(None) };
@@ -824,8 +866,18 @@ impl<'a> Builder<'a> {
             }
             Index(base, idx) => {
                 let Some(a) = self.emit(base, true)? else { return Ok(None) };
+                // `r[]` of a `Ref` (inference checks it is one)
+                if idx.is_empty() {
+                    return Ok(Some(self.push(Op::GetField(a, Rc::from(tuar_vm::value::REF_FIELD)))));
+                }
                 let Some(iv) = self.emit_all(&idx.iter().collect::<Vec<_>>())? else { return Ok(None) };
                 if self.unchecked.contains(&(n as *const Node)) { self.push(Op::Elt(a, iv)) } else { self.push(Op::Index(a, iv)) }
+            }
+            SetIndex { target: LValue::Global(g), idx, val, broadcast: false } if idx.is_empty() => {
+                let Some(v) = self.emit(val, true)? else { return Ok(None) };
+                let Some(r) = self.emit(&Global(*g), true)? else { return Ok(None) };
+                self.set_ref(r, v)?;
+                v
             }
             SetIndex { target, idx, val, broadcast } => {
                 let LValue::Local(s) = target else { return bail("indexed assignment to a global") };
@@ -845,6 +897,10 @@ impl<'a> Builder<'a> {
                 let Some(v) = self.emit(val, true)? else { return Ok(None) };
                 let Some(iv) = self.emit_all(&idx.iter().collect::<Vec<_>>())? else { return Ok(None) };
                 let a = self.read(*s, self.cur);
+                if iv.is_empty() {
+                    self.set_ref(a, v)?;
+                    return Ok(Some(v));
+                }
                 let a2 = if self.unchecked.contains(&(n as *const Node)) { self.push(Op::SetElt(a, iv, v)) } else { self.push(Op::SetIndex(a, iv, v)) };
                 self.write(*s, self.cur, a2);
                 v
@@ -892,6 +948,12 @@ impl<'a> Builder<'a> {
                     return Ok(Some(self.push(Op::BcastVal { f: g, args: xs, site })));
                 };
                 let Some(xs) = self.emit_all(&args.iter().collect::<Vec<_>>())? else { return Ok(None) };
+                // (tasks are their values here: `call`)
+                if let (true, Value::Func(fid), [x]) = (self.ad, &fv, &xs[..])
+                    && &*self.it.fns[*fid as usize].name == "fetch"
+                {
+                    return Ok(Some(*x));
+                }
                 // `.-x`, and `a .+ b .+ c` written as one call: the operators of two arguments
                 let name = match &fv {
                     Value::Func(fid) if op.is_none() && plain(self.it, &self.it.fns[*fid as usize]) => self.it.fns[*fid as usize].name.clone(),
@@ -913,6 +975,10 @@ impl<'a> Builder<'a> {
                     }
                     _ => self.push(Op::Bcast { f: fv, op: *op, args: xs }),
                 }
+            }
+            Tuple(args) if self.ad && args.iter().any(|a| a.splat) => {
+                let g = self.lit(Lit::Nothing);
+                return self.emit_splat(g, args);
             }
             Tuple(args) => {
                 let Some(xs) = self.emit_args(args)? else { return Ok(None) };
@@ -981,6 +1047,23 @@ impl<'a> Builder<'a> {
                     fields.push(Value::Sym(f.clone()));
                 }
                 let (name, v, mut rest) = match &**op {
+                    PathOp::Index { idx, val, broadcast: false } if idx.is_empty() => {
+                        let Some(v) = self.emit(val, true)? else { return Ok(None) };
+                        let mut r = match root {
+                            PathRoot::Var(LValue::Local(s)) => self.read(*s, self.cur),
+                            PathRoot::Value(n, _) => {
+                                let Some(r) = self.emit(n, true)? else { return Ok(None) };
+                                r
+                            }
+                            PathRoot::Var(LValue::Global(_)) => return bail("nested assignment into a global"),
+                        };
+                        for fld in &fields {
+                            let Value::Sym(fld) = fld else { unreachable!() };
+                            r = self.push(Op::GetField(r, fld.clone()));
+                        }
+                        self.set_ref(r, v)?;
+                        return Ok(Some(v));
+                    }
                     PathOp::Index { idx, val, broadcast: false } => {
                         let Some(v) = self.emit(val, true)? else { return Ok(None) };
                         let Some(iv) = self.emit_all(&idx.iter().collect::<Vec<_>>())? else { return Ok(None) };
@@ -1056,6 +1139,15 @@ impl<'a> Builder<'a> {
             }
             other => return bail(format!("unsupported construct {}", node_name(other))),
         }))
+    }
+
+    /// `r[] = v` of a `Ref`.
+    fn set_ref(&mut self, r: V, v: V) -> IResult<()> {
+        let f = self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Sym(Rc::from(tuar_vm::value::REF_FIELD)))));
+        let path = self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Tuple(Rc::new(Vec::new())))));
+        let Some(fid) = self.it.builtin_id("#mfield_set") else { return bail("field assignment") };
+        self.call(Value::Func(fid), vec![r, path, f, v], false)?;
+        Ok(())
     }
 
     /// May compiled code hold the value of global `g`, a function that is not constant?
@@ -1200,6 +1292,33 @@ impl<'a> Builder<'a> {
     }
 
     fn call(&mut self, fv: Value, args: Vec<V>, inout: bool) -> IResult<V> {
+        // (derivative code turns a `Ref` it makes into a variable, `ad::objects`)
+        // a task has run when it is made (base.tuar): here it is its value
+        if let (true, Value::Type(t), [x]) = (self.ad && !inout, &fv, &args[..])
+            && let Type::Struct(def) = &**t
+            && &*self.it.types.structs[*def as usize].name == "_DoneTask"
+        {
+            return Ok(*x);
+        }
+        if let (true, Value::Func(fid), [x]) = (self.ad && !inout, &fv, &args[..])
+            && &*self.it.fns[*fid as usize].name == "fetch"
+        {
+            return Ok(*x);
+        }
+        if let (true, Value::Func(fid), []) = (self.ad, &fv, &args[..])
+            && &*self.it.fns[*fid as usize].name == "differentiating"
+        {
+            return Ok(self.lit(Lit::Bool(true)));
+        }
+        if let (true, Value::Type(t), [x]) = (self.ad && !inout, &fv, &args[..])
+            && let Type::Param(tuar_vm::value::Gen::Ref, ps) = &**t
+        {
+            let t = match ps.first().cloned().flatten() {
+                Some(t) => self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Type(Rc::new(t))))),
+                None => self.lit(Lit::Nothing),
+            };
+            return Ok(self.push(Op::NewStruct(tuar_vm::value::REF_DEF, vec![*x, t])));
+        }
         let name: Sym = match &fv {
             Value::Func(fid) => {
                 let func = &self.it.fns[*fid as usize];
@@ -2756,7 +2875,7 @@ pub(crate) fn plain(it: &Interp, f: &tuar_vm::interp::Function) -> bool {
     f.methods.iter().all(|m| {
         m.sig.iter().any(|t| {
             let n = it.types.type_name(t);
-            n.starts_with("DataFrame") || n.starts_with("SparseMatrixCSC") || n.starts_with("_Ragged")
+            n.starts_with("DataFrame") || n.starts_with("SparseMatrixCSC") || n.starts_with("_Ragged") || n.starts_with("_Tuples")
         })
     })
 }
