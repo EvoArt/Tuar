@@ -64,6 +64,7 @@ fn derive_in(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &[K
         return bail(format!("cannot differentiate with respect to a {}", kx.name()));
     }
     let flat = flatten(jit, it, lam, closure, kinds)?;
+    check_data(it, &flat)?;
     let kinds = &flat.kinds[..];
     let ret = match flat.t.ret {
         Ty::K(k) => k,
@@ -335,6 +336,26 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         }
         f.compute_rpo();
     }
+}
+
+/// A value that depends on x stored in a struct's field would leave the derivative without a
+/// trace: an error.
+fn check_data(it: &Interp, flat: &Flat) -> IResult<()> {
+    let active = varied(&flat.f, &flat.t.tys, &[flat.f.blocks[0].params[0]]);
+    for &b in &flat.f.rpo {
+        for i in &flat.f.blocks[b as usize].insts {
+            let Op::Call { f: Value::Func(fid), args, .. } = &i.op else { continue };
+            let v = match &*it.fns[*fid as usize].name {
+                "#mfield_set" => args[3],
+                "#mpath_set" => args[2],
+                _ => continue,
+            };
+            if active[v as usize] {
+                return bail("a value that depends on x is stored in a field of a struct, which derivatives cannot follow");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Structs and named tuples passed as data (`tuar_vm::tier::AdArgs`) arrive field by field: each
@@ -1393,9 +1414,8 @@ pub fn is_arr(k: Option<Kind>) -> bool {
     matches!(k, Some(Kind::VecF | Kind::MatF))
 }
 
-/// Activity: `varied` values depend on the active parameters, `useful` ones influence the
-/// result. Only values that are both need derivative code.
-pub fn activity(f: &Func, tys: &[Ty], active_params: &[V]) -> Vec<bool> {
+/// The values that depend on the parameters `active_params` (and can carry a derivative).
+pub fn varied(f: &Func, tys: &[Ty], active_params: &[V]) -> Vec<bool> {
     let n = f.nvals as usize;
     let diff = |v: V| matches!(tys.get(v as usize), Some(Ty::K(k)) if diff_kind(*k));
     let mut varied = vec![false; n];
@@ -1425,6 +1445,15 @@ pub fn activity(f: &Func, tys: &[Ty], active_params: &[V]) -> Vec<bool> {
             break;
         }
     }
+    varied
+}
+
+/// Activity: `varied` values depend on the active parameters, `useful` ones influence the
+/// result. Only values that are both need derivative code.
+pub fn activity(f: &Func, tys: &[Ty], active_params: &[V]) -> Vec<bool> {
+    let n = f.nvals as usize;
+    let diff = |v: V| matches!(tys.get(v as usize), Some(Ty::K(k)) if diff_kind(*k));
+    let varied = varied(f, tys, active_params);
     let mut useful = vec![false; n];
     for &b in &f.rpo {
         if let Term::Ret(v, _) = f.term(b) {
