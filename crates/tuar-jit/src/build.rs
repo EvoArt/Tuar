@@ -1985,6 +1985,7 @@ impl<'a> Builder<'a> {
             nparams,
             rpo: Vec::new(),
             var,
+            inlined: Vec::new(),
             ncalls,
             updated: vec![false; nparams],
             calls_user,

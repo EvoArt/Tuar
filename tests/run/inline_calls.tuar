@@ -1,0 +1,151 @@
+# small functions called from compiled loops: values, copies, in-out arguments, struct fields
+
+# value semantics through helpers
+bump!(v, i) = (v[i] += 1.0; v)
+peek(v, i) = v[i]
+function keep_copy(n)
+    a = zeros(4)
+    b = a
+    for k in 1:n
+        b = copy(a)
+        bump!(a, mod1(k, 4))
+    end
+    round(sum(a) - sum(b); digits=6)
+end
+println(keep_copy(50))
+
+# several levels, with early returns
+clip(x, lo, hi) = x < lo ? lo : (x > hi ? hi : x)
+function step(x, k)
+    k == 3 && return x
+    y = clip(x + k, 0, 40)
+    y == 40 && return 0
+    y
+end
+walk(n) = (s = 0; for k in 1:n; s = step(s, mod(k, 5)); end; s)
+println(walk(101))
+
+# recursion next to inlining
+fact(n) = n <= 1 ? 1 : n * fact(n - 1)
+sumfact(n) = (s = 0; for k in 1:n; s += fact(mod(k, 6)); end; s)
+println(sumfact(60))
+
+# fields of a mutable struct: read again after they change, in a loop and through helpers
+mutable struct Counter
+    n::Int
+    w::Vector{Float64}
+    lim::Int
+end
+hit!(c) = (c.n += 1; nothing)
+full(c) = c.n >= c.lim
+function fill_up(c)
+    k = 0
+    while !full(c)
+        hit!(c)
+        k += 1
+        k > 1000 && break
+    end
+    k
+end
+c = Counter(0, zeros(3), 25)
+println(fill_up(c), " ", c.n)
+
+# the limit moves while the loop runs
+raise!(c) = (c.lim += 1; nothing)
+function chase(c, m)
+    k = 0
+    while c.n < c.lim
+        k < m && raise!(c)
+        hit!(c)
+        k += 1
+    end
+    k
+end
+c = Counter(0, zeros(3), 10)
+println(chase(c, 7), " ", c.lim)
+
+# a vector in a field, replaced between two reads
+swap!(c, v) = (c.w = v; nothing)
+function twice(c, n)
+    s = 0.0
+    for k in 1:n
+        s += c.w[1]
+        swap!(c, [c.w[1] + 1, 0.0, 0.0])
+        s += c.w[1]
+    end
+    s
+end
+c = Counter(0, [1.0, 0.0, 0.0], 0)
+println(twice(c, 20), " ", c.w)
+
+# elements of a vector in a field
+function spread!(c, n)
+    for k in 1:n
+        c.w[mod1(k, 3)] += k
+    end
+    nothing
+end
+c = Counter(0, zeros(3), 0)
+spread!(c, 30)
+println(c.w)
+
+# in-out call on a field, changed by the call and not
+scale!(v, a) = (for i in eachindex(v); v[i] *= a; end; v)
+look!(v, a) = (a > 0 || (v[1] = -1.0); v)
+function fields!(c, n)
+    s = 0.0
+    for k in 1:n
+        scale!(c.w, 2.0)
+        look!(c.w, k)
+        s += c.w[2]
+    end
+    s
+end
+c = Counter(0, [1.0, 2.0, 3.0], 0)
+println(fields!(c, 5), " ", c.w)
+
+# fill!, maximum, minimum
+function runs(n)
+    v = zeros(5)
+    m = zeros(Int, 2, 3)
+    s = 0.0
+    for k in 1:n
+        fill!(v, k)
+        v[2] = -k
+        fill!(m, k)
+        m[2, 1] = 100
+        s += maximum(v) + minimum(v) + maximum(m) - minimum(m)
+    end
+    s
+end
+println(runs(10))
+top(v, n) = (s = 0.0; for k in 1:n; s = maximum(v); end; s)
+low(v, n) = (s = 0.0; for k in 1:n; s = minimum(v); end; s)
+println(top([1.0, NaN, 3.0], 9), " ", low([NaN, 1.0], 9), " ", low([0.0, -0.0], 9), " ", top([-0.0, 0.0], 9))
+println(minimum([NaN, 1.0]), " ", maximum([NaN, 1.0]))
+
+# filling one of two names for an array
+function two_names(n)
+    a = [1.0, 2.0]
+    b = copy(a)
+    for k in 1:n
+        fill!(b, k)
+    end
+    a, b
+end
+println(two_names(4))
+
+# a matrix of integers made in a loop's function
+function counts(n)
+    m = zeros(Int, 2, 3)
+    o = ones(Int, 3, 2)
+    f = fill(7, 2, 2)
+    for k in 1:n
+        m[mod1(k, 2), mod1(k, 3)] += k
+        o[3, 2] += 1
+        f[1, 2] -= 1
+    end
+    m, o, f
+end
+println(counts(20))
+println(isless(-0.0, 0.0), " ", isless(0.0, -0.0), " ", maximum([-0.0, 0.0]), " ", minimum([0.0, -0.0]))

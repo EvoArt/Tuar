@@ -501,6 +501,17 @@ fn xoshiro_state(m: &StructVal) -> crate::rng::Xoshiro {
     crate::rng::Xoshiro { s: [w(0), w(1), w(2), w(3)] }
 }
 
+/// `rand(rng)`: the next Float64 in [0, 1) of the generator `m`.
+pub fn xoshiro_f64(m: &std::cell::RefCell<StructVal>) -> f64 {
+    let mut m = m.borrow_mut();
+    let mut st = xoshiro_state(&m);
+    let x = st.next_f64();
+    for (f, s) in m.fields.iter_mut().zip(st.s) {
+        *f = Value::Int(s as i64);
+    }
+    x
+}
+
 fn xoshiro_value(it: &Interp, r: &crate::rng::Xoshiro) -> Value {
     let def = struct_def(it, "Xoshiro");
     let fields = r.s.iter().map(|x| Value::Int(*x as i64)).collect();

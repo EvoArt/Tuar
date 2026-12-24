@@ -493,6 +493,7 @@ pub fn isless(it: &mut Interp, a: &Value, b: &Value) -> Result<bool, Ctrl> {
     }
     Ok(match (a, b) {
         (Value::Int(x), Value::Int(y)) => x < y,
+        (Value::Float(x), Value::Float(y)) => isless_f64(x, y).is_lt(),
         (Value::Missing, _) => false,
         (_, Value::Missing) => true,
         (Value::Pair(x), Value::Pair(y)) => isless(it, &x.0, &y.0)? || (crate::dict::isequal(&x.0, &y.0) && isless(it, &x.1, &y.1)?),
@@ -3898,7 +3899,7 @@ fn extreme(it: &mut Interp, a: &mut Vec<Value>, kw: Kw, name: &str, want_max: bo
         return Err(it.err(format!("ArgumentError: reducing over an empty collection is not allowed; consider supplying `init` to the reducer")));
     }
     let mut best = vals[0].clone();
-    for v in vals.iter().skip(1) {
+    for v in &vals {
         if let Some(x) = v.as_f64() {
             if x.is_nan() {
                 return Ok(v.clone());

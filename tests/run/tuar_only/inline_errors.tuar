@@ -1,0 +1,58 @@
+# an error in a small function called from compiled code: caught, with the caller's data intact
+pick(v, i) = v[i]
+deep(v, i) = pick(v, i + 1)
+function total(v, n)
+    s = 0.0
+    for i in 1:n
+        s += deep(v, i)
+    end
+    s
+end
+println(total([1.0, 2.0, 3.0], 2))
+for k in 1:3
+    try
+        total([1.0, 2.0, 3.0], 5)
+    catch e
+        println(e)
+    end
+end
+
+# an in-out argument keeps what was done before the error
+put!(v, i) = (v[i] = 9.0; v)
+function run!(v, n)
+    for i in 1:n
+        put!(v, i)
+    end
+    v
+end
+w = zeros(3)
+try
+    run!(w, 5)
+catch e
+    println(e)
+end
+println(w)
+
+try
+    s = 0.0
+    e = Float64[]
+    f(v) = maximum(v)
+    f(e)
+catch e
+    println(e)
+end
+
+# value semantics: a struct field's array and a copy of it held elsewhere
+mutable struct Box
+    w::Vector{Float64}
+    k::Int
+end
+function shared(b, n)
+    keep = b.w
+    for i in 1:n
+        b.w[1] += 1
+        b.k += 1
+    end
+    keep[1], b.w[1], b.k
+end
+println(shared(Box([1.0, 2.0], 0), 10))

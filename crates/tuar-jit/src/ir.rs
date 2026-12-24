@@ -287,7 +287,7 @@ pub struct Unwind {
 pub struct Inst {
     pub dst: V,
     pub op: Op,
-    /// Source line, for error messages and stack traces.
+    /// Source line, for error messages and stack traces (`inline::split_line`).
     pub line: u32,
     /// In-out functions: the value of the in-out argument (slot 0) at this instruction.
     pub x0: Option<V>,
@@ -383,6 +383,8 @@ pub struct Func {
     /// Other in-out parameters (bit k: parameter k; `Interp::inout_mask`): the caller takes back
     /// their final values too.
     pub inout_more: u64,
+    /// The calls inlined here (`inline.rs`): what the high bits of `Inst::line` refer to.
+    pub inlined: Vec<crate::inline::Inlined>,
     /// Unrolled loop bodies (candidates for SIMD code).
     pub unrolled: Vec<Unrolled>,
     /// Non-constant globals the function reads, passed as its last parameters (only when built

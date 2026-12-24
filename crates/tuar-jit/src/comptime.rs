@@ -923,7 +923,7 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
 }
 
 /// Which values are used.
-fn uses(f: &Func) -> Vec<bool> {
+pub fn uses(f: &Func) -> Vec<bool> {
     let mut used = vec![false; f.nvals as usize];
     for &b in &f.rpo {
         for i in &f.blocks[b as usize].insts {
