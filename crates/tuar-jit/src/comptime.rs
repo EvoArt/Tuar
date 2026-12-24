@@ -792,7 +792,13 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
                     out.push(i);
                 }
                 // (code not reached by inference)
-                Op::CallVal { f: g, .. } | Op::BcastVal { f: g, .. } if !fold && s.kind(g).is_none() => out.push(inst),
+                Op::CallVal { f: g, .. } | Op::BcastVal { f: g, .. } if !fold && (s.kind(g).is_none() || !t.reach.get(b as usize).copied().unwrap_or(true)) => out.push(inst),
+                // (inference is complete and gives the function no value: after a call that always
+                // raises, so this does not run)
+                Op::CallVal { f: g, .. } | Op::BcastVal { f: g, .. } if s.kind(g).is_none() => {
+                    s.f.blocks[b as usize].term = Some(Term::Unreachable);
+                    break;
+                }
                 // `(o::T)(x...)`: the call method (`#functor`), the object first
                 Op::CallVal { f: g, ref args, .. } if matches!(s.kind(g), Some(Kind::Struct(_))) => {
                     let Some(fv @ Value::Func(_)) = it.global_value("#functor").cloned() else { return bail("call of a struct that has no call method") };
@@ -973,7 +979,7 @@ impl Spec<'_> {
     fn callee(&self, g: V) -> IResult<Value> {
         match self.kind(g).and_then(tier::callable) {
             Some(v) => Ok(v),
-            None => bail("call of a value that is not a function"),
+            None => bail(format!("call of a value that is not a function ({})", self.kind(g).map_or("not known".to_string(), |k| k.name().to_string()))),
         }
     }
 

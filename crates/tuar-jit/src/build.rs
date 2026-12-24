@@ -32,6 +32,11 @@ pub fn build_varargs(it: &Interp, lam: &Lambda, nvar: usize) -> IResult<Func> {
     build_passing(it, lam, false, false, &[], &[], lam, Some(nvar))
 }
 
+/// `build_varargs` for a function called by derivative code.
+pub fn build_varargs_ad(it: &Interp, lam: &Lambda, nvar: usize) -> IResult<Func> {
+    build_passing(it, lam, false, true, &[], &[], lam, Some(nvar))
+}
+
 /// A closure's captured values are parameters after its own. `data`: build for derivative code
 /// (`ad`), which takes the non-constant globals the function reads as data arguments after those
 /// (`Func::globals`). Otherwise functions reading such globals are not compiled.

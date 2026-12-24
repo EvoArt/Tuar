@@ -1152,7 +1152,8 @@ impl<'a> Rev<'a> {
             blk.insts = pops;
             blk.insts.extend(rest);
         }
-        let mut f = self.g.finish();
+        let kinds = std::mem::take(&mut self.g.kinds);
+        let mut f = super::fold_adjoints(self.g.finish(), &|v| kinds.get(v as usize) == Some(&Some(Kind::Float)));
         prune_params(&mut f);
         f.updated = crate::build::updated_params(&f);
         Ok(f)

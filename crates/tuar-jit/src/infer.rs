@@ -321,7 +321,7 @@ pub fn resolve_call(it: &Interp, fv: &Value, args: &[Kind], inout: bool) -> IRes
             }
             return Ok(Target::User { fid: tuar_vm::tier::closure_fid(lam), m: 0 });
         }
-        _ => return bail("call of a value that is not a function"),
+        v => return bail(format!("call of a value of type {}", it.type_name_of(v))),
     };
     let func = &it.fns[fid as usize];
     if !func.methods.is_empty() {

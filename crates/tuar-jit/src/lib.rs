@@ -107,6 +107,10 @@ pub struct Jit {
     /// The arguments of the derivative being built, structs given field by field
     /// (`tuar_vm::tier::AdArgs`; `ad::flatten` rebuilds the structs).
     pub(crate) ad_args: Vec<tuar_vm::tier::AdArg>,
+    /// Building a derivative whose data structs are passed by reference (`AdArgs`).
+    pub(crate) ad_refs: bool,
+    /// The derivatives (lambda, mode) that need it.
+    ad_by_ref: std::collections::HashSet<(usize, AdMode)>,
     /// Per derivative's spec: the `AdArgs` key of the globals it reads.
     ad_gkeys: HashMap<usize, Vec<Kind>>,
     dump: bool,
@@ -189,6 +193,8 @@ impl Jit {
             log: std::env::var("TUAR_JIT_LOG").is_ok_and(|v| !v.is_empty() && v != "0"),
             ad_fusing: false,
             ad_args: Vec::new(),
+            ad_refs: false,
+            ad_by_ref: Default::default(),
             ad_gkeys: HashMap::new(),
             dump: std::env::var("TUAR_JIT_LOG").is_ok_and(|v| v == "ir"),
             inline: std::env::var("TUAR_JIT_INLINE").map_or(true, |v| v != "0"),
@@ -691,6 +697,7 @@ impl Jit {
             self.map.clear();
             self.ad_map.clear();
             self.ad_gkeys.clear();
+            self.ad_by_ref.clear();
             self.irs.clear();
             self.irs_var.clear();
             self.folded.clear();
@@ -699,9 +706,51 @@ impl Jit {
     }
 
     /// Derivative code (`ad`) of `lam` for `args`, compiled and cached like a specialisation.
+    /// Structs in the data go field by field, which lets the code use fields of any type it can
+    /// convert; where that does not work (two values of one type with fields of different kinds,
+    /// say) they go by reference, as to other compiled code.
     fn derive(&mut self, it: &mut Interp, lam: &Rc<Lambda>, closure: bool, mode: AdMode, args: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), String> {
+        let lkey = (Rc::as_ptr(lam) as usize, mode);
         self.check_epoch(it);
-        let a = match tuar_vm::tier::AdArgs::of(args) {
+        self.ad_refs = self.ad_by_ref.contains(&lkey);
+        if !self.ad_refs {
+            match self.derive_as(it, lam, closure, mode, args) {
+                // (a definition to load first: the caller does, and tries again)
+                Err(why) if !why.contains("global `") => {
+                    self.ad_refs = true;
+                    let r = self.derive_as(it, lam, closure, mode, args);
+                    self.ad_refs = false;
+                    return match r {
+                        Ok(r) if tuar_vm::tier::ad_by_ref(&r.0.params) => {
+                            self.ad_by_ref.insert(lkey);
+                            Ok(r)
+                        }
+                        Ok(_) => Err(why),
+                        Err(w) if w.contains("global `") => Err(w),
+                        Err(w) => {
+                            if self.log {
+                                eprintln!("[jit] derivative of {} with data by reference: {w}", lam.name);
+                            }
+                            // (the second form has no such limit, so its reason is the one to give)
+                            Err(if why.contains("two values of one struct type") { w } else { why })
+                        }
+                    };
+                }
+                r => return r,
+            }
+        }
+        let r = self.derive_as(it, lam, closure, mode, args);
+        self.ad_refs = false;
+        if r.is_err() {
+            self.ad_by_ref.remove(&lkey);
+        }
+        r
+    }
+
+    fn derive_as(&mut self, it: &mut Interp, lam: &Rc<Lambda>, closure: bool, mode: AdMode, args: &[Value]) -> Result<(Rc<NativeEntry>, Vec<u32>), String> {
+        self.check_epoch(it);
+        let refs = self.ad_refs;
+        let a = match tuar_vm::tier::AdArgs::of(args, refs) {
             Ok(a) => a,
             Err(why) if !why.is_empty() => return Err(why),
             Err(_) => {
@@ -721,7 +770,7 @@ impl Jit {
             let globals = s.ir.as_ref().map(|f| f.globals.clone()).unwrap_or_default();
             // the globals it reads must still have the kinds it was compiled for
             let gvals: Vec<Value> = globals.iter().map(|g| it.globals[*g as usize].clone()).collect();
-            let now = tuar_vm::tier::AdArgs::data(&gvals).ok().filter(|g| g.kinds.len() <= s.params.len() && self.ad_gkeys.get(&sid) == Some(&g.key));
+            let now = tuar_vm::tier::AdArgs::data(&gvals, refs).ok().filter(|g| g.kinds.len() <= s.params.len() && self.ad_gkeys.get(&sid) == Some(&g.key));
             if now.is_some_and(|g| g.kinds[..] == s.params[s.params.len() - g.kinds.len()..]) {
                 return match &s.state {
                     SpecState::Compiled => s.entry.clone().map(|e| (e, globals)).ok_or_else(|| "not compiled".to_string()),
@@ -754,7 +803,7 @@ impl Jit {
         let globals = f.globals.clone();
         let sid = self.specs.len();
         let gvals: Vec<Value> = globals.iter().map(|g| it.globals[*g as usize].clone()).collect();
-        if let Ok(g) = tuar_vm::tier::AdArgs::data(&gvals) {
+        if let Ok(g) = tuar_vm::tier::AdArgs::data(&gvals, refs) {
             self.ad_gkeys.insert(sid, g.key);
         }
         self.specs.push(Spec {
