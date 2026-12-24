@@ -251,6 +251,7 @@ const RT_NAMES: &[&str] = &[
     "_aemptym",
     "_accum",
     "_ensure",
+    "#ignore",
     "sign",
     "vec",
     "adjoint",
@@ -359,6 +360,7 @@ pub fn resolve_call(it: &Interp, fv: &Value, args: &[Kind], inout: bool) -> IRes
         ("eps", [Kind::Float]) => Intr::Eps,
         ("size" | "lastindex", [k, Kind::Int]) if k.is_array() => Intr::Size,
         ("float", [k]) if scalar(*k) => Intr::ToFloat,
+        ("identity", [k]) if scalar(*k) => Intr::Id,
         ("iseven", [Kind::Int]) => Intr::IsEven,
         ("isodd", [Kind::Int]) => Intr::IsOdd,
         (_, [Kind::Int, Kind::Int] | [Kind::Bool, Kind::Bool]) if BITS.iter().position(|b| *b == name).is_some_and(|b| args[0] == Kind::Int || !(3..6).contains(&b)) => {
@@ -393,6 +395,7 @@ pub fn resolve_call(it: &Interp, fv: &Value, args: &[Kind], inout: bool) -> IRes
             };
             return bail(format!("getfield of a {} ({field})", it.types.type_name(&k.jtype())));
         }
+        ("ignore_derivatives", _) => return bail("`ignore_derivatives(f)` in derivative code needs the type of the result: `ignore_derivatives(f)::Vector{Float64}`"),
         _ => return bail(format!("builtin {name}")),
     };
     Ok(Target::Intr(intr))
@@ -833,6 +836,13 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
     let k = match (name, ks) {
         // (a struct built in derivative code: `ad::objects`)
         ("#mpath_set" | "#mfield_set", [Struct(_), ..]) if jit.ad_fusing => Nothing,
+        ("#ignore", [Const(t), Func(_) | Closure(_)]) => match tuar_vm::tier::const_value(*t) {
+            Value::Type(t) => match result_kind(&t) {
+                Some(k) => k,
+                None => return bail(format!("ignore_derivatives(f)::{}: only numbers, arrays of numbers and `Nothing`", it.types.type_name(&t))),
+            },
+            _ => return bail("ignore_derivatives: not a type"),
+        },
         _ if inout != tuar_vm::lower::is_inout(name) => return bail(format!("in-out call of builtin {name}")),
         // Julia sums Bools with `+`, which gives an Int
         ("sum", [VecB]) => Int,
@@ -1095,6 +1105,23 @@ pub fn type_kind(t: &Type) -> Option<Kind> {
     })
 }
 
+/// The kind of a value of type `t`, a number or an array of numbers.
+fn result_kind(t: &Type) -> Option<Kind> {
+    type_kind(t).or_else(|| match t {
+        Type::Array(Some(e), Some(n)) => Some(match (&**e, n) {
+            (Type::Float64, 1) => Kind::VecF,
+            (Type::Float64, 2) => Kind::MatF,
+            (Type::Float64, 3) => Kind::Arr3F,
+            (Type::Int64, 1) => Kind::VecI,
+            (Type::Int64, 2) => Kind::MatI,
+            (Type::Int64, 3) => Kind::Arr3I,
+            (Type::Bool, 1) => Kind::VecB,
+            _ => return None,
+        }),
+        _ => None,
+    })
+}
+
 /// Is `iter` the call `eachindex(x)`? Returns the array node.
 pub fn eachindex_arg<'n>(it: &Interp, iter: &'n Node) -> Option<&'n Node> {
     if let Node::Call { f, args, kw, .. } = iter {
@@ -1257,6 +1284,8 @@ pub fn infer(it: &Interp, jit: &mut Jit, f: &Func, params: &[Kind]) -> IResult<T
                     // not known yet: neither side is reached (one may turn out never to be, and
                     // its code need not have types)
                     Ty::Bottom => continue,
+                    // (nor is `a && b` of a call that is still to be inlined)
+                    Ty::K(Kind::Bool) if jit.ad_fusing && t.cst[*c as usize] == Cst::Unk => continue,
                     Ty::K(Kind::Bool) => {
                         if let Cst::Lit(Lit::Bool(x)) = t.cst[*c as usize] {
                             skip = Some(x as usize);
@@ -1410,6 +1439,10 @@ fn call_ty(it: &Interp, jit: &mut Jit, fv: &Value, ks: Vec<Kind>, lits: &[Option
                     return Ok((Ty::Bottom, Cst::Unk));
                 }
                 return bail(format!("callee {}: {why}", sp.name));
+            }
+            // (there, a test waits for its body too, which may decide the branch: `differentiating`)
+            if jit.ad_fusing && sp.t.ret == Ty::K(Kind::Bool) && !matches!(sp.t.ret_cst, Cst::Lit(_)) {
+                return Ok((Ty::Bottom, Cst::Unk));
             }
             (sp.t.ret, if sp.t.ret == Ty::Bottom { Cst::Unk } else if sp.t.cst.is_empty() { Cst::Var } else { sp.t.ret_cst })
         }

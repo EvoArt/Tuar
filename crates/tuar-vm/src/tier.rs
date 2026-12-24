@@ -431,6 +431,8 @@ pub enum AdArg {
     Leaf(Kind),
     /// A struct: its fields in order.
     Struct(u32, Vec<AdField>),
+    /// A struct: its fields in order, then the struct itself, by reference (`AdForm::Whole`).
+    Whole(u32, Vec<AdField>),
     /// A named tuple: its names, and its elements in order.
     Named(Rc<[Sym]>, Vec<AdField>),
 }
@@ -511,6 +513,9 @@ pub enum AdForm {
     /// Mutable structs and `Ref`s by reference (so that writes to them are made), the others
     /// field by field.
     Mixed,
+    /// As `Mixed`, and each struct also whole, by reference: for `ignore_derivatives`, whose
+    /// function is called with the data as it is.
+    Whole,
     /// All structs by reference, as compiled code takes them.
     Refs,
 }
@@ -528,7 +533,7 @@ impl AdArgs {
 
     fn build(args: &[Value], first_data: usize, form: AdForm) -> Result<AdArgs, String> {
         let refs = form == AdForm::Refs;
-        let mut a = AdArgs { mixed: form == AdForm::Mixed, args: Vec::new(), values: Vec::new(), kinds: Vec::new(), key: Vec::new(), layouts: std::collections::HashMap::new() };
+        let mut a = AdArgs { mixed: matches!(form, AdForm::Mixed | AdForm::Whole), args: Vec::new(), values: Vec::new(), kinds: Vec::new(), key: Vec::new(), layouts: std::collections::HashMap::new() };
         for (i, v) in args.iter().enumerate() {
             if refs && i >= first_data {
                 let plain = if Kind::of(v).is_none() { plain_numbers(v) } else { None };
@@ -550,7 +555,15 @@ impl AdArgs {
                 continue;
             }
             match (i >= first_data, a.field(v, 0)?) {
-                (true, AdField::Struct(def, fs)) => a.args.push(AdArg::Struct(def, fs)),
+                (true, AdField::Struct(def, fs)) => match Kind::of(v).filter(|_| form == AdForm::Whole && matches!(v, Value::Struct(_))) {
+                    Some(k) => {
+                        a.values.push(v.clone());
+                        a.kinds.push(k);
+                        a.key.push(k);
+                        a.args.push(AdArg::Whole(def, fs));
+                    }
+                    None => a.args.push(AdArg::Struct(def, fs)),
+                },
                 (true, AdField::Named(names, fs)) => a.args.push(AdArg::Named(names, fs)),
                 (true, AdField::Leaf(k)) if a.mixed => a.args.push(AdArg::Leaf(k)),
                 _ => return Err(String::new()),

@@ -916,6 +916,13 @@ impl<'a> Builder<'a> {
                 self.write(*s, self.cur, a2);
                 a2
             }
+            TypeAssert(v, t, _) if self.ad && self.ignored(v).is_some() => {
+                let g = self.ignored(v).unwrap();
+                let Some(g) = self.emit(g, true)? else { return Ok(None) };
+                let ty = self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Type(Rc::new(t.clone())))));
+                let f = self.global_fn("#ignore")?;
+                self.call(f, vec![ty, g], false)?
+            }
             TypeAssert(v, t, _) => {
                 let Some(x) = self.emit(v, want)? else { return Ok(None) };
                 if crate::infer::type_kind(t).is_none() {
@@ -1667,6 +1674,13 @@ impl<'a> Builder<'a> {
             Some(g @ Value::Func(_)) => Ok(g.clone()),
             _ => bail(format!("derivative code needs the global `{name}`")),
         }
+    }
+
+    /// The `f` of a call `ignore_derivatives(f)`.
+    fn ignored<'n>(&self, n: &'n Node) -> Option<&'n Node> {
+        let Node::Call { f, args, kw, .. } = n else { return None };
+        let Some(Value::Func(fid)) = callee_value(self.it, f) else { return None };
+        (&*self.it.fns[fid as usize].name == "ignore_derivatives" && kw.is_empty() && args.len() == 1 && !args[0].splat).then(|| &args[0].node)
     }
 
     /// What derivative code calls instead of the built-in `f` (`AD_BUILD`), if anything.

@@ -6431,7 +6431,21 @@ pub fn register(it: &mut Interp) {
         ("#mfield_set", |it, a, _| it.mpath_set(a, true)),
         // (derivative code only: `ad::written_out`)
         ("#splat", |it, _, _| Err(it.err("internal: #splat"))),
-        ("differentiating", |_, _, _| Ok(Value::Bool(false))),
+        ("differentiating", |it, a, _| if a.len() > 1 { Err(no_method(it, "differentiating", a)) } else { Ok(Value::Bool(false)) }),
+        ("ignore_derivatives", |it, a, _| {
+            nargs(it, "ignore_derivatives", a, 1, 1)?;
+            let f = a[0].clone();
+            it.call_value(&f, &mut Vec::new(), &[])
+        }),
+        // `ignore_derivatives(f)::T` in derivative code: `#ignore(T, f)`
+        ("#ignore", |it, a, _| {
+            let (t, f) = (a[0].clone(), a[1].clone());
+            let r = it.call_value(&f, &mut Vec::new(), &[])?;
+            match &t {
+                Value::Type(t) if !it.types.isa(&r, t) => Err(it.err(format!("TypeError: in typeassert, expected {}, got a value of type {}", it.types.type_name(t), it.type_name_of(&r)))),
+                _ => Ok(r),
+            }
+        }),
         ("setindex", b_setindex_copy),
         ("push", b_push_copy),
         ("uppercase", b_uppercase),
