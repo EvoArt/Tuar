@@ -1,0 +1,44 @@
+# AdaptiveHMC: fixed-length HMC with NUTS's adaptation, alone and as a Gibbs block. Every posterior
+# here is known exactly.
+using PPL, Random
+
+near(a, b, tol) = abs(a - b) < tol
+avg(x) = sum(x) / length(x)
+sdev(x) = sqrt(sum(abs2, x .- avg(x)) / (length(x) - 1))
+
+# two strongly correlated parameters: a, b ~ N(0, 1), y ~ N(a + b, 0.1) seen once at y = 1
+@model function ridge(y)
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 1)
+    y ~ Normal(a + b, 0.1)
+end
+# posterior: mean 1/2.01 each; variance 1 - 1/2.01; covariance -1/2.01
+for spl in (AdaptiveHMC(0.8; n_leapfrog = 5, metric = :dense), AdaptiveHMC(0.8; n_leapfrog = 30, jitter = true), AdaptiveHMC(; n_leapfrog = 30, jitter = true, metric = :unit),
+            AdaptiveHMC(0.7; n_leapfrog = 30, jitter = true, adapt = :step_size))
+    chn = sample(Xoshiro(3), ridge(1.0), spl, 6000; n_adapts = 1000)
+    a = vec(chn[:a]); b = vec(chn[:b])
+    c = avg((a .- avg(a)) .* (b .- avg(b)))
+    println(near(avg(a), 1 / 2.01, 0.06), " ", near(sdev(a)^2, 1 - 1 / 2.01, 0.06), " ", near(c, -1 / 2.01, 0.06), " ",
+            maximum(chn[:n_steps]), " ", minimum(chn[:n_steps]) >= 1, " ", (spl.δ - 0.1 < avg(chn[:acceptance_rate]) < 1))
+end
+
+# as a Gibbs block, next to a conjugate kernel: x_i ~ N(m, s), s known; p ~ Beta, k successes
+@model function two(x, n, k)
+    m ~ Normal(0, 10)
+    p ~ Beta(1, 1)
+    x .~ Normal.(m, 2.0)
+    k ~ Binomial(n, p)
+end
+x = [1.0, 3.0, 2.0, 5.0, 4.0]
+v = 1 / (1 / 100 + 5 / 4)
+chn = sample(Xoshiro(5), two(x, 20, 6), Gibbs(:m => AdaptiveHMC(0.8; n_leapfrog = 4, metric = :dense), :p => ConjugateGibbs(c -> (6, 14), :p, :beta, (1.0, 1.0))), 5000; n_adapts = 500)
+println(size(chn), " ", chn.sampler)
+println(near(avg(chn[:m]), v * 15 / 4, 0.05), " ", near(sdev(vec(chn[:m])), sqrt(v), 0.05), " ", near(avg(chn[:p]), 7 / 22, 0.01))
+
+for f in (() -> AdaptiveHMC(1.5), () -> AdaptiveHMC(; n_leapfrog = 0), () -> AdaptiveHMC(; metric = :full), () -> AdaptiveHMC(; adapt = :none))
+    try
+        f()
+    catch e
+        println(e.msg)
+    end
+end

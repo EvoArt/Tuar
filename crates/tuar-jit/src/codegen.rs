@@ -1044,8 +1044,12 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let n = k.elts().map_or(0, |e| e.len()) as i64;
                 let i0 = self.b.ins().iadd_imm_s(i, -1);
                 let bad = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, i0, n);
-                let Kind::SArr(id) = *k else { unreachable!("a fixed-size array") };
-                let id = self.b.ins().iconst(types::I64, id as i64);
+                let id = match *k {
+                    Kind::SArr(id) => id as i64,
+                    // (a tuple: minus its length)
+                    _ => -n,
+                };
+                let id = self.b.ins().iconst(types::I64, id);
                 self.raise_if(bad, "jit_raise_fixed", &[id, i]);
                 vec![]
             }

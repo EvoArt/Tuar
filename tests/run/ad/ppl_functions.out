@@ -1,0 +1,16 @@
+ok   density
+ok   log joint
+ok   gradient
+ok   gradient, function drawn
+ok   predictions, function integrated out
+ok   predictions, function drawn
+ok   counts
+ok   BART: exact
+ok   BART: at new rows
+ok   BART: the prior
+ok   BART with groups
+[:s, :a, :f, :logjoint]
+the settings of `f ~ BART(X; ...)`, and X, must not depend on the model's parameters
+@model: `BART(X; ...)` has no setting `size`; it has mean, sd, trees, alpha, beta, min_leaf, bins
+Gibbs: BARTKernel() is the kernel for a parameter with a BART prior, and for no other: `f` has one
+Gibbs: BARTKernel() is the kernel for a parameter with a BART prior, and for no other: `a` has none

@@ -108,6 +108,53 @@ fn derive_in(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &[K
     Ok(out)
 }
 
+/// Adjoints start at 0 and most get one contribution, scaled by 1 for the result's: `0 + x`,
+/// `1 * x` and `-(-x)` are `x` (but for the sign of a zero).
+fn fold_adjoints(mut f: Func, float: &dyn Fn(V) -> bool) -> Func {
+    let mut lits: HashMap<V, f64> = HashMap::new();
+    let mut negs: HashMap<V, V> = HashMap::new();
+    let mut subst: HashMap<V, V> = HashMap::new();
+    f.compute_rpo();
+    for b in f.rpo.clone() {
+        f.blocks[b as usize].insts.retain_mut(|i| {
+            let res = |mut v: V| {
+                while let Some(w) = subst.get(&v) {
+                    v = *w;
+                }
+                v
+            };
+            let is = |v: V, x: f64| lits.get(&v) == Some(&x);
+            let to = match &i.op {
+                Op::Const(Lit::Float(x)) => {
+                    lits.insert(i.dst, *x);
+                    None
+                }
+                Op::Bin(BinOp::Add, a, b) if is(res(*a), 0.0) => Some(res(*b)),
+                Op::Bin(BinOp::Add | BinOp::Sub, a, b) if is(res(*b), 0.0) => Some(res(*a)),
+                Op::Bin(BinOp::Mul, a, b) if is(res(*a), 1.0) => Some(res(*b)),
+                Op::Bin(BinOp::Mul, a, b) if is(res(*b), 1.0) => Some(res(*a)),
+                Op::Neg(a) => {
+                    let a = res(*a);
+                    let n = negs.get(&a).copied();
+                    negs.insert(i.dst, a);
+                    n
+                }
+                _ => None,
+            };
+            // (`1.0 * n` of an integer is a conversion)
+            match to.filter(|v| float(*v)) {
+                Some(v) => {
+                    subst.insert(i.dst, v);
+                    false
+                }
+                None => true,
+            }
+        });
+    }
+    apply_subst(&mut f, &subst);
+    f
+}
+
 // ----------------------------------------------------------------------------- flattening
 
 /// Build `lam`'s SSA and inline every call of a user function, then scalar-replace structs and
@@ -128,7 +175,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
     let mut kinds = kinds.to_vec();
     // the globals it reads are parameters after the arguments (structs field by field)
     let gvals: Vec<Value> = f.globals.iter().map(|g| it.globals[*g as usize].clone()).collect();
-    let ga = match tuar_vm::tier::AdArgs::data(&gvals) {
+    let ga = match tuar_vm::tier::AdArgs::data(&gvals, jit.ad_refs) {
         Ok(ga) => ga,
         Err(why) => {
             let bad = f.globals.iter().find(|g| tuar_vm::tier::ad_kind(&it.globals[**g as usize]).is_none()).map_or(String::new(), |g| format!(" `{}`", it.global_names[*g as usize]));
@@ -148,7 +195,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
     }
     f.unrolled.clear();
     // (the functions passed, for those built for particular ones)
-    let mut cache: HashMap<(*const Lambda, Vec<Kind>), Rc<Func>> = HashMap::new();
+    let mut cache: HashMap<(*const Lambda, usize, Vec<Kind>), Rc<Func>> = HashMap::new();
     let mut inlined = 0;
     let mut rounds = 0;
     loop {
@@ -176,7 +223,10 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
                     returns && t.tys[i.dst as usize] == Ty::Bottom
                 }
                 Op::BcastVal { .. } | Op::Bcast { .. } => t.tys[i.dst as usize] == Ty::Bottom,
-                _ => false,
+                Op::Undef | Op::Bail(_) | Op::Check(..) | Op::TypeAssert(..) => false,
+                // any other operation whose operands are known but whose value is not yet (a field
+                // that is a call of `getproperty`, say)
+                op => t.tys[i.dst as usize] == Ty::Bottom && op.operands().iter().all(|v| t.tys.get(*v as usize).is_some_and(|k| *k != Ty::Bottom)),
             })
         });
         if let Some((nf, ..)) = crate::comptime::specialise(it, &f, &t, !pending)? {
@@ -262,12 +312,16 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             let clam = tuar_vm::tier::lambda_of(it, fid, m);
             let Op::Call { args: cargs, .. } = &f.blocks[b as usize].insts[k].op else { unreachable!() };
             let ks: Vec<Kind> = cargs.iter().map(|a| if let Some(Ty::K(k)) = t.tys.get(*a as usize) { *k } else { Kind::Nothing }).collect();
-            let key = (Rc::as_ptr(&clam), if build::passes_functions(&ks) { ks } else { Vec::new() });
+            // (the arguments in a vararg parameter: what is left after the others and the captures)
+            let nvar = if clam.vararg { ks.len().checked_sub(clam.nparams.max(1) - 1 + clam.capture_slots.len()) } else { None };
+            let key = (Rc::as_ptr(&clam), nvar.map_or(0, |n| n + 1), if build::passes_functions(&ks) { ks } else { Vec::new() });
             let g = match cache.get(&key) {
                 Some(g) => g.clone(),
                 None => {
-                    let g = build::build_for(it, &clam, false, true, &[]);
-                    let g = g.or_else(|e| if key.1.is_empty() { Err(e) } else { build::build_for(it, &clam, false, true, &key.1) });
+                    let g = match nvar {
+                        Some(n) => build::build_varargs_ad(it, &clam, n),
+                        None => build::build_for(it, &clam, false, true, &[]).or_else(|e| if key.2.is_empty() { Err(e) } else { build::build_for(it, &clam, false, true, &key.2) }),
+                    };
                     let g = Rc::new(g.map_err(|e| infer::Bail(format!("{}: {}", clam.name, e.0)))?);
                     cache.insert(key, g.clone());
                     g

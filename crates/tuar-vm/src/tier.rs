@@ -458,20 +458,44 @@ pub fn ad_kind(v: &Value) -> Option<Kind> {
     Kind::of(v).filter(|k| plain(*k))
 }
 
+/// Was derivative code with parameters of these kinds made for data passed by reference
+/// (`AdArgs`)?
+pub fn ad_by_ref(params: &[Kind]) -> bool {
+    params.iter().any(|k| holds_ref(*k))
+}
+
+/// Is `k` a kind that `ad_kind` never gives: a struct by reference or an integer matrix, or a
+/// tuple or closure with one?
+fn holds_ref(k: Kind) -> bool {
+    matches!(k, Kind::Rec(_) | Kind::MRef(_) | Kind::MatI) || k.elts().is_some_and(|es| es.iter().any(|e| holds_ref(*e)))
+}
+
 impl AdArgs {
     /// `x` first, as it is; then the data. An empty error: a value compiled code cannot take.
-    pub fn of(args: &[Value]) -> Result<AdArgs, String> {
-        Self::build(args, 1)
+    pub fn of(args: &[Value], refs: bool) -> Result<AdArgs, String> {
+        Self::build(args, 1, refs)
     }
 
     /// Data only (the globals derivative code reads).
-    pub fn data(args: &[Value]) -> Result<AdArgs, String> {
-        Self::build(args, 0)
+    pub fn data(args: &[Value], refs: bool) -> Result<AdArgs, String> {
+        Self::build(args, 0, refs)
     }
 
-    fn build(args: &[Value], first_data: usize) -> Result<AdArgs, String> {
+    // `refs`: structs in the data are passed by reference, as compiled code takes them, not
+    // field by field
+    fn build(args: &[Value], first_data: usize, refs: bool) -> Result<AdArgs, String> {
         let mut a = AdArgs { args: Vec::new(), values: Vec::new(), kinds: Vec::new(), key: Vec::new(), layouts: std::collections::HashMap::new() };
         for (i, v) in args.iter().enumerate() {
+            if refs && i >= first_data {
+                let plain = if Kind::of(v).is_none() { plain_numbers(v) } else { None };
+                let v = plain.as_ref().unwrap_or(v);
+                let k = Kind::of(v).ok_or(String::new())?;
+                a.args.push(AdArg::Leaf(k));
+                a.values.push(v.clone());
+                a.kinds.push(k);
+                a.key.push(k);
+                continue;
+            }
             let plain = if i >= first_data { plain_numbers(v) } else { None };
             let v = plain.as_ref().unwrap_or(v);
             if let (Some(k), false) = (ad_kind(v), i >= first_data && matches!(v, Value::NamedTuple(_))) {

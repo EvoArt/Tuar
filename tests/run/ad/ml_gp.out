@@ -1,0 +1,28 @@
+ok   kind 0 kernel 0
+ok   kind 0 kernel 1
+ok   kind 0 kernel 2
+ok   kind 0 kernel 3
+ok   kind 1 kernel 0
+ok   kind 1 kernel 1
+ok   kind 1 kernel 2
+ok   kind 1 kernel 3
+ok   kind 2 kernel 0
+ok   kind 2 kernel 1
+ok   kind 2 kernel 2
+ok   kind 2 kernel 3
+ok   derivatives of kernel 0
+ok   derivatives of kernel 1
+ok   derivatives of kernel 2
+ok   derivatives of kernel 3
+ok   numbers
+ok   predictions
+ok   draws
+ok   classes
+ok   three classes
+ok   counts
+ok   fixed
+ok   shap
+ArgumentError: GP: kernel must be :se, :matern52, :matern32 or :exponential, not :other
+ArgumentError: GP: lengthscale, sd and noise must be positive
+ArgumentError: GP: 2 length scales for 3 columns
+ArgumentError: fit: GP cannot predict quantiles. RandomForest, GradientBoosting, NeuralNet and KNN can

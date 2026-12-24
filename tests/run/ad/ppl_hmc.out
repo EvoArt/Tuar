@@ -1,0 +1,10 @@
+true true true 5.0 true true
+true true true 30.0 true true
+true true true 30.0 true true
+true true true 30.0 true true
+(5000, 1) Gibbs (m => AdaptiveHMC; p => ConjugateGibbs)
+true true true
+AdaptiveHMC: the target acceptance rate must be between 0 and 1, got 1.5
+AdaptiveHMC: n_leapfrog must be at least 1, got 0
+AdaptiveHMC: metric must be :diagonal, :dense or :unit, got :full
+AdaptiveHMC: adapt must be :full or :step_size, got :none

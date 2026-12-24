@@ -50,7 +50,7 @@ pub enum Check {
     StepNonzero,
     /// `DimensionMismatch` if the operand (a Bool: do a broadcast's lengths agree?) is false.
     BroadcastLen,
-    /// The bounds error of a fixed-size array of this kind if the operand (an Int) is no index of it.
+    /// The bounds error of a fixed-size array or tuple of this kind if the operand (an Int) is no index of it.
     FixedIndex(tuar_vm::tier::Kind),
     /// What a comprehension runs over is not a matrix (whose shape the result would have): decided
     /// when types are inferred, nothing at run time.
