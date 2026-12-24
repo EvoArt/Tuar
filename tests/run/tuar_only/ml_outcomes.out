@@ -1,0 +1,32 @@
+ok   boosting: weights and missing values, as xgboost
+ok   boosting: counts with an offset, as xgboost
+ok   the offset of new rows
+ok   boosting: survival, as xgboost
+ok   lasso: classes with weights, as glmnet
+ok   lasso: counts, as glmnet
+ok   lasso: survival, as glmnet
+ok   no penalty: coxph
+ok   survival curves: survfit
+ok   concordance
+ok   weights are repeats: DecisionTree
+ok   weights are repeats: ElasticNet
+ok   weights are repeats: Baseline
+ok   tree: rates
+ok   baseline: median
+ok   quantiles: RandomForest
+ok   quantiles: GradientBoosting
+ok   quantiles: NeuralNet
+ok   quantiles: KNN
+(240, 5) 65 65 false
+(175, 2) (240, 2)
+ok   missing values the training rows did not have
+180 60 true
+[48, 48, 48, 48, 48] true
+ok   grouped cross-validation
+ok   a column of groups or weights is not a predictor
+ok   SHAP values add up
+ArgumentError: fit: KNN cannot model survival times. RandomForest, GradientBoosting, NeuralNet and ElasticNet can
+ArgumentError: fit: ElasticNet cannot predict quantiles. RandomForest, GradientBoosting, NeuralNet and KNN can
+ArgumentError: fit: counts must not be negative, or all 0
+ArgumentError: fit: an offset is for counts, survival times and numbers, not for classes
+ArgumentError: the model was fitted with the offset column lx, which the new data do not have

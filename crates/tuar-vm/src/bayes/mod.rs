@@ -40,7 +40,7 @@ fn field<'a>(it: &Interp, nt: &'a Value, name: &str) -> Result<&'a Value, Ctrl> 
     Err(it.err(format!("_brm: the model spec has no field `{name}`")))
 }
 
-fn floats(it: &Interp, v: &Value, what: &str) -> Result<(Vec<f64>, Vec<usize>), Ctrl> {
+pub(crate) fn floats(it: &Interp, v: &Value, what: &str) -> Result<(Vec<f64>, Vec<usize>), Ctrl> {
     match v {
         Value::Arr(a) => match &a.data {
             ArrData::F64(d) => Ok((d.clone(), a.dims.clone())),
@@ -478,7 +478,7 @@ fn outside_domain(e: &Ctrl) -> bool {
 /// that does not exist and a function called outside its domain. Extreme parameters met in warm-up
 /// make covariances numerically singular and solutions of equations stray, and the step is
 /// rejected (Stan's rule). The first is kept in `rejected`, to report if no start works.
-fn density_caller<'a>(it: &'a mut Interp, f: &'a Value, d: usize, failure: &'a mut Option<Ctrl>, rejected: &'a mut Option<Ctrl>) -> impl FnMut(&[f64], &mut [f64]) -> f64 + 'a {
+pub(crate) fn density_caller<'a>(it: &'a mut Interp, f: &'a Value, d: usize, failure: &'a mut Option<Ctrl>, rejected: &'a mut Option<Ctrl>) -> impl FnMut(&[f64], &mut [f64]) -> f64 + 'a {
     move |x: &[f64], g: &mut [f64]| -> f64 {
         if failure.is_some() {
             return f64::NAN;

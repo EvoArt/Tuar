@@ -1,0 +1,95 @@
+# Conformal intervals, SHAP values, work done in parallel, and BART.
+# (The first line uses a model before anything else has loaded the library.)
+println(RandomForest(trees = 3) isa MLModel)
+check(what, ok) = println(ok ? "ok   " : "FAIL ", what)
+
+rng = Xoshiro(1)
+n = 1200
+x1 = randn(rng, n); x2 = rand(rng, n); g = [("a", "b", "c")[rand(rng, 1:3)] for i in 1:n]
+eta = 0.6 .* x1 .+ sin.(6 .* x2) .+ [s == "a" ? 0.5 : 0.0 for s in g]
+df = DataFrame(; x1, x2, g, y = eta .+ 0.3 .* randn(rng, n), cnt = [rand(rng, Poisson(exp(e))) for e in eta])
+tr, te = df[1:600, :], df[601:n, :]
+
+# ---- conformal
+for m in [RandomForest(trees = 50), GradientBoosting(rounds = 40)], level in (0.8, 0.95)
+    c = tr |> fit(Conformal(m), y ~ x1 + x2 + g; rng = Xoshiro(1))
+    p = predict(c, te; interval = :prediction, level = level)
+    check("intervals $(nameof(typeof(m))) $level", abs(mean((te.y .>= p.lower) .& (te.y .<= p.upper)) - level) < 0.06)
+    s = tr |> fit(Conformal(m), g ~ x1 + x2 + y; rng = Xoshiro(1))
+    sets = predict(s, te; type = :set, level = level)
+    # (at least the level: more where scores tie, as shares of a forest's votes do)
+    check("sets $(nameof(typeof(m))) $level", level - 0.04 < mean([a in s for (a, s) in zip(te.g, sets)]) < level + 0.12)
+end
+c = tr |> fit(Conformal(GradientBoosting(rounds = 40)), cnt ~ x1 + x2 + g; rng = Xoshiro(1), outcome = :counts)
+p = predict(c, te; interval = :prediction)
+check("intervals for counts", abs(mean((te.cnt .>= p.lower) .& (te.cnt .<= p.upper)) - 0.95) < 0.04 && minimum(p.lower) >= 0)
+
+# ---- SHAP values add up to the prediction, whatever the model
+for m in [DecisionTree(), RandomForest(trees = 20), GradientBoosting(rounds = 20), Lasso(), KNN(10), NeuralNet(epochs = 5), BART(trees = 20, draws = 20, warmup = 20)]
+    a = tr |> fit(m, y ~ x1 + x2 + g; rng = Xoshiro(1))
+    s = shap(a, te[1:20, :]; rng = Xoshiro(2))
+    check("shap $(nameof(typeof(m)))", maximum(abs.(vec(sum(s.values; dims = 2)) .+ s.base .- predict(a, te[1:20, :]))) < 1e-8)
+end
+# exact: against every order of the features, for a linear model with known answers
+a = tr |> fit(Ridge(lambda = 1e-10), y ~ x1 + x2)
+s = shap(a, te[1:20, :])
+check("shap of a linear model", maximum(abs.(s.values[:, 1] .- coef(a)[2] .* (te.x1[1:20] .- mean(tr.x1)))) < 1e-8)
+
+# ---- the same results one after the other
+check("parallel", (r = _parallel(_km_seed, [(randn(Xoshiro(k), 2, 30), 3) for k in 1:4], (rand(Xoshiro(9), 3),)); r === nothing || [r[k] == _km_seed(randn(Xoshiro(k), 2, 30), 3, rand(Xoshiro(9), 3)) for k in 1:4] == [true, true, true, true]))
+
+# ---- BART: one column of three values and one tree, against the sum over all five trees
+run(X, y, g; tau, sigma, kind = 0, offset = Float64[]) = _bart((; X, y, w = Float64[], offset, kind, trees = 1, draws = 30000, warmup = 1000, chains = 4, alpha = 0.95, beta = 2.0, tau, min_leaf = 1, bins = 100, nu = 1e12, lambda = sigma^2, sigma, general = g, seed = 5))
+x = repeat([1.0, 2.0, 3.0], inner = 4)
+y = [0.1, 0.4, -0.2, 0.3, 0.9, 1.2, 0.5, 0.8, 1.0, 0.7, 1.6, 1.1] .- 0.7
+sig = 0.6; tau = 0.8
+ml(rows) = (a = length(rows) / sig^2; b = sum(y[rows]) / sig^2; 0.5 * (b^2 / (a + 1 / tau^2) - log((a + 1 / tau^2) * tau^2)))
+A, B, C = 1:4, 5:8, 9:12
+s0, s1 = 0.95, 0.95 / 4
+lp = [log(1 - s0) + ml(1:12), log(s0 / 2 * (1 - s1)) + ml(A) + ml(5:12), log(s0 * s1) + ml(A) + ml(B) + ml(C), log(s0 / 2 * (1 - s1)) + ml(1:8) + ml(C)]
+p = exp.(lp .- maximum(lp)); p = p ./ sum(p)
+exact = [p[1], p[2] + p[4], p[3]]
+leaves(T) = (r = [T.roots; length(T.feat)]; [div(r[i + 1] - r[i] + 1, 2) for i in 1:length(T.roots)])
+for g in (0, 1)
+    s = leaves(_Trees(1, run(reshape(x, 12, 1), y, g; tau = tau, sigma = sig)[1]))
+    check("BART: trees of each size, sampler $g", maximum(abs.([mean(s .== k) for k in 1:3] .- exact)) < 0.012)
+end
+# probit and counts, two groups: against quadrature
+z = [0.0, 0, 0, 1, 0, 0, 1, 1, 1, 0, 1, 1]
+x = repeat([1.0, 2.0], inner = 6)
+grid = -8:0.002:8
+for (kind, off, y, ll) in [(1, 0.2, z, (y, e) -> log(normcdf(y == 1 ? e : -e))), (2, 0.5, z .* 3, (y, e) -> y * e - exp(e))]
+    lik(rows) = [sum([ll(v, 0.0 + off + m) for v in y[rows]]) - 0.5 * m^2 / tau^2 for m in grid]
+    w = [exp.(lik(r)) for r in (1:12, 1:6, 7:12)]
+    Z = [sum(v) * 0.002 / (tau * sqrt(2pi)) for v in w]
+    m = [sum(v .* grid) / sum(v) for v in w]
+    one, two = 0.05 * Z[1], 0.95 * Z[2] * Z[3]
+    r = run(reshape(x, 12, 1), y, 0; tau = tau, sigma = 1.0, kind = kind, offset = fill(off, 12))
+    T = _Trees(1, r[1])
+    F = _trees_predict(T, reshape([1.0, 2.0], 2, 1), 120000)
+    check("BART: kind $kind", abs(mean(leaves(T) .== 1) - one / (one + two)) < 0.01 &&
+        maximum(abs.(vec(sum(F; dims = 2)) ./ 120000 .- (one * m[1] .+ two .* m[2:3]) ./ (one + two))) < 0.015)
+end
+b = tr |> fit(BART(trees = 50), y ~ x1 + x2 + g; rng = Xoshiro(1))
+q = predict(b, te; interval = :prediction)
+check("BART: new observations", abs(mean((te.y .>= q.lower) .& (te.y .<= q.upper)) - 0.95) < 0.04)
+q = predict(b, te; interval = :confidence, level = 0.9)
+check("BART: the mean", mean((eta[601:n] .>= q.lower) .& (eta[601:n] .<= q.upper)) > 0.85 && rmse(q.prediction, eta[601:n]) < 0.15)
+D = predict(b, te; type = :draws)
+check("BART: draws", size(D) == (600, 1000) && maximum(abs.(vec(sum(D; dims = 2)) ./ 1000 .- predict(b, te))) < 1e-10)
+b = tr |> fit(BART(trees = 50), cnt ~ x1 + x2 + g; rng = Xoshiro(1), outcome = :counts)
+check("BART: counts", rmse(log.(predict(b, te)), eta[601:n]) < 0.3)
+b = tr |> fit(BART(trees = 30, draws = 100, warmup = 100), g ~ x1 + x2 + y; rng = Xoshiro(1))
+P = predict(b, te; type = :prob)
+check("BART: classes", size(P) == (600, 3) && maximum(abs.(vec(sum(P; dims = 2)) .- 1)) < 1e-12)
+miss = copy(tr); miss.x2 = [i % 7 == 0 ? missing : v for (i, v) in enumerate(tr.x2)]
+b = miss |> fit(BART(trees = 30, draws = 100, warmup = 100), y ~ x1 + x2 + g; rng = Xoshiro(1))
+check("BART: missing values", rmse(predict(b, te), te.y) < 0.6)
+for f in [() -> tr |> fit(BART(), y ~ x1; outcome = Quantile(0.5)), () -> predict(b, te; type = :set), () -> predict(tr |> fit(Lasso(), y ~ x1), te; interval = :prediction)]
+    try
+        f()
+        println("FAIL no error")
+    catch e
+        println(sprint(showerror, e))
+    end
+end

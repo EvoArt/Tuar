@@ -1,0 +1,83 @@
+# Outcomes, weights, offsets, missing predictors and groups in the machine learning library. The
+# reference values are from R: xgboost 3.4 (tree_method = "exact"), glmnet 5.0 and survival.
+check(name, ok) = println(ok ? "ok   " : "FAIL ", name)
+near(a, b, tol = 1e-5) = maximum(abs.(a .- b)) < tol
+n = 240
+i = 1:n
+h(a, b, m) = [(k * a + b) % m for k in 1:n]
+x1 = h(37, 11, 101) ./ 50 .- 1
+x2 = h(53, 7, 97) ./ 20
+x3 = Float64.(h(29, 3, 7))
+e = x1 .+ ifelse.(x2 .> 2.4, 0.8, 0.0) .- 0.1 .* x3
+y = e .+ (h(71, 5, 89) ./ 89 .- 0.5)
+w = 1.0 .+ h(13, 0, 3)
+ex = 1.0 .+ h(17, 2, 5)
+cnt = floor.(ex .* exp.(e .* 0.7) .* (0.3 .+ 1.4 .* h(43, 1, 83) ./ 83))
+tm = (1 .+ h(61, 9, 239)) .* exp.(-e) ./ 50 .+ i .* 1e-7
+ev = h(19, 4, 4) .> 0
+lost = (h(23, 1, 5) .== 0) .| ((y .> 0.9) .& (h(31, 2, 2) .== 0))
+df = DataFrame(; x1, x2, x3, y, w, cnt, tm, ev, lx = log.(ex), m1 = [lost[k] ? missing : x1[k] for k in 1:n], pos = y .> 0, id = h(1, 0, 40), g3 = ["a", "b", "c"][h(11, 1, 3) .+ 1])
+at = [1, 50, 100, 150, 200]
+
+boost(; kw...) = GradientBoosting(; rounds = 10, learning_rate = 0.3, max_depth = 3, bins = 1000, kw...)
+check("boosting: weights and missing values, as xgboost", near(predict(df |> fit(boost(), y ~ m1 + x2 + x3; weights = :w))[at], [0.5005521, -0.3707863, 0.5005521, -1.2490441, -0.1853421]))
+m = df |> fit(boost(), cnt ~ m1 + x2 + x3; outcome = Poisson(), offset = :lx)
+check("boosting: counts with an offset, as xgboost", near(log.(predict(m)[at]), [1.7263069, 0.7987906, 1.3547392, 0.2860712, 0.5337164]))
+check("the offset of new rows", predict(m, df) == predict(m) && near(predict(m, df; offset = 0) .* ex, predict(m), 1e-9))
+m = df |> fit(boost(), Surv(tm, ev) ~ m1 + x2 + x3)
+check("boosting: survival, as xgboost", near(predict(m)[at], [1.11457753, -0.35927606, 0.62836385, -1.05922031, -0.09424048]))
+
+check("lasso: classes with weights, as glmnet", near(coef(df |> fit(Lasso(lambda = 0.02), pos ~ x1 + x2 + x3; weights = :w)), [-0.92279882, 3.95732854, 0.76870517, -0.25083371]))
+check("lasso: counts, as glmnet", near(coef(df |> fit(Lasso(lambda = 0.02), cnt ~ x1 + x2 + x3; weights = :w, offset = :lx, outcome = Poisson())), [-0.407325872, 0.837974123, 0.186566571, -0.058850246]))
+check("lasso: survival, as glmnet", near(coef(df |> fit(Lasso(lambda = 0.02), Surv(tm, ev) ~ x1 + x2 + x3; weights = :w))[2:end], [1.71111736, 0.45742558, -0.16489243]))
+m = df |> fit(Lasso(lambda = 0), Surv(tm, ev) ~ x1 + x2 + x3)
+check("no penalty: coxph", near(coef(m)[2:end], [1.87688299, 0.48573048, -0.17303377]))
+check("survival curves: survfit", near(predict(m, DataFrame(x1 = [0.0, 1.0], x2 = [1.0, 1.0], x3 = [2.0, 2.0]); type = :survival, times = [1, 3]), [0.9102327 0.5743809; 0.54092685 0.02671943]))
+check("concordance", near(concordance(x1, tm, ev), 0.70282392))
+
+# a row of weight 2 is two rows
+twice = df[[k for k in 1:n for r in 1:Int(w[k])], :]
+for (model, tol) in ((DecisionTree(min_leaf = 1, max_depth = 4), 1e-9), (Lasso(lambda = 0.02), 1e-6), (Baseline(), 1e-9))
+    a = df |> fit(model, y ~ x1 + x2 + x3; weights = :w)
+    b = twice |> fit(model, y ~ x1 + x2 + x3)
+    check("weights are repeats: $(nameof(typeof(model)))", near(predict(a, df), predict(b, df), tol))
+end
+
+# counts and quantiles
+m = df |> fit(DecisionTree(max_depth = 1, min_gain = 0), cnt ~ x1; outcome = Poisson(), offset = :lx)
+left = x1 .<= m.state.trees.thr[1]
+rate(k) = (sum(cnt[k]) + 1) / (sum(ex[k]) + sum(ex) / sum(cnt))
+check("tree: rates", near(predict(m, df; offset = 0), [q ? rate(left) : rate(.!left) for q in left], 1e-9))
+half(y) = (s = sort(y); k = length(s) ÷ 2; isodd(length(s)) ? s[k + 1] : (s[k] + s[k + 1]) / 2)
+check("baseline: median", near(predict(df |> fit(Baseline(), y ~ x1; outcome = Quantile(0.5)))[1], half(y), 1e-9))
+for model in (RandomForest(trees = 100), GradientBoosting(rounds = 50), NeuralNet(epochs = 100), KNN(20))
+    q = [mean(y[2:2:n] .<= predict(df[1:2:n, :] |> fit(model, y ~ x1 + x2 + x3; outcome = Quantile(t), rng = Xoshiro(1)), df[2:2:n, :])) for t in (0.2, 0.8)]
+    check("quantiles: $(nameof(typeof(model)))", 0.05 < q[1] < 0.4 && 0.6 < q[2] < 0.95)
+end
+
+# rows with missing predictors
+m = df |> fit(RandomForest(trees = 50), y ~ m1 + x2 + g3; rng = Xoshiro(1))
+println(size(m.X), " ", count(isnan, m.X), " ", count(lost), " ", any(isnan, predict(m, df)))
+println(size((df |> fit(KNN(), y ~ m1 + x2)).X), " ", size((df |> fit(Baseline(), y ~ m1 + x2)).X))
+check("missing values the training rows did not have", !any(isnan, predict(df |> fit(DecisionTree(), y ~ x1 + x2), DataFrame(x1 = [missing, 0.5], x2 = [1.0, missing]))))
+
+# groups stay together
+a, b = df |> train_test_split(groups = :id, test = 0.25, rng = Xoshiro(1))
+println(nrow(a), " ", nrow(b), " ", isempty(intersect(a.id, b.id)))
+f = _ml_folds(y, 0, 5, Xoshiro(1), _ml_groupcodes(df.id))
+println([count(==(k), f) for k in 1:5], " ", all(length(unique(f[df.id .== g])) == 1 for g in unique(df.id)))
+cv = df |> crossval(DecisionTree(), y ~ x1 + x2; groups = :id, folds = 5, rng = Xoshiro(1))
+check("grouped cross-validation", 0 < DataFrame(cv).rmse[1] < 1)
+check("a column of groups or weights is not a predictor", (df |> fit(DecisionTree(), y ~ everything() - tm - ev; groups = :id, weights = :w)).coding.names == ["x1", "x2", "x3", "cnt", "lx", "m1", "pos", "g3: a", "g3: b", "g3: c"])
+
+# SHAP values of trees add up to the prediction
+m = df |> fit(boost(), y ~ m1 + x2 + x3)
+P, base = _trees_shap(m.X, 1, 1, _tree_parts(m.state.trees))
+check("SHAP values add up", near(vec(sum(reshape(P, n, 3); dims = 2)) .+ base[1] .+ m.state.base[1], predict(m), 1e-9))
+
+msg(f) = try f(); "no error" catch e; sprint(showerror, e) end
+println(msg(() -> df |> fit(KNN(), Surv(tm, ev) ~ x1)))
+println(msg(() -> df |> fit(Lasso(), y ~ x1; outcome = Quantile(0.5))))
+println(msg(() -> df |> fit(Lasso(), y ~ x1; outcome = Poisson())))
+println(msg(() -> df |> fit(Lasso(), pos ~ x1; offset = :lx)))
+println(msg(() -> predict(df |> fit(Lasso(lambda = 0.1), cnt ~ x1; outcome = Poisson(), offset = :lx), select(df, :x1))))

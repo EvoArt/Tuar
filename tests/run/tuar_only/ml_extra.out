@@ -1,0 +1,32 @@
+true
+ok   intervals RandomForest 0.8
+ok   sets RandomForest 0.8
+ok   intervals RandomForest 0.95
+ok   sets RandomForest 0.95
+ok   intervals GradientBoosting 0.8
+ok   sets GradientBoosting 0.8
+ok   intervals GradientBoosting 0.95
+ok   sets GradientBoosting 0.95
+ok   intervals for counts
+ok   shap DecisionTree
+ok   shap RandomForest
+ok   shap GradientBoosting
+ok   shap ElasticNet
+ok   shap KNN
+ok   shap NeuralNet
+ok   shap BART
+ok   shap of a linear model
+ok   parallel
+ok   BART: trees of each size, sampler 0
+ok   BART: trees of each size, sampler 1
+ok   BART: kind 1
+ok   BART: kind 2
+ok   BART: new observations
+ok   BART: the mean
+ok   BART: draws
+ok   BART: counts
+ok   BART: classes
+ok   BART: missing values
+ArgumentError: fit: BART cannot predict quantiles. RandomForest, GradientBoosting, NeuralNet and KNN can
+ArgumentError: predict: type = :set is for classification with `Conformal(model)`
+ArgumentError: predict: a lasso gives no intervals. Fit it as `Conformal(ElasticNet(...))`, or use BART or GP

@@ -222,33 +222,8 @@ _nn6(X, w, s, a, o) = _nn_layer(_nn5(X, w, s, a, o), w, o[6], s[6], s[7], a[6])
 
 # ------------------------------------------------------------------------------- training
 
-# (backpropagation and Adam are `_nn_grad` and `_nn_epoch` in mlkern.rs)
+# (backpropagation and Adam are `_nn_grad` and `_nn_fit` in mlkern.rs)
 
-# mean loss of the outputs F (observations × outputs) against Y (outputs × observations)
-function _nn_loss(F::Matrix{Float64}, Y::Matrix{Float64}, loss::Int)
-    n, q = size(F)
-    total = 0.0
-    for i in 1:n
-        if loss == 1
-            m = F[i, 1]
-            for j in 2:q
-                m = max(m, F[i, j])
-            end
-            e = 0.0
-            for j in 1:q
-                e += exp(F[i, j] - m)
-            end
-            for j in 1:q
-                total -= Y[j, i] * (F[i, j] - m - log(e))
-            end
-        else
-            for j in 1:q
-                total += 0.5 * (F[i, j] - Y[j, i]) * (F[i, j] - Y[j, i])
-            end
-        end
-    end
-    total / n
-end
 function _softmax_rows(F::Matrix{Float64})
     n, q = size(F)
     P = zeros(n, q)

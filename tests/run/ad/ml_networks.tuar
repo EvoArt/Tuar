@@ -9,8 +9,32 @@ for (p, q) in ((tanh, relu), (sigmoid, softplus), (gelu, swish))
     w = initial_weights(net; rng) .+ 0.1 .* randn(rng, nparams(net))
     X, Y = randn(rng, 20, 2), randn(rng, 20, 2)
     loss(w, X, Y, net) = 0.5 * sum(abs2.(net(X, w) .- Y))
-    g, l = _nn_grad(w, permutedims(X), permutedims(Y), collect(1:20), net.sizes, net.acts, net.drops, 0, 1)
+    g, l = _nn_grad(w, collect(1:20), (; X = permutedims(X), Y = permutedims(Y), net.sizes, net.acts, net.drops, loss = 0, tau = 0.5, w = Float64[], offset = Float64[], event = Float64[]))
     check("network gradient, $(nameof(p)) and $(nameof(q))", near(g, gradient(loss, w, X, Y, net), 1e-10) && near(l, loss(w, X, Y, net), 1e-10))
+end
+
+# the losses of the other outcomes, with weights and an offset
+let net = Chain(2, Dense(5, tanh), Dense(1)), n = 20
+    w = initial_weights(net; rng)
+    X = randn(rng, n, 2)
+    v = rand(rng, n)
+    o = randn(rng, n)
+    y = 1.0 .* rand(rng, 0:3, n)
+    counts(w, X, y, v, o, net) = sum(v .* (exp.(vec(net(X, w)) .+ o) .- y .* (vec(net(X, w)) .+ o)))
+    pinball(w, X, y, v, o, net) = sum(v .* ifelse.(y .< vec(net(X, w)), 0.2 .* (vec(net(X, w)) .- y), 0.8 .* (y .- vec(net(X, w)))))
+    for (name, loss, f) in (("counts", 2, counts), ("quantile", 3, pinball))
+        g, l = _nn_grad(w, collect(1:n), (; X = permutedims(X), Y = reshape(y, 1, n), net.sizes, net.acts, net.drops, loss, tau = 0.8, w = v, offset = o, event = Float64[]))
+        check("network gradient, $name", near(g, gradient(f, w, X, y, v, o, net), 1e-10) && near(l, f(w, X, y, v, o, net), 1e-10))
+    end
+    # Cox's partial likelihood, against finite differences
+    e = [i % 3 == 0 ? 0.0 : 1.0 for i in 1:n]
+    t = round.(rand(rng, n); digits = 1)
+    data = (; X = permutedims(X), Y = reshape(t, 1, n), net.sizes, net.acts, net.drops, loss = 4, tau = 0.5, w = v, offset = o, event = e)
+    f(w) = _nn_grad(w, collect(1:n), data)[2]
+    direct(w) = (s = net(X, w)[:, 1] .+ o; -sum(v[i] * e[i] * (s[i] - log(sum(v[j] * exp(s[j]) for j in 1:n if t[j] >= t[i]))) for i in 1:n))
+    h = 1e-5
+    d = [(z = zeros(length(w)); z[i] = h; (f(w .+ z) - f(w .- z)) / 2h) for i in eachindex(w)]
+    check("network gradient, survival", near(_nn_grad(w, collect(1:n), data)[1], d, 1e-7) && near(f(w), direct(w), 1e-10))
 end
 
 # a network with weights drawn from a prior, against finite differences
@@ -33,5 +57,5 @@ w = randn(rng, nparams(net))
 fd = [(h = 1e-5 .* (eachindex(w) .== j); (logp(w .+ h, X, Y, net) - logp(w .- h, X, Y, net)) / 2e-5) for j in eachindex(w)]
 check("network in a log posterior", near(gradient(logp, w, X, Y, net), fd, 1e-5))
 draws = sample(Xoshiro(2), bnn(X, y, net), NUTS(0.8; max_depth = 6), 200; n_adapts = 200)
-fitted = mean([net(X, w)[:, 1] for w in vec(draws[:w])])
+fitted = mean([vec(net(X, w)) for w in vec(draws[:w])])
 check("posterior mean curve follows the data", near(fitted, y, 0.2))

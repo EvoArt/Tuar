@@ -1,0 +1,330 @@
+# Prediction intervals and SHAP values for the models of ml.tuar.
+
+# ----------------------------------------------------------------------- conformal prediction
+
+"""
+    Conformal(model = RandomForest(); folds = 10)
+
+`model` with prediction intervals, or sets of classes, that hold their level whatever the data's
+distribution and however wrong the model, as long as new rows are like the training ones (CV+,
+Barber et al. 2021). Fits the model once to all the data, for predictions, and once without each
+fold, to see how far off it is on rows it has not seen.
+
+    m = train |> fit(Conformal(GradientBoosting()), y ~ everything())
+    predict(m, test; interval = :prediction, level = 0.9)      # prediction, lower, upper
+    predict(m, test; type = :set, level = 0.9)                 # for classes: those not ruled out
+
+Intervals for counts are wider where the mean is larger. With `groups`, whole groups are left
+out, and the intervals are for rows of new groups.
+"""
+struct Conformal <: MLModel
+    model
+    folds::Int
+end
+Conformal(model::MLModel = RandomForest(); folds = 10) = Conformal(model, folds)
+_ml_name(m::Conformal) = _ml_name(m.model) * ", conformal"
+_ml_settings(m::Conformal) = String[_ml_settings(m.model); m.folds == 10 ? String[] : ["folds = $(m.folds)"]]
+_ml_can(m::Conformal, what) = !(what in (:quantile, :survival)) && _ml_can(m.model, what)
+
+struct _ConformalState
+    full                        # (model, state) fitted to all rows
+    parts                       # the same without each fold
+    scores                      # per fold, how far off its rows were, from the smallest
+end
+
+# fold k: the model fitted without it, and how far off that is for its rows
+function _ml_foldfit(k, seed, model, X, y, K, f, c)
+    tr = findall(!=(k), f)
+    te = findall(==(k), f)
+    K > 0 && length(unique(y[tr])) < K && throw(ArgumentError("Conformal: a class has too few rows to appear in every training fold"))
+    used, state, _ = _ml_run(model, X[tr, :], y[tr], K, Xoshiro(seed), _ml_rows(c, tr))
+    S = _ml_add_offset(ml_score(used, state, X[te, :], K), c.outcome, _some(c.offset, te))
+    r = K > 0 ? [1 - S[i, Int(y[te[i]])] for i in eachindex(te)] : abs.(y[te] .- S[:, 1]) ./ _conformal_scale(S[:, 1], c.outcome)
+    used, state, sort(r)
+end
+_conformal_scale(mu, outcome) = outcome === :counts ? sqrt.(max.(mu, 1e-8)) : ones(length(mu))
+
+function ml_train(m::Conformal, X, y, K, rng, c::MLCases)
+    m.model isa Conformal && throw(ArgumentError("Conformal: the model is conformal already"))
+    folds = min(m.folds, length(y), isempty(c.groups) ? length(y) : maximum(c.groups))
+    f = _ml_folds(y, K, folds, rng, c)
+    seeds = rand(rng, 1:2147483646, folds)
+    parts = _ml_parallel(_ml_foldfit, [(k, seeds[k]) for k in 1:folds], (m.model, X, y, K, f, c))
+    used, state, _ = _ml_run(m.model, X, y, K, rng, c)
+    _ConformalState((used, state), [(p[1], p[2]) for p in parts], [p[3] for p in parts])
+end
+ml_score(m::Conformal, s, X, K) = ml_score(s.full[1], s.full[2], X, K)
+
+# For each row of M (rows × folds), the r-th largest of the values M[i, k] + v, v in fold k's sorted
+# scores `flat[at[k] + 1 : at[k + 1]]`
+function _conformal_bound(M::Matrix{Float64}, W::Matrix{Float64}, flat::Vector{Float64}, at::Vector{Int}, r::Int)
+    n, K = size(M)
+    out = fill(Inf, n)
+    r < 1 && return out
+    top = zeros(Int, K)
+    for i in 1:n
+        for k in 1:K
+            top[k] = at[k + 1]
+        end
+        for t in 1:r
+            best = -Inf
+            b = 0
+            for k in 1:K
+                if top[k] > at[k]
+                    v = M[i, k] + W[i, k] * flat[top[k]]
+                    if v > best || b == 0
+                        best = v
+                        b = k
+                    end
+                end
+            end
+            out[i] = best
+            top[b] -= 1
+        end
+    end
+    out
+end
+
+_model_draws(model, m, X, offset) = throw(ArgumentError("predict: type = :draws is for BART and GP"))
+_model_interval(model, m, X, offset, level, kind) = throw(ArgumentError("predict: a $(lowercase(_ml_name(model))) gives no intervals. Fit it as `Conformal($(nameof(typeof(model)))(...))`, or use BART or GP"))
+function _model_interval(model::Conformal, m, X, offset, level, kind)
+    kind === :prediction || throw(ArgumentError("predict: Conformal gives interval = :prediction only"))
+    m.classes === nothing || throw(ArgumentError("predict: intervals are for numbers. For classes, `type = :set` gives those not ruled out"))
+    s = m.state
+    o = m.cases.outcome
+    f = _ml_scores(m, X, offset)[:, 1]
+    M = reduce(hcat, [_ml_add_offset(ml_score(p[1], p[2], X, 0), o, offset)[:, 1] for p in s.parts])
+    W = reshape(_conformal_scale(vec(M), o), size(M))
+    flat = reduce(vcat, s.scores)
+    at = Int[0; cumsum([length(v) for v in s.scores])]
+    r = floor(Int, (1 - level) * (length(flat) + 1) + 1e-9)
+    lo = -_conformal_bound(-M, W, flat, at, r)
+    DataFrame(prediction = f, lower = o === :counts ? max.(lo, 0.0) : lo, upper = _conformal_bound(M, W, flat, at, r))
+end
+# the classes not ruled out at this level, for each row
+function _ml_sets(m::MLFit, X, level)
+    m.model isa Conformal && m.classes !== nothing || throw(ArgumentError("predict: type = :set is for classification with `Conformal(model)`"))
+    s = m.state
+    K = length(m.classes)
+    N = zeros(size(X, 1), K)            # scores of training rows below that of the class
+    n = 0
+    for (p, v) in zip(s.parts, s.scores)
+        S = ml_score(p[1], p[2], X, K)
+        N .+= [searchsortedfirst(v, 1 - S[i, k]) - 1 for i in 1:size(X, 1), k in 1:K]
+        n += length(v)
+    end
+    [m.classes[findall(N[i, :] .< level * (n + 1))] for i in 1:size(X, 1)]
+end
+
+# ------------------------------------------------------------------------------- SHAP values
+
+struct SHAP
+    variables::Vector{String}
+    values::Matrix{Float64}     # rows × variables
+    base::Float64               # the mean prediction, which a row's values add up to its own from
+    data::DataFrame             # the rows explained
+    what::String                # what is explained
+end
+
+"""
+    shap(m, df; class, samples = 50, rng), m |> shap(df)
+
+SHAP values (Lundberg & Lee 2017): each row's prediction divided among the predictors, as a table
+of rows by predictors. A row's values and `base`, the mean prediction, add up to its prediction.
+`plot(s)` shows which predictors matter and in which direction, `plot(s, :x)` the values of one
+against it, and `DataFrame(s)` is the table.
+
+For trees, forests and boosting the values are exact (TreeSHAP), and for `ElasticNet` too; boosting
+and `ElasticNet` are explained on the scale where they add up (log odds, log rates). For other models
+each row is compared with `samples` training rows, switching the predictors over one at a time in
+random order. `class` is the class whose probability is explained, by default the second of two.
+"""
+function shap(m::MLFit, df::DataFrame; class = nothing, samples = 50, rng = default_rng())
+    m.model isa MLUnsupervised && throw(ArgumentError("shap: $(nameof(typeof(m.model))) makes no predictions"))
+    c = m.coding
+    c.formula === nothing && throw(ArgumentError("shap: the model was fitted to a matrix"))
+    d = df
+    if !c.missings
+        rows = _mf_rows(df, _rhs_syms(c.formula), "shap")
+        length(rows) < nrow(df) && (d = df[rows, :])
+    end
+    nrow(d) > 0 || throw(ArgumentError("shap: no rows to explain"))
+    k = 1
+    if m.classes !== nothing
+        class === nothing && length(m.classes) > 2 && throw(ArgumentError("shap: say which class to explain, `class = $(repr(m.classes[1]))`"))
+        k = class === nothing ? 2 : findfirst(==(class), m.classes)
+        k === nothing && throw(ArgumentError("shap: $(repr(class)) is not one of the classes $(repr(m.classes))"))
+    end
+    V, base, what = _shap(m.model, m.state, m, _ml_newX(c, d), k, samples, rng)
+    SHAP(c.labels, V, base, select(d, _rhs_syms(c.formula)...), what)
+end
+shap(df::DataFrame; kw...) = m -> shap(m, df; kw...)
+
+_shap_what(m, k) = m.classes !== nothing ? "P($(m.classes[k]))" : m.cases.outcome === :survival ? "log hazard" : _ml_label(m.coding.formula.lhs)
+# columns of indicators added up by predictor
+function _shap_grouped(V::Matrix{Float64}, groups::Vector{Int}, p::Int)
+    out = zeros(size(V, 1), p)
+    for j in 1:size(V, 2)
+        for i in 1:size(V, 1)
+            out[i, groups[j]] += V[i, j]
+        end
+    end
+    out
+end
+function _shap_trees(t, m, X, outputs, k)
+    n, p = size(X)
+    v, b = _trees_shap(X, t.K, outputs, _tree_parts(t))
+    _shap_grouped(reshape(v[((k - 1) * n * p + 1):(k * n * p)], n, p), m.coding.groups, length(m.coding.labels)), b[k]
+end
+function _shap(model::Union{DecisionTree, RandomForest}, s, m, X, k, samples, rng)
+    m.cases.outcome === nothing || m.cases.outcome === :counts || return _shap_sampled(model, s, m, X, k, samples, rng)
+    V, b = _shap_trees(s.trees, m, X, max(_ml_K(m), 1), k)
+    V ./ _ntrees(s.trees), b / _ntrees(s.trees) + s.base, _shap_what(m, k)
+end
+function _shap(model::GradientBoosting, s, m, X, k, samples, rng)
+    K = _ml_K(m)
+    V, b = _shap_trees(s.trees, m, X, K <= 2 ? 1 : K, K <= 2 ? 1 : k)
+    K == 2 && k == 1 && return -V, -(b + s.base[1]), "log odds of $(m.classes[1])"
+    V, b + s.base[K <= 2 ? 1 : k], K > 0 ? "log odds of $(m.classes[k])" : m.cases.outcome === :counts ? "log rate" : _shap_what(m, k)
+end
+function _shap(model::ElasticNet, s, m, X, k, samples, rng)
+    K = _ml_K(m)
+    q = K <= 2 ? 1 : k
+    b = s.B[s.best][:, q]
+    V = _shap_grouped(_ml_standard(X, s.scale) .* b', m.coding.groups, length(m.coding.labels))
+    a = s.b0[q, s.best]
+    K == 2 && k == 1 && return -V, -a, "log odds of $(m.classes[1])"
+    V, a, K > 0 ? "log odds of $(m.classes[k])" : m.cases.outcome === :counts ? "log rate" : _shap_what(m, k)
+end
+_shap(model, s, m, X, k, samples, rng) = _shap_sampled(model, s, m, X, k, samples, rng)
+
+# Rows on the way from each background row to each row explained: `perm` (terms × samples) is the
+# order in which the terms switch over; row (i, b, t) has switched the first t - 1 of them
+function _shap_rows(X::Matrix{Float64}, Z::Matrix{Float64}, perm::Matrix{Int}, groups::Vector{Int}, from::Int, to::Int)
+    p = size(X, 2)
+    T, B = size(perm)
+    rank = zeros(Int, T, B)
+    for b in 1:B
+        for t in 1:T
+            rank[perm[t, b], b] = t
+        end
+    end
+    R = zeros((to - from + 1) * B * (T + 1), p)
+    for j in 1:p
+        g = groups[j]
+        r = 0
+        for i in from:to
+            for b in 1:B
+                for t in 1:(T + 1)
+                    r += 1
+                    R[r, j] = rank[g, b] < t ? X[i, j] : Z[b, j]
+                end
+            end
+        end
+    end
+    R
+end
+function _shap_sums(f::Vector{Float64}, perm::Matrix{Int}, n::Int)
+    T, B = size(perm)
+    V = zeros(n, T)
+    r = 0
+    for i in 1:n
+        for b in 1:B
+            for t in 1:T
+                V[i, perm[t, b]] += (f[r + t + 1] - f[r + t]) / B
+            end
+            r += T + 1
+        end
+    end
+    V
+end
+function _shap_sampled(model, s, m, X, k, samples, rng)
+    n = size(X, 1)
+    T = length(m.coding.labels)
+    N = size(m.X, 1)
+    # the same background rows for every row explained, each once in a random order of the predictors
+    # and once in its reverse
+    bg = randperm(rng, N)[1:min(samples, N)]
+    Z = m.X[[bg; bg], :]
+    orders = [randperm(rng, T) for _ in bg]
+    perm = reduce(hcat, [orders; [reverse(o) for o in orders]])
+    score(R) = ml_score(model, s, R, _ml_K(m))[:, k]
+    V = zeros(n, T)
+    step = max(1, div(200000, length(perm) + size(perm, 2)))
+    for from in 1:step:n
+        to = min(from + step - 1, n)
+        V[from:to, :] = _shap_sums(score(_shap_rows(X, Z, perm, m.coding.groups, from, to)), perm, to - from + 1)
+    end
+    V, mean(score(Z)), _shap_what(m, k)
+end
+
+_shap_order(s::SHAP) = sortperm(-[mean(abs.(s.values[:, j])) for j in eachindex(s.variables)])
+DataFrame(s::SHAP) = DataFrame([s.values[:, j] for j in eachindex(s.variables)], Symbol.(s.variables))
+function Base.show(io::IO, s::SHAP)
+    print(io, "SHAP values of ", size(s.values, 1), " rows · ", s.what, ", mean ", _sig(s.base, 3), "\n")
+    o = _shap_order(s)
+    w = maximum(length.(s.variables))
+    a = [mean(abs.(s.values[:, j])) for j in o]
+    for (i, j) in enumerate(o[1:min(12, length(o))])
+        print(io, i == 1 ? "" : "\n", "  ", rpad(s.variables[j], w), "  ", rpad(_sig(a[i], 3), 8), " ", "█"^(a[1] > 0 ? round(Int, 24 * a[i] / a[1]) : 0))
+    end
+end
+
+const _SHAP_COLOURS = ["#2166ac", "#67a9cf", "#a08fb0", "#ef8a62", "#b2182b"]
+# which fifth of its range each value is in (a missing one: 0)
+function _shap_level(v)
+    x = _isnumeric(collect(skipmissing(v))) ? [ismissing(a) ? NaN : Float64(a) for a in v] : Float64.(indexin(coalesce.(v, "missing"), sort(unique(coalesce.(v, "missing")))))
+    ok = sort(x[.!isnan.(x)])
+    isempty(ok) && return zeros(Int, length(x))
+    # (ranks, so that a few extreme values do not take all the colours)
+    [isnan(a) ? 0 : clamp(1 + floor(Int, 5 * (searchsortedfirst(ok, a) + searchsortedlast(ok, a) - 1) / (2 * length(ok))), 1, 5) for a in x]
+end
+"""
+    plot(s::SHAP; top = 12), plot(s, :x)
+
+Each point is a row: how far a predictor moved its prediction, coloured from the predictor's lowest
+values (blue) to its highest (red). `plot(s, :x)` puts the predictor itself on the x axis.
+"""
+function plot(s::SHAP; top = 12, kw...)
+    o = _shap_order(s)[1:min(top, length(s.variables))]
+    T = length(o)
+    p = _vline(_EMPTY_PLOT, 0)
+    n = size(s.values, 1)
+    for (r, j) in enumerate(o)
+        v = s.values[:, j]
+        name = Symbol(s.variables[j])
+        level = hasproperty(s.data, name) ? _shap_level(s.data[!, name]) : fill(3, n)
+        # points in the same narrow bin spread out up and down
+        lo, hi = extrema(v)
+        width = max(hi - lo, 1e-12) / 60
+        seen = zeros(Int, 62)
+        y = zeros(n)
+        bin = [clamp(1 + floor(Int, (a - lo) / width), 1, 62) for a in v]
+        most = maximum([count(==(b), bin) for b in unique(bin)])
+        for i in 1:n
+            seen[bin[i]] += 1
+            q = seen[bin[i]]
+            y[i] = T - r + 1 + (isodd(q) ? 1 : -1) * div(q, 2) * min(0.8 / most, 0.08)
+        end
+        for l in 0:5
+            i = findall(==(l), level)
+            isempty(i) || (p = _scatter(p, v[i], y[i]; color = l == 0 ? _PLOT_MUTED : _SHAP_COLOURS[l], markersize = 2.6, alpha = 0.7))
+        end
+    end
+    _layer(p, []; (; title = "SHAP values, by predictor from low (blue) to high (red)", xlabel = "effect on $(s.what)", yticks = reverse(s.variables[o]), ylims = (0.4, T + 0.6), legend = false, height = 130 + 34 * T, kw...)...)
+end
+function plot(s::SHAP, x::Symbol; kw...)
+    j = findfirst(==(string(x)), s.variables)
+    j === nothing && throw(ArgumentError("plot: $x is not one of $(join(s.variables, ", "))"))
+    v = s.data[!, x]
+    i = findall(.!ismissing.(v))
+    u = [v[k] for k in i]
+    if _isnumeric(u) && !(u[1] isa Bool)
+        p = _scatter(_hline(_EMPTY_PLOT, 0), Float64.(u), s.values[i, j]; color = 1, alpha = 0.6)
+        return _layer(p, []; (; title = "SHAP values of $x", xlabel = string(x), ylabel = "effect on $(s.what)", kw...)...)
+    end
+    lv = sort(unique(u))
+    at = [findfirst(==(a), lv) + 0.25 * (((k * 7919) % 1000) / 1000 - 0.5) for (k, a) in enumerate(u)]
+    p = _scatter(_hline(_EMPTY_PLOT, 0), at, s.values[i, j]; color = 1, alpha = 0.6)
+    _layer(p, []; (; title = "SHAP values of $x", xlabel = string(x), ylabel = "effect on $(s.what)", xticks = [string(a) for a in lv], xlims = (0.5, length(lv) + 0.5), kw...)...)
+end

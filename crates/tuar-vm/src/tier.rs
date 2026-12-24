@@ -1290,6 +1290,10 @@ pub trait JitBackend {
     fn compile(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value]) -> Result<Rc<NativeEntry>, String>;
     /// Human-readable listing of the compiled code for `@code_ir` / `@code_native`.
     fn describe(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value], native: bool) -> String;
+    /// Makes another of these, for an interpreter on another thread (`workers.rs`).
+    fn factory(&self) -> Option<fn() -> Box<dyn JitBackend>> {
+        None
+    }
     /// Cumulative compile time per pass, in seconds.
     fn pass_times(&self) -> Vec<(&'static str, f64)> {
         Vec::new()

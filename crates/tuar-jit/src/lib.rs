@@ -846,6 +846,9 @@ impl LazyJit {
 }
 
 impl JitBackend for LazyJit {
+    fn factory(&self) -> Option<fn() -> Box<dyn JitBackend>> {
+        Some(|| Box::new(LazyJit::default()))
+    }
     fn compile(&mut self, it: &mut Interp, fid: u32, m: u32, args: &[Value]) -> Result<Rc<NativeEntry>, String> {
         self.get().compile(it, fid, m, args)
     }
