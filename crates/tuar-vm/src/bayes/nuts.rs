@@ -11,6 +11,9 @@
 //! A log density that cannot be evaluated (outside the support, a failed solve) returns -Inf or
 //! NaN; the step then counts as divergent and the point is never accepted, as Stan's "proposal
 //! rejected".
+//!
+//! `Settings::steps > 0` replaces the tree by fixed-length HMC (`hmc_transition`): that many
+//! leapfrog steps and one accept/reject of the end point, with the same adaptation.
 use crate::jmath::{exp, log};
 use crate::rng::Xoshiro;
 
@@ -68,6 +71,12 @@ pub struct Settings {
     pub delta: f64,
     pub max_depth: usize,
     pub dense: bool,
+    /// keep the unit metric: warm-up adapts the step size only
+    pub unit: bool,
+    /// leapfrog steps per transition of fixed-length HMC; 0 for NUTS
+    pub steps: usize,
+    /// draw the number of steps uniformly from 1..=steps at each transition
+    pub jitter: bool,
 }
 
 pub struct ChainOut {
@@ -94,6 +103,8 @@ struct Nuts<'a, F: FnMut(&[f64], &mut [f64]) -> f64> {
     u: Vec<f64>,      // its upper Cholesky factor
     eps: f64,
     max_depth: usize,
+    steps: usize,
+    jitter: bool,
     prop_lp: f64,
     n_leapfrog: usize,
     sum_metro: f64,
@@ -303,6 +314,9 @@ impl<'a, F: FnMut(&[f64], &mut [f64]) -> f64> Nuts<'a, F> {
 
     /// One transition from (z, lp): (treedepth, n_leapfrog, accept_stat, divergent, energy).
     fn transition(&mut self) -> (usize, usize, f64, bool, f64) {
+        if self.steps > 0 {
+            return self.hmc_transition();
+        }
         let d = self.d;
         const Z: (usize, usize, usize) = (ZX, ZP, ZG);
         const FWD: (usize, usize, usize) = (FWD_X, FWD_P, FWD_G);
@@ -374,6 +388,30 @@ impl<'a, F: FnMut(&[f64], &mut [f64]) -> f64> Nuts<'a, F> {
         let acc = if self.n_leapfrog > 0 { self.sum_metro / self.n_leapfrog as f64 } else { 0.0 };
         let _ = d;
         (depth, self.n_leapfrog, acc, self.divergent, self.h0)
+    }
+
+    /// One transition of fixed-length HMC. A trajectory that diverges stops there and is rejected.
+    fn hmc_transition(&mut self) -> (usize, usize, f64, bool, f64) {
+        self.draw_p();
+        let lp0 = self.lp;
+        self.copy(SAMP_X, ZX);
+        self.copy(SAMP_G, ZG);
+        self.h0 = -lp0 + self.kin(ZP);
+        let n = if self.jitter { 1 + ((self.rng.next_f64() * self.steps as f64) as usize).min(self.steps - 1) } else { self.steps };
+        let (mut h, mut taken, mut divergent) = (self.h0, 0, false);
+        while taken < n && !divergent {
+            let lp = self.leap(self.eps);
+            taken += 1;
+            h = -lp + self.kin(ZP);
+            divergent = !(h - self.h0 <= MAX_DELTA_H);
+        }
+        let acc = if divergent { 0.0 } else { exp(self.h0 - h).min(1.0) };
+        if self.rng.next_f64() >= acc {
+            self.copy(ZX, SAMP_X);
+            self.copy(ZG, SAMP_G);
+            self.lp = lp0;
+        }
+        (0, taken, acc, divergent, self.h0)
     }
 
     /// Stan's init_stepsize: double or halve until the one-step acceptance crosses 0.8.
@@ -494,7 +532,7 @@ impl Adapt {
     fn new(d: usize, s: &Settings, eps: f64) -> Adapt {
         let nwarm = s.nwarm;
         let (mut ib, mut tb, mut w0) = (75usize, 50usize, 25usize);
-        if nwarm < 20 {
+        if nwarm < 20 || s.unit {
             ib = nwarm;
             tb = 0;
             w0 = 0;
@@ -631,9 +669,10 @@ impl StepState {
         v[1] = self.s.nwarm as f64;
         v[2] = self.s.delta;
         v[3] = self.s.max_depth as f64;
-        v[4] = self.s.dense as u8 as f64;
+        v[4] = if self.s.unit { 2.0 } else { self.s.dense as u8 as f64 };
         v[5] = self.iter as f64;
         v[6] = self.eps;
+        v[19] = if self.s.jitter { -(self.s.steps as f64) } else { self.s.steps as f64 };
         v.extend_from_slice(&self.minv);
         v.extend_from_slice(&self.minv_d);
         v.extend_from_slice(&self.u);
@@ -657,8 +696,8 @@ impl StepState {
             return None;
         }
         let d = v[0] as usize;
-        let dense = v[4] != 0.0;
-        let s = Settings { nwarm: v[1] as usize, nkeep: 0, thin: 1, delta: v[2], max_depth: v[3] as usize, dense };
+        let dense = v[4] == 1.0;
+        let s = Settings { nwarm: v[1] as usize, nkeep: 0, thin: 1, delta: v[2], max_depth: v[3] as usize, dense, unit: v[4] == 2.0, steps: v[19].abs() as usize, jitter: v[19] < 0.0 };
         let dd = if dense { d * d } else { 0 };
         let mut p = HDR;
         let mut take = |n: usize| -> Option<Vec<f64>> {
@@ -713,6 +752,8 @@ pub fn step<F: FnMut(&[f64], &mut [f64]) -> f64>(f: &mut F, x: &[f64], rng: &mut
         u: std::mem::take(&mut ss.u),
         eps: ss.eps,
         max_depth: ss.s.max_depth,
+        steps: ss.s.steps,
+        jitter: ss.s.jitter,
         prop_lp: 0.0,
         n_leapfrog: 0,
         sum_metro: 0.0,
@@ -772,6 +813,8 @@ pub fn chain<F: FnMut(&[f64], &mut [f64]) -> f64>(f: &mut F, x0: &[f64], rng: &m
         u: Vec::new(),
         eps: 1.0,
         max_depth: s.max_depth,
+        steps: s.steps,
+        jitter: s.jitter,
         prop_lp: 0.0,
         n_leapfrog: 0,
         sum_metro: 0.0,
@@ -834,9 +877,11 @@ mod tests {
             g[1] = -(p[1] * r[0] + p[3] * r[1]);
             -(r[0] * (p[0] * r[0] + p[2] * r[1]) + r[1] * (p[1] * r[0] + p[3] * r[1])) / 2.0
         };
-        for dense in [false, true] {
+        // (steps of one length can bring a Gaussian's trajectories back to where they began, so
+        // those runs draw the length)
+        for (dense, steps, jitter) in [(false, 0, false), (true, 0, false), (false, 10, true), (true, 4, true)] {
             let mut rng = Xoshiro::from_seed(11);
-            let s = Settings { nwarm: 1000, nkeep: 4000, thin: 1, delta: 0.8, max_depth: 10, dense };
+            let s = Settings { nwarm: 1000, nkeep: 4000, thin: 1, delta: 0.8, max_depth: 10, dense, unit: false, steps, jitter };
             let out = chain(&mut f, &[0.0, 0.0], &mut rng, &s).unwrap();
             let n = s.nkeep as f64;
             let m0 = (0..s.nkeep).map(|k| out.draws[2 * k]).sum::<f64>() / n;
@@ -867,7 +912,7 @@ mod overhead {
                 s
             };
             let mut rng = Xoshiro::from_seed(1);
-            let s = Settings { nwarm: 1000, nkeep: 1000, thin: 1, delta: 0.8, max_depth: 10, dense: false };
+            let s = Settings { nwarm: 1000, nkeep: 1000, thin: 1, delta: 0.8, max_depth: 10, dense: false, unit: false, steps: 0, jitter: false };
             let t = crate::clock::Instant::now();
             let out = chain(&mut f, &vec![0.5; d], &mut rng, &s).unwrap();
             let nl: f64 = (0..s.nkeep).map(|k| out.stats[k * 7 + 4]).sum::<f64>() / s.nkeep as f64;

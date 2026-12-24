@@ -13,7 +13,7 @@
 //! - `_brm_eval(spec, udraws, what)`: `:eta` or `:log_lik` per draw and observation (S × n), for
 //!   predictions (also on new data: the spec then describes the new data) and LOO.
 //! - `_brm_dims(spec)`: (dim, number of constrained values).
-//! - `_nuts(f, x0; warmup, iter, seed, delta, max_depth, dense)`: NUTS on any Tuar function
+//! - `_nuts(f, x0; warmup, iter, seed, delta, max_depth, dense, unit, steps, jitter)`: NUTS on any Tuar function
 //!   `f(x) -> (logdensity, gradient)`, one chain, in the calling thread.
 //! - `_rhat(x)`, `_ess_bulk(x)`, `_ess_tail(x)`: diagnostics of an n × chains matrix.
 pub mod density;
@@ -248,6 +248,9 @@ fn b_brm_sample(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         delta: num(it, &spec, "delta")?,
         max_depth: int(it, &spec, "max_depth")?,
         dense: boolean(it, &spec, "dense")?,
+        unit: false,
+        steps: 0,
+        jitter: false,
     };
     let seed = num(it, &spec, "seed")? as i64;
     let init_r = num(it, &spec, "init")?;
@@ -364,7 +367,7 @@ fn b_brm_eval(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 /// NUTS on a Tuar function `f(x) -> (logdensity, gradient)`: one chain, in this thread.
 fn b_nuts(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     if a.len() != 2 {
-        return Err(it.err("_nuts(f, x0; warmup, iter, seed, delta, max_depth, dense)"));
+        return Err(it.err("_nuts(f, x0; warmup, iter, seed, delta, max_depth, dense, unit, steps, jitter)"));
     }
     let f = a[0].clone();
     let (x0, _) = floats(it, &a[1], "x0")?;
@@ -376,6 +379,9 @@ fn b_nuts(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         delta: get("delta", 0.8),
         max_depth: get("max_depth", 10.0) as usize,
         dense: matches!(kwarg(kw, "dense"), Some(Value::Bool(true))),
+        unit: matches!(kwarg(kw, "unit"), Some(Value::Bool(true))),
+        steps: get("steps", 0.0) as usize,
+        jitter: matches!(kwarg(kw, "jitter"), Some(Value::Bool(true))),
     };
     let seed = match kwarg(kw, "seed").and_then(|v| v.as_f64()) {
         Some(v) => v as i64,
@@ -413,10 +419,10 @@ fn b_nuts(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     ]))
 }
 
-/// `_nuts_state(d; warmup, delta, max_depth, dense)`: the starting state of a step-by-step NUTS
+/// `_nuts_state(d; warmup, delta, max_depth, dense, unit, steps, jitter)`: the starting state of a step-by-step NUTS
 /// sampler (a Gibbs block), as a `Vector{Float64}` (`nuts::StepState`).
 fn b_nuts_state(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
-    let d = a.first().and_then(|v| v.as_f64()).ok_or_else(|| it.err("_nuts_state(d; warmup, delta, max_depth, dense)"))? as usize;
+    let d = a.first().and_then(|v| v.as_f64()).ok_or_else(|| it.err("_nuts_state(d; warmup, delta, max_depth, dense, unit, steps, jitter)"))? as usize;
     let get = |name: &str, def: f64| kwarg(kw, name).and_then(|v| v.as_f64()).unwrap_or(def);
     let s = nuts::Settings {
         nwarm: get("warmup", 0.0) as usize,
@@ -425,6 +431,9 @@ fn b_nuts_state(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
         delta: get("delta", 0.8),
         max_depth: get("max_depth", 10.0) as usize,
         dense: matches!(kwarg(kw, "dense"), Some(Value::Bool(true))),
+        unit: matches!(kwarg(kw, "unit"), Some(Value::Bool(true))),
+        steps: get("steps", 0.0) as usize,
+        jitter: matches!(kwarg(kw, "jitter"), Some(Value::Bool(true))),
     };
     let v = nuts::StepState::new(d, s).to_vec();
     Ok(Value::arr(Array { dims: vec![v.len()], data: ArrData::F64(v) }))
@@ -432,7 +441,8 @@ fn b_nuts_state(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
 
 /// `_nuts_step(f, x, state, seed) -> (x_new, state_new, stats)`: one NUTS transition of `f(x) ->
 /// (logdensity, gradient)` from `x`, adapting while warm-up lasts. `stats` holds Stan's
-/// lp__, accept_stat__, stepsize__, treedepth__, n_leapfrog__, divergent__, energy__.
+/// lp__, accept_stat__, stepsize__, treedepth__, n_leapfrog__, divergent__, energy__. A state made
+/// with `steps > 0` is fixed-length HMC's.
 fn b_nuts_step(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     if a.len() != 4 {
         return Err(it.err("_nuts_step(f, x, state, seed)"));

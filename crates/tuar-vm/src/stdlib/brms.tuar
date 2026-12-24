@@ -961,8 +961,10 @@ function _sampler_items(ui::_UI, stats, times, max_depth)
         nt = count(v -> v >= max_depth, stats[:, 4])
         nt > 0 && push!(items, _sty(ui, string(nt, " draws hit max_depth ", max_depth); color = _UI_WARN))
     end
-    push!(items, key("step size ") * _sig(sum(stats[:, 3]) / size(stats, 1), 2) * key(" · mean tree depth ") *
-                 _fixed(sum(stats[:, 4]) / size(stats, 1), 1))
+    # fixed-length HMC builds no tree
+    j, what = all(iszero, stats[:, 4]) ? (5, "leapfrog steps") : (4, "tree depth")
+    push!(items, key("step size ") * _sig(sum(stats[:, 3]) / size(stats, 1), 2) * key(" · mean " * what * " ") *
+                 _fixed(sum(stats[:, j]) / size(stats, 1), 1))
     return items
 end
 

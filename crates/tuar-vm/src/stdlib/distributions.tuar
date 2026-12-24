@@ -1693,6 +1693,7 @@ rand(rng::AbstractRNG, d::DiscreteUniform) = rand(rng, d.a:d.b)
 
 abstract type MatrixDistribution <: Distribution end
 abstract type ContinuousMatrixDistribution <: MatrixDistribution end
+abstract type DiscreteMatrixDistribution <: MatrixDistribution end
 
 # The lower Cholesky factor of the symmetric matrix A (its lower triangle is read) and whether A
 # is positive definite. A pivot that is not positive is replaced by 1, so L stays finite.

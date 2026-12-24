@@ -1392,6 +1392,44 @@ NUTS(δ::Real = 0.65; max_depth::Int = 10, metric = :diagonal, adtype = nothing)
 NUTS(n_adapts::Integer, δ::Real; kw...) = NUTS(δ; kw...)
 
 """
+    AdaptiveHMC(δ = 0.8; n_leapfrog = 10, jitter = false, metric = :diagonal, adapt = :full)
+
+Hamiltonian Monte Carlo with a fixed trajectory of `n_leapfrog` steps. Warm-up (`n_adapts`
+iterations) adapts the step size to the acceptance rate `δ` and the metric (`:diagonal`, `:dense`
+or `:unit`) as NUTS's does. Every iteration costs the same number of gradients, which suits
+large models whose posterior changes from sweep to sweep, as in a Gibbs sampler with latent states.
+
+- `jitter`: draw the number of steps uniformly from `1:n_leapfrog` at each iteration.
+- `adapt`: `:step_size` keeps the unit metric and adapts the step size only.
+
+A dense metric for `d` parameters needs more warm-up than `d` iterations: 1000 or more for 50.
+
+```julia
+spl = Gibbs((:α, :β) => AdaptiveHMC(0.8; n_leapfrog = 15, metric = :dense), :z => AllocationKernel())
+chn = sample(model, spl, 2000; n_adapts = 1000)
+```
+"""
+struct AdaptiveHMC
+    δ::Float64
+    n_leapfrog::Int
+    jitter::Bool
+    metric::Symbol
+end
+function AdaptiveHMC(δ::Real = 0.8; n_leapfrog::Int = 10, jitter::Bool = false, metric = :diagonal, adapt = :full, integrator = :leapfrog, adtype = nothing)
+    0 < δ < 1 || error("AdaptiveHMC: the target acceptance rate must be between 0 and 1, got " * string(δ))
+    n_leapfrog > 0 || error("AdaptiveHMC: n_leapfrog must be at least 1, got " * string(n_leapfrog))
+    metric in (:diagonal, :dense, :unit) || error("AdaptiveHMC: metric must be :diagonal, :dense or :unit, got " * repr(metric))
+    adapt in (:full, :step_size) || error("AdaptiveHMC: adapt must be :full or :step_size, got " * repr(adapt))
+    integrator == :leapfrog || error("AdaptiveHMC: the only integrator is :leapfrog")
+    return AdaptiveHMC(Float64(δ), n_leapfrog, jitter, adapt == :step_size ? :unit : metric)
+end
+
+# The samplers that move on gradients, and their settings for `_nuts` and `_nuts_state`.
+const _PPLGradient = Union{NUTS,AdaptiveHMC}
+_ppl_hmcset(s::NUTS) = (; delta = s.δ, max_depth = s.max_depth, dense = s.dense)
+_ppl_hmcset(s::AdaptiveHMC) = (; delta = s.δ, max_depth = 0, dense = s.metric == :dense, unit = s.metric == :unit, steps = s.n_leapfrog, jitter = s.jitter)
+
+"""
     AbstractGibbsKernel
 
 Supertype of Gibbs kernels: samplers that draw a block of a [`Gibbs`](@ref) sampler directly
@@ -1469,7 +1507,7 @@ end
 A Gibbs sampler that updates blocks of variables in turn, once each per sweep. Each pair maps a
 variable name, or a tuple of names, to the sampler for that block: `NUTS()` (one NUTS step on
 the block's continuous parameters, the others held fixed; its warm-up runs over the first
-`n_adapts` sweeps), [`Enumerate`](@ref)`()` for discrete parameters, or another Gibbs kernel
+`n_adapts` sweeps), [`AdaptiveHMC`](@ref)`()` likewise, [`Enumerate`](@ref)`()` for discrete parameters, or another Gibbs kernel
 ([`AbstractGibbsKernel`](@ref)).
 
 Parameters that no pair names are sampled automatically: the continuous ones together in one
@@ -1827,7 +1865,7 @@ end
 
 _ppl_iscontname(rec, p) = any(k -> rec.names[k] == p && rec.u[k] !== nothing, eachindex(rec.names))
 
-_ppl_kname(k) = k isa NUTS ? "NUTS" : k isa Enumerate ? "Enumerate" : string(typeof(k))
+_ppl_kname(k) = k isa NUTS ? "NUTS" : k isa AdaptiveHMC ? "AdaptiveHMC" : k isa Enumerate ? "Enumerate" : string(typeof(k))
 _ppl_describe(blocks) = "Gibbs (" * join([join([string(n) for n in b.names], ", ") * " => " * _ppl_kname(b.kernel) for b in blocks], "; ") * ")"
 
 # ------------------------------------------------------------------------------ sampling
@@ -1840,7 +1878,7 @@ if every parameter is continuous, else [`Gibbs`](@ref)`()`: NUTS for the continu
 [`Enumerate`](@ref) for the discrete ones. Keywords:
 
 - `n_adapts`: warm-up iterations (sweeps, for Gibbs), never kept. Default `min(1000, N ÷ 2)` if
-  there is a NUTS block, else 0.
+  there is a NUTS or AdaptiveHMC block, else 0.
 - `discard_initial`: iterations run and dropped before the `N` kept ones (default `n_adapts`).
 - `thinning`: keep every `thinning`-th iteration.
 - `init`: starting values by name, on their own scale. Continuous parameters otherwise start
@@ -1873,7 +1911,10 @@ _ppl_seed(rng) = floor(Int, rand(rng) * 4.0e15) + 1
 
 # One chain: (draws as NamedTuples, log joint per draw, NUTS statistics or nothing, seconds,
 # the sampler's description)
-function _ppl_run(rng, m::Model, spl::NUTS, N::Int; n_adapts::Int = min(1000, N ÷ 2), discard_initial::Int = n_adapts,
+_ppl_checkadapt(k, n_adapts) = k isa AdaptiveHMC && n_adapts == 0 &&
+    @warn "AdaptiveHMC with n_adapts = 0: neither the step size nor the metric is adapted"
+
+function _ppl_run(rng, m::Model, spl::_PPLGradient, N::Int; n_adapts::Int = min(1000, N ÷ 2), discard_initial::Int = n_adapts,
                   thinning::Int = 1, init = NamedTuple{()}(()), progress = false, kw...)
     t0 = time()
     rec = _ppl_trace(rng, m, init)
@@ -1889,8 +1930,8 @@ function _ppl_run(rng, m::Model, spl::NUTS, N::Int; n_adapts::Int = min(1000, N 
     args = _ppl_argvals(m)
     f = θ -> value_and_gradient(lpf, θ, fv..., args...)
     extra = max(0, discard_initial - n_adapts)
-    r = _nuts(f, θ0; warmup = n_adapts, iter = N + extra, thin = thinning, seed = _ppl_seed(rng), delta = spl.δ,
-              max_depth = spl.max_depth, dense = spl.dense)
+    _ppl_checkadapt(spl, n_adapts)
+    r = _nuts(f, θ0; warmup = n_adapts, iter = N + extra, thin = thinning, seed = _ppl_seed(rng), _ppl_hmcset(spl)...)
     draws = Any[]
     lps = Float64[]
     for k in (extra + 1):(N + extra)
@@ -1898,7 +1939,7 @@ function _ppl_run(rng, m::Model, spl::NUTS, N::Int; n_adapts::Int = min(1000, N 
         push!(draws, v)
         push!(lps, lp)
     end
-    return (draws, lps, r.stats[(extra + 1):(N + extra), :], time() - t0, "NUTS")
+    return (draws, lps, r.stats[(extra + 1):(N + extra), :], time() - t0, _ppl_kname(spl))
 end
 
 function _ppl_run(rng, m::Model, spl::Gibbs, N::Int; n_adapts::Int = -1, discard_initial::Int = -1, thinning::Int = 1,
@@ -1907,7 +1948,7 @@ function _ppl_run(rng, m::Model, spl::Gibbs, N::Int; n_adapts::Int = -1, discard
     rec = _ppl_trace(rng, m, init)
     vals = _ppl_collect(rec)
     blocks = _ppl_blocks(spl, rec, [k for k in keys(vals)])
-    anynuts = any(b -> b.kernel isa NUTS, blocks)
+    anynuts = any(b -> b.kernel isa _PPLGradient, blocks)
     n_adapts < 0 && (n_adapts = anynuts ? min(1000, N ÷ 2) : 0)
     discard_initial < 0 && (discard_initial = n_adapts)
     args = _ppl_argvals(m)
@@ -1919,9 +1960,10 @@ function _ppl_run(rng, m::Model, spl::Gibbs, N::Int; n_adapts::Int = -1, discard
     fixeds = Vector{Any}(undef, nb)
     enums = Vector{Any}(undef, nb)
     for (j, b) in enumerate(blocks)
-        if b.kernel isa NUTS
+        if b.kernel isa _PPLGradient
+            _ppl_checkadapt(b.kernel, n_adapts)
             θs[j] = _ppl_theta0(rec, b.names)
-            sts[j] = _nuts_state(length(θs[j]); warmup = n_adapts, delta = b.kernel.δ, max_depth = b.kernel.max_depth, dense = b.kernel.dense)
+            sts[j] = _nuts_state(length(θs[j]); warmup = n_adapts, _ppl_hmcset(b.kernel)...)
             lpfs[j], fixeds[j] = _ppl_compile(m, :lp, b.names; drawn = keys(vals))
             valfs[j], _ = _ppl_compile(m, :values, b.names; drawn = keys(vals))
         elseif b.kernel isa Enumerate
@@ -1931,7 +1973,7 @@ function _ppl_run(rng, m::Model, spl::Gibbs, N::Int; n_adapts::Int = -1, discard
     draws = Any[]
     for it in 1:(discard_initial + N * thinning)
         for (j, b) in enumerate(blocks)
-            if b.kernel isa NUTS
+            if b.kernel isa _PPLGradient
                 fv = _ppl_fixvals(m, fixeds[j], vals)
                 lpf = lpfs[j]
                 f = θ -> value_and_gradient(lpf, θ, fv..., args...)
@@ -1959,7 +2001,7 @@ function _ppl_run(rng, m::Model, spl::Gibbs, N::Int; n_adapts::Int = -1, discard
     return (draws, lps, nothing, time() - t0, _ppl_describe(blocks))
 end
 
-_ppl_run(rng, m::Model, spl, N::Int; kw...) = error("sample: unknown sampler " * string(typeof(spl)) * "; use NUTS() or Gibbs(...)")
+_ppl_run(rng, m::Model, spl, N::Int; kw...) = error("sample: unknown sampler " * string(typeof(spl)) * "; use NUTS(), AdaptiveHMC() or Gibbs(...)")
 
 # ------------------------------------------------------------------------------ chains
 
@@ -1968,7 +2010,7 @@ _ppl_run(rng, m::Model, spl, N::Int; kw...) = error("sample: unknown sampler " *
 
 What [`sample`](@ref) returns. `chn[:μ]` is a (draws × chains) matrix of `μ`'s draws; for a
 vector-valued parameter each entry is a whole vector. `chn[:logjoint]` holds each draw's log joint
-density; NUTS runs also have `:acceptance_rate`, `:step_size`, `:tree_depth`, `:n_steps`,
+density; NUTS and AdaptiveHMC runs also have `:acceptance_rate`, `:step_size`, `:tree_depth`, `:n_steps`,
 `:numerical_error` and `:hamiltonian_energy`.
 """
 struct SymChain

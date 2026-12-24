@@ -1,0 +1,53 @@
+# A whole matrix of discrete latent states as one Gibbs block with the user's own kernel, held
+# fixed during the gradients of the continuous block. The same model with the states summed out
+# gives the posterior to compare with.
+using Distributions, PracticalBayes, Random, Statistics
+
+struct Labels <: Distributions.DiscreteMatrixDistribution
+    nr::Int
+    nc::Int
+end
+Base.size(d::Labels) = (d.nr, d.nc)
+Distributions.logpdf(d::Labels, X::AbstractMatrix) = length(X) * log(0.5)
+Distributions.rand(rng::AbstractRNG, d::Labels) = fill(1, d.nr, d.nc)
+
+struct LabelKernel <: PracticalBayes.AbstractGibbsKernel
+    update!::Function
+end
+
+function relabel!(X, rng, μ, y)
+    for i in eachindex(X)
+        a, b = exp(-0.5 * y[i]^2), exp(-0.5 * (y[i] - μ)^2)
+        X[i] = rand(rng) < b / (a + b) ? 2 : 1
+    end
+    nothing
+end
+
+function PracticalBayes.gibbs_step(rng, k::LabelKernel, names, c::PracticalBayes.ModelConditional)
+    X = copy(c.values.X)
+    k.update!(X, rng, c.values.μ, c.model.args.y)
+    (; X = X)
+end
+
+loglik(μ, X, y) = sum(-0.5 * (y[i] - (X[i] == 2 ? μ : 0.0))^2 for i in eachindex(y))
+
+@model function labelled(y)
+    μ ~ Normal(2, 2)
+    X ~ Labels(size(y, 1), size(y, 2))
+    @addlogprob! loglik(μ, X, y)
+end
+
+@model function summed(y)
+    μ ~ Normal(2, 2)
+    @addlogprob! sum(log(exp(-0.5 * v^2) + exp(-0.5 * (v - μ)^2)) for v in y)
+end
+
+rng = Xoshiro(3)
+y = [randn(rng) + (rand(rng) < 0.5 ? 3.0 : 0.0) for _ in 1:10, _ in 1:6]
+ref = sample(Xoshiro(1), summed(y), NUTS(), 8000)[:μ]
+for k in (NUTS(0.8), AdaptiveHMC(0.8; n_leapfrog = 5, jitter = true))
+    chn = sample(Xoshiro(2), labelled(y), Gibbs(:μ => k, :X => LabelKernel(relabel!)), 8000; n_adapts = 500)
+    μ = chn[:μ]
+    X = chn[:X][end]
+    println(typeof(k), " ", abs(mean(μ) - mean(ref)) < 0.04, " ", abs(std(μ) - std(ref)) < 0.03, " ", size(X), " ", eltype(X), " ", 1 in X && 2 in X)
+end
