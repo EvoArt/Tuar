@@ -1,0 +1,66 @@
+# `k.f!(x, ...)` and `M.f!(x, ...)`: a mutating function held in a field, or named by its module
+module Tools
+    set_first!(X, v) = (X[1] = v; nothing)
+    function both!(a, b)
+        a[1] += 1
+        b[1] += 10
+        nothing
+    end
+end
+
+struct K
+    f!::Function
+end
+struct P{F}
+    f!::F
+end
+struct U
+    f!
+end
+mutable struct State
+    buf::Vector{Int}
+    n::Int
+end
+
+fill1!(X, v) = (X[1] = v; nothing)
+shifted(c) = (X, v) -> (X[1] = v + c; X)
+named(c) = function g!(X, v)
+    X[1] = v + c
+    nothing
+end
+
+function step(k, x)
+    X = copy(x)
+    k.f!(X, 7)
+    X[1]
+end
+function in_struct(k, s)
+    k.f!(s.buf, 9)
+    s.buf[1]
+end
+function through!(k, X, v)
+    k.f!(X, v)
+    nothing
+end
+function qualified()
+    a, b = [1, 2], [3, 4]
+    Tools.set_first!(a, 8)
+    Tools.both!(a, b)
+    (a, b)
+end
+
+for T in (K, P, U), (n, g) in (("function", fill1!), ("lambda", shifted(1)), ("inner", named(2)))
+    k = T(g)
+    Y = zeros(Int, 2)
+    k.f!(Y, 5)
+    Z = zeros(Int, 2)
+    through!(k, Z, 3)
+    println(T, " ", n, " ", Y[1], " ", step(k, [0, 0]), " ", in_struct(k, State([0, 0], 1)), " ", Z[1])
+end
+println(qualified())
+v = [5, 5]
+Tools.set_first!(v, 1)
+println(v)
+k = (; f! = fill1!, n = 2)
+k.f!(v, k.n)
+println(v)

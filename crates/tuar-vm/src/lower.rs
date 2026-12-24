@@ -2007,7 +2007,15 @@ impl<'a> Lowerer<'a> {
             }
             // in-out call: `f!(x, ...)` with `x` a variable or a nested place (`f!(c.v, ...)`)
             if is_inout(name) {
-                if let Some(n) = self.lower_inout_call(name, args)? {
+                if let Some(n) = self.lower_inout_call(f, args)? {
+                    return Ok(n);
+                }
+            }
+        }
+        // the same for a function in a field or a module: `k.f!(x, ...)`, `M.f!(x, ...)`
+        if let Expr::Node(h, p) = f {
+            if h == "." && matches!(p.get(1), Some(Expr::Node(ih, n)) if ih == "inert" && n[0].as_sym().is_some_and(is_inout)) {
+                if let Some(n) = self.lower_inout_call(f, args)? {
                     return Ok(n);
                 }
             }
@@ -2061,7 +2069,7 @@ impl<'a> Lowerer<'a> {
     /// back: variables (moved into the call), and nested places (`c.v`, `a[i]`, `@view a[r]`),
     /// read into a temporary that is written back through the path. `None`: no argument is a
     /// place (a plain call).
-    fn lower_inout_call(&mut self, name: &str, args: &[Expr]) -> LResult<Option<Node>> {
+    fn lower_inout_call(&mut self, f: &Expr, args: &[Expr]) -> LResult<Option<Node>> {
         let positional: Vec<usize> = (0..args.len()).filter(|&k| !args[k].is_head("parameters") && !args[k].is_head("kw")).collect();
         let Some(&first) = positional.first() else { return Ok(None) };
         // places after a splatted argument have no known position
@@ -2081,7 +2089,10 @@ impl<'a> Lowerer<'a> {
         if !any_place(self)? {
             return Ok(None);
         }
-        let fnode = self.callee_var(name)?;
+        let fnode = match f {
+            Expr::Sym(name) => self.callee_var(name)?,
+            f => self.lower_callee(f)?,
+        };
         let (mut pre, mut tmps) = (Vec::new(), Vec::new());
         let (mut places, mut after) = (Vec::new(), Vec::new());
         // the other arguments, in order; places get a slot
