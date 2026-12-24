@@ -112,6 +112,18 @@ function accumulate(op, v; init = nothing)
     y
 end
 allunique(xs) = length(unique(xs)) == length(xs)
+# where each element of `a` first is in `b`, or nothing
+function indexin(a, b::AbstractArray)
+    at = Dict{Any,Int}()
+    for (i, x) in enumerate(b)
+        haskey(at, x) || (at[x] = i)
+    end
+    out = Vector{Union{Nothing,Int}}(undef, length(a))
+    for (i, x) in enumerate(a)
+        out[i] = get(at, x, nothing)
+    end
+    a isa AbstractArray && ndims(a) > 1 ? reshape(out, size(a)) : out
+end
 allequal(xs) = length(unique(xs)) <= 1
 allequal(f, xs) = allequal([f(x) for x in xs])
 function isperm(p)

@@ -6,7 +6,7 @@ Every model here is used the same way. A model is a value holding its settings, 
 # %% [markdown]
 ## Which penguin is it?
 
-The Palmer penguins: three species, measured on three islands. Rows with missing values are dropped, and a quarter of the birds are held out, with the same mix of species as the rest.
+The Palmer penguins: three species, measured on three islands. Rows with missing values are dropped, because some of the models below need complete data (trees, forests and boosting do not). A quarter of the birds are held out, with the same mix of species as the rest.
 
 # %%
 penguins = CSV.read(joinpath(@__DIR__, "data", "penguins.csv"), DataFrame) |>
@@ -121,6 +121,25 @@ plot(boost |> partialplot(gems, :carat; title = "Weight"),
      boost |> partialplot(gems, :clarity; title = "Clarity"); cols = 2)
 
 # %% [markdown]
+Both of those describe the model as a whole. SHAP values explain one prediction at a time: they divide the difference between a diamond's prediction and the average one among the columns. Each point below is a diamond, coloured from low values of the column (blue) to high ones (red).
+
+# %%
+boost |> shap(gems_test) |> plot
+
+# %% [markdown]
+### How far off might a prediction be?
+
+`Conformal` adds intervals to any model. It measures how far off the model is on rows it was not fitted to, so the intervals hold their level even if the model is a poor one. Here 90% of the prices of new diamonds should be inside them.
+
+# %%
+careful = gems |> fit(Conformal(GradientBoosting(rounds = 200)),
+                      log(price) ~ everything(); rng = Xoshiro(14))
+guesses = careful |> predict(gems_test; interval = :prediction, level = 0.9)
+inside = guesses.lower .<= log.(gems_test.price) .<= guesses.upper
+println(round(100 * mean(inside); digits = 1), "% of the new diamonds are inside")
+first(guesses, 5)
+
+# %% [markdown]
 ### Choosing settings
 
 `Tuned` wraps a model and tries every combination of the values given, by cross-validation. The result is a model like any other.
@@ -195,3 +214,58 @@ p = lines(p, grid_x, predict(point_net, grid); color = 2, linestyle = :dash,
           label = "one trained network")
 scatter(p, wave_x, wave_y; color = "#1d2b34", label = "data",
         title = "A Bayesian neural network", xlabel = "x", ylabel = "y")
+
+# %% [markdown]
+## Other unknown functions
+
+A Gaussian process is a prior on smooth curves themselves, without any weights. Given to the response, with its noise, the curve is integrated out, and NUTS has only three settings to sample. For new rows, `predict` takes the same model with `missing` responses.
+
+# %%
+@model function smooth(X, y)
+    len ~ LogNormal(0, 1)
+    height ~ Exponential(1)
+    σ ~ Exponential(1)
+    y ~ GP(X; lengthscale = len, sd = height, noise = σ)
+end
+gp_model = smooth(reshape(wave_x, 50, 1), wave_y)
+gp_posterior = sample(Xoshiro(15), gp_model, NUTS(), 500; n_adapts = 300);
+
+# %%
+gp_ahead = smooth(grid, fill(missing, length(grid_x)))
+gp_new = predict(Xoshiro(16), gp_ahead, gp_posterior)
+gp_draws = hcat(vec(gp_new[:y])...)
+gp_quantile(p) = [quantile(gp_draws[i, :], p) for i in eachindex(grid_x)]
+
+q = band(grid_x, gp_quantile(0.05), gp_quantile(0.95); color = 1,
+         label = "90% of new observations")
+q = lines(q, grid_x, gp_quantile(0.5); color = 1, label = "posterior median")
+scatter(q, wave_x, wave_y; color = "#1d2b34", label = "data",
+        title = "A Gaussian process", xlabel = "x", ylabel = "y")
+
+# %% [markdown]
+Regression trees (BART) suit many predictors, steps and interactions. As a prior in a model they can stand next to anything else. Here counts at 12 sites depend on two of five predictors, with an effect of the site as well. The trees and the site effects are sampled in turn.
+
+# %%
+field = Xoshiro(17)
+habitat = rand(field, 400, 5)
+site = [mod(i, 12) + 1 for i in 1:400]
+site_effect = 0.6 .* randn(field, 12)
+log_rate = 1 .+ 1.5 .* (habitat[:, 1] .> 0.5) .* habitat[:, 2] .+ site_effect[site]
+seen = [rand(field, Poisson(exp(r))) for r in log_rate];
+
+# %%
+@model function abundance(X, site, y)
+    s ~ Exponential(1)
+    a ~ filldist(Normal(0, s), maximum(site))
+    f ~ BART(X; mean = log(mean(y)))
+    for i in eachindex(y)
+        y[i] ~ Poisson(exp(f[i] + a[site[i]]))
+    end
+end
+bart_posterior = sample(Xoshiro(18), abundance(habitat, site, seen), 1000);
+
+# %%
+bart_draws = zip(vec(bart_posterior[:f]), vec(bart_posterior[:a]))
+fitted_rate = mean([f .+ a[site] for (f, a) in bart_draws])
+scatter(log_rate, fitted_rate; title = "Counts from trees and site effects",
+        xlabel = "true log rate", ylabel = "posterior mean")

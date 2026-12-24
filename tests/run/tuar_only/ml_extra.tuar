@@ -30,6 +30,15 @@ for m in [DecisionTree(), RandomForest(trees = 20), GradientBoosting(rounds = 20
     s = shap(a, te[1:20, :]; rng = Xoshiro(2))
     check("shap $(nameof(typeof(m)))", maximum(abs.(vec(sum(s.values; dims = 2)) .+ s.base .- predict(a, te[1:20, :]))) < 1e-8)
 end
+# plots, with a column of text and missing values
+b = allowmissing(te[1:40, :])
+b.x1[3] = missing
+b.g[5] = missing
+s = shap(tr |> fit(RandomForest(trees = 20), y ~ x1 + x2 + g; rng = Xoshiro(1)), b)
+for p in (plot(s), plot(s, :x2), plot(s, :g))
+    v = svg(p)
+    check("shap plot", occursin("<svg", v) && count(c -> c == '<', v) > 40)
+end
 # exact: against every order of the features, for a linear model with known answers
 a = tr |> fit(Ridge(lambda = 1e-10), y ~ x1 + x2)
 s = shap(a, te[1:20, :])

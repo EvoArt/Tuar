@@ -15,6 +15,9 @@ ok   shap ElasticNet
 ok   shap KNN
 ok   shap NeuralNet
 ok   shap BART
+ok   shap plot
+ok   shap plot
+ok   shap plot
 ok   shap of a linear model
 ok   parallel
 ok   BART: trees of each size, sampler 0

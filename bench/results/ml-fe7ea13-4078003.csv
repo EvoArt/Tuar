@@ -1,0 +1,35 @@
+library,task,first_s,best_s,test_error
+tuar,forest_reg,1.6457,1.6159,1.6864
+tuar,forest_class,0.9568,0.9555,0.4573
+tuar,boost_reg,0.305,0.2992,1.1166
+tuar,boost_class,0.3966,0.3958,0.4239
+tuar,lasso_reg_cv,0.1774,0.1453,2.6038
+tuar,lasso_class_cv,1.075,1.0809,0.4948
+tuar,network_reg,0.1866,0.1607,1.2048
+tuar,network_reg_f64,0.2978,0.2755,1.2056
+tuar,bart_reg,1.7251,1.7143,1.1016
+ranger,forest_reg,10.6330,10.6090,1.6767
+ranger,forest_class,16.0160,15.2660,0.4558
+xgboost,boost_reg,0.4190,0.2670,1.1150
+xgboost,boost_class,0.3270,0.3100,0.4226
+glmnet,lasso_reg_cv,0.2410,0.1500,2.6038
+glmnet,lasso_class_cv,1.5450,1.5100,0.4948
+dbarts,bart_reg,2.9140,2.7260,1.1480
+SimpleChains Float64,network_reg,21.6103,0.2014,1.1752
+SimpleChains Float32,network_reg,12.4964,0.0924,1.1803
+tuar 2 threads,forest_reg,1.1896,1.152,1.6864
+tuar 2 threads,forest_class,0.7617,0.719,0.4573
+tuar 2 threads,boost_reg,0.3407,0.3314,1.1166
+tuar 2 threads,boost_class,0.4331,0.4306,0.4239
+tuar 2 threads,lasso_reg_cv,0.1764,0.1431,2.6038
+tuar 2 threads,lasso_class_cv,1.0651,1.0527,0.4948
+tuar 2 threads,network_reg,0.1833,0.1567,1.2048
+tuar 2 threads,network_reg_f64,0.3192,0.2738,1.2056
+tuar 2 threads,bart_reg,1.1639,1.1438,1.1016
+ranger 2 threads,forest_reg,7.3610,7.3210,1.6767
+ranger 2 threads,forest_class,12.1590,12.0580,0.4558
+xgboost 2 threads,boost_reg,0.2730,0.2550,1.1150
+xgboost 2 threads,boost_class,0.2990,0.2870,0.4226
+glmnet 2 threads,lasso_reg_cv,0.2410,0.1500,2.6038
+glmnet 2 threads,lasso_class_cv,1.5190,1.4920,0.4948
+dbarts 2 threads,bart_reg,2.3420,2.2350,1.1010
