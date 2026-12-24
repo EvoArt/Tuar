@@ -148,6 +148,9 @@ pub struct Interp {
     /// indices: definitions of the name first, then methods whose signatures mention it).
     lazy: HashMap<Sym, Vec<u32>>,
     stmt_loaded: Vec<bool>,
+    /// standard-library types whose definitions are running, and statements waiting for them
+    stmt_defining: Vec<&'static str>,
+    stmt_waiting: Vec<u32>,
     /// Nesting depth of standard-library loading (for `TUAR_STDLIB_TIMES`).
     load_depth: u32,
     /// Modules (`modules.rs`); index 0 is Main. `cur_module` is the one whose code runs or is
@@ -260,6 +263,8 @@ impl Interp {
             tier_failed: false,
             lazy: HashMap::new(),
             stmt_loaded: vec![false; STDLIB_STMTS.len()],
+            stmt_defining: Vec::new(),
+            stmt_waiting: Vec::new(),
             load_depth: 0,
             modules: vec![crate::modules::Module::main()],
             module_aliases: HashMap::new(),
@@ -2419,6 +2424,21 @@ impl Interp {
                 }
             }
         }
+        // while a type is being defined, only the types its definition names are loaded. Methods wait
+        // until it exists: its supertype brings `f(::Super, ::Other)`, which brings Other and `f(::This,
+        // ::Other)`
+        let (_, _, _, _, defines, mentions) = STDLIB_STMTS[k as usize];
+        let method = defines.iter().any(|d| self.stmt_defining.contains(d)) || !defines.iter().any(|d| STDLIB_TYPES.contains(d));
+        if !self.stmt_defining.is_empty() && (method || mentions.iter().any(|t| self.stmt_defining.contains(t))) {
+            self.stmt_waiting.push(k);
+            return Ok(());
+        }
+        let defining = self.stmt_defining.len();
+        for d in STDLIB_STMTS[k as usize].4 {
+            if STDLIB_TYPES.contains(d) && self.global_value(d).is_none() {
+                self.stmt_defining.push(d);
+            }
+        }
         let (fi, start, end, line, _, _) = STDLIB_STMTS[k as usize];
         let (file, src, _, _) = STDLIB[fi as usize];
         let text = &src[start as usize..end as usize];
@@ -2429,7 +2449,14 @@ impl Interp {
         self.base_mode = base;
         self.line = cur;
         self.epoch += 1;
+        self.stmt_defining.truncate(defining);
         r.map_err(|e| TuarError::new(format!("internal error loading the standard library ({file}:{}): {}", e.line, e.msg), self.line))?;
+        if self.stmt_defining.is_empty() {
+            for k in std::mem::take(&mut self.stmt_waiting) {
+                self.stmt_loaded[k as usize] = false;
+                self.load_stmt(k)?;
+            }
+        }
         // a function that exists now has all its methods for non-library types too
         for d in STDLIB_STMTS[k as usize].4 {
             if self.lazy.contains_key(*d) {

@@ -2,21 +2,30 @@
 //!
 //! The embedder installs [`Counting`] as the global allocator (the `tuar` binary does). Without it the
 //! counters stay at zero and `@time` reports no allocations.
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::alloc::{GlobalAlloc, Layout};
+use std::cell::Cell;
 
-static ALLOCS: AtomicU64 = AtomicU64::new(0);
-static BYTES: AtomicU64 = AtomicU64::new(0);
+/// What allocates. glibc's `malloc` takes a lock for all but its smallest cache, and gives threads
+/// heaps that grow by one page per system call: loading a large package took thousands of them, and
+/// with one heap for all threads (which avoids that) four threads were slower than one.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use mimalloc::MiMalloc as System;
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+use std::alloc::System;
 
-/// System allocator that counts allocations and allocated bytes. The counters are statistics:
-/// they use plain loads and stores (no locked read-modify-write), so concurrent allocations on
-/// other threads may occasionally be missed. The interpreter runs on one thread.
+thread_local! {
+    /// allocations and bytes of this thread
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Allocator that counts each thread's allocations and allocated bytes.
 pub struct Counting;
 
 #[inline(always)]
 fn bump(n: usize) {
-    ALLOCS.store(ALLOCS.load(Relaxed) + 1, Relaxed);
-    BYTES.store(BYTES.load(Relaxed) + n as u64, Relaxed);
+    ALLOCS.set(ALLOCS.get() + 1);
+    BYTES.set(BYTES.get() + n as u64);
 }
 
 // SAFETY: forwards to the system allocator unchanged.
@@ -55,26 +64,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-/// (allocations, bytes) since the start of the process.
+/// (allocations, bytes) of this thread since it started.
 pub fn counts() -> (u64, u64) {
-    (ALLOCS.load(Relaxed), BYTES.load(Relaxed))
-}
-
-/// Call first thing in `main`. The interpreter runs on a thread of its own (for its stack), and
-/// glibc gives such a thread a heap that grows by one page per system call: loading a large
-/// package took thousands of them, and more time than parsing it. One heap that grows in
-/// megabytes avoids that.
-pub fn tune() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        unsafe extern "C" {
-            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
-        }
-        const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
-        const M_TOP_PAD: std::ffi::c_int = -2;
-        const M_ARENA_MAX: std::ffi::c_int = -8;
-        mallopt(M_ARENA_MAX, 1);
-        mallopt(M_TOP_PAD, 4 << 20);
-        mallopt(M_TRIM_THRESHOLD, 64 << 20);
-    }
+    (ALLOCS.get(), BYTES.get())
 }

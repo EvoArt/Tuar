@@ -141,3 +141,19 @@ fn errors_match_interpreter() {
         assert!(t0.contains("<Tuar ERROR>"), "expected an error from:\n{src}");
     }
 }
+
+/// Every type of the standard library can be the first thing a program uses.
+#[test]
+fn types_load_first() {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let types = tuar_vm::interp::STDLIB_TYPES;
+    std::thread::scope(|sc| {
+        for _ in 0..4 {
+            sc.spawn(|| {
+                while let Some(t) = types.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    assert_eq!(run(&format!("{t}; println(1)"), JitMode::Auto), "1\n", "{t}");
+                }
+            });
+        }
+    });
+}

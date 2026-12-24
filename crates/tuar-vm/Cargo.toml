@@ -8,6 +8,7 @@ license.workspace = true
 tuar-syntax = { path = "../tuar-syntax" }
 libm = "0.2"
 faer = { version = "0.24", default-features = false, features = ["std", "linalg"] }
+rayon = "1"
 fancy-regex = "0.20"
 num-bigint = "0.4"
 num-traits = "0.2"
@@ -20,3 +21,7 @@ astro-float = { version = "0.9", default-features = false, features = ["std"] }
 
 [build-dependencies]
 tuar-syntax = { path = "../tuar-syntax" }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# (the thread-local variables of a library that R loads must not need the static block)
+mimalloc = { version = "0.1", default-features = false, features = ["local_dynamic_tls"] }

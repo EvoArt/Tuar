@@ -26,7 +26,6 @@ static ALLOC: tuar_vm::alloc::Counting = tuar_vm::alloc::Counting;
 
 
 fn main() {
-    tuar_vm::alloc::tune();
     if let Some(code) = install::refresh() {
         std::process::exit(code);
     }
