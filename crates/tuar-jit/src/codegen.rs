@@ -893,6 +893,10 @@ impl<'a, 'b> Gen<'a, 'b> {
                     }
                 }
             }
+            Op::Cut(a) => match self.kind(*a) {
+                Kind::Int => vec![self.val(*a)],
+                _ => vec![self.iconst(crate::ir::NO_CUT)],
+            },
             Op::Len(a) => {
                 let k = self.kind(*a);
                 let arr = self.vals[*a as usize].clone();

@@ -955,6 +955,8 @@ impl<'a> Em<'a> {
                 self.set(dst, &e);
             }
             Op::Not(a) => self.set(dst, &format!("!v{a}")),
+            Op::Cut(a) if self.kind(*a) == Kind::Int => self.set(dst, &format!("v{a}")),
+            Op::Cut(_) => self.set(dst, &format!("INT64_C({})", crate::ir::NO_CUT)),
             Op::And(a, b) => self.set(dst, &format!("v{a} & v{b}")),
             Op::Or(a, b) => self.set(dst, &format!("v{a} | v{b}")),
             Op::Select(c, a, b) => self.set(dst, &format!("v{c} ? v{a} : v{b}")),

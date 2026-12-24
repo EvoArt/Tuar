@@ -105,6 +105,7 @@ fn build_passing(it: &Interp, lam: &Lambda, data: bool, ad: bool, passed: &[Sym]
         counter: None,
         in_bounds: Vec::new(),
         unchecked: HashSet::new(),
+        decided: HashMap::new(),
         unrolled: Vec::new(),
         asserts: Vec::new(),
         globals: data.then(Vec::new),
@@ -209,6 +210,9 @@ struct Builder<'a> {
     /// `Index`/`SetIndex` nodes whose indices the guard of the loop being emitted proved in
     /// bounds (by address: the nodes of the loop body).
     unchecked: HashSet<*const Node>,
+    /// Comparisons of the loop variable whose result is known in the code being emitted
+    /// (`emit_split_loop`), by address.
+    decided: HashMap<*const Node, bool>,
     unrolled: Vec<Unrolled>,
     asserts: Vec<(V, Type)>,
     /// Building for derivative code: non-constant globals read, each an entry parameter.
@@ -483,7 +487,16 @@ impl<'a> Builder<'a> {
                     None => self.nothing(),
                 }
             }
-            If(c, a, b) => return self.emit_if(c, a, b, want),
+            If(c, a, b) => {
+                return match decided(c, &self.decided) {
+                    Some(true) => self.emit(a, want),
+                    Some(false) => self.emit(b, want),
+                    None => self.emit_if(c, a, b, want),
+                }
+            }
+            And(a, b) if decided(a, &self.decided) == Some(true) => return self.emit(b, want),
+            Or(a, b) if decided(a, &self.decided) == Some(false) => return self.emit(b, want),
+            And(a, _) | Or(a, _) if decided(a, &self.decided).is_some() => self.lit(Lit::Bool(matches!(n, Or(..)))),
             And(a, b) => return self.emit_andor(a, b, true, want),
             Or(a, b) => return self.emit_andor(a, b, false, want),
             Not(a) => {
@@ -542,6 +555,10 @@ impl<'a> Builder<'a> {
                 let Some(&(cont, exit)) = self.loops.last() else { return bail("break/continue outside a loop") };
                 self.jump(if matches!(n, Break) { exit } else { cont }, vec![]);
                 return Ok(None);
+            }
+            Bin(..) if self.decided.contains_key(&(n as *const Node)) => {
+                let known = self.decided[&(n as *const Node)];
+                self.lit(Lit::Bool(known))
             }
             Bin(op, _, a, b) => {
                 let Some(x) = self.emit(a, true)? else { return Ok(None) };
@@ -1767,6 +1784,9 @@ impl<'a> Builder<'a> {
     /// unrolled when the body is small, runs without bounds checks while at least `unroll`
     /// iterations remain. The ordinary loop then runs the rest (all of it if the guard fails),
     /// so errors are raised by the same iteration, with the same earlier effects, as in T0.
+    ///
+    /// A body that compares the loop variable with something fixed (`i == 1 ? n : i - 1`) may get
+    /// another copy before that one, for the iterations between those (`emit_split_loop`).
     fn emit_counted(&mut self, a: V, step: Step, b: V, bind: Bind, node: Option<&Node>, body: &mut dyn FnMut(&mut Self) -> IResult<Option<V>>) -> IResult<Option<V>> {
         // loop-invariant parts of the condition
         let dir = match step {
@@ -1784,11 +1804,16 @@ impl<'a> Builder<'a> {
         let exit = self.new_block();
         let mut start = a;
         let plan = match (step, node) {
-            (Step::Const(1), Some(n)) => plan_loop(self.it, n, bind),
+            (Step::Const(1), Some(n)) => plan_loop(self.it, n, bind, self.ad),
             _ => None,
         };
+        if let (Step::Const(1), Some(n), Bind::Counter(var)) = (step, node, bind) {
+            if let Some(split) = plan_split(self.it, n, var, self.ad) {
+                start = self.emit_split_loop(a, b, bind, &split, body)?;
+            }
+        }
         if let Some(plan) = plan {
-            match self.emit_fast_loop(a, b, bind, &plan, exit, body)? {
+            match self.emit_fast_loop(start, b, bind, &plan, exit, body)? {
                 Some(s) => start = s,
                 None => return self.finish_loop(exit),
             }
@@ -1864,6 +1889,84 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+    }
+
+    /// The iterations of the counted loop `a:b` up to and including those in which every
+    /// comparison in `split.cuts` has the result decided for it: first the ones before them, in
+    /// an ordinary loop, then those themselves in a fast copy without the comparisons. Returns
+    /// the counter at which the loop continues: `a`, if fewer than half of the iterations are
+    /// such, or what the variable is compared with is no Int.
+    fn emit_split_loop(&mut self, a: V, b: V, bind: Bind, split: &Split<'_>, body: &mut dyn FnMut(&mut Self) -> IResult<Option<V>>) -> IResult<V> {
+        let (mut lo, mut hi) = (a, b);
+        // within 2^61 of zero nothing below overflows
+        let (least, most) = (self.lit(Lit::Int(-(1 << 61))), self.lit(Lit::Int(1 << 61)));
+        let one = self.lit(Lit::Int(1));
+        let mut ok = self.push(Op::Bin(BinOp::Gt, a, least));
+        let c = self.push(Op::Bin(BinOp::Lt, b, most));
+        ok = self.push(Op::And(ok, c));
+        for cut in &split.cuts {
+            let Some(x) = self.emit(cut.with, true)? else { return bail("loop bound") };
+            let x = self.push(Op::Cut(x));
+            let c = self.push(Op::Bin(BinOp::Gt, x, least));
+            ok = self.push(Op::And(ok, c));
+            let c = self.push(Op::Bin(BinOp::Lt, x, most));
+            ok = self.push(Op::And(ok, c));
+            let k = self.lit(Lit::Int(cut.add));
+            let x = self.push(Op::Bin(BinOp::Add, x, k));
+            // the new bounds, if x is what decides them
+            let (from, to) = match cut.keep {
+                Keep::From => (Some(x), None),
+                Keep::To => (None, Some(x)),
+                Keep::Except => {
+                    // the longer side of x
+                    let (l, r) = (self.push(Op::Bin(BinOp::Sub, x, a)), self.push(Op::Bin(BinOp::Sub, b, x)));
+                    let right = self.push(Op::Bin(BinOp::Lt, l, r));
+                    let (next, last) = (self.push(Op::Bin(BinOp::Add, x, one)), self.push(Op::Bin(BinOp::Sub, x, one)));
+                    (Some(self.push(Op::Select(right, next, lo))), Some(self.push(Op::Select(right, hi, last))))
+                }
+            };
+            if let Some(x) = from {
+                let c = self.push(Op::Bin(BinOp::Gt, x, lo));
+                lo = self.push(Op::Select(c, x, lo));
+            }
+            if let Some(x) = to {
+                let c = self.push(Op::Bin(BinOp::Lt, x, hi));
+                hi = self.push(Op::Select(c, x, hi));
+            }
+        }
+        let kept = self.push(Op::Bin(BinOp::Sub, hi, lo));
+        let all = self.push(Op::Bin(BinOp::Sub, b, a));
+        let twice = self.push(Op::Bin(BinOp::Add, kept, kept));
+        let c = self.push(Op::Bin(BinOp::Ge, twice, all));
+        ok = self.push(Op::And(ok, c));
+        let few = self.lit(Lit::Int(split.plan.unroll as i64));
+        let c = self.push(Op::Bin(BinOp::Ge, kept, few));
+        ok = self.push(Op::And(ok, c));
+
+        let inner = self.new_block();
+        let after = self.new_block();
+        let at = self.new_val(None);
+        self.blocks[after as usize].params.push(at);
+        self.br(ok, inner, vec![], after, vec![a]);
+        self.seal(inner);
+        self.cur = inner;
+        let before = self.push(Op::Bin(BinOp::Sub, lo, one));
+        self.emit_counted(a, Step::Const(1), before, bind, None, body)?;
+        let exit = self.new_block();
+        self.decided.extend(split.decided.iter().map(|(n, x)| (*n, *x)));
+        let r = self.emit_fast_loop(lo, hi, bind, &split.plan, exit, body);
+        split.decided.keys().for_each(|n| {
+            self.decided.remove(n);
+        });
+        self.seal(exit);
+        // (nothing jumps to `exit`: a body with `break` is not split)
+        self.blocks[exit as usize].term = Some(Term::Unreachable);
+        if let Some(next) = r? {
+            self.jump(after, vec![next]);
+        }
+        self.seal(after);
+        self.cur = after;
+        Ok(at)
     }
 
     /// The fast copy of a counted loop `a:b` (see `emit_counted`). Returns the counter at which
@@ -2216,13 +2319,71 @@ struct Plan {
     unroll: usize,
 }
 
+/// Where a comparison of the loop variable stops having the result decided for it.
+struct Cut<'n> {
+    /// The other operand, which the loop does not change, and what to add to it.
+    with: &'n Node,
+    add: i64,
+    keep: Keep,
+}
+
+/// The iterations of a loop in which a comparison has the result decided for it: those from the
+/// cut on, up to it, or on one side of it.
+#[derive(Clone, Copy)]
+enum Keep {
+    From,
+    To,
+    Except,
+}
+
+/// A copy of a counted loop for the iterations in which comparisons of the loop variable have known
+/// results (`Builder::emit_split_loop`).
+struct Split<'n> {
+    cuts: Vec<Cut<'n>>,
+    decided: HashMap<*const Node, bool>,
+    plan: Plan,
+}
+
+/// The condition's value, if the comparisons in it with a known result decide it.
+fn decided(c: &Node, known: &HashMap<*const Node, bool>) -> Option<bool> {
+    if known.is_empty() {
+        return None;
+    }
+    match c {
+        Node::Bin(..) => known.get(&(c as *const Node)).copied(),
+        Node::Not(a) => decided(a, known).map(|x| !x),
+        Node::And(a, b) => match (decided(a, known), decided(b, known)) {
+            (Some(false), _) => Some(false),
+            (Some(true), x) => x,
+            _ => None,
+        },
+        Node::Or(a, b) => match (decided(a, known), decided(b, known)) {
+            (Some(true), _) => Some(true),
+            (Some(false), x) => x,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Syntax nodes an unrolled body may have in all its copies (bounds compile time): the factor
 /// is the largest of 8, 4, 2 within it. Small bodies get 8 copies: per-trip overhead matters
 /// most for them, and SIMD code pairs copies.
 const UNROLL_BUDGET: usize = 96;
+/// The same for a pair of copies of straight-line code, which SIMD code may make into one (not in
+/// derivative code, which has none).
+const PAIR_BUDGET: usize = 240;
+
+fn unroll_by(nodes: usize, branches: bool) -> usize {
+    match [8, 4, 2].into_iter().find(|u| u * nodes <= UNROLL_BUDGET) {
+        Some(u) => u,
+        None if !branches && 2 * nodes <= PAIR_BUDGET => 2,
+        None => 1,
+    }
+}
 
 /// Builtins compiled inline (`infer::intrinsic`): calls of them do not stop unrolling.
-const CHEAP_CALLS: &[&str] = &["sqrt", "abs", "abs2", "length", "lastindex", "size", "float", "Float64", "iseven", "isodd"];
+const CHEAP_CALLS: &[&str] = &["sqrt", "abs", "abs2", "length", "lastindex", "size", "float", "Float64", "iseven", "isodd", "min", "max"];
 
 /// What a loop body does, from its syntax.
 #[derive(Default)]
@@ -2235,11 +2396,16 @@ struct Scan<'n> {
     /// Nested loops, closures, `try`, ...: no plan.
     complex: bool,
     jumps: bool,
+    branches: bool,
     nodes: usize,
     /// (node, array variable, index nodes) of `x[...]` and `x[...] = v` with `x` a variable.
     accesses: Vec<(&'n Node, Base, Vec<&'n Node>)>,
-    /// Is the callee node one of `CHEAP_CALLS`?
-    cheap: Option<&'n dyn Fn(&Node) -> bool>,
+    /// To tell whether a callee is one of `CHEAP_CALLS`.
+    it: Option<&'n Interp>,
+    /// Comparisons with a known result: code they rule out is not looked at.
+    decided: Option<&'n HashMap<*const Node, bool>>,
+    /// `Bin` nodes.
+    bins: Vec<&'n Node>,
 }
 
 fn scan_lvalue(l: &LValue, s: &mut Scan<'_>) {
@@ -2256,7 +2422,29 @@ fn scan<'n>(n: &'n Node, s: &mut Scan<'n>) {
     fn args<'n>(xs: &'n [Arg], s: &mut Scan<'n>) {
         xs.iter().for_each(|a| scan(&a.node, s));
     }
+    if let Some(known) = s.decided {
+        match n {
+            If(c, a, b) => {
+                if let Some(x) = decided(c, known) {
+                    return scan(if x { a } else { b }, s);
+                }
+            }
+            And(a, b) | Or(a, b) => {
+                if let Some(x) = decided(a, known) {
+                    return if x == matches!(n, And(..)) { scan(b, s) } else { s.nodes += 1 };
+                }
+            }
+            Bin(..) if known.contains_key(&(n as *const Node)) => {
+                s.nodes += 1;
+                return;
+            }
+            _ => {}
+        }
+    }
     s.nodes += 1;
+    if let Bin(..) = n {
+        s.bins.push(n);
+    }
     match n {
         Const(_) | Local(_) | Global(_) | Line(_) | NewStruct(..) | TypeVal(_) => {}
         SelfClosure | SiblingClosure(..) => s.complex = true,
@@ -2267,17 +2455,19 @@ fn scan<'n>(n: &'n Node, s: &mut Scan<'n>) {
         SetGlobal(_, x) | Not(x) | Return(x) | Neg(_, x) | GetField(x, ..) | TypeAssert(x, ..) | Assert(x, _) | Show(_, x) => scan(x, s),
         Block(xs) | HCat(xs) | StrCat(xs) => xs.iter().for_each(|x| scan(x, s)),
         If(a, b, c) => {
+            s.branches = true;
             scan(a, s);
             scan(b, s);
             scan(c, s);
         }
         And(a, b) | Or(a, b) | Bin(_, _, a, b) => {
+            s.branches |= !matches!(n, Bin(..));
             scan(a, s);
             scan(b, s);
         }
         Break | Continue => s.jumps = true,
         Call { f, args: xs, kw, .. } => {
-            if s.cheap.is_none_or(|c| !c(f)) {
+            if s.it.is_none_or(|it| !is_cheap(it, f)) {
                 s.calls = true;
             }
             scan(f, s);
@@ -2362,18 +2552,165 @@ fn index_form(n: &Node, var: Option<u32>, s: &Scan<'_>) -> Option<Form> {
     }
 }
 
-/// Plan the fast copy of a counted loop with step 1 over `body`, if it is worth one: the body
-/// has array accesses the guard can prove, or is small enough to unroll.
-fn plan_loop(it: &Interp, body: &Node, bind: Bind) -> Option<Plan> {
-    let cheap = |f: &Node| match callee_value(it, f) {
+fn is_cheap(it: &Interp, f: &Node) -> bool {
+    match callee_value(it, f) {
         Some(Value::Func(fid)) => {
             let func = &it.fns[fid as usize];
             plain(it, func) && CHEAP_CALLS.contains(&&*func.name)
         }
         Some(Value::Type(t)) => matches!(*t, Type::Float64),
         _ => false,
-    };
-    let mut s = Scan { cheap: Some(&cheap), ..Scan::default() };
+    }
+}
+
+/// A single expression, without the line numbers around it.
+fn alone(n: &Node) -> &Node {
+    if let Node::Block(xs) = n {
+        let mut real = xs.iter().filter(|x| !matches!(x, Node::Line(_)));
+        if let (Some(x), None) = (real.next(), real.next()) {
+            return alone(x);
+        }
+    }
+    n
+}
+
+/// Plan the copy of the loop `for var in a:b` in which comparisons of `var` with something fixed
+/// are decided. Which way is a guess that the guard checks (`emit_split_loop`): `i == x` is false
+/// in most iterations, a constant is near the start of the range, and a variable near its end.
+fn plan_split<'n>(it: &'n Interp, body: &'n Node, var: u32, ad: bool) -> Option<Split<'n>> {
+    let mut all = Scan { it: Some(it), ..Scan::default() };
+    scan(body, &mut all);
+    if all.complex || all.jumps || all.bins.is_empty() || all.assigned.contains(&var) {
+        return None;
+    }
+    // what a comparison may be with: nothing the loop changes, and nothing that raises an error
+    fn fixed(it: &Interp, n: &Node, var: u32, s: &Scan<'_>) -> bool {
+        match n {
+            Node::Const(Value::Int(_)) => true,
+            Node::Local(v) => *v != var && !s.assigned.contains(v),
+            Node::Bin(BinOp::Add | BinOp::Sub, _, a, b) => fixed(it, a, var, s) && fixed(it, b, var, s),
+            n => length_arg(it, n).is_some_and(|a| matches!(a, Node::Local(v) if *v != var && !s.assigned.contains(v))),
+        }
+    }
+    let (none, unknown) = (HashMap::new(), HashMap::new());
+    let (mut cuts, mut known) = (Vec::new(), HashMap::new());
+    for n in &all.bins {
+        let Node::Bin(op, _, x, y) = n else { continue };
+        let shift = |x: &Node| match form_of(x, Some(var), &all.assigned, &none, &unknown) {
+            Some(Form::Var(c)) if c.abs() < 1 << 31 => Some(c),
+            _ => None,
+        };
+        let (c, with, op) = match (shift(x), shift(y)) {
+            (Some(c), None) if fixed(it, y, var, &all) => (c, &**y, *op),
+            (None, Some(c)) if fixed(it, x, var, &all) => {
+                let flipped = match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    o => *o,
+                };
+                (c, &**x, flipped)
+            }
+            _ => continue,
+        };
+        // var + c op with
+        let early = matches!(with, Node::Const(_));
+        let (value, keep, add) = match op {
+            BinOp::Eq => (false, Keep::Except, -c),
+            BinOp::Ne => (true, Keep::Except, -c),
+            BinOp::Lt if early => (false, Keep::From, -c),
+            BinOp::Lt => (true, Keep::To, -c - 1),
+            BinOp::Le if early => (false, Keep::From, 1 - c),
+            BinOp::Le => (true, Keep::To, -c),
+            BinOp::Gt if early => (true, Keep::From, 1 - c),
+            BinOp::Gt => (false, Keep::To, -c),
+            BinOp::Ge if early => (true, Keep::From, -c),
+            BinOp::Ge => (false, Keep::To, -c - 1),
+            _ => continue,
+        };
+        cuts.push(Cut { with, add, keep });
+        known.insert(*n as *const Node, value);
+    }
+    if cuts.is_empty() || cuts.len() > 6 {
+        return None;
+    }
+    // what is left of the body: straight-line code, statement by statement, with the variables
+    // that are the loop variable plus a constant
+    let mut stmts = Vec::new();
+    fn flatten<'n>(n: &'n Node, known: &HashMap<*const Node, bool>, out: &mut Vec<&'n Node>) {
+        match n {
+            Node::Block(xs) => xs.iter().for_each(|x| flatten(x, known, out)),
+            Node::If(c, a, b) if decided(c, known).is_some() => flatten(if decided(c, known) == Some(true) { a } else { b }, known, out),
+            n => out.push(n),
+        }
+    }
+    flatten(body, &known, &mut stmts);
+    let mut locals: HashMap<u32, Form> = HashMap::new();
+    let (mut proven, mut nodes, mut branches) = (Vec::new(), 0, false);
+    for n in stmts {
+        let mut s = Scan { it: Some(it), decided: Some(&known), ..Scan::default() };
+        scan(n, &mut s);
+        if s.calls {
+            return None;
+        }
+        nodes += s.nodes;
+        branches |= s.branches;
+        locals.retain(|v, _| !s.assigned.contains(v));
+        for (node, arr, idx) in &s.accesses {
+            let fixed = match arr {
+                Base::Local(v) => !all.assigned.contains(v),
+                Base::Global(g) => it.global_const[*g as usize] && matches!(it.globals[*g as usize], Value::Arr(_)),
+            };
+            if !fixed || idx.is_empty() || idx.len() > 2 {
+                continue;
+            }
+            let forms: Option<Vec<Form>> = idx.iter().map(|x| form_of(x, Some(var), &all.assigned, &locals, &known)).collect();
+            if let Some(forms) = forms {
+                proven.push((*node as *const Node, *arr, forms));
+            }
+        }
+        if let Node::SetLocal(v, x) = n {
+            if let Some(f) = form_of(x, Some(var), &all.assigned, &locals, &known) {
+                locals.insert(*v, f);
+            }
+        }
+    }
+    let unroll = unroll_by(nodes, branches || ad);
+    if proven.is_empty() && unroll == 1 {
+        return None;
+    }
+    Some(Split { cuts, decided: known, plan: Plan { proven, unroll } })
+}
+
+/// `index_form` in the split copy of a loop: conditions are decided, and `locals` have known forms.
+fn form_of(n: &Node, var: Option<u32>, assigned: &HashSet<u32>, locals: &HashMap<u32, Form>, known: &HashMap<*const Node, bool>) -> Option<Form> {
+    use Node::*;
+    let of = |n: &Node| form_of(n, var, assigned, locals, known);
+    match alone(n) {
+        Local(v) if Some(*v) == var => Some(Form::Var(0)),
+        Local(v) if !assigned.contains(v) => Some(Form::Inv(*v)),
+        Local(v) => locals.get(v).copied(),
+        Const(Value::Int(c)) => Some(Form::Const(*c)),
+        If(c, a, b) => of(if decided(c, known)? { a } else { b }),
+        Bin(BinOp::Add, _, a, b) => match (of(a)?, of(b)?) {
+            (Form::Var(x), Form::Const(y)) | (Form::Const(x), Form::Var(y)) => x.checked_add(y).map(Form::Var),
+            (Form::Const(x), Form::Const(y)) => x.checked_add(y).map(Form::Const),
+            _ => None,
+        },
+        Bin(BinOp::Sub, _, a, b) => match (of(a)?, of(b)?) {
+            (Form::Var(x), Form::Const(y)) => x.checked_sub(y).map(Form::Var),
+            (Form::Const(x), Form::Const(y)) => x.checked_sub(y).map(Form::Const),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Plan the fast copy of a counted loop with step 1 over `body`, if it is worth one: the body
+/// has array accesses the guard can prove, or is small enough to unroll.
+fn plan_loop(it: &Interp, body: &Node, bind: Bind, ad: bool) -> Option<Plan> {
+    let mut s = Scan { it: Some(it), ..Scan::default() };
     scan(body, &mut s);
     if s.complex || matches!(bind, Bind::Multi(_) | Bind::Slice(..)) {
         return None;
@@ -2402,10 +2739,7 @@ fn plan_loop(it: &Interp, body: &Node, bind: Bind) -> Option<Plan> {
             proven.push((*node as *const Node, *arr, forms));
         }
     }
-    let unroll = match [8, 4, 2].into_iter().find(|u| u * s.nodes <= UNROLL_BUDGET) {
-        Some(u) if !s.jumps && !s.calls => u,
-        _ => 1,
-    };
+    let unroll = if s.jumps || s.calls { 1 } else { unroll_by(s.nodes, s.branches || ad) };
     if proven.is_empty() && unroll == 1 {
         return None;
     }

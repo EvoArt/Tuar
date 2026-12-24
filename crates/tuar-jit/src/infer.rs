@@ -1458,6 +1458,11 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
                 _ => None,
             }),
         },
+        Op::Cut(a) => match t.tys[*a as usize] {
+            Ty::K(Kind::Int) => c(a),
+            Ty::Bottom => Cst::Unk,
+            _ => Cst::Lit(Lit::Int(crate::ir::NO_CUT)),
+        },
         Op::Not(a) => match c(a) {
             Cst::Lit(Lit::Bool(x)) => Cst::Lit(Lit::Bool(!x)),
             Cst::Unk => Cst::Unk,
@@ -1592,6 +1597,10 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             Ty::K(k @ (Kind::VecF | Kind::VecI | Kind::MatF)) if jit.ad_fusing => Ty::K(k),
             Ty::K(Kind::Struct(_)) if jit.ad_fusing => Ty::Bottom,
             Ty::K(k) => return bail(format!("negation of {}", k.name())),
+        },
+        Op::Cut(a) => match ty(a) {
+            Ty::Bottom => Ty::Bottom,
+            _ => Ty::K(Kind::Int),
         },
         Op::Not(a) => {
             need_bool(ty(a))?;

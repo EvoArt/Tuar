@@ -1,0 +1,156 @@
+# Loops with tests for their first and last iterations, which compiled code takes apart
+function ring!(du, u, p)
+    n = length(u)
+    for i in 1:n
+        a = i == n ? 1 : i + 1
+        b = i == 1 ? n : i - 1
+        c = i <= 2 ? n + i - 2 : i - 2
+        du[i] = (u[a] - u[c]) * u[b] - u[i] + p
+    end
+    nothing
+end
+for n in (3, 4, 5, 6, 7, 8, 9, 16, 17, 40, 41)
+    u = [Float64(mod(7i, 5)) for i in 1:n]
+    du = zeros(n)
+    ring!(du, u, 8.0)
+    println(n, " ", sum(du), " ", du[1], " ", du[2], " ", du[n - 1], " ", du[n])
+end
+
+# every comparison, both ways round, with the cut anywhere, also outside the range
+function count_ops(lo, hi, k)
+    s = zeros(Int, 14)
+    for i in lo:hi
+        s[1] += i == k ? 1 : i
+        s[2] += i != k ? 1 : i
+    end
+    for i in lo:hi; s[3] += i < k ? 1 : i; end
+    for i in lo:hi; s[4] += i <= k ? 1 : i; end
+    for i in lo:hi; s[5] += i > k ? 1 : i; end
+    for i in lo:hi; s[6] += i >= k ? 1 : i; end
+    for i in lo:hi; s[7] += k == i + 1 ? 1 : i; end
+    for i in lo:hi; s[8] += k < i - 1 ? 1 : i; end
+    for i in lo:hi; s[9] += k <= i ? 1 : i; end
+    for i in lo:hi; s[10] += k > 2 + i ? 1 : i; end
+    for i in lo:hi; s[11] += k >= i ? 1 : i; end
+    for i in lo:hi; s[12] += !(i == k || i == lo) && i != hi ? 1 : i; end
+    for i in lo:hi; s[13] += (i > k - 2 && i < k + 2) ? 1 : i; end
+    for i in lo:hi
+        if i == k
+            s[14] += 100
+        elseif i == lo
+            s[14] += 10
+        else
+            s[14] += i
+        end
+    end
+    s
+end
+for (lo, hi) in ((1, 0), (1, 1), (1, 2), (1, 9), (-4, 13), (5, 30)), k in (-6, 0, 1, 2, 5, 9, 13, 29, 30, 40)
+    println(lo, ":", hi, " ", k, " ", count_ops(lo, hi, k))
+end
+function constants(n)
+    s = zeros(Int, 9)
+    for i in 1:n
+        s[1] += i == 1 ? 7 : i
+        s[2] += i < 3 ? 7 : i
+        s[3] += i <= 3 ? 7 : i
+        s[4] += i > 2 ? 7 : i
+        s[5] += i >= 2 ? 7 : i
+        s[6] += 4 > i ? 7 : i
+    end
+    for i in 1:n; s[7] += i == 1 ? 1 : i == 2 ? 20 : i == 3 ? 300 : i; end
+    for i in 1:n
+        i > 1 && (s[8] += i)
+        i == n || (s[9] += i)
+    end
+    s
+end
+for n in (0, 1, 2, 3, 4, 5, 12, 33)
+    println(n, " ", constants(n))
+end
+
+# compared with a number that is no Int, with a length, and with something the loop changes
+function mixed(v, x)
+    s = 0.0
+    for i in 1:10; s += i == x ? 100.0 : v[i]; end
+    for i in eachindex(v); s += i == length(v) ? 1000.0 : v[i + 1]; end
+    k = 3
+    for i in 1:10
+        if i == k
+            k += 2
+            s += 0.5
+        end
+    end
+    s
+end
+println(mixed(collect(1.0:10.0), 4.0), " ", mixed(collect(1.0:10.0), 4.5), " ", mixed(collect(1.0:10.0), 4), " ", mixed(collect(1.0:10.0), true))
+
+# an index from the iteration before, or changed on the way
+function carried(u)
+    s = 0.0
+    a = 2
+    for i in 1:length(u)
+        s += u[a]
+        a = i == 1 ? 3 : i
+        s += 2 * u[a]
+        a = i == length(u) ? 1 : a + 1
+        a > length(u) && (a = 1)
+    end
+    s
+end
+println(carried(collect(1.0:20.0)))
+
+# two dimensions, and a return from the middle
+function heat!(B, A)
+    m, n = size(A)
+    for j in 1:n
+        r = j == n ? 1 : j + 1
+        l = j == 1 ? n : j - 1
+        for i in 1:m
+            d = i == m ? 1 : i + 1
+            u = i == 1 ? m : i - 1
+            B[i, j] = A[i, j] + 0.25 * (A[u, j] + A[d, j] + A[i, l] + A[i, r] - 4 * A[i, j])
+        end
+    end
+    nothing
+end
+A = [Float64(mod(3i + 5j, 7)) for i in 1:11, j in 1:9]
+B = zeros(11, 9)
+heat!(B, A)
+println(sum(B), " ", B[1, 1], " ", B[11, 9], " ", B[1, 9], " ", B[6, 5])
+function find(u, x)
+    for i in 1:length(u)
+        w = i == 1 ? u[1] : u[i] - u[i - 1]
+        w == x && return i
+    end
+    0
+end
+u = [Float64(i * i) for i in 1:30]
+println(find(u, 1.0), " ", find(u, 3.0), " ", find(u, 41.0), " ", find(u, 59.0), " ", find(u, 4.0))
+
+# errors come from the same iteration, after the same effects
+function beyond!(w, u, k)
+    for i in 1:length(w)
+        w[i] = i == 1 ? 0.5 : u[i + k]
+    end
+    nothing
+end
+for k in (-1, 0, 1, -2)
+    w = zeros(12)
+    try
+        beyond!(w, collect(1.0:12.0), k)
+        println(w)
+    catch e
+        println(e isa BoundsError, " ", w)
+    end
+end
+
+# at the ends of the integers
+function extremes(a, b, k)
+    n = 0
+    for i in a:b
+        n += i == k ? 10 : 1
+    end
+    n
+end
+println(extremes(typemin(Int), typemin(Int) + 20, typemin(Int)), " ", extremes(typemin(Int), typemin(Int) + 20, typemin(Int) + 3), " ", extremes(1, 20, typemin(Int)), " ", extremes(1, 20, typemax(Int)), " ", extremes(typemax(Int) - 20, typemax(Int) - 1, typemax(Int) - 1))

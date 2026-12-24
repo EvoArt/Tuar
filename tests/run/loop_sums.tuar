@@ -1,0 +1,56 @@
+# Sums carried through a loop whose terms compiled code computes in pairs: the same bits as one by one
+function errnorm(u, v, a, r)
+    s = 0.0
+    for i in 1:length(u)
+        e = 0.3 * (0.1 * u[i] - 0.7 * v[i] + 0.25 * u[i] * v[i])
+        s += (e / (a + max(abs(u[i]), abs(v[i])) * r))^2
+    end
+    s
+end
+function backwards(u, v)
+    p = 1.0
+    d = 100.0
+    for i in eachindex(u)
+        p = p * (1.0 + (u[i] / 7.0 - v[i] / 3.0) * 0.01 / (2.0 + min(u[i], v[i])^2))
+        d -= (u[i] * u[i] + 0.1) / (v[i] * v[i] + 0.3) + min(u[i], 2) * 0.001
+    end
+    (p, d)
+end
+# the sum is also used in the terms, or stored
+function used!(u, w)
+    s = 0.0
+    for i in eachindex(u)
+        s += (u[i] / 3.0 + 1.0) / (2.0 + u[i]^2) + 0.1 * u[i]
+        w[i] = s
+    end
+    t = 0.0
+    for i in eachindex(u)
+        t = t + (u[i] / 3.0 + 1.0) / (2.0 + t^2) + 0.1 * u[i]
+    end
+    q = 0.0
+    z = 0.0
+    for i in eachindex(u)
+        z = (u[i] / 3.0 + 1.0) / (2.0 + u[i]^2) + 0.1 * u[i]
+        q += z
+        q += 0.5
+    end
+    (s, isempty(w) ? 0.0 : w[end], t, q, z)
+end
+for n in (0, 1, 2, 3, 7, 8, 40, 41)
+    u = [sin(1.7 * i) * 3 for i in 1:n]
+    v = [cos(0.9 * i) * 2 for i in 1:n]
+    println(n, " ", errnorm(u, v, 1e-6, 1e-3), " ", backwards(u, v), " ", used!(u, zeros(n)))
+end
+u = [1.0, NaN, 2.0, -0.0, 0.0, Inf, 3.0, 4.0]
+v = [0.5, 1.0, NaN, 0.0, -0.0, 1.0, -Inf, 4.0]
+function extremes!(a, b, u, v)
+    for i in 1:length(u)
+        a[i] = max(u[i], v[i])
+        b[i] = min(u[i], v[i])
+    end
+    nothing
+end
+a, b = zeros(8), zeros(8)
+extremes!(a, b, u, v)
+println(a, " ", b)
+println(errnorm(u, v, 1e-6, 1e-3), " ", errnorm(u[7:8], v[7:8], 1e-6, 1e-3))

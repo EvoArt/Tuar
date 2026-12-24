@@ -10,7 +10,7 @@
 //! holds, above [`LINE_BITS`], a position in `Func::inlined`.
 use crate::infer::{Target, Ty};
 use crate::ir::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tuar_vm::tier::Kind;
 use tuar_vm::value::Sym;
 
@@ -21,6 +21,11 @@ const MAX_INLINED: usize = (1 << (32 - LINE_BITS)) - 2;
 const MAX_CALLEE: usize = 80;
 /// Inlining stops when a function has this many instructions.
 const MAX_CALLER: usize = 4000;
+
+/// A function with a loop stays a call where more numbers than this are in use across it: there are
+/// 16 registers for them, and a loop among more values than fit spills and reloads some of them
+/// in every iteration. (The call itself costs little next to a loop.)
+const MAX_ACROSS_LOOP: usize = 12;
 
 /// A call that was inlined: the function called, its file, and the call's own `line` (which may
 /// itself be in an inlined function).
@@ -53,11 +58,57 @@ pub fn small(f: &Func) -> bool {
     size(f) <= MAX_CALLEE && f.globals.is_empty()
 }
 
+/// How many floating-point registers a value of this kind takes.
+fn floats(k: Kind) -> usize {
+    match k {
+        Kind::Float => 1,
+        k => k.elts().map_or(0, |ks| ks.iter().map(|k| floats(*k)).sum()),
+    }
+}
+
+fn has_loop(f: &Func) -> bool {
+    let mut seen = vec![false; f.blocks.len()];
+    f.rpo.iter().any(|&b| {
+        seen[b as usize] = true;
+        f.term(b).edges().iter().any(|e| seen[e.to as usize])
+    })
+}
+
+/// The calls across which more than `MAX_ACROSS_LOOP` numbers are in use.
+fn crowded(me: &Body) -> HashSet<V> {
+    let f = &me.f;
+    let mut out = HashSet::new();
+    let size = |v: V| match me.tys[v as usize] {
+        Ty::K(k) => floats(k),
+        Ty::Bottom => 0,
+    };
+    let calls = |b: &B| f.blocks[*b as usize].insts.iter().any(|i| matches!(i.op, Op::Call { .. }));
+    if !f.rpo.iter().any(calls) || (0..f.nvals).map(size).sum::<usize>() <= MAX_ACROSS_LOOP {
+        return out;
+    }
+    let mut constant = vec![false; f.nvals as usize];
+    f.rpo.iter().flat_map(|b| &f.blocks[*b as usize].insts).for_each(|i| constant[i.dst as usize] = matches!(i.op, Op::Const(_)));
+    let live_in = crate::rc::live_in(f);
+    for b in f.rpo.iter().filter(|b| calls(b)) {
+        let mut live = crate::rc::live_out_of(f, &live_in, *b);
+        f.term(*b).uses().into_iter().for_each(|v| live.add(v));
+        for i in f.blocks[*b as usize].insts.iter().rev() {
+            live.del(i.dst);
+            if matches!(i.op, Op::Call { .. }) && live.iter().filter(|v| !constant[*v as usize]).map(size).sum::<usize>() > MAX_ACROSS_LOOP {
+                out.insert(i.dst);
+            }
+            i.op.operands().into_iter().for_each(|v| live.add(v));
+        }
+    }
+    out
+}
+
 /// Inline into `me` every call `callee` gives a body for (arguments: the call's target and its
 /// argument kinds). Returns whether there was one.
 pub fn inline_calls(me: &mut Body, callee: &mut dyn FnMut(Target, &[Kind]) -> Option<std::rc::Rc<Callee>>) -> bool {
     let mut any = false;
     let mut total = size(&me.f);
+    let crowded = crowded(me);
     // the blocks of `me` itself (a callee's own calls were considered when it was made)
     for b in me.f.rpo.clone() {
         let mut b = b;
@@ -76,7 +127,7 @@ pub fn inline_calls(me: &mut Body, callee: &mut dyn FnMut(Target, &[Kind]) -> Op
                 .collect();
             let Some(g) = kinds.and_then(|ks| callee(target, &ks)) else { continue };
             let mask = g.body.f.inout_mask();
-            if mask != 0 && !*inout || g.ret == Ty::Bottom || total + size(&g.body.f) > MAX_CALLER || me.f.inlined.len() + g.body.f.inlined.len() >= MAX_INLINED {
+            if mask != 0 && !*inout || g.ret == Ty::Bottom || total + size(&g.body.f) > MAX_CALLER || me.f.inlined.len() + g.body.f.inlined.len() >= MAX_INLINED || crowded.contains(&inst.dst) && has_loop(&g.body.f) {
                 continue;
             }
             // after an error this function hands back its first argument as it was then: that is

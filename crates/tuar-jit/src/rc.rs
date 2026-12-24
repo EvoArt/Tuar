@@ -100,7 +100,7 @@ pub fn live_in(f: &Func) -> Vec<Set> {
 
 /// Live values at the end of block `b` (after its terminator's own uses): successors' live-in
 /// values and the arguments passed along the edges.
-fn live_out_of(f: &Func, live_in: &[Set], b: B) -> Set {
+pub fn live_out_of(f: &Func, live_in: &[Set], b: B) -> Set {
     let mut lo = Set::new(f.nvals);
     for e in f.term(b).edges() {
         lo.union(&live_in[e.to as usize]);

@@ -343,7 +343,7 @@ impl<'a> Fz<'a> {
             Op::Undef
             | Op::Const(_)
             | Op::Neg(_)
-            | Op::Not(_)
+            | Op::Not(_) | Op::Cut(_)
             | Op::And(..)
             | Op::Or(..)
             | Op::Select(..)
@@ -1077,7 +1077,7 @@ impl<'a> Fz<'a> {
                 blk.insts.retain(|i| {
                     let dead = !uses.contains_key(&i.dst)
                         && match &i.op {
-                            Op::Const(_) | Op::Len(_) | Op::Fill(..) | Op::Select(..) | Op::Elt(..) | Op::Neg(_) | Op::Not(_) | Op::And(..) | Op::Or(..) => true,
+                            Op::Const(_) | Op::Len(_) | Op::Fill(..) | Op::Select(..) | Op::Elt(..) | Op::Neg(_) | Op::Not(_) | Op::Cut(_) | Op::And(..) | Op::Or(..) => true,
                             Op::Bin(o, a, b) => scalar(a) && scalar(b) && !matches!(o, BinOp::Pow | BinOp::Rem | BinOp::IntDiv),
                             _ => false,
                         };

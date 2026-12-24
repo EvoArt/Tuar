@@ -592,7 +592,7 @@ impl Eval<'_> {
 fn replaceable(op: &Op) -> bool {
     matches!(
         op,
-        Op::Bin(..) | Op::Neg(_) | Op::Not(_) | Op::And(..) | Op::Or(..) | Op::Select(..) | Op::Len(_) | Op::InBounds(..) | Op::Elt(..) | Op::Index(..) | Op::TypeAssert(..) | Op::Part(..) | Op::GetField(..)
+        Op::Bin(..) | Op::Neg(_) | Op::Cut(_) | Op::Not(_) | Op::And(..) | Op::Or(..) | Op::Select(..) | Op::Len(_) | Op::InBounds(..) | Op::Elt(..) | Op::Index(..) | Op::TypeAssert(..) | Op::Part(..) | Op::GetField(..)
     )
 }
 

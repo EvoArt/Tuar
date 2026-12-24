@@ -34,6 +34,9 @@ pub enum Lit {
     Arr(u32),
 }
 
+/// No place to split a loop; beyond the bounds of any loop that is split.
+pub const NO_CUT: i64 = -(1 << 62);
+
 impl Lit {
     /// The same constant, bit for bit.
     pub fn same(self, o: Lit) -> bool {
@@ -71,6 +74,9 @@ pub enum Op {
     Or(V, V),
     /// `c ? a : b` without branching (both evaluated).
     Select(V, V, V),
+    /// The operand if it is an Int, else `NO_CUT`: what a loop variable is compared with, for a
+    /// loop to be split there (`build::emit_split_loop`).
+    Cut(V),
     /// Call of a constant function or type; `site` numbers the calls of a function so that each
     /// specialisation can record its own resolution. `inout`: `f!(x, ...)` with `x` = `args[0]`;
     /// the callee's final `x` is the value of the `Final` instruction that follows.
@@ -183,6 +189,7 @@ impl Op {
             Op::Neg(a)
             | Op::Not(a)
             | Op::Len(a)
+            | Op::Cut(a)
             | Op::TypeAssert(a, _)
             | Op::Check(_, a)
             | Op::Final(a)
@@ -211,6 +218,7 @@ impl Op {
             Op::Neg(a)
             | Op::Not(a)
             | Op::Len(a)
+            | Op::Cut(a)
             | Op::TypeAssert(a, _)
             | Op::Check(_, a)
             | Op::Final(a)
@@ -489,6 +497,7 @@ impl Func {
                     Op::Bin(op, a, b) => format!("{} {} {}", name(*a), op.name(), name(*b)),
                     Op::Neg(a) => format!("-{}", name(*a)),
                     Op::Not(a) => format!("!{}", name(*a)),
+                    Op::Cut(a) => format!("cut {}", name(*a)),
                     Op::And(a, b) => format!("{} & {}", name(*a), name(*b)),
                     Op::Or(a, b) => format!("{} | {}", name(*a), name(*b)),
                     Op::Select(c, a, b) => format!("{} ? {} : {}", name(*c), name(*a), name(*b)),

@@ -9,11 +9,14 @@
 //! A value of a pair is the same scalar in both lanes (`Uni`), a float vector (`Vec`), an
 //! integer `base + off[lane]` (`Aff`, indices), or an array (`Arr`, the same buffer). The block
 //! keeps its scalar code unless every instruction has a vector form that cannot raise, every
-//! operand pairs up (no value carried from one iteration to the next, such as a sum: strict
-//! floating-point order forbids reassociating it) and memory dependences allow it: an array the
+//! operand pairs up and memory dependences allow it: an array the
 //! body stores to is only accessed at the stored index. Arrays updated in place are unique
 //! (value semantics), so they alias nothing else. Pairs run in order, so dependences between
 //! pairs hold as in scalar code.
+//!
+//! A value carried from one iteration to the next, such as a sum, stays scalar (`Chain`): strict
+//! floating-point order forbids reassociating it. Its terms are computed in pairs and added one
+//! after the other, if there is enough work in a term for that to pay.
 use super::*;
 
 /// Shape of a value of a pair of copies.
@@ -28,6 +31,8 @@ enum Sh {
     Aff(Vec<(V, i64)>, [i64; 2]),
     /// An array: the buffer of the given root value.
     Arr(V),
+    /// Two scalars, the second computed from the first: a running sum or product.
+    Chain,
 }
 
 /// Where a pair's operand comes from.
@@ -44,6 +49,17 @@ struct Pair<'f> {
     b: Vec<&'f crate::ir::Inst>,
     pos_a: HashMap<V, usize>,
     pos_b: HashMap<V, usize>,
+}
+
+/// Which operand of copy b's `op` is `first`, copy a's result, if it is a sum, difference or product
+/// carried on from it.
+fn chain_operand(op: &Op, first: V, ob: &[V]) -> Option<usize> {
+    let Op::Bin(op, ..) = op else { return None };
+    match (ob[0] == first, ob[1] == first, op) {
+        (true, false, BinOp::Add | BinOp::Sub | BinOp::Mul) => Some(0),
+        (false, true, BinOp::Add | BinOp::Mul) => Some(1),
+        _ => None,
+    }
 }
 
 fn vflags() -> MemFlagsData {
@@ -104,6 +120,17 @@ impl<'a, 'b> Gen<'a, 'b> {
             pairs.push(pair);
             shapes.push(sh);
         }
+        if shapes[0].contains(&Sh::Chain) {
+            let work: usize = pairs[0].a.iter().zip(&shapes[0]).filter(|(_, s)| **s == Sh::Vec).map(|(i, _)| match i.op {
+                Op::Bin(BinOp::Div, ..) => 4,
+                Op::Bin(..) => 1,
+                Op::Call { .. } => 2,
+                _ => 0,
+            }).sum();
+            if work < 6 {
+                return false;
+            }
+        }
         for (pair, sh) in pairs.iter().zip(&shapes) {
             self.emit_pair(pair, sh, &root);
         }
@@ -160,9 +187,14 @@ impl<'a, 'b> Gen<'a, 'b> {
                     ops.push((Src::Out(*x), Sh::Arr(rt(*x)), *x));
                     continue;
                 }
+                if *y == ia.dst && chain_operand(&ia.op, ia.dst, &ob).is_some() && !pair.pos_a.contains_key(x) {
+                    ops.push((Src::Out(*x), Sh::Chain, *x));
+                    continue;
+                }
                 let s = self.src(pair, *x, *y)?;
                 let shape = match s {
                     Src::Out(_) => Sh::Uni,
+                    Src::Pos(p) if sh[p] == Sh::Chain => return None,
                     Src::Pos(p) => sh[p].clone(),
                 };
                 ops.push((s, shape, *x));
@@ -185,6 +217,13 @@ impl<'a, 'b> Gen<'a, 'b> {
                 (Op::TypeAssert(..), _) => ops[0].1.clone(),
                 // arithmetic on whole arrays goes through the runtime
                 (Op::Bin(..), _) if ops.iter().any(|o| matches!(o.1, Sh::Arr(_))) => return None,
+                (Op::Bin(op, ..), Op::Bin(op2, ..)) if op == op2 && ops.iter().any(|o| o.1 == Sh::Chain) => {
+                    let term = &ops[if ops[0].1 == Sh::Chain { 1 } else { 0 }];
+                    if k != Kind::Float || term.1 != Sh::Vec || ops.iter().any(|o| self.kind(o.2) != Kind::Float) {
+                        return None;
+                    }
+                    Sh::Chain
+                }
                 (Op::Bin(op, ..), Op::Bin(op2, ..)) if op == op2 => {
                     if all_uni && !matches!(op, BinOp::Pow | BinOp::Rem | BinOp::IntDiv) {
                         Sh::Uni
@@ -281,6 +320,17 @@ impl<'a, 'b> Gen<'a, 'b> {
                 }
                 (Op::Call { site, .. }, _) => {
                     let Some(Target::Intr(i)) = self.spec.t.targets[*site as usize] else { return None };
+                    if let (Intr::MinMax(_), [x, y]) = (i, &ops[..]) {
+                        if ops.iter().any(|o| self.kind(o.2) != Kind::Float) {
+                            return None;
+                        }
+                        sh.push(match (&x.1, &y.1) {
+                            (Sh::Uni, Sh::Uni) => Sh::Uni,
+                            (Sh::Uni | Sh::Vec, Sh::Uni | Sh::Vec) => Sh::Vec,
+                            _ => return None,
+                        });
+                        continue;
+                    }
                     if ops.len() != 1 {
                         return None;
                     }
@@ -339,7 +389,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 let v = self.b.ins().scalar_to_vector(types::F64X2, f0);
                 self.b.ins().insertlane(v, f1, 1)
             }
-            Sh::Unit | Sh::Arr(_) => unreachable!("not a number"),
+            Sh::Unit | Sh::Arr(_) | Sh::Chain => unreachable!("not a number"),
         }
     }
 
@@ -362,6 +412,22 @@ impl<'a, 'b> Gen<'a, 'b> {
         let rt = |v: V| *root.get(&v).unwrap_or(&v);
         for (j, (ia, ib)) in pair.a.iter().zip(&pair.b).enumerate() {
             let (oa, ob) = (ia.op.operands(), ib.op.operands());
+            if sh[j] == Sh::Chain {
+                let (Op::Bin(op, ..), Some(c)) = (&ia.op, chain_operand(&ia.op, ia.dst, &ob)) else { unreachable!("analysed") };
+                let term = vecs[&oa[1 - c]];
+                let mut acc = self.val(oa[c]);
+                for (lane, dst) in [ia.dst, ib.dst].into_iter().enumerate() {
+                    let t = self.b.ins().extractlane(term, lane as u8);
+                    acc = match op {
+                        BinOp::Add => self.b.ins().fadd(acc, t),
+                        BinOp::Sub => self.b.ins().fsub(acc, t),
+                        BinOp::Mul => self.b.ins().fmul(acc, t),
+                        _ => unreachable!("analysed"),
+                    };
+                    self.vals[dst as usize] = vec![acc];
+                }
+                continue;
+            }
             // operand shapes, keyed by lane-0 value (`Pos` operands' lane-0 value is in `vecs`)
             let ops: Vec<(Sh, V)> = oa
                 .iter()
@@ -378,6 +444,7 @@ impl<'a, 'b> Gen<'a, 'b> {
                 .collect();
             let (da, db) = (ia.dst, ib.dst);
             match &sh[j] {
+                Sh::Chain => unreachable!("done above"),
                 Sh::Unit => {
                     self.vals[da as usize] = vec![];
                     self.vals[db as usize] = vec![];
@@ -447,6 +514,14 @@ impl<'a, 'b> Gen<'a, 'b> {
                             let (Sh::Arr(r), Sh::Aff(t, o)) = (&ops[0].0, &ops[1].0) else { unreachable!() };
                             let (addr, disp) = self.lane_addr(*r, t, o[0]);
                             self.b.ins().load(types::F64X2, vflags(), addr, disp)
+                        }
+                        Op::Call { site, .. } if ops.len() == 2 => {
+                            let x = self.fvec(&ops[0].0, ops[0].1, &vecs);
+                            let y = self.fvec(&ops[1].0, ops[1].1, &vecs);
+                            match self.spec.t.targets[*site as usize] {
+                                Some(Target::Intr(Intr::MinMax(true))) => self.b.ins().fmax(x, y),
+                                _ => self.b.ins().fmin(x, y),
+                            }
                         }
                         Op::Call { site, .. } => {
                             let x = self.fvec(&ops[0].0, ops[0].1, &vecs);
