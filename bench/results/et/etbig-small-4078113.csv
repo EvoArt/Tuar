@@ -1,0 +1,11 @@
+# cluster-node; Intel(R) Xeon(R) Gold 6138 CPU @ 2.00GHz
+tuar,toy,loglik,0.4184,lp=-1292.737844
+tuar,toy,gradient_reverse,0.9263,g=[163.52451, -15.85098, -24.25474, -1003.02419, 5.43478, 53.33333, 0.0]
+julia,toy,loglik,0.2545,lp=-1292.737844
+julia,toy,gradient_piste_reverse,0.7066,g=[163.52451, -15.85098, -24.25474, -1003.02419, 5.43478, 53.33333, 0.0]
+julia,toy,gradient_forwarddiff,0.3586,g=[163.52451, -15.85098, -24.25474, -1003.02419, 5.43478, 53.33333, 0.0]
+tuar,badger,loglik,25.4464,lp=-51432.110482
+tuar,badger,gradient_reverse,61.9109,g=[-754.92077, 43.49653, 626.28726, -4006.04841, 3.80435, 112.0, -17.77778]
+julia,badger,loglik,16.3283,lp=-51432.110482
+julia,badger,gradient_piste_reverse,51.0944,g=[-754.92077, 43.49653, 626.28726, -4006.04841, 3.80435, 112.0, -17.77778]
+julia,badger,gradient_forwarddiff,22.8319,g=[-754.92077, 43.49653, 626.28726, -4006.04841, 3.80435, 112.0, -17.77778]

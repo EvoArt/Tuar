@@ -1,0 +1,17 @@
+# cluster-node; Intel(R) Xeon(R) Gold 6138 CPU @ 2.00GHz
+tuar,badger74,log_post,41.3864,lp=-57866.907662
+tuar,badger74,gradient_reverse,62.6782,lp=-57866.907662 g1=0.29976874 g38=-741.272299 glast=-233.12758907 norm=1794.847035
+tuar,badger142,log_post,44.5213,lp=-57881.982859
+tuar,badger142,gradient_reverse,67.7072,lp=-57881.982859 g1=0.10811775 g38=-741.272299 glast=-0.44343549 norm=1805.778803
+tuar,badger74,log_post,41.6794,lp=-57866.907662
+tuar,badger74,gradient_reverse,62.4011,lp=-57866.907662 g1=0.29976874 g38=-741.272299 glast=-233.12758907 norm=1794.847035
+julia,badger74,log_post,25.8441,lp=-57866.907662
+julia,badger74,gradient_piste_reverse,77.3282,lp=-57866.907662 g1=0.29976874 g38=-741.272299 glast=-233.12758907 norm=1794.847035
+julia,badger74,gradient_forwarddiff,342.9443,lp=-57866.907662 g1=0.29976874 g38=-741.272299 glast=-233.12758907 norm=1794.847035
+largest relative difference: 3.3970271522047714e-13
+tuar,badger142,log_post,44.4652,lp=-57881.982859
+tuar,badger142,gradient_reverse,67.3648,lp=-57881.982859 g1=0.10811775 g38=-741.272299 glast=-0.44343549 norm=1805.778803
+julia,badger142,log_post,28.1019,lp=-57881.982859
+julia,badger142,gradient_piste_reverse,84.9012,lp=-57881.982859 g1=0.10811775 g38=-741.272299 glast=-0.44343549 norm=1805.778803
+julia,badger142,gradient_forwarddiff,623.891,lp=-57881.982859 g1=0.10811775 g38=-741.272299 glast=-0.44343549 norm=1805.778803
+largest relative difference: 3.4370358704071164e-13
