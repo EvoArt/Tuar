@@ -1,0 +1,8 @@
+5.0
+BoundsError("BoundsError: attempt to access 3-element Vector{Float64} at index [4]")
+BoundsError("BoundsError: attempt to access 3-element Vector{Float64} at index [4]")
+BoundsError("BoundsError: attempt to access 3-element Vector{Float64} at index [4]")
+BoundsError("BoundsError: attempt to access 3-element Vector{Float64} at index [4]")
+[9.0, 9.0, 9.0]
+ArgumentError("reducing over an empty collection is not allowed; consider supplying `init` to the reducer")
+(1.0, 11.0, 10)

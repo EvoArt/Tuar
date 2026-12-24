@@ -16,6 +16,8 @@ mod codegen;
 pub mod comptime;
 pub mod fuse;
 pub mod infer;
+pub mod effects;
+pub mod inline;
 pub mod ir;
 mod layout;
 pub mod rc;
@@ -58,6 +60,8 @@ pub struct Spec {
     pub inout: u64,
     /// The IR with reference counting made explicit, and its value types (after `rc.rs`).
     pub code: Option<ir::Func>,
+    /// What to compile (`Jit::body`), and inline elsewhere.
+    pub body: Option<Rc<inline::Callee>>,
     pub ctys: Vec<Ty>,
     pub state: SpecState,
     pub func: Option<FuncId>,
@@ -106,6 +110,8 @@ pub struct Jit {
     /// Per derivative's spec: the `AdArgs` key of the globals it reads.
     ad_gkeys: HashMap<usize, Vec<Kind>>,
     dump: bool,
+    /// Inline small functions (`TUAR_JIT_INLINE=0`: do not).
+    inline: bool,
     /// Cumulative compile time per pass (seconds): build, infer, rc, codegen, cranelift.
     pub times: [f64; 5],
     /// Ahead-of-time C (`cgen`): infer and lower every specialisation (fusion, reference
@@ -185,6 +191,7 @@ impl Jit {
             ad_args: Vec::new(),
             ad_gkeys: HashMap::new(),
             dump: std::env::var("TUAR_JIT_LOG").is_ok_and(|v| v == "ir"),
+            inline: std::env::var("TUAR_JIT_INLINE").map_or(true, |v| v != "0"),
             times: [0.0; 5],
             c_only: false,
             folded: HashMap::new(),
@@ -265,6 +272,7 @@ impl Jit {
             owned,
             inout,
             code: None,
+            body: None,
             ctys: Vec::new(),
             state,
             func: None,
@@ -300,6 +308,7 @@ impl Jit {
             owned: a.owned.clone(),
             inout: a.inout,
             code: None,
+            body: None,
             ctys: Vec::new(),
             state: SpecState::Compiled,
             func: None,
@@ -460,19 +469,67 @@ impl Jit {
         }
     }
 
+    /// Specialisation `sid` with direct calls, known values, no unreachable code (`comptime.rs`)
+    /// and the small functions it calls inlined (`inline.rs`). `busy`: those being made.
+    fn body(&mut self, it: &Interp, sid: usize, busy: &mut Vec<usize>) -> IResult<Rc<inline::Callee>> {
+        let s = &self.specs[sid];
+        if let Some(b) = &s.body {
+            return Ok(b.clone());
+        }
+        let f = s.ir.clone().expect("compiling a specialisation without IR");
+        let mut body = match comptime::specialise(it, &f, &s.t, true)? {
+            Some((f, tys, targets)) => inline::Body { f, tys, targets },
+            None => inline::Body { f: (*f).clone(), tys: s.t.tys.clone(), targets: s.t.targets.clone() },
+        };
+        let mut whole = true;
+        let (mut writes, mut same) = (None, 0);
+        if !self.c_only && self.inline {
+            busy.push(sid);
+            inline::inline_calls(&mut body, &mut |target, ks| {
+                let infer::Target::User { fid, m } = target else { return None };
+                let c = *self.map.get(&(fid, m, ks.to_vec()))?;
+                if busy.contains(&c) {
+                    whole = false;
+                    return None;
+                }
+                if self.specs[c].ir.is_none() || matches!(self.specs[c].state, SpecState::Failed(_)) {
+                    return None;
+                }
+                let g = self.body(it, c, busy).ok()?;
+                inline::small(&g.body.f).then_some(g)
+            });
+            (writes, same) = effects::drop_same_writes(it, &mut body, &mut |target, ks| {
+                let infer::Target::User { fid, m } = target else { return None };
+                let c = *self.map.get(&(fid, m, ks.to_vec()))?;
+                if busy.contains(&c) {
+                    whole = false;
+                    return None;
+                }
+                if self.specs[c].ir.is_none() || matches!(self.specs[c].state, SpecState::Failed(_)) {
+                    return None;
+                }
+                self.body(it, c, busy).ok()
+            });
+            effects::share_reads(&mut body, &writes);
+            busy.pop();
+        }
+        let s = &mut self.specs[sid];
+        let c = Rc::new(inline::Callee { body, ret: s.t.ret, name: s.name.clone(), file: s.lam.file.clone(), writes, same });
+        // (one that met itself is made again when it is compiled)
+        if whole || busy.is_empty() {
+            s.body = Some(c.clone());
+        }
+        Ok(c)
+    }
+
     fn compile_group(&mut self, it: &mut Interp, group: &[usize]) -> IResult<()> {
         // ownership and reference counting
         let t_rc = std::time::Instant::now();
         for &sid in group {
-            let s = &self.specs[sid];
-            let mut f = s.ir.clone().expect("compiling a specialisation without IR");
-            let mut tys = None;
-            // direct calls, known values, unreachable code (`comptime.rs`)
-            if let Some((nf, ntys, ntargets)) = comptime::specialise(it, &f, &s.t, true)? {
-                f = Rc::new(nf);
-                tys = Some(ntys);
-                self.specs[sid].t.targets = ntargets;
-            }
+            let body = self.body(it, sid, &mut Vec::new())?;
+            let mut f = Rc::new(body.body.f.clone());
+            let mut tys = Some(body.body.tys.clone());
+            self.specs[sid].t.targets = body.body.targets.clone();
             let s = &self.specs[sid];
             // compiled, fused broadcasts and reductions (`fuse.rs`)
             let ret_of = |fid: u32, m: u32, ks: &[Kind]| self.map.get(&(fid, m, ks.to_vec())).map(|&c| self.specs[c].t.ret);
@@ -597,6 +654,16 @@ impl Jit {
         }
         let Mods::Jit(jm) = &mut self.module else { unreachable!() };
         jm.finalize_definitions().map_err(|e| Bail(e.to_string()))?;
+        if let Ok(dir) = std::env::var("TUAR_JIT_DUMP") {
+            // where each function is, for a sampling profiler
+            let mut out = String::new();
+            for &sid in group {
+                let p = jm.get_finalized_function(self.specs[sid].func.expect("compiled"));
+                out += &format!("{:x} {}\n", p as usize, self.specs[sid].name);
+            }
+            use std::io::Write;
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/map.txt")).and_then(|mut f| f.write_all(out.as_bytes()));
+        }
         for (k, &sid) in group.iter().enumerate() {
             let Mods::Jit(jm) = &mut self.module else { unreachable!() };
             let p = jm.get_finalized_function(entries[k]);
@@ -701,6 +768,7 @@ impl Jit {
             t: Typed::default(),
             owned,
             code: None,
+            body: None,
             ctys: Vec::new(),
             state: SpecState::Pending,
             func: None,

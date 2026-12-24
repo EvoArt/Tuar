@@ -696,7 +696,7 @@ pub fn struct_parts(k: Kind) -> Option<(u32, Rc<[Kind]>)> {
 }
 
 /// Kind of field `name` of a value of kind `k` (a struct or named tuple), if compiled code holds it.
-fn field_kind(it: &Interp, k: Kind, name: &str) -> Option<Kind> {
+pub(crate) fn field_kind(it: &Interp, k: Kind, name: &str) -> Option<Kind> {
     let (names, kinds): (Vec<Rc<str>>, Rc<[Kind]>) = match k {
         Kind::NTuple(id) => {
             let (ns, ks) = tuar_vm::tier::ntuple_parts(id);

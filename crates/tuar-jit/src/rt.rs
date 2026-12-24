@@ -267,6 +267,44 @@ pub extern "C" fn jit_mfield_same(root: u64, path: u64, d: *const RtDesc, words:
     })
 }
 
+/// `fill!` of an array of Float64 or Int64 held only by the caller.
+pub extern "C" fn jit_fill_words(p: *mut u64, n: u64, bits: u64) {
+    if n > 0 {
+        // SAFETY: the array's `n` elements, of one word each
+        unsafe { std::slice::from_raw_parts_mut(p, n as usize) }.fill(bits);
+    }
+}
+
+/// `maximum` (`max` 1) or `minimum` of `n > 0` Float64s: NaN if there is one; `-0.0 < 0.0`.
+pub extern "C" fn jit_extreme_f(p: *const f64, n: u64, max: u64) -> f64 {
+    // SAFETY: the array's elements
+    let x = unsafe { std::slice::from_raw_parts(p, n as usize) };
+    let mut best = x[0];
+    for &v in x {
+        if v.is_nan() {
+            return v;
+        }
+        let o = v.total_cmp(&best);
+        if (max != 0 && o.is_gt()) || (max == 0 && o.is_lt()) {
+            best = v;
+        }
+    }
+    best
+}
+
+/// `maximum` (`max` 1) or `minimum` of `n > 0` Int64s.
+pub extern "C" fn jit_extreme_i(p: *const i64, n: u64, max: u64) -> i64 {
+    // SAFETY: the array's elements
+    let x = unsafe { std::slice::from_raw_parts(p, n as usize) };
+    if max != 0 { x.iter().copied().max().unwrap_or(0) } else { x.iter().copied().min().unwrap_or(0) }
+}
+
+/// `rand(rng)` of a `Xoshiro`.
+pub extern "C" fn jit_rand(p: u64) -> f64 {
+    // SAFETY: a live mutable struct (its definition checked in inference)
+    tuar_vm::stats::xoshiro_f64(unsafe { &*(p as *const std::cell::RefCell<tuar_vm::value::StructVal>) })
+}
+
 /// Address of the first element.
 pub extern "C" fn jit_data(a: *const Array) -> u64 {
     // SAFETY: `a` is a live array pointer.
@@ -284,10 +322,11 @@ pub extern "C" fn jit_fill_f(ndims: i64, d1: i64, d2: i64, x: f64) -> *const Arr
     new_array(Array { dims, data: ArrData::F64(vec![x; n]) })
 }
 
-/// `fill(x, n)` / `zeros(Int, n)` / `ones(Int, n)`.
-pub extern "C" fn jit_fill_i(n: i64, x: i64) -> *const Array {
-    let n = n.max(0) as usize;
-    new_array(Array { dims: vec![n], data: ArrData::I64(vec![x; n]) })
+/// `fill(x, d1[, d2])` / `zeros(Int, ...)` / `ones(Int, ...)`.
+pub extern "C" fn jit_fill_i(ndims: i64, d1: i64, d2: i64, x: i64) -> *const Array {
+    let dims: Vec<usize> = [d1, d2][..ndims as usize].iter().map(|d| (*d).max(0) as usize).collect();
+    let n = dims.iter().product();
+    new_array(Array { dims, data: ArrData::I64(vec![x; n]) })
 }
 
 /// `fill(x::Bool, n)` (fused broadcasts giving a `Vector{Bool}`).
@@ -764,12 +803,16 @@ pub fn helpers() -> Vec<(&'static str, *const u8, &'static str, &'static str)> {
         ("jit_math1", jit_math1 as *const u8, "if", "f"),
         ("jit_math2", jit_math2 as *const u8, "iff", "f"),
         ("jit_math3", jit_math3 as *const u8, "ifff", "f"),
+        ("jit_fill_words", jit_fill_words as *const u8, "iii", ""),
+        ("jit_extreme_f", jit_extreme_f as *const u8, "iii", "f"),
+        ("jit_extreme_i", jit_extreme_i as *const u8, "iii", "i"),
+        ("jit_rand", jit_rand as *const u8, "i", "f"),
         ("jit_inc", jit_inc as *const u8, "i", ""),
         ("jit_dec", jit_dec as *const u8, "i", ""),
         ("jit_unique", jit_unique as *const u8, "i", "i"),
         ("jit_data", jit_data as *const u8, "i", "i"),
         ("jit_fill_f", jit_fill_f as *const u8, "iiif", "i"),
-        ("jit_fill_i", jit_fill_i as *const u8, "ii", "i"),
+        ("jit_fill_i", jit_fill_i as *const u8, "iiii", "i"),
         ("jit_fill_b", jit_fill_b as *const u8, "ii", "i"),
         ("jit_newvec", jit_newvec as *const u8, "iii", "i"),
         ("jit_set_final", jit_set_final as *const u8, "ii", ""),

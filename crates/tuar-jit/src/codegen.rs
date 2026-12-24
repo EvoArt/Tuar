@@ -487,7 +487,14 @@ impl<'a, 'b> Gen<'a, 'b> {
             Some(id) => *id,
             None => {
                 let id = self.site_base + self.sites.len() as u32;
-                self.sites.push((self.spec.name.clone(), line, self.spec.lam.file.clone()));
+                let (l, at) = crate::inline::split_line(line);
+                self.sites.push(match at {
+                    None => (self.spec.name.clone(), l, self.spec.lam.file.clone()),
+                    Some(i) => {
+                        let x = &self.f.inlined[i];
+                        (x.name.clone(), l, x.file.clone())
+                    }
+                });
                 self.site_ids.insert(line, id);
                 id
             }
@@ -560,6 +567,15 @@ impl<'a, 'b> Gen<'a, 'b> {
 
     /// Error path: release what the current instruction's `Unwind` lists.
     fn release(&mut self) {
+        // the functions this instruction was inlined into, innermost first
+        let line = self.line;
+        while let (_, Some(i)) = crate::inline::split_line(self.line) {
+            self.line = self.f.inlined[i].call;
+            let site = self.site();
+            let ctx = self.ctx;
+            self.call_helper("jit_trace", &[ctx, site]);
+        }
+        self.line = line;
         let u = self.unwind.clone();
         for v in &u.dec {
             for rc in self.refs(*v) {
@@ -804,6 +820,47 @@ impl<'a, 'b> Gen<'a, 'b> {
                     Target::Rt(fid) => match (*inout, self.mpath_code(name, args, dst), self.mfield_code(name, args, dst)) {
                         (false, Some((code, float)), _) => self.emit_mpath(fid, args, dst, code, float),
                         (false, None, Some(code)) => self.emit_mfield(fid, args, dst, code),
+                        _ if self.aot.is_none() && self.small_builtin(name, args, dst, *inout) => match (&**name, &kinds[..]) {
+                            ("fill!", [a, x]) => {
+                                let arr = self.unique(flat[..a.words()].to_vec());
+                                let v = flat[a.words()];
+                                let bits = match elt_of(*a) {
+                                    Kind::Float => {
+                                        let v = self.to_f64(*x, v);
+                                        self.b.ins().bitcast(types::I64, MemFlagsData::new(), v)
+                                    }
+                                    _ => v,
+                                };
+                                let n = self.arr_len(*a, &arr);
+                                self.call_helper("jit_fill_words", &[arr[1], n, bits]);
+                                // the result and the final value are both this array
+                                self.inc(arr[0]);
+                                self.finals.insert((dst, 0), arr.clone());
+                                arr
+                            }
+                            ("rand", _) => self.call_helper("jit_rand", &[flat[0]]),
+                            (_, [a, ..]) => {
+                                // an empty array: the builtin raises the error
+                                let n = self.arr_len(*a, &flat);
+                                let max = self.iconst((&**name == "maximum") as i64);
+                                let (h, t) = if elt_of(*a) == Kind::Float { ("jit_extreme_f", types::F64) } else { ("jit_extreme_i", types::I64) };
+                                let some = self.b.create_block();
+                                let cold = self.b.create_block();
+                                let cont = self.b.create_block();
+                                let r = self.b.append_block_param(cont, t);
+                                self.b.set_cold_block(cold);
+                                self.b.ins().brif(n, some, &[], cold, &[]);
+                                self.b.switch_to_block(some);
+                                let v = self.call_helper(h, &[flat[1], n, max])[0];
+                                self.b.ins().jump(cont, &[BlockArg::Value(v)]);
+                                self.b.switch_to_block(cold);
+                                let v = self.emit_rt(RtFn::Builtin(fid), args, dst, false);
+                                self.b.ins().jump(cont, &[BlockArg::Value(v[0])]);
+                                self.b.switch_to_block(cont);
+                                vec![r]
+                            }
+                            _ => unreachable!(),
+                        },
                         _ => self.emit_rt(RtFn::Builtin(fid), args, dst, *inout),
                     },
                     Target::User { fid, m } => {
@@ -917,7 +974,9 @@ impl<'a, 'b> Gen<'a, 'b> {
                     let x = self.b.ins().uextend(types::I64, x);
                     self.call_helper("jit_fill_b", &[ds[0], x])[0]
                 } else {
-                    self.call_helper("jit_fill_i", &[ds[0], x])[0]
+                    let nd = self.iconst(ds.len() as i64);
+                    let d2 = if ds.len() > 1 { ds[1] } else { self.iconst(0) };
+                    self.call_helper("jit_fill_i", &[nd, ds[0], d2, x])[0]
                 };
                 self.new_array(rc, &ds)
             }
@@ -955,35 +1014,8 @@ impl<'a, 'b> Gen<'a, 'b> {
                 vec![]
             }
             Op::Unique(a) => {
-                let mut arr = self.vals[*a as usize].clone();
-                let Some(off) = crate::rt::rc_count_offset() else {
-                    let rc = self.call_helper("jit_unique", &[arr[0]])[0];
-                    let data = self.call_helper("jit_data", &[rc])[0];
-                    arr[0] = rc;
-                    arr[1] = data;
-                    return Ok(arr);
-                };
-                // inline: the only reference (strong and weak counts 1) is used as it is
-                let fl = MemFlagsData::trusted();
-                let s = self.b.ins().load(types::I64, fl, arr[0], -off);
-                let w = self.b.ins().load(types::I64, fl, arr[0], 8 - off);
-                let s1 = self.b.ins().bxor_imm_u(s, 1);
-                let w1 = self.b.ins().bxor_imm_u(w, 1);
-                let shared = self.b.ins().bor(s1, w1);
-                let cold = self.b.create_block();
-                let cont = self.b.create_block();
-                let rp = self.b.append_block_param(cont, types::I64);
-                let dp = self.b.append_block_param(cont, types::I64);
-                self.b.set_cold_block(cold);
-                self.b.ins().brif(shared, cold, &[], cont, &[BlockArg::Value(arr[0]), BlockArg::Value(arr[1])]);
-                self.b.switch_to_block(cold);
-                let rc = self.call_helper("jit_unique", &[arr[0]])[0];
-                let data = self.call_helper("jit_data", &[rc])[0];
-                self.b.ins().jump(cont, &[BlockArg::Value(rc), BlockArg::Value(data)]);
-                self.b.switch_to_block(cont);
-                arr[0] = rp;
-                arr[1] = dp;
-                arr
+                let arr = self.vals[*a as usize].clone();
+                self.unique(arr)
             }
             Op::Push(a) => {
                 let v = self.val(*a);
@@ -1379,20 +1411,131 @@ impl<'a, 'b> Gen<'a, 'b> {
         let nidx = args.len() - 3;
         let i1 = self.val(args[3]);
         let i2 = if nidx == 2 { self.val(args[4]) } else { self.iconst(1) };
-        let c = self.iconst(code);
-        let fl = self.iconst(float as i64);
-        let ni = self.iconst(nidx as i64);
-        let ok = self.call_helper("jit_mpath_fast", &[root, c, bits, fl, ni, i1, i2])[0];
         let cold = self.b.create_block();
         let cont = self.b.create_block();
         self.b.set_cold_block(cold);
-        self.b.ins().brif(ok, cont, &[], cold, &[]);
+        if self.inline_mpath(root, code, bits, float, nidx, i1, i2, cold) {
+            self.b.ins().jump(cont, &[]);
+        } else {
+            let c = self.iconst(code);
+            let fl = self.iconst(float as i64);
+            let ni = self.iconst(nidx as i64);
+            let ok = self.call_helper("jit_mpath_fast", &[root, c, bits, fl, ni, i1, i2])[0];
+            self.b.ins().brif(ok, cont, &[], cold, &[]);
+        }
         self.b.switch_to_block(cold);
         let r = self.emit_rt(RtFn::Builtin(fid), args, dst, false);
         debug_assert!(r.is_empty());
         self.b.ins().jump(cont, &[]);
         self.b.switch_to_block(cont);
         vec![]
+    }
+
+    /// The array `arr` (its words) if this is the only reference to it, else a copy (and that
+    /// reference is released).
+    fn unique(&mut self, mut arr: Vec<Cv>) -> Vec<Cv> {
+        let Some(off) = crate::rt::rc_count_offset() else {
+            let rc = self.call_helper("jit_unique", &[arr[0]])[0];
+            let data = self.call_helper("jit_data", &[rc])[0];
+            arr[0] = rc;
+            arr[1] = data;
+            return arr;
+        };
+        // inline: the only reference (strong and weak counts 1) is used as it is
+        let fl = MemFlagsData::trusted();
+        let s = self.b.ins().load(types::I64, fl, arr[0], -off);
+        let w = self.b.ins().load(types::I64, fl, arr[0], 8 - off);
+        let s1 = self.b.ins().bxor_imm_u(s, 1);
+        let w1 = self.b.ins().bxor_imm_u(w, 1);
+        let shared = self.b.ins().bor(s1, w1);
+        let cold = self.b.create_block();
+        let cont = self.b.create_block();
+        let rp = self.b.append_block_param(cont, types::I64);
+        let dp = self.b.append_block_param(cont, types::I64);
+        self.b.set_cold_block(cold);
+        self.b.ins().brif(shared, cold, &[], cont, &[BlockArg::Value(arr[0]), BlockArg::Value(arr[1])]);
+        self.b.switch_to_block(cold);
+        let rc = self.call_helper("jit_unique", &[arr[0]])[0];
+        let data = self.call_helper("jit_data", &[rc])[0];
+        self.b.ins().jump(cont, &[BlockArg::Value(rc), BlockArg::Value(data)]);
+        self.b.switch_to_block(cont);
+        arr[0] = rp;
+        arr[1] = dp;
+        arr
+    }
+
+    /// A call of a builtin on plain numbers that has a helper of its own (`fill!`, `maximum`,
+    /// `minimum`, `rand(rng)`): nothing to box.
+    fn small_builtin(&self, name: &str, args: &[V], dst: V, inout: bool) -> bool {
+        let ks: Vec<Kind> = args.iter().map(|a| self.kind(*a)).collect();
+        let words = |k: Kind| matches!(k, Kind::VecF | Kind::MatF | Kind::VecI | Kind::MatI);
+        match (name, &ks[..]) {
+            ("fill!", [a, x]) => inout && words(*a) && self.kind(dst) == *a && (*x == elt_of(*a) || (elt_of(*a), *x) == (Kind::Float, Kind::Int)),
+            ("maximum" | "minimum", [a]) => !inout && words(*a) && self.kind(dst) == elt_of(*a),
+            // (inference gives this kind only for the generator itself)
+            ("rand", [Kind::MRef(_)]) => !inout && self.kind(dst) == Kind::Float,
+            _ => false,
+        }
+    }
+
+    /// `rt::jit_mpath_fast` as machine code: to `slow` unless everything on the path is held only
+    /// there and the index is in bounds. False (and no code): not one to make here.
+    #[allow(clippy::too_many_arguments)]
+    fn inline_mpath(&mut self, root: Cv, code: i64, bits: Cv, float: bool, nidx: usize, i1: Cv, i2: Cv, slow: Block) -> bool {
+        if self.aot.is_some() || crate::rt::rc_count_offset().is_none() {
+            return false;
+        }
+        let Some(l) = crate::layout::layout() else { return false };
+        let fl = MemFlagsData::trusted();
+        let step = |s: usize| ((code >> (14 * s)) & 0xfff) as i32;
+        let flag = self.iconst(tuar_vm::value::kinds_changed_at() as i64);
+        let stop = self.b.ins().load(types::I64, fl, flag, 0);
+        // (borrowed: the count is not 0)
+        let b = self.b.ins().load(types::I64, fl, root, l.cell_borrow);
+        let mut stop = self.b.ins().bor(stop, b);
+        self.go_if(stop, slow);
+        let mut base = self.b.ins().load(types::I64, fl, root, l.cell_value + l.fields + l.vec_ptr);
+        let mut off = step(0) * l.value;
+        for s in 1..(code >> 60) as usize {
+            let (var, vec) = if (code >> (14 * s + 12)) & 3 == 1 { (l.strct, l.fields) } else { (l.named, l.named_vec) };
+            let rc = self.b.ins().load(types::I64, fl, base, off + var);
+            let n = self.b.ins().load(types::I64, fl, rc, 0);
+            stop = self.b.ins().icmp_imm_u(IntCC::NotEqual, n, 1);
+            self.go_if(stop, slow);
+            base = self.b.ins().load(types::I64, fl, rc, l.rc + vec + l.vec_ptr);
+            off = step(s) * l.value;
+        }
+        let rc = self.b.ins().load(types::I64, fl, base, off + l.arr);
+        // one owner, no weak references, the element type expected
+        let n = self.b.ins().load(types::I64, fl, rc, 0);
+        let w = self.b.ins().load(types::I64, fl, rc, 8);
+        let e = if float { 0 } else { 1 };
+        let tag = self.b.ins().load(types::I64, fl, rc, l.rc + l.tag);
+        let want = self.iconst(l.tags[e]);
+        let n = self.b.ins().bxor_imm_u(n, 1);
+        let w = self.b.ins().bxor_imm_u(w, 1);
+        let t = self.b.ins().bxor(tag, want);
+        let nw = self.b.ins().bor(n, w);
+        stop = self.b.ins().bor(nw, t);
+        self.go_if(stop, slow);
+        let dims = self.b.ins().load(types::I64, fl, rc, l.rc + l.dims + l.vec_ptr);
+        let d1 = self.b.ins().load(types::I64, fl, dims, 0);
+        let mut lin = self.b.ins().iadd_imm_s(i1, -1);
+        stop = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, lin, d1);
+        self.go_if(stop, slow);
+        if nidx == 2 {
+            let d2 = self.b.ins().load(types::I64, fl, dims, 8);
+            let j = self.b.ins().iadd_imm_s(i2, -1);
+            stop = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, j, d2);
+            self.go_if(stop, slow);
+            let o = self.b.ins().imul(j, d1);
+            lin = self.b.ins().iadd(lin, o);
+        }
+        let p = self.b.ins().load(types::I64, fl, rc, l.rc + l.data_ptr[e]);
+        let o = self.b.ins().ishl_imm_u(lin, 3);
+        let at = self.b.ins().iadd(p, o);
+        self.b.ins().store(fl, bits, at, 0);
+        true
     }
 
     /// Words of a new array: (Rc pointer, data pointer, dims clamped at 0 as the helpers do).
@@ -1784,4 +1927,9 @@ impl<'a, 'b> Gen<'a, 'b> {
             Pow | Egal | NotEgal => unreachable!(),
         })
     }
+}
+
+/// The element kind of an array of known element type.
+fn elt_of(a: Kind) -> Kind {
+    crate::infer::elt_kind(a).unwrap_or(Kind::Nothing)
 }
