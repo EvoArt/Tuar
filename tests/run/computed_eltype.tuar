@@ -1,0 +1,49 @@
+# Compiled code: `zeros(T, n)` and `ones(T, n)` where T comes from a call or a parameter, `mod` of
+# integers, and operators passed as functions.
+param_type(m) = promote_type(typeof(m.a), typeof(m.b))
+function weights(m, y, n)
+    w = ones(param_type(m), n)
+    y < 0 && return w
+    w[1] = y == 1 ? 1 - m.a : m.a
+    w[2] = y == 1 ? m.b : 1 - m.b
+    return w
+end
+function total(m, ys)
+    s = 0.0
+    for y in ys
+        w = weights(m, y, 3)
+        s += w[1] * w[2] + w[3]
+    end
+    return s
+end
+println(total((; a = 0.25, b = 0.5), [mod(i, 3) - 1 for i in 1:3000]))
+mk(T, n) = zeros(T, n)
+mk(T, m, n) = ones(T, m, n)
+sizes(m, n) = zeros(m, n)
+function alls(k)
+    s = 0.0
+    for i in 1:k
+        s += sum(mk(Float64, i)) + sum(mk(Int, 2, i)) + sum(mk(Float64, i, 2)) + length(sizes(i, 2)) + length(mk(Int, i))
+    end
+    return s
+end
+println(alls(100))
+literal(a, b) = (zeros(Int, max(a, b)), ones(Int, abs(a), max(a, b)), zeros(Float64, abs(a)), zeros(max(a, b)), ones(abs(a), abs(b)))
+println(literal(1, 2))
+println(typeof(mk(Int, 2)), typeof(mk(Float64, 2, 2)), typeof(sizes(1, 2)), typeof(mk(Int, 2, 2)))
+
+function mods(n)
+    s = 0
+    for i in -n:n, j in (-7, -3, -1, 1, 2, 5)
+        s = 3 * (s % 1000003) + mod(i, j) + 10 * mod(i, abs(j) + 1) + mod1(i, 4)
+    end
+    return s
+end
+println(mods(50))
+println([mod(a, b) for a in (-7, -6, 0, 6, 7), b in (-3, 3)])
+divides(a, b) = mod(a, b)
+println(try; divides(1, 0); catch e; e isa DivideError; end)
+
+apply(op, x, y) = op(x, y)
+ops(n) = (s = 0.0; for i in 1:n; s += apply(+, i, 0.5) + apply(*, i, 2) - apply(/, 1, i) + apply(-, i, 1) + (apply(<, i, 10) ? 1 : 0); end; s)
+println(round(ops(100); digits = 8))

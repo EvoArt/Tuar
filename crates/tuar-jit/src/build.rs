@@ -452,7 +452,9 @@ impl<'a> Builder<'a> {
                             x
                         }
                     },
-                    (Value::Str(_) | Value::Char(_) | Value::Sym(_) | Value::Struct(_) | Value::Tuple(_) | Value::Closure(_), true) => {
+                    // (a function defined in a block at top level is a variable: defining it again
+                    // drops the code that holds it)
+                    (Value::Str(_) | Value::Char(_) | Value::Sym(_) | Value::Struct(_) | Value::Tuple(_) | Value::Closure(_), c) if c || self.embed_closure(g as u32) => {
                         let v = self.it.globals[g].clone();
                         match self.constant(&v) {
                             Some(x) => x,
@@ -513,6 +515,10 @@ impl<'a> Builder<'a> {
                 let a = self.push(Op::TypeAssert(a, Type::Int64));
                 let b = self.push(Op::TypeAssert(b, Type::Int64));
                 return self.emit_counted(a, st, b, Bind::Counter(*slot), Some(body), &mut |s| s.emit(body, false));
+            }
+            ForIter { pat: pat @ Pattern::Tuple(_), iter, body } if matches!(&**iter, Tuple(xs) if xs.len() <= 8 && xs.iter().all(|a| !a.splat)) => {
+                let Tuple(xs) = &**iter else { unreachable!() };
+                return self.emit_each(pat, xs, body);
             }
             ForIter { pat, iter, body } => {
                 let Some((n, bind)) = self.iterate(pat, iter)? else { return Ok(None) };
@@ -990,9 +996,8 @@ impl<'a> Builder<'a> {
                 v
             }
             SetField { obj, field, val, .. } => {
-                if self.it.builtin_id("setproperty!").is_some_and(|g| !self.it.fns[g as usize].methods.is_empty()) {
-                    return bail("field assignment with `setproperty!` methods");
-                }
+                // a field of a mutable struct (`#mfield_set` takes nothing else): `setproperty!`
+                // methods are for the fields a struct does not have
                 let Some(v) = self.emit(val, true)? else { return Ok(None) };
                 let Some(o) = self.emit(obj, true)? else { return Ok(None) };
                 let f = self.lit(Lit::Const(tuar_vm::tier::const_id(&Value::Sym(field.clone()))));
@@ -1003,6 +1008,11 @@ impl<'a> Builder<'a> {
             }
             other => return bail(format!("unsupported construct {}", node_name(other))),
         }))
+    }
+
+    /// May compiled code hold the value of global `g`, a function that is not constant?
+    fn embed_closure(&self, g: u32) -> bool {
+        matches!(self.it.globals[g as usize], Value::Closure(_)) && self.it.embed_global(g)
     }
 
     /// A value known when the code is built: a scalar, a string, a function, or an immutable
@@ -1249,6 +1259,11 @@ impl<'a> Builder<'a> {
         self.blocks.iter().flat_map(|b| &b.insts).any(|i| i.dst == v && matches!(&i.op, Op::Call { name, .. } if matches!(&**name, "eltype" | "promote_type" | "typeof" | "float") ))
     }
 
+    /// Is `v` an integer by the operation that makes it?
+    fn surely_int(&self, v: V) -> bool {
+        self.blocks.iter().flat_map(|b| &b.insts).any(|i| i.dst == v && (matches!(&i.op, Op::Const(Lit::Int(_)) | Op::Len(_) | Op::Bin(..)) || matches!(&i.op, Op::Call { name, .. } if matches!(&**name, "length" | "size"))))
+    }
+
     /// `zeros`/`ones`/`fill` (built-in, not extended): a `Fill`. `Ok(None)` if `fv` is not one
     /// of them; `Ok(Some(None))` if control does not continue.
     fn emit_constructor(&mut self, fv: &Value, args: &[Arg]) -> IResult<Option<Option<V>>> {
@@ -1281,7 +1296,7 @@ impl<'a> Builder<'a> {
         if val.is_none() {
             nodes.remove(0);
         }
-        if nodes.is_empty() || nodes.len() > 2 + (name == "zeros") as usize {
+        if nodes.is_empty() || nodes.len() > 2 + (name != "fill") as usize {
             return bail(format!("{name} with {} dimensions", nodes.len()));
         }
         let val = match val {
@@ -1297,6 +1312,10 @@ impl<'a> Builder<'a> {
         if name == "zeros" && ds.len() >= 2 && self.is_type_value(ds[0]) {
             val = self.zero_of_type(ds[0])?;
             ds.remove(0);
+        }
+        // (a first argument whose type only inference knows: `infer::TuplePlan::Fill`)
+        if name != "fill" && dims.len() == args.len() && !self.ad && !self.surely_int(ds[0]) {
+            return Ok(Some(Some(self.call(fv.clone(), ds, false)?)));
         }
         if ds.len() > 2 {
             return bail(format!("{name} with {} dimensions", ds.len()));
@@ -1933,6 +1952,46 @@ impl<'a> Builder<'a> {
         self.seal(fexit);
         self.cur = fexit;
         Ok(Some(fo))
+    }
+
+    /// `for (a, b) in ((x, y), (z, w))`: the body once for each element, as they may differ in
+    /// type.
+    fn emit_each(&mut self, pat: &Pattern, xs: &[Arg], body: &Node) -> IResult<Option<V>> {
+        let Some(vals) = self.emit_args(xs)? else { return Ok(None) };
+        let exit = self.new_block();
+        let saved = self.counter.take();
+        for x in vals {
+            self.unpack(pat, x);
+            let next = self.new_block();
+            self.loops.push((next, exit));
+            let r = self.emit(body, false);
+            self.loops.pop();
+            if r?.is_some() {
+                self.jump(next, vec![]);
+            }
+            self.seal(next);
+            self.cur = next;
+            if self.preds[next as usize].is_empty() {
+                self.counter = saved;
+                return self.finish_loop(exit);
+            }
+        }
+        self.counter = saved;
+        self.jump(exit, vec![]);
+        self.finish_loop(exit)
+    }
+
+    /// Assign the parts of `x` to the variables of a pattern.
+    fn unpack(&mut self, pat: &Pattern, x: V) {
+        match pat {
+            Pattern::Slot(s) => self.write(*s, self.cur, x),
+            Pattern::Tuple(ps) => {
+                for (i, p) in ps.iter().enumerate() {
+                    let part = self.push(Op::Part(x, i as u32));
+                    self.unpack(p, part);
+                }
+            }
+        }
     }
 
     fn finish_loop(&mut self, exit: B) -> IResult<Option<V>> {

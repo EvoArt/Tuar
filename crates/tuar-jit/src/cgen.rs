@@ -1077,7 +1077,7 @@ impl<'a> Em<'a> {
             Op::Check(Check::StepNonzero, s) => self.raise_msg(&format!("v{s} == 0"), "ArgumentError: step cannot be zero"),
             Op::Check(Check::FixedIndex(k), i) => {
                 let n = k.elts().map_or(0, |e| e.len());
-                let msg = c_str(&crate::rt::fixed_bounds_msg(*k, "%lld"));
+                let msg = c_str(&if matches!(k, Kind::Tuple(_)) { crate::rt::tuple_bounds_msg(n, "%lld") } else { crate::rt::fixed_bounds_msg(*k, "%lld") });
                 let r = format!("jrt_raise(c, {}, {msg}, (long long)v{i})", self.loc());
                 self.raise_if(&format!("v{i} < 1 || v{i} > {n}"), &r);
             }

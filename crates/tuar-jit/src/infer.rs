@@ -553,6 +553,12 @@ pub enum TuplePlan {
     Sub(usize, Vec<u32>),
     /// Field `f` of struct argument `a` held by reference (`getfield(m, :f)`).
     Field(usize, tuar_vm::value::Sym),
+    /// An operator as a function value (`map(*, a, b)`), on two scalars.
+    Bin(BinOp),
+    /// `mod(x, y)` of two Ints.
+    Mod,
+    /// `zeros`, `ones` (true): an array of this scalar kind, its dimensions from argument `usize`.
+    Fill(bool, Kind, usize),
 }
 
 /// `tuple_plan`'s result kind (of a `Part` or `Sub` plan).
@@ -563,7 +569,7 @@ fn tuple_plan_kind(p: &TuplePlan, ks: &[Kind]) -> Kind {
             let es = ks[*a].elts().expect("tuple");
             tuar_vm::tier::tuple_kind(&js.iter().map(|j| es[*j as usize]).collect::<Vec<_>>())
         }
-        TuplePlan::Field(..) => unreachable!("a field's kind comes with its plan (`tuple_plan`)"),
+        _ => unreachable!("the kind comes with the plan (`tuple_plan`)"),
     }
 }
 
@@ -594,6 +600,25 @@ pub fn tuple_plan(it: &Interp, f: &Value, ks: &[Kind]) -> Option<(TuplePlan, Kin
             let s = sym(*k)?;
             let j = tuar_vm::tier::ntuple_parts(*id).0.iter().position(|n| *n == s)?;
             TuplePlan::Part(0, j as u32)
+        }
+        ("mod", [Kind::Int, Kind::Int]) => return Some((TuplePlan::Mod, Kind::Int)),
+        ("zeros" | "ones", [k, dims @ ..]) => {
+            let (e, dims, at) = match k {
+                Kind::Const(c) => (scalar_type_kind(*c)?, dims, 1),
+                _ => (Kind::Float, ks, 0),
+            };
+            let k = match (e, dims) {
+                (Kind::Float, [Kind::Int]) => Kind::VecF,
+                (Kind::Float, [Kind::Int, Kind::Int]) => Kind::MatF,
+                (Kind::Int, [Kind::Int]) => Kind::VecI,
+                (Kind::Int, [Kind::Int, Kind::Int]) => Kind::MatI,
+                _ => return None,
+            };
+            return Some((TuplePlan::Fill(&*func.name == "ones", e, at), k));
+        }
+        (op, [x, y]) if matches!(x, Kind::Int | Kind::Float | Kind::Bool) && matches!(y, Kind::Int | Kind::Float | Kind::Bool) && BinOp::from_name(op).is_some() => {
+            let op = BinOp::from_name(op).unwrap();
+            return Some((TuplePlan::Bin(op), bin_kind(op, *x, *y)?));
         }
         ("getfield", [k0 @ (Kind::Rec(_) | Kind::MRef(_)), k]) => {
             let s = sym(*k)?;
@@ -663,6 +688,10 @@ fn unrolled_ty(it: &Interp, jit: &mut Jit, fk: Kind, per: Vec<Vec<Kind>>) -> IRe
     let mut rets = Vec::with_capacity(per.len());
     for mut a in per {
         a.extend(caps.iter().copied());
+        if let Some((_, k)) = tuple_plan(it, &fv, &a) {
+            rets.push(k);
+            continue;
+        }
         match elt_call(it, jit, &fv, &a)? {
             Ty::K(k) => rets.push(k),
             Ty::Bottom => return Ok(Ty::Bottom),
@@ -769,6 +798,7 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("sum" | "prod" | "maximum" | "minimum", [a]) if arr(*a) => elt_kind(*a).unwrap(),
         // fixed-size arrays (`comptime::specialise` expands these into operations on the elements)
         ("sum" | "prod", [a]) if fixed(*a).is_some_and(|(_, e)| num(e)) => fixed(*a).unwrap().1,
+        ("sum" | "prod", [a]) if uniform_scalar(*a).is_some_and(num) => uniform_scalar(*a).unwrap(),
         ("norm", [a]) if fixed(*a).is_some_and(|(_, e)| num(e)) => Float,
         ("dot", [a, b]) if a.elts().map(|e| e.len()) == b.elts().map(|e| e.len()) && fixed(*a).is_some_and(|(_, e)| num(e)) && fixed(*b).is_some_and(|(_, e)| num(e)) => {
             bin_kind(BinOp::Mul, fixed(*a).unwrap().1, fixed(*b).unwrap().1).unwrap()
@@ -1365,6 +1395,12 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
                 return call_ty(it, jit, &g, ks, &ls, *site, false, t);
             }
             let Some(fv) = tuar_vm::tier::callable(fk) else { return bail(format!("call of a value of type {}", fk.name())) };
+            // (an operator or `mod` passed as a function: `comptime::specialise` makes it the
+            // operation)
+            if let (false, Some((_, k))) = (*inout, tuple_plan(it, &fv, &ks)) {
+                t.targets[*site as usize] = None;
+                return Ok((Ty::K(k), Cst::Var));
+            }
             let mut ls = lits(t, args);
             if let Kind::Closure(_) = fk {
                 let caps = fk.elts().unwrap();
@@ -1773,8 +1809,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 (Ty::K(k @ Kind::Tuple(_)), 1) => match t.cst[idx[0] as usize] {
                     Cst::Lit(Lit::Int(i)) => Ty::K(tuple_elt(k, i - 1)?),
                     Cst::Unk => Ty::Bottom,
-                    // in bounds (a loop over the tuple): a chain of selects (`comptime::specialise`)
-                    _ if matches!(op, Op::Elt(..)) && uniform_scalar(k).is_some() => Ty::K(uniform_scalar(k).unwrap()),
+                    // a chain of selects (`comptime::specialise`)
+                    _ if uniform_scalar(k).is_some() => Ty::K(uniform_scalar(k).unwrap()),
                     _ => return bail("tuple index that is not a constant"),
                 },
                 // (`comptime::specialise`: a part, a chain of selects, or the runtime's `getindex`)

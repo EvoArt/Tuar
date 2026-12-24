@@ -54,7 +54,12 @@ pub fn fixed_bounds_msg(k: Kind, i: &str) -> String {
 }
 
 pub extern "C" fn jit_raise_fixed(c: *mut JitCtx, site: u64, id: i64, i: i64) {
-    ctx(c).raise(site as u32, fixed_bounds_msg(Kind::SArr(id as u32), &i.to_string()));
+    let msg = if id < 0 { tuple_bounds_msg(-id as usize, &i.to_string()) } else { fixed_bounds_msg(Kind::SArr(id as u32), &i.to_string()) };
+    ctx(c).raise(site as u32, msg);
+}
+
+pub(crate) fn tuple_bounds_msg(n: usize, i: &str) -> String {
+    format!("BoundsError: attempt to access {n}-element tuple at index [{i}]")
 }
 
 /// Out-of-bounds `a[i]` / `a[i, j]` (`n` indices).

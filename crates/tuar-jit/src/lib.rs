@@ -460,6 +460,8 @@ impl Jit {
                 eprintln!("[jit] compiled {} function(s) in {:.3} ms", group.len(), t0.elapsed().as_secs_f64() * 1e3);
             }
             if let Err(Bail(why)) = r {
+                // (it stopped inside a function: the next one starts afresh)
+                self.fctx = FunctionBuilderContext::new();
                 for &i in &group {
                     self.specs[i].state = SpecState::Failed(format!("codegen: {why}"));
                 }
