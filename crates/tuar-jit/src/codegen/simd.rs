@@ -343,13 +343,17 @@ impl<'a, 'b> Gen<'a, 'b> {
         }
     }
 
-    /// Address of element `base + off` (1-based) of the array `arr`.
-    fn lane_addr(&mut self, arr: V, t: &[(V, i64)], off: i64) -> Cv {
+    /// Address of element `base + off` (1-based) of the array `arr`: a pointer the copies share,
+    /// and a displacement.
+    fn lane_addr(&mut self, arr: V, t: &[(V, i64)], off: i64) -> (Cv, i32) {
         let data = self.vals[arr as usize][1];
         let base = self.aff_base(t);
-        let lin = self.b.ins().iadd_imm_s(base, off - 1);
+        let (lin, disp) = match i32::try_from((off - 1) * 8) {
+            Ok(d) => (base, d),
+            Err(_) => (self.b.ins().iadd_imm_s(base, off - 1), 0),
+        };
         let byte = self.b.ins().ishl_imm_u(lin, 3);
-        self.b.ins().iadd(data, byte)
+        (self.b.ins().iadd(data, byte), disp)
     }
 
     fn emit_pair(&mut self, pair: &Pair, sh: &[Sh], root: &HashMap<V, V>) {
@@ -397,8 +401,8 @@ impl<'a, 'b> Gen<'a, 'b> {
                     if let Op::SetElt(_, _, _) = &ia.op {
                         let (Sh::Aff(t, o), (vs, vx)) = (&ops[1].0, &ops[2]) else { unreachable!() };
                         let v = self.fvec(vs, *vx, &vecs);
-                        let addr = self.lane_addr(*r, t, o[0]);
-                        self.b.ins().store(vflags(), v, addr, 0);
+                        let (addr, disp) = self.lane_addr(*r, t, o[0]);
+                        self.b.ins().store(vflags(), v, addr, disp);
                     }
                     let w = self.vals[*r as usize].clone();
                     self.vals[da as usize] = w.clone();
@@ -441,8 +445,8 @@ impl<'a, 'b> Gen<'a, 'b> {
                         Op::TypeAssert(..) => self.fvec(&ops[0].0, ops[0].1, &vecs),
                         Op::Elt(..) => {
                             let (Sh::Arr(r), Sh::Aff(t, o)) = (&ops[0].0, &ops[1].0) else { unreachable!() };
-                            let addr = self.lane_addr(*r, t, o[0]);
-                            self.b.ins().load(types::F64X2, vflags(), addr, 0)
+                            let (addr, disp) = self.lane_addr(*r, t, o[0]);
+                            self.b.ins().load(types::F64X2, vflags(), addr, disp)
                         }
                         Op::Call { site, .. } => {
                             let x = self.fvec(&ops[0].0, ops[0].1, &vecs);

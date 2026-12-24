@@ -28,6 +28,7 @@ pub fn register(it: &mut Interp) {
         ("_rowsum", b_rowsum),
         ("_unbcast", b_unbcast),
         ("_bcastto", b_bcastto),
+        ("_bassign", b_bassign),
         ("_reshapeas", b_reshapeas),
         ("_diagadj", b_diagadj),
         ("_tpush", b_tpush),
@@ -606,6 +607,17 @@ fn b_unbcast(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         }
     }
     Ok(Value::arr(Array { dims: vdims, data: ArrData::F64(r) }))
+}
+
+/// `_bassign(v, x)`: the value of `x` after `x .= v` (compiled code; the fuser writes the usual
+/// case, equal shapes, as a loop).
+fn b_bassign(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    if a.len() != 2 {
+        return Err(it.err("MethodError: _bassign takes 2 arguments"));
+    }
+    let mut x = a.pop().unwrap();
+    crate::index::broadcast_assign(&mut x, a.pop().unwrap()).map_err(|m| it.err(m))?;
+    Ok(x)
 }
 
 /// `_bcastto(t, d)`: `t` (a number or an array) broadcast to the shape of the array `d`. Returns

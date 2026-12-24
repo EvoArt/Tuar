@@ -393,6 +393,13 @@ impl<'a> Fwd<'a> {
                     None => Ok(None),
                 },
                 ("copy", 1) => Ok(t0),
+                ("_bassign", 2) => match t0 {
+                    Some(t) => {
+                        let k = self.pk(d).unwrap_or(Kind::VecF);
+                        Ok(Some(self.g.call("_bcastto", vec![t, d], k)?))
+                    }
+                    None => Ok(None),
+                },
                 ("sign", 1) => Ok(None),
                 ("logdet" | "det", 1) => match t0 {
                     Some(t) => {

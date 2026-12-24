@@ -136,6 +136,7 @@ pub fn insert_rc(f: &Func, tys: &[Ty], params: &[Kind], callee_owned: &dyn Fn(u3
     }
     let mut r = Rc_ { f: f.clone(), tys: tys.to_vec(), callee_owned, owned_params, const_arrays };
     r.split_critical_edges();
+    r.hoist_unique();
     r.insert_unique();
     r.insert_counts();
     (r.f, r.tys)
@@ -248,12 +249,9 @@ impl<'a> Rc_<'a> {
         self.f.compute_rpo();
     }
 
-    /// Copy-on-write checks before in-place updates and owned call arguments whose buffer is not
-    /// known to be unique there.
-    fn insert_unique(&mut self) {
-        let mut classes = Classes::of(&self.f);
-        // statically unique values: fresh buffers, and block parameters all of whose arguments
-        // are (not the function's own: a parameter may share its buffer with the caller's)
+    /// Statically unique values: fresh buffers, and block parameters all of whose arguments are
+    /// (not the function's own: a parameter may share its buffer with the caller's).
+    fn known_unique(&self) -> Vec<bool> {
         let n = self.f.nvals as usize;
         let mut uniq = vec![false; n];
         for &b in &self.f.rpo {
@@ -282,6 +280,74 @@ impl<'a> Rc_<'a> {
                 break;
             }
         }
+        uniq
+    }
+
+    /// An array a loop updates that is not known to be unique when the loop starts: check (and
+    /// copy) once before the loop instead of at the first update of every trip, which would also
+    /// keep the body from being SIMD code.
+    fn hoist_unique(&mut self) {
+        let mut pos = vec![usize::MAX; self.f.blocks.len()];
+        for (k, &b) in self.f.rpo.iter().enumerate() {
+            pos[b as usize] = k;
+        }
+        let rpo = self.f.rpo.clone();
+        let mut preds: Vec<Vec<B>> = vec![Vec::new(); self.f.blocks.len()];
+        for &b in &rpo {
+            for e in self.f.term(b).edges() {
+                preds[e.to as usize].push(b);
+            }
+        }
+        let mut uniq = self.known_unique();
+        // outer loops first: a check there also serves the loops inside
+        for (hk, &h) in rpo.iter().enumerate() {
+            let (back, entry): (Vec<B>, Vec<B>) = preds[h as usize].iter().partition(|p| pos[**p as usize] >= hk);
+            if h == 0 || back.is_empty() || entry.iter().any(|p| self.f.term(*p).edges().len() != 1) {
+                continue;
+            }
+            // the loop's blocks: those that reach a back edge without leaving through the header
+            let mut inside = vec![false; self.f.blocks.len()];
+            inside[h as usize] = true;
+            let mut todo = back;
+            while let Some(b) = todo.pop() {
+                if !std::mem::replace(&mut inside[b as usize], true) {
+                    todo.extend(preds[b as usize].iter().copied());
+                }
+            }
+            let mut classes = Classes::of(&self.f);
+            let updated: Vec<V> = rpo.iter().filter(|b| inside[**b as usize]).flat_map(|b| self.f.blocks[*b as usize].insts.iter()).filter_map(|i| i.op.updates()).map(|a| classes.find(a)).collect();
+            let params = self.f.blocks[h as usize].params.clone();
+            let mut any = false;
+            for (k, p) in params.iter().enumerate() {
+                if uniq[*p as usize] || !self.is_array(*p) || !updated.contains(&classes.find(*p)) {
+                    continue;
+                }
+                for &e in &entry {
+                    let a = self.f.term(e).edges()[0].args[k];
+                    if uniq[a as usize] {
+                        continue;
+                    }
+                    let (line, x0) = self.f.blocks[e as usize].insts.last().map_or((0, None), |i| (i.line, i.x0));
+                    let u = self.new_val(self.tys[a as usize], self.f.var[a as usize].clone());
+                    let mut ui = Inst::new(u, Op::Unique(a), line);
+                    ui.x0 = x0;
+                    let blk = &mut self.f.blocks[e as usize];
+                    blk.insts.push(ui);
+                    blk.term.as_mut().unwrap().edges_mut()[0].args[k] = u;
+                    any = true;
+                }
+            }
+            if any {
+                uniq = self.known_unique();
+            }
+        }
+    }
+
+    /// Copy-on-write checks before in-place updates and owned call arguments whose buffer is not
+    /// known to be unique there.
+    fn insert_unique(&mut self) {
+        let mut classes = Classes::of(&self.f);
+        let uniq = self.known_unique();
         let live_in = live_in(&self.f);
         // (block, instruction index, operand position) needing a check
         let mut sites: Vec<(B, usize, usize)> = Vec::new();

@@ -38,22 +38,32 @@ fn check_dir(dir: &str, mode: JitMode) {
 fn check_dir_with(dir: &str, mode: JitMode, jit: bool) {
     let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "tuar")).collect();
     names.sort();
-    let mut failed = Vec::new();
-    for path in names {
-        let src = std::fs::read_to_string(&path).unwrap();
-        let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_default().replace("\r\n", "\n");
-        let got = run_with(&src, mode, jit).replace("\r\n", "\n");
-        if got != expected {
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
-            eprintln!("=== {name} ({mode:?}): output differs");
-            for (i, (a, b)) in expected.lines().zip(got.lines()).enumerate() {
-                if a != b {
-                    eprintln!("  line {}:\n    expected: {a}\n    got:      {b}", i + 1);
+    // a few programs at a time: each has its own interpreter and thread
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).div_ceil(3).min(6);
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| {
+                while let Some(path) = names.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let src = std::fs::read_to_string(path).unwrap();
+                    let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_default().replace("\r\n", "\n");
+                    let got = run_with(&src, mode, jit).replace("\r\n", "\n");
+                    if got != expected {
+                        let name = path.file_name().unwrap().to_string_lossy().to_string();
+                        eprintln!("=== {name} ({mode:?}): output differs");
+                        for (i, (a, b)) in expected.lines().zip(got.lines()).enumerate() {
+                            if a != b {
+                                eprintln!("  line {}:\n    expected: {a}\n    got:      {b}", i + 1);
+                            }
+                        }
+                        failed.lock().unwrap().push(name);
+                    }
                 }
-            }
-            failed.push(name);
+            });
         }
-    }
+    });
+    let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "programs differing with JIT {mode:?}: {failed:?}");
 }
 

@@ -821,6 +821,17 @@ impl<'a> Builder<'a> {
                 self.write(*s, self.cur, a2);
                 v
             }
+            // `x .= v`: the variable gets a new value, `v` in the shape and element type of `x`
+            // (written into `x`'s own buffer when nothing else holds it, fuse.rs)
+            BroadcastAssign { target, val } => {
+                let LValue::Local(s) = target else { return bail("broadcast assignment to a global") };
+                let Some(v) = self.emit(val, true)? else { return Ok(None) };
+                let a = self.read(*s, self.cur);
+                let Some(fid) = self.it.builtin_id("_bassign") else { return bail("broadcast assignment") };
+                let a2 = self.call(Value::Func(fid), vec![v, a], false)?;
+                self.write(*s, self.cur, a2);
+                a2
+            }
             TypeAssert(v, t, _) => {
                 let Some(x) = self.emit(v, want)? else { return Ok(None) };
                 if crate::infer::type_kind(t).is_none() {
@@ -853,7 +864,27 @@ impl<'a> Builder<'a> {
                     return Ok(Some(self.push(Op::BcastVal { f: g, args: xs, site })));
                 };
                 let Some(xs) = self.emit_all(&args.iter().collect::<Vec<_>>())? else { return Ok(None) };
-                self.push(Op::Bcast { f: fv, op: *op, args: xs })
+                // `.-x`, and `a .+ b .+ c` written as one call: the operators of two arguments
+                let name = match &fv {
+                    Value::Func(fid) if op.is_none() && plain(self.it, &self.it.fns[*fid as usize]) => self.it.fns[*fid as usize].name.clone(),
+                    _ => Rc::from(""),
+                };
+                match (&*name, xs.len()) {
+                    ("-", 1) => {
+                        let m = self.lit(Lit::Int(-1));
+                        let Some(f) = self.it.builtin_id("*") else { return bail("broadcast -") };
+                        self.push(Op::Bcast { f: Value::Func(f), op: Some(BinOp::Mul), args: vec![m, xs[0]] })
+                    }
+                    ("+" | "*", 3..) => {
+                        let o = if &*name == "+" { BinOp::Add } else { BinOp::Mul };
+                        let mut acc = xs[0];
+                        for x in &xs[1..] {
+                            acc = self.push(Op::Bcast { f: fv.clone(), op: Some(o), args: vec![acc, *x] });
+                        }
+                        acc
+                    }
+                    _ => self.push(Op::Bcast { f: fv, op: *op, args: xs }),
+                }
             }
             Tuple(args) => {
                 let Some(xs) = self.emit_args(args)? else { return Ok(None) };
@@ -2422,6 +2453,8 @@ impl Classes {
                     Op::SetIndex(a, ..) | Op::SetElt(a, ..) | Op::TypeAssert(a, _) | Op::Unique(a) | Op::Part(a, _) => c.union(*a, inst.dst),
                     // a tuple shares its arrays' buffers
                     Op::MkTuple(xs) | Op::MkNamed(_, xs) | Op::MkClosure(_, xs) => xs.iter().for_each(|x| c.union(*x, inst.dst)),
+                    // `x .= v` writes the buffer of `x`
+                    Op::Call { name, args, .. } if &**name == "_bassign" => c.union(args[1], inst.dst),
                     Op::Call { args, inout: true, .. } | Op::CallVal { args, inout: true, .. } => {
                         call_args.insert(inst.dst, args);
                     }
@@ -2476,6 +2509,7 @@ pub fn updated_params(f: &Func) -> Vec<bool> {
                     None
                 }
                 Op::FinalAt(call, k) => args_of.get(call).map(|a| a[*k as usize]),
+                Op::Call { name, args, .. } if &**name == "_bassign" => Some(args[1]),
                 op => op.updates(),
             };
             if let Some(a) = a {

@@ -406,16 +406,38 @@ pub fn setindex(slot: &mut Value, idx: &[Value], v: Value, broadcast: bool) -> R
     }
 }
 
+/// The same dimensions, up to trailing ones?
+fn same_shape(a: &[usize], b: &[usize]) -> bool {
+    (0..a.len().max(b.len())).all(|k| a.get(k).copied().unwrap_or(1) == b.get(k).copied().unwrap_or(1))
+}
+
 /// `x .= v`
 pub fn broadcast_assign(slot: &mut Value, v: Value) -> Result<(), String> {
     let Value::Arr(rc) = slot else { return Err("`.=` needs an array on the left".into()) };
     let n = rc.len();
     let a = Rc::make_mut(rc);
     match v {
-        Value::Arr(src) => {
-            if src.len() != n {
-                return Err(format!("DimensionMismatch: array could not be broadcast to match destination (lengths {} and {n})", src.len()));
+        Value::Arr(src) if !same_shape(&src.dims, &a.dims) => {
+            // dimensions of size 1 repeat, as in a broadcast
+            let nd = a.dims.len().max(src.dims.len());
+            let dim = |d: &[usize], k: usize| d.get(k).copied().unwrap_or(1);
+            if (0..nd).any(|k| dim(&src.dims, k) != 1 && dim(&src.dims, k) != dim(&a.dims, k)) {
+                return Err(format!("DimensionMismatch: array could not be broadcast to match destination (sizes {:?} and {:?})", src.dims, a.dims));
             }
+            for k in 0..n {
+                let (mut rest, mut p, mut stride) = (k, 0, 1);
+                for d in 0..nd {
+                    let (m, i) = (dim(&src.dims, d), rest % dim(&a.dims, d));
+                    rest /= dim(&a.dims, d);
+                    if m != 1 {
+                        p += i * stride;
+                    }
+                    stride *= m;
+                }
+                set_elem(&mut a.data, k, src.get(p))?;
+            }
+        }
+        Value::Arr(src) => {
             for k in 0..n {
                 set_elem(&mut a.data, k, src.get(k))?;
             }

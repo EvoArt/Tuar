@@ -1971,7 +1971,7 @@ impl<'a> Rev<'a> {
                         }
                         Ok(())
                     }
-                    ("_bcastto", 2) => {
+                    ("_bcastto" | "_bassign", 2) => {
                         let saved = self.widen;
                         self.widen = true;
                         let r = self.contrib(args[0], s);

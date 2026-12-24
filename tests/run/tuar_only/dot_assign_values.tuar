@@ -1,0 +1,24 @@
+# Arrays are values: `x .= v` changes `x` only, compiled or not.
+function shared(x)
+    y = x
+    x .= x .+ 1
+    z = x
+    x .*= 2
+    (y, z, x)
+end
+function kept!(x, y)
+    old = x
+    x .= y
+    old
+end
+function runall(n)
+    local r
+    for _ in 1:n
+        a = [1.0, 2.0, 3.0]
+        o = kept!(a, [7.0, 8.0, 9.0])
+        r = (shared([1.0, 2.0]), a, o)
+    end
+    r
+end
+println(runall(1))
+println(runall(500))

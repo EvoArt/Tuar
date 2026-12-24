@@ -1,0 +1,70 @@
+# `x .= v`, `x .+= v`, `@. x = ...`: compiled as a loop into `x`, with Julia's broadcasting.
+
+function rhs!(du, u, p)
+    @. du = p[1] * u + p[2] * abs2(u) - 1
+    nothing
+end
+function decay!(u, k)
+    u .-= k .* u
+    u .*= 2
+    nothing
+end
+function euler(n)
+    u = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
+    du = zeros(length(u))
+    for _ in 1:n
+        rhs!(du, u, (0.5, -0.25))
+        u .+= 0.125 .* du
+    end
+    u
+end
+fills(n) = (x = ones(n); x .= 3; x)
+ints(n) = (x = zeros(n); x .= collect(1:n); y = collect(1:n); y .= y .* 2 .+ 1; (x, y))
+bools(v) = (x = zeros(length(v)); x .= v .> 2; b = v .> 2; b .= false; (x, b))
+mats(A, v, w) = (B = zeros(size(A)); B .= A .+ v; C = copy(B); C .= v; D = copy(B); D .= w'; (B, C, D))
+one_elt(v) = (x = zeros(3); x .= v; x)
+function copied(x)
+    y = copy(x)
+    y .= y .+ 1
+    (x, y)
+end
+value_of(n) = (x = zeros(n); y = (x .= 5); y)
+square(z) = z > 100 ? error("too big") : z * z
+function squares!(x, y)
+    x .= square.(y)
+    nothing
+end
+cond!(x, y) = (@. x = ifelse(y > 2, y, -y); nothing)
+sqrts!(x, y) = (@. x = sqrt(y) + exp(0 * y) + min(y, 2.0); nothing)
+
+function runall(reps)
+    local r
+    for _ in 1:reps
+        A = [1.0 2.0 3.0; 4.0 5.0 6.0]
+        u = [1.0, 2.0, 3.0]
+        decay!(u, 0.25)
+        x = zeros(3)
+        squares!(x, [1.0, 2.0, 3.0])
+        c = zeros(3)
+        cond!(c, [1.0, 2.0, 3.0])
+        s = zeros(3)
+        sqrts!(s, [1.0, 4.0, 9.0])
+        r = (euler(0), euler(3) .> 3, fills(9), ints(9), bools([1.0, 2.0, 3.0]), mats(A, [10.0, 20.0], u),
+             one_elt([7.0]), copied([1.0, 2.0]), value_of(2), u, x, c, s)
+    end
+    r
+end
+for v in runall(300)
+    println(v)
+end
+
+for (f, args) in ((one_elt, ([1.0, 2.0],)), (mats, ([1.0 2.0; 3.0 4.0], [1.0, 2.0], [1.0, 2.0, 3.0])), (squares!, (zeros(2), [1.0, 200.0])))
+    for _ in 1:2
+        try
+            f(args...)
+            println("no error")
+        catch e
+            println(e isa DimensionMismatch ? "DimensionMismatch" : e isa ErrorException ? e.msg : typeof(e))
+        end
+    end
+end

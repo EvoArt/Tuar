@@ -116,6 +116,8 @@ struct Fz<'a> {
     fills: HashMap<V, (V, Vec<V>)>,
     /// In-out functions: the value of the in-out argument at the root being expanded.
     x0: Option<V>,
+    /// `_bassign(v, x)` (`x .= v`): the array `x` whose buffer the loop writes.
+    dests: HashMap<V, V>,
     /// Root value -> the parameter of the block after its loop.
     subst: HashMap<V, V>,
 }
@@ -138,6 +140,7 @@ pub fn fuse(it: &Interp, f: &Func, tys: &[Ty], targets: &[Option<Target>], ret_o
         inl: HashSet::new(),
         fills: HashMap::new(),
         x0: None,
+        dests: HashMap::new(),
         subst: HashMap::new(),
     };
     if !z.find(ret_of) {
@@ -170,6 +173,11 @@ impl<'a> Fz<'a> {
                     }
                 }
                 if let Some(c) = self.cand(inst, b, ret_of) {
+                    if let Op::Call { name, args, .. } = &inst.op {
+                        if &**name == "_bassign" {
+                            self.dests.insert(inst.dst, args[1]);
+                        }
+                    }
                     self.cands.insert(inst.dst, c);
                 } else if let Some((r, m)) = self.reduction(inst, b, ret_of) {
                     if let Some(c) = m {
@@ -248,6 +256,10 @@ impl<'a> Fz<'a> {
                 let Some(Target::Rt(fid)) = self.targets.get(*site as usize).copied().flatten() else { return None };
                 let (k0, k1) = (self.kind(args[0])?, self.kind(args[1])?);
                 let ok = match &*self.it.fns[fid as usize].name {
+                    "_bassign" => {
+                        let ok = k1 == kd && (rank(k0) == r || scalar(k0));
+                        return ok.then(|| Cand { op: El::First, args: args.clone(), elt, rank: r, pure: true, line: inst.line, block: b });
+                    }
                     "_unbcast" => rank(k0) == r && k1 == kd,
                     "_bcastto" => (rank(k0) == r || k0 == Kind::Float) && k1 == kd,
                     _ => false,
@@ -372,6 +384,16 @@ impl<'a> Fz<'a> {
             let t = self.f.term(b);
             for v in t.uses().into_iter().chain(t.edges().iter().flat_map(|e| e.args.clone())) {
                 uses.entry(v).or_default().push((b, usize::MAX));
+            }
+        }
+        // `x .= f.(y)` with a user's `f`: straight into `x`, if nothing with an effect is in between
+        for (d, _) in self.dests.clone() {
+            let v = self.cands[&d].args[0];
+            let (Some(&(b, k)), Some(&(bv, kv))) = (pos.get(&d), pos.get(&v)) else { continue };
+            let once = uses.get(&v).is_some_and(|u| u.len() == 1);
+            if self.cands.get(&v).is_some_and(|c| !c.pure) && once && b == bv && (kv + 1..k).all(|j| self.crossable(&self.f.blocks[b as usize].insts[j])) {
+                self.inl.insert(v);
+                self.cands.get_mut(&d).unwrap().pure = false;
             }
         }
         let keys: Vec<V> = self.cands.keys().copied().filter(|v| pos.contains_key(v)).collect();
@@ -520,6 +542,21 @@ impl<'a> Fz<'a> {
         self.push(b, Op::Call { f, name: Rc::from("size"), args: vec![a, dv], site, inout: false }, Ty::K(Kind::Int), line)
     }
 
+    /// The scalar `e` as a value of kind `k` (`x .= v` keeps the element type of `x`).
+    fn convert(&mut self, b: B, e: V, k: Kind, line: u32) -> V {
+        let mut e = e;
+        if self.kind(e) == Some(Kind::Bool) && k != Kind::Bool {
+            let (o, z) = (self.int(b, 1), self.int(b, 0));
+            e = self.push(b, Op::Select(e, o, z), Ty::K(Kind::Int), line);
+        }
+        if self.kind(e) == Some(Kind::Int) && k == Kind::Float {
+            let site = self.site(Target::Intr(Intr::ToFloat));
+            let f = Value::Type(Rc::new(Type::Float64));
+            e = self.push(b, Op::Call { f, name: Rc::from("convert"), args: vec![e], site, inout: false }, Ty::K(k), line);
+        }
+        e
+    }
+
     /// Lines in `b` computing the element of `t` at index `i`.
     fn elem(&mut self, b: B, t: Tree, i: V, memo: &mut HashMap<V, V>) -> V {
         match t {
@@ -540,6 +577,7 @@ impl<'a> Fz<'a> {
                 let c = self.cands[&v].clone();
                 if matches!(c.op, El::First) {
                     let e = self.elem(b, self.child(c.args[0]), i, memo);
+                    let e = self.convert(b, e, c.elt, c.line);
                     memo.insert(v, e);
                     return e;
                 }
@@ -584,6 +622,96 @@ impl<'a> Fz<'a> {
         (exit, i, accs)
     }
 
+    /// Can a loop over `t` be SIMD code (`codegen/simd.rs`: arithmetic on floats)? Returns the
+    /// number of operations.
+    fn simd_ops(&self, t: Tree) -> Option<usize> {
+        let Tree::Node(v) = t else {
+            return match t {
+                Tree::Arr(a) => matches!(self.kind(a), Some(Kind::VecF | Kind::MatF)).then_some(0),
+                _ => Some(0),
+            };
+        };
+        let c = &self.cands[&v];
+        let (ok, args) = match &c.op {
+            El::First => (true, &c.args[..1]),
+            El::Bin(o) => (matches!(o, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div), &c.args[..]),
+            El::Call(_, _, t) => (matches!(t, Target::Intr(Intr::Abs | Intr::Abs2 | Intr::ToFloat)), &c.args[..]),
+        };
+        if !ok || c.elt != Kind::Float {
+            return None;
+        }
+        args.iter().try_fold(1, |s, a| Some(s + self.simd_ops(self.child(*a))?))
+    }
+
+    /// Write the elements of `t` into the array `out` (`x`: the array of the tree with that
+    /// buffer, for `x .= t`; element `i` is read before it is written).
+    fn write_loop(&mut self, from: B, t: Tree, k: Kind, out: V, x: Option<V>, n: V, line: u32) -> (B, V) {
+        // the rest of the loop cannot raise: naming the old value of `x` there would keep it alive,
+        // and every update would copy
+        let x0 = self.x0;
+        let own = x.is_some() && x0 == x;
+        if own {
+            self.x0 = None;
+        }
+        let put = |z: &mut Self, b: B, i: V, acc: V| {
+            let mut memo = HashMap::new();
+            if let Some(x) = x.filter(|x| z.reads(t, *x)) {
+                let e = z.push(b, Op::Elt(acc, vec![i]), Ty::K(elt_of(k).unwrap()), 0);
+                memo.insert(x, e);
+            }
+            // (an error in the middle of `x .= f.(y)` hands back `x` as far as it was written)
+            let quiet = z.x0;
+            z.x0 = if own { Some(acc) } else { x0 };
+            let e = z.elem(b, t, i, &mut memo);
+            z.x0 = quiet;
+            z.push(b, Op::SetElt(acc, vec![i], e), Ty::K(k), line)
+        };
+        let one = self.int(from, 1);
+        let (mut at, mut start, mut arr) = (from, one, out);
+        if let (Kind::VecF | Kind::MatF, Some(ops)) = (k, self.simd_ops(t)) {
+            // copies of the body, alike instruction for instruction, in a block of their own
+            let u: i64 = if ops <= 6 { 8 } else { 4 };
+            let (i, acc) = (self.val(Ty::K(Kind::Int)), self.val(Ty::K(k)));
+            let h = self.block(vec![i, acc]);
+            let (body, latch, exit) = (self.block(vec![]), self.block(vec![]), self.block(vec![]));
+            self.jump(at, h, vec![start, arr]);
+            let c = self.int(h, u - 1);
+            let last = self.push(h, Op::Bin(BinOp::Add, i, c), Ty::K(Kind::Int), 0);
+            let go = self.push(h, Op::Bin(BinOp::Le, last, n), Ty::K(Kind::Bool), 0);
+            self.f.blocks[h as usize].term = Some(Term::Br(go, Edge { to: body, args: vec![] }, Edge { to: exit, args: vec![] }));
+            let mut bounds = vec![self.tys.len() as V];
+            let mut a = acc;
+            for j in 0..u {
+                let c = self.int(body, j);
+                let ij = self.push(body, Op::Bin(BinOp::Add, i, c), Ty::K(Kind::Int), 0);
+                a = put(self, body, ij, a);
+                bounds.push(self.tys.len() as V);
+            }
+            self.jump(body, latch, vec![]);
+            let c = self.int(latch, u);
+            let i2 = self.push(latch, Op::Bin(BinOp::Add, i, c), Ty::K(Kind::Int), 0);
+            self.jump(latch, h, vec![i2, a]);
+            self.f.unrolled.push(Unrolled { block: body, bounds });
+            (at, start, arr) = (exit, i, acc);
+        }
+        let (exit, _, accs) = self.fold(at, start, vec![(arr, Ty::K(k))], n, 1, &mut |z, b, i, accs| vec![put(z, b, i, accs[0])]);
+        self.x0 = x0;
+        (exit, accs[0])
+    }
+
+    /// Does computing an element of `t` read the array `x`?
+    fn reads(&self, t: Tree, x: V) -> bool {
+        match t {
+            Tree::Arr(a) => a == x,
+            Tree::Node(v) => {
+                let c = &self.cands[&v];
+                let args = if matches!(c.op, El::First) { &c.args[..1] } else { &c.args[..] };
+                args.iter().any(|a| self.reads(self.child(*a), x))
+            }
+            _ => false,
+        }
+    }
+
     /// A new array of kind `k` and dimensions `dims` holding the elements of `t`.
     fn map_loop(&mut self, from: B, t: Tree, k: Kind, dims: Vec<V>, n: V, line: u32) -> (B, V) {
         let z = match elt_of(k).unwrap() {
@@ -593,12 +721,7 @@ impl<'a> Fz<'a> {
         };
         let zv = self.push(from, Op::Const(z), Ty::K(elt_of(k).unwrap()), 0);
         let out = self.push(from, Op::Fill(zv, dims), Ty::K(k), line);
-        let one = self.int(from, 1);
-        let (exit, _, accs) = self.fold(from, one, vec![(out, Ty::K(k))], n, 1, &mut |z, b, i, accs| {
-            let e = z.elem(b, t, i, &mut HashMap::new());
-            vec![z.push(b, Op::SetElt(accs[0], vec![i], e), Ty::K(k), line)]
-        });
-        (exit, accs[0])
+        self.write_loop(from, t, k, out, None, n, line)
     }
 
     /// `length(v)` of fused vector temporaries in other blocks, from the lengths of the arrays
@@ -742,7 +865,10 @@ impl<'a> Fz<'a> {
         };
         match red {
             None => {
-                let (exit, out) = self.map_loop(fast, tree, kd, dims, n, line);
+                let (exit, out) = match self.dests.get(&d).copied().filter(|x| !self.inl.contains(x)) {
+                    Some(x) => self.write_loop(fast, tree, kd, x, Some(x), n, line),
+                    None => self.map_loop(fast, tree, kd, dims, n, line),
+                };
                 self.jump(exit, join, vec![out]);
             }
             Some(rd) if rd.red == Red::Dot => {

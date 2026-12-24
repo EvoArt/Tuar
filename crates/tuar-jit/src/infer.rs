@@ -221,6 +221,7 @@ const RT_NAMES: &[&str] = &[
     "_rowsum",
     "_unbcast",
     "_bcastto",
+    "_bassign",
     "_reshapeas",
     "_diagadj",
     "\\",
@@ -890,6 +891,10 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("_rowsum", [MatF]) => VecF,
         ("adjoint" | "transpose" | "permutedims", [VecF]) => MatF,
         ("_unbcast", [VecF | MatF, v @ (VecF | MatF)]) => *v,
+        // `x .= v` as `_bassign(v, x)`: the element type stays, so an inexact conversion is left to T0
+        ("_bassign", [Int | Float | Bool | VecF | VecI | VecB | MatF | MatI, d @ (VecF | MatF)]) => *d,
+        ("_bassign", [Int | VecI | MatI, d @ (VecI | MatI)]) => *d,
+        ("_bassign", [Bool | VecB, VecB]) => VecB,
         ("_bcastto", [Float | VecF | MatF, d @ (VecF | MatF)]) => *d,
         ("_reshapeas", [VecF | MatF, k @ (VecF | MatF)]) => *k,
         ("_diagadj", [VecF | Float, MatF]) => MatF,

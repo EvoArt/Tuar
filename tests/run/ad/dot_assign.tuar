@@ -1,0 +1,47 @@
+# Derivatives through `x .= v` (hand-checked: every gradient is a round number).
+function f1(θ)
+    x = zeros(3)
+    x .= 2 .* θ            # x = 2θ
+    x .+= θ .* θ           # x = 2θ + θ²
+    sum(x)                 # gradient 2 + 2θ
+end
+function f2(θ)
+    x = ones(3)
+    s = 0.0
+    for k in 1:3
+        x .= x .* θ        # x = θ^k
+        s += sum(x)
+    end
+    s                      # gradient 1 + 2θ + 3θ²
+end
+function f3(θ)
+    A = zeros(2, 3)
+    A .= θ'                # each row is θ
+    B = copy(A)
+    B .= A .* A
+    sum(B)                 # 2 Σθ², gradient 4θ
+end
+function step!(du, u, p)
+    @. du = p[1] * u
+    nothing
+end
+function f4(θ)
+    u = [θ[1], θ[2]]
+    du = zeros(2)
+    for _ in 1:2
+        step!(du, u, (θ[3], 0.0))
+        u .+= du
+    end
+    sum(u)                 # (θ1 + θ2)(1 + θ3)²: (1+θ3)², (1+θ3)², 2(θ1 + θ2)(1 + θ3)
+end
+function f5(θ)
+    x = copy(θ)
+    x .= 1.5               # overwritten: gradient only from the second term
+    sum(x) + 3 * θ[2]
+end
+θ = [1.0, 2.0, 3.0]
+for f in (f1, f2, f3, f4, f5)
+    println(gradient(f, θ))
+    println(jvp(f, θ, [1.0, 0.0, 0.0]))
+end
+println(hessian(f2, θ))

@@ -3264,7 +3264,7 @@ impl Interp {
                     _ => None,
                 };
                 crate::index::broadcast_assign(cur, vals.unwrap_or_else(|| v.clone())).map_err(|m| self.err(m))?;
-                Ok(v.clone())
+                Ok(cur.clone())
             }
             Act::Call(f, args, kw, _, places, mask) => {
                 let mask = *mask;
@@ -3687,8 +3687,9 @@ impl Interp {
                     _ => None,
                 };
                 let slot = self.lv_slot(lv);
-                crate::index::broadcast_assign(slot, vals.unwrap_or_else(|| v.clone())).map_err(|m| Ctrl::Err(Box::new(TuarError::new(m, line))))?;
-                Ok(v)
+                crate::index::broadcast_assign(slot, vals.unwrap_or(v)).map_err(|m| Ctrl::Err(Box::new(TuarError::new(m, line))))?;
+                // the value of `x .= v` is `x`
+                Ok(slot.clone())
             }
             Node::Destructure { targets, val } => {
                 let v = self.eval(val)?;
