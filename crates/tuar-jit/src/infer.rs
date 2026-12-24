@@ -8,7 +8,7 @@ use tuar_vm::builtins::MATH1;
 use tuar_vm::interp::Interp;
 use tuar_vm::lower::{BinOp, Node};
 use tuar_vm::tier::Kind;
-use tuar_vm::value::{Type, Value};
+use tuar_vm::value::{Sym, Type, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -509,17 +509,7 @@ pub fn named_plan(it: &Interp, f: &Value, ks: &[Kind]) -> Option<(Vec<tuar_vm::v
             Some((names, from))
         }
         "#namedtuple" if ks.len() == 2 => {
-            let Kind::Tuple(nid) = ks[0] else { return None };
-            let names = tuar_vm::tier::tuple_elts(nid)
-                .iter()
-                .map(|k| match k {
-                    Kind::Const(c) => match tuar_vm::tier::const_value(*c) {
-                        Value::Sym(s) => Some(s),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?;
+            let names = const_names(ks[0])?;
             let from = match ks[1] {
                 Kind::Tuple(id) => {
                     let es = tuar_vm::tier::tuple_elts(id);
@@ -1350,6 +1340,31 @@ fn call_ty(it: &Interp, jit: &mut Jit, fv: &Value, ks: Vec<Kind>, lits: &[Option
     })
 }
 
+fn call_name(op: &Op) -> &str {
+    if let Op::Call { name, .. } = op { name } else { "" }
+}
+
+/// `NamedTuple{names}(v)` of a vector (derivative code): the names and the kind of each value.
+pub fn named_of_vector(names: Kind, v: Kind) -> Option<(Vec<Sym>, Kind)> {
+    match v {
+        Kind::VecF | Kind::VecI => Some((const_names(names)?, elt_kind(v)?)),
+        _ => None,
+    }
+}
+
+/// The symbols of a tuple of constant symbols.
+fn const_names(k: Kind) -> Option<Vec<Sym>> {
+    let Kind::Tuple(id) = k else { return None };
+    let sym = |k: &Kind| match k {
+        Kind::Const(c) => match tuar_vm::tier::const_value(*c) {
+            Value::Sym(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    };
+    tuar_vm::tier::tuple_elts(id).iter().map(sym).collect()
+}
+
 fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V, u32), V>) -> IResult<(Ty, Cst)> {
     let lits = |t: &Typed, vs: &[V]| -> Vec<Option<Lit>> { vs.iter().map(|v| t.cst[*v as usize].lit()).collect() };
     match op {
@@ -1371,6 +1386,13 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
                 t.targets[*site as usize] = None;
                 let es: Vec<Kind> = from.iter().map(|x| x.2).collect();
                 return Ok((Ty::K(tuar_vm::tier::ntuple_kind(&names, &es)), Cst::Var));
+            }
+            // (`ad::ad_ops` writes it out)
+            if let (true, "#namedtuple", [n, v]) = (jit.ad_fusing, call_name(op), &ks[..]) {
+                if let Some((names, k)) = named_of_vector(*n, *v) {
+                    t.targets[*site as usize] = None;
+                    return Ok((Ty::K(tuar_vm::tier::ntuple_kind(&names, &vec![k; names.len()])), Cst::Var));
+                }
             }
             if !*inout {
                 if let Some(per) = comptime::unroll_args(it, f, &ks, &ls) {

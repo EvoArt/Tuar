@@ -414,6 +414,9 @@ const AD_DEFS: &[(&str, &str, bool)] = &[
 /// for the definition to be loaded (the caller retries) if it is not yet.
 fn ad_defs(it: &Interp, f: &mut Func, t: Option<&Typed>) -> IResult<bool> {
     let mut any = false;
+    if t.is_none() {
+        any |= named_from_tuple(f);
+    }
     for b in 0..f.blocks.len() {
         for k in 0..f.blocks[b].insts.len() {
             let Op::Call { f: Value::Func(fid), args, site, inout: false, .. } = &f.blocks[b].insts[k].op else { continue };
@@ -446,6 +449,37 @@ fn ad_defs(it: &Interp, f: &mut Func, t: Option<&Typed>) -> IResult<bool> {
         }
     }
     Ok(any)
+}
+
+/// `NamedTuple{names}(Tuple(v))` is `NamedTuple{names}(v)`: the names say how many values there are,
+/// so `v` may be a vector.
+fn named_from_tuple(f: &mut Func) -> bool {
+    let mut of = HashMap::new();
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Op::Call { f: Value::Type(ty), args, inout: false, .. } = &i.op {
+            if let (Type::Tuple(ps), [x]) = (&**ty, &args[..]) {
+                if ps.is_none() {
+                    of.insert(i.dst, *x);
+                }
+            }
+        }
+    }
+    let mut any = false;
+    for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Op::Call { name, args, .. } = &mut i.op {
+            if let (true, Some(x)) = (&**name == "#namedtuple", args.get(1).and_then(|v| of.get(v))) {
+                args[1] = *x;
+                any = true;
+            }
+        }
+    }
+    if any {
+        let used: HashSet<V> = f.blocks.iter().flat_map(|b| b.insts.iter().flat_map(|i| i.op.operands()).chain(b.term.iter().flat_map(|t| t.uses().into_iter().chain(t.edges().into_iter().flat_map(|e| e.args.clone()))))).collect();
+        for b in &mut f.blocks {
+            b.insts.retain(|i| !of.contains_key(&i.dst) || used.contains(&i.dst));
+        }
+    }
+    any
 }
 
 /// Operations that inference accepts in derivative code only, rewritten once their types are
@@ -513,6 +547,49 @@ fn ad_ops(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                         Some(Op::Bcast { f: global("*")?, op: Some(BinOp::Mul), args: vec![minus, *x] })
                     }
                     Some(Kind::Struct(_)) => Some(call(f, global("-")?, "-", vec![*x])),
+                    _ => None,
+                },
+                // `ntuple(g, Val(n))`: a call for each element (its type follows once `g` is inlined)
+                Op::Call { f: h, args, site, inout: false, .. } if t.targets[*site as usize].is_none() && crate::comptime::unrolled_name(it, h) == Some("ntuple") => {
+                    let ks: Option<Vec<Kind>> = args.iter().map(|a| kind(*a)).collect();
+                    let lits: Vec<Option<Lit>> = args.iter().map(|a| t.cst[*a as usize].lit()).collect();
+                    match ks.and_then(|ks| crate::comptime::unroll_args(it, h, &ks, &lits)) {
+                        Some(per) => {
+                            let g = args[0];
+                            let xs = (0..per.len())
+                                .map(|j| {
+                                    let j = new(f, &mut out, Op::Const(Lit::Int(j as i64 + 1)));
+                                    let site = f.ncalls;
+                                    f.ncalls += 1;
+                                    new(f, &mut out, Op::CallVal { f: g, args: vec![j], site, inout: false })
+                                })
+                                .collect();
+                            Some(Op::MkTuple(xs))
+                        }
+                        None => None,
+                    }
+                }
+                // `NamedTuple{names}(v)` of a vector (`infer::named_of_vector`)
+                Op::Call { name, args, inout: false, .. } if &**name == "#namedtuple" => match &args[..] {
+                    [n, v] => match (kind(*n), kind(*v)) {
+                        (Some(nk), Some(vk)) => match infer::named_of_vector(nk, vk) {
+                            Some((names, _)) => {
+                                let v = *v;
+                                let n = new(f, &mut out, Op::Const(Lit::Int(names.len() as i64)));
+                                let c = call(f, global("_ad_named_values")?, "_ad_named_values", vec![v, n]);
+                                let v = new(f, &mut out, c);
+                                let xs = (0..names.len())
+                                    .map(|j| {
+                                        let j = new(f, &mut out, Op::Const(Lit::Int(j as i64 + 1)));
+                                        new(f, &mut out, Op::Index(v, vec![j]))
+                                    })
+                                    .collect();
+                                Some(Op::MkNamed(names.into(), xs))
+                            }
+                            None => None,
+                        },
+                        _ => None,
+                    },
                     _ => None,
                 },
                 Op::Len(a) if matches!(kind(*a), Some(Kind::Struct(_))) => Some(call(f, global("length")?, "length", vec![*a])),
