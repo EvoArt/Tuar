@@ -268,7 +268,7 @@ fn f64_slice(v: &Value) -> Option<&[f64]> {
     }
 }
 
-fn by_dims(it: &mut Interp, v: &Value, dim: usize, f: fn(&[f64]) -> f64) -> R {
+fn by_dims(it: &mut Interp, v: &Value, dim: usize, f: impl Fn(&[f64]) -> f64) -> R {
     let Value::Arr(a) = v else { return Err(it.err("dims keyword needs a matrix")) };
     if a.dims.len() != 2 {
         return Err(it.err("dims keyword is only supported for matrices"));
@@ -299,7 +299,8 @@ fn b_var(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "var", a, 1, 1)?;
     if let Some(d) = kwarg(kw, "dims") {
         let d = uz(to_i64(it, d)?);
-        return by_dims(it, &a[0].clone(), d, |x| variance(x, true));
+        let cor = corrected(kw);
+        return by_dims(it, &a[0].clone(), d, |x| variance(x, cor));
     }
     if let Some(x) = f64_slice(&a[0]) {
         return Ok(Value::Float(variance(x, corrected(kw))));
@@ -316,7 +317,8 @@ fn b_std(it: &mut Interp, a: &mut Vec<Value>, kw: Kw) -> R {
     nargs(it, "std", a, 1, 1)?;
     if let Some(d) = kwarg(kw, "dims") {
         let d = uz(to_i64(it, d)?);
-        return by_dims(it, &a[0].clone(), d, |x| variance(x, true).sqrt());
+        let cor = corrected(kw);
+        return by_dims(it, &a[0].clone(), d, |x| variance(x, cor).sqrt());
     }
     if let Some(x) = f64_slice(&a[0]) {
         return Ok(Value::Float(variance(x, corrected(kw)).sqrt()));

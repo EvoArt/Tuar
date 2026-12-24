@@ -646,6 +646,8 @@ _ppl_absent() = Expr(:return, Expr(:call, :error, "a parameter that the model's 
 
 function _ppl_tilde(lhs, d, c::_PPLGen)
     base = _ppl_base(lhs)
+    isfun = _ppl_isfunction(d)
+    d = _ppl_function(d)
     c.roles[base] == :absent && return _ppl_absent()
     idx = lhs isa Symbol ? Expr(:tuple) : Expr(:tuple, lhs.args[2:end]...)
     role = c.roles[base]
@@ -663,6 +665,7 @@ function _ppl_tilde(lhs, d, c::_PPLGen)
         return Expr(:block, set, _ppl_obs_vec(y, pd[1], pd[2], pd[3], c, base))
     end
     if role == :data
+        c.mode == :trace && isfun && lhs isa Symbol && return Expr(:call, :_ppl_seen, _PPL_REC, QuoteNode(base), d, lhs)
         c.mode == :trace && return :nothing
         # `Y[:, i] ~ MvNormal(...)`: column i, without building the slice
         if lhs isa Expr && length(lhs.args) == 3 && lhs.args[2] == :(:) && !(lhs.args[3] isa Expr && lhs.args[3].head == :call && lhs.args[3].args[1] == :(:))
@@ -1262,16 +1265,81 @@ mutable struct _PPLRec
     u::Vector{Any}      # the unconstrained values of a continuous site, else nothing
     dists::Vector{Any}  # each site's distribution (the first run only)
     draw::Bool          # a parameter not in `init` is drawn from its distribution (`predict`)
+    functions           # `predict`: what is known of the functions with a prior (`_PPLFunction`)
 end
-_PPLRec(init, rng) = _PPLRec(init, rng, Symbol[], Any[], Any[], Any[], Any[], false)
-_PPLRec(init, rng, draw::Bool) = _PPLRec(init, rng, Symbol[], Any[], Any[], Any[], Any[], draw)
+_PPLRec(init, rng) = _PPLRec(init, rng, Symbol[], Any[], Any[], Any[], Any[], false, nothing)
+_PPLRec(init, rng, draw::Bool) = _PPLRec(init, rng, Symbol[], Any[], Any[], Any[], Any[], draw, nothing)
+
+# Priors over functions, for `f ~ GP(X; ...)` and `f ~ BART(X; ...)`: f is the function's values at the
+# rows of `X`. With other rows, `predict` asks for its values there: `_ppl_at(rng, d, known, value)`,
+# with `known` = (X, y if it is data, the draw's state) from the chain and `value` the draw's f.
+abstract type _PPLFunction <: ContinuousMultivariateDistribution end
+_ppl_isfunction(d) = d isa Expr && d.head == :call && d.args[1] in (:GP, :BART)
+_ppl_hasfunction(e) = e isa Expr && (_ppl_isfunction(e) || any(_ppl_hasfunction, e.args))
+# their settings, with defaults, by position (the AD does not take keyword arguments)
+const _PPL_FUNCTIONS = (GP = (:GPPrior, (lengthscale = nothing, sd = 1.0, noise = 0.0, mean = 0.0, kernel = QuoteNode(:matern52))),
+                        BART = (:BARTPrior, (mean = 0.0, sd = 1.0, trees = 50, alpha = 0.95, beta = 2.0, min_leaf = 5, bins = 100)))
+function _ppl_function(d)
+    _ppl_isfunction(d) || return d
+    name = d.args[1]
+    f, settings = _PPL_FUNCTIONS[name]
+    given = Dict{Symbol,Any}()
+    pos = Any[]
+    for a in d.args[2:end]
+        for k in (a isa Expr && a.head == :parameters ? a.args : Any[a])
+            if k isa Expr && k.head == :kw
+                given[k.args[1]] = k.args[2]
+            elseif a isa Expr && a.head == :parameters
+                k isa Symbol || error("@model: write the settings of `$name(X; ...)` one by one, as `name = value`")
+                given[k] = k
+            else
+                push!(pos, k)
+            end
+        end
+    end
+    length(pos) == 1 || error("@model: `$name(X; ...)` takes one matrix, and its settings by name")
+    for k in keys(given)
+        haskey(settings, k) || error("@model: `$name(X; ...)` has no setting `$k`; it has " * join([string(s) for s in keys(settings)], ", "))
+    end
+    name == :GP && !haskey(given, :lengthscale) && error("@model: `GP(X; ...)` needs a `lengthscale`, a number or a parameter of the model")
+    return Expr(:call, f, pos[1], [_ppl_setting(k, haskey(given, k) ? given[k] : settings[k]) for k in keys(settings)]...)
+end
+_ppl_setting(k, v) = k == :lengthscale ? Expr(:call, :_gp_scales, v) : k == :kernel ? (v isa QuoteNode ? _gp_kernel(v.value) : Expr(:call, :_gp_kernel, v)) : v
+# a response with such a prior, met in the first run
+function _ppl_seen(rec, name::Symbol, d, y)
+    rec.functions === nothing && (rec.functions = Dict{Symbol,Any}())
+    rec.functions[name] = (d, y)
+    return nothing
+end
+# What a chain keeps to predict: for each such function its inputs, its values if they are data, and
+# its state at each draw (kept in the draws as `#name`)
+_ppl_hidden(name) = startswith(string(name), "#")
+_ppl_statename(name) = Symbol("#", name)
+function _ppl_functions(m::Model, first_draw, data)
+    out = Dict{Symbol,Any}()
+    _ppl_hasfunction(m.def.args[2]) || return out
+    rec = _ppl_trace(Random.Xoshiro(1), m, first_draw)
+    for k in eachindex(rec.names)
+        d = rec.dists[k]
+        s = _ppl_statename(rec.names[k])
+        d isa _PPLFunction && length(rec.idx[k]) == 0 && (out[rec.names[k]] = (d.X, nothing, haskey(data, s) ? data[s] : nothing))
+    end
+    if rec.functions !== nothing
+        for (k, v) in rec.functions
+            out[k] = (v[1].X, v[2], nothing)
+        end
+    end
+    return out
+end
 
 # A parameter's starting value: from `init` if given there, else (continuous) uniform on (-2, 2)
 # on the unconstrained scale, as Stan, or (discrete) a draw from its prior.
 function _ppl_init(rec, name::Symbol, idx, d)
     cont = _ppl_iscont(d)
     u = nothing
-    if haskey(rec.init, name)
+    if rec.draw && d isa _PPLFunction && rec.functions !== nothing && haskey(rec.functions, name)
+        x = _ppl_at(rec.rng, d, rec.functions[name], haskey(rec.init, name) ? rec.init[name] : nothing)
+    elseif haskey(rec.init, name)
         v = rec.init[name]
         x = length(idx) == 0 ? v : getindex(v, idx...)
         cont && !rec.draw && (u = _ppl_link(d, x))
@@ -1814,7 +1882,7 @@ function _ppl_blocks(spl::Gibbs, rec, ps)
     cont = Symbol[p for p in ps if !haskey(owner, p) && _ppl_iscontname(rec, p)]
     isempty(cont) || push!(blocks, GibbsBlock(cont, NUTS()))
     for p in ps
-        haskey(owner, p) || p in cont || push!(blocks, GibbsBlock([p], Enumerate()))
+        haskey(owner, p) || p in cont || push!(blocks, GibbsBlock([p], _ppl_isbart(rec, p) ? BARTKernel() : Enumerate()))
     end
     for b in blocks
         b.kernel isa Enumerate || continue
@@ -1822,8 +1890,14 @@ function _ppl_blocks(spl::Gibbs, rec, ps)
             _ppl_iscontname(rec, n) && error("Gibbs: `" * string(n) * "` is continuous: Enumerate is for discrete parameters; use NUTS()")
         end
     end
+    for b in blocks, n in b.names
+        _ppl_isbart(rec, n) == (b.kernel isa BARTKernel) ||
+            error("Gibbs: BARTKernel() is the kernel for a parameter with a BART prior, and for no other: `" * string(n) * "` " * (_ppl_isbart(rec, n) ? "has one" : "has none"))
+        b.kernel isa BARTKernel && length(b.names) > 1 && error("Gibbs: give each parameter with a BART prior a BARTKernel() of its own")
+    end
     return blocks
 end
+_ppl_isbart(rec, p) = any(k -> rec.names[k] == p && rec.dists[k] isa BARTPrior, eachindex(rec.names))
 
 _ppl_iscontname(rec, p) = any(k -> rec.names[k] == p && rec.u[k] !== nothing, eachindex(rec.names))
 
@@ -1908,6 +1982,7 @@ function _ppl_run(rng, m::Model, spl::Gibbs, N::Int; n_adapts::Int = -1, discard
     vals = _ppl_collect(rec)
     blocks = _ppl_blocks(spl, rec, [k for k in keys(vals)])
     anynuts = any(b -> b.kernel isa NUTS, blocks)
+    anynuts = anynuts || any(b -> b.kernel isa BARTKernel, blocks)
     n_adapts < 0 && (n_adapts = anynuts ? min(1000, N ÷ 2) : 0)
     discard_initial < 0 && (discard_initial = n_adapts)
     args = _ppl_argvals(m)
@@ -1926,6 +2001,11 @@ function _ppl_run(rng, m::Model, spl::Gibbs, N::Int; n_adapts::Int = -1, discard
             valfs[j], _ = _ppl_compile(m, :values, b.names; drawn = keys(vals))
         elseif b.kernel isa Enumerate
             enums[j] = [_ppl_enum_setup(m, rec, vals, n) for n in b.names]
+        elseif b.kernel isa BARTKernel
+            sts[j] = nothing
+            θs[j] = zeros(length(vals[b.names[1]]))
+            enums[j] = rec.dists[findfirst(==(b.names[1]), rec.names)]
+            lpfs[j], fixeds[j] = _ppl_compile(m, :lp, b.names; drawn = keys(vals))
         end
     end
     draws = Any[]
@@ -1944,6 +2024,13 @@ function _ppl_run(rng, m::Model, spl::Gibbs, N::Int; n_adapts::Int = -1, discard
                 for e in enums[j]
                     vals = merge(vals, NamedTuple{(e.name,)}((_ppl_enum_step(rng, e, m, vals, args),)))
                 end
+            elseif b.kernel isa BARTKernel
+                fv = _ppl_fixvals(m, fixeds[j], vals)
+                lpf = lpfs[j]
+                g = f -> value_and_gradient(lpf, f, fv..., args...)
+                θs[j], sts[j], trees, _ = _bart_step(g, θs[j], sts[j], (; _bart_settings(enums[j])..., seed = _ppl_seed(rng)))
+                vals = merge(vals, NamedTuple{(b.names[1], _ppl_statename(b.names[1]))}((enums[j].mean .+ θs[j], _Trees(1, trees))))
+                it in (2, discard_initial + N * thinning) && _bart_check(m, b.names[1], enums[j], vals)
             else
                 nv = gibbs_step(rng, b.kernel, Tuple(b.names), ModelConditional(m, vals))
                 Set([k for k in keys(nv)]) == Set(b.names) ||
@@ -1980,6 +2067,7 @@ struct SymChain
     sampler::String
     stats       # NUTS: (all draws) × 7 in Stan's order, else nothing
     times       # chains × 2 (warm-up, sampling) or nothing
+    functions::Dict{Symbol,Any} # `_ppl_functions`
 end
 
 Base.getindex(c::SymChain, name::Symbol) = haskey(c.data, name) ? c.data[name] :
@@ -2057,6 +2145,7 @@ function predict(rng::AbstractRNG, m::Model, c::SymChain; include_all::Bool = fa
     for k in 1:c.nchains, i in 1:c.ndraws
         vals = _ppl_drawvals(c, i, k)
         rec = _PPLRec(vals, rng, true)
+        rec.functions = Dict{Symbol,Any}(n => (v[1], v[2], v[3] === nothing ? nothing : v[3][i, k]) for (n, v) in c.functions)
         f(Float64[], rec, _ppl_fixvals(m, fixed, vals)..., args...)
         v = _ppl_collect(rec)
         if isempty(data)
@@ -2074,7 +2163,7 @@ function predict(rng::AbstractRNG, m::Model, c::SymChain; include_all::Bool = fa
         A = data[n]
         data[n] = [A[i, k] for i in 1:c.ndraws, k in 1:c.nchains]
     end
-    return SymChain(names, Symbol[], data, c.ndraws, c.nchains, "predict", nothing, nothing)
+    return SymChain(names, Symbol[], data, c.ndraws, c.nchains, "predict", nothing, nothing, Dict{Symbol,Any}())
 end
 
 const _PPL_STAT_NAMES = [:logjoint_unconstrained, :acceptance_rate, :step_size, :tree_depth, :n_steps, :numerical_error, :hamiltonian_energy]
@@ -2098,6 +2187,12 @@ function _ppl_chain(m::Model, runs)
     for c in 1:nc
         L[:, c] = runs[c][2]
     end
+    hidden = [p for p in params if _ppl_hidden(p)]
+    params = [p for p in params if !_ppl_hidden(p)]
+    functions = _ppl_functions(m, NamedTuple{Tuple(params)}(Tuple([first_draw[p] for p in params])), data)
+    for p in hidden
+        delete!(data, p)
+    end
     data[:logjoint] = L
     extras = [:logjoint]
     stats = nothing
@@ -2115,7 +2210,7 @@ function _ppl_chain(m::Model, runs)
         end
     end
     name = runs[1][5]
-    return SymChain(params, extras, data, nd, nc, name, stats, times)
+    return SymChain(params, extras, data, nd, nc, name, stats, times, functions)
 end
 
 # Rows of the summary: one per continuous scalar parameter or element of a vector parameter

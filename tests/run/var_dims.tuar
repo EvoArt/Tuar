@@ -1,0 +1,8 @@
+using Statistics
+X = [1.0 2.0; 2.0 3.0; 4.0 9.0]
+for d in 1:2, c in (true, false)
+    println(d, " ", c, " ", round.(var(X; dims = d, corrected = c); digits = 6), " ", round.(std(X; dims = d, corrected = c); digits = 6))
+end
+println(round(var(X; corrected = false); digits = 6), " ", round(std(X[:, 1]; corrected = false); digits = 6))
+f(X) = var(X; dims = 1, corrected = false)
+println(round.(f(X); digits = 6))

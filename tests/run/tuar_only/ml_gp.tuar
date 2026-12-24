@@ -1,0 +1,92 @@
+# Gaussian processes: the marginal likelihood, Laplace's approximation and `fit(GP(), ...)`
+check(what, ok) = println(ok ? "ok   " : "FAIL ", what)
+rng = Xoshiro(1)
+n = 130                             # (more than one tile of gp.rs)
+X = randn(rng, n, 3)
+f = sin.(2 .* X[:, 1]) .+ 0.5 .* X[:, 2]
+w = rand(rng, n) .+ 0.5
+e = 0.3 .* randn(rng, n)
+ys = [f .+ 0.3 .* randn(rng, n), Float64[rand(rng) < normcdf(2 * v) for v in f], Float64[rand(rng, Poisson(exp(v))) for v in f]]
+shape(r, k) = k == 0 ? exp(-r^2 / 2) : k == 1 ? (1 + sqrt(5) * r + 5r^2 / 3) * exp(-sqrt(5) * r) : k == 2 ? (1 + sqrt(3) * r) * exp(-sqrt(3) * r) : exp(-r)
+cov1(ell, s, k) = [s^2 * shape(sqrt(sum(((X[i, :] .- X[j, :]) ./ ell) .^ 2)), k) + 1 for i in 1:n, j in 1:n]
+for kind in 0:2, k in 0:3
+    q = k == 1 ? 1 : 3
+    th = [q == 1 ? [0.3] : [0.3, 0.7, 1.1]; 0.2; kind == 0 ? [-1.0] : Float64[]]
+    data = (; X, y = ys[kind + 1], w = w, offset = kind == 0 ? Float64[] : e, kind, kernel = k)
+    at(th, slope = 0) = _gp_at((; data..., theta = th, slope))
+    v = at(th, 1)
+    g = map(eachindex(th)) do j
+        u = zeros(length(th))
+        u[j] = 1e-5
+        (at(th .+ u)[1] - at(th .- u)[1]) / 2e-5
+    end
+    C = cov1(q == 1 ? fill(exp(0.3), 3) : exp.(th[1:3]), exp(0.2), k)
+    if kind == 0
+        ok = abs(logpdf(MvNormal(zeros(n), C .+ diagm(exp(-2) ./ w)), ys[1]) - v[1]) < 1e-8
+    else
+        # the mode, and the value there: ψ - log |I + K W| / 2
+        m = v[6]
+        y = ys[kind + 1]
+        d(a) = kind == 1 ? sum(w .* normlogcdf.((2 .* y .- 1) .* (a .+ e))) : sum(w .* logpdf.(Poisson.(exp.(a .+ e)), Int.(y)))
+        s = 2 .* y .- 1
+        z = s .* (m .+ e)
+        r = exp.(-z .^ 2 ./ 2 .- log(2pi) / 2 .- normlogcdf.(z))
+        d1 = kind == 1 ? w .* s .* r : w .* (y .- exp.(m .+ e))
+        d2 = kind == 1 ? w .* r .* (r .+ z) : w .* exp.(m .+ e)
+        ok = maximum(abs.(C * d1 .- m)) < 1e-6 && abs(d(m) - dot(m, d1) / 2 - logdet(I + sqrt.(d2) .* C .* sqrt.(d2)') / 2 - v[1]) < 1e-6
+    end
+    check("kind $kind kernel $k", ok && maximum(abs.(g .- v[2]) ./ (1 .+ abs.(g))) < 1e-6)
+end
+Z = randn(rng, 40, 3)
+S = randn(rng, n, 40)
+for k in 0:3
+    l = [0.8, 1.2, 2.0]
+    F(l) = sum(S .* _kern(X, Z, l, k))
+    g = [(u = zeros(3); u[j] = 1e-6; (F(l .+ u) - F(l .- u)) / 2e-6) for j in 1:3]
+    t = (_kern(X, Z, l .+ [1e-6, 0, 0], k) .- _kern(X, Z, l .- [1e-6, 0, 0], k)) ./ 2e-6
+    check("derivatives of kernel $k", maximum(abs.(gradient(F, l) .- g)) < 1e-6 && maximum(abs.(_kerntan([1.0, 0, 0], X, Z, l, k) .- t)) < 1e-6)
+end
+
+df = DataFrame(X, :auto)
+df.y = 20 .+ 5 .* ys[1]
+df.c = [v == 1 ? "yes" : "no" for v in ys[2]]
+df.k = Int.(ys[3])
+df.g = [v < -0.5 ? "low" : v < 0.5 ? "mid" : "high" for v in f]
+tr, te = df[1:100, :], df[101:n, :]
+m = tr |> fit(GP(), y ~ x1 + x2 + x3)
+check("numbers", rmse(predict(m, te), 20 .+ 5 .* f[101:n]) < 1.2 && importance(m).variable[1] == "x1")
+# predictions against the formula
+p = m.state.parts[1]
+Zt = (X[1:100, :] .- mean(X[1:100, :]; dims = 1)) ./ std(X[1:100, :]; dims = 1, corrected = false)
+Zn = (X[101:n, :] .- mean(X[1:100, :]; dims = 1)) ./ std(X[1:100, :]; dims = 1, corrected = false)
+l, s, noise = exp.(p.theta[1:3]), exp(p.theta[4]), exp(p.theta[5])
+yy = (tr.y .- mean(tr.y)) ./ std(tr.y; corrected = false)
+C = s^2 .* _kern(Zt, Zt, l, 1) .+ 1 .+ noise^2 .* diagm(ones(100))
+c = s^2 .* _kern(Zt, Zn, l, 1) .+ 1
+sy = std(tr.y; corrected = false)
+mu = mean(tr.y) .+ sy .* (c' * (C \ yy))
+v = [s^2 + 1 - c[:, j]' * (C \ c[:, j]) for j in 1:30]
+P = predict(m, te; interval = :prediction)
+Q = predict(m, te; interval = :confidence)
+check("predictions", maximum(abs.(P.prediction .- mu)) < 1e-8 && maximum(abs.((P.upper .- P.lower) ./ 2 ./ 1.959963984540054 .- sy .* sqrt.(v .+ noise^2))) < 1e-7 && maximum(abs.((Q.upper .- Q.lower) ./ 2 ./ 1.959963984540054 .- sy .* sqrt.(v))) < 1e-7)
+D = predict(m, te; type = :draws)
+check("draws", size(D) == (30, 1000) && maximum(abs.(vec(mean(D; dims = 2)) .- mu) ./ (sy .* sqrt.(v))) < 0.15)
+check("classes", evaluate(tr |> fit(GP(), c ~ x1 + x2 + x3), te).auc > 0.8)
+G = tr |> fit(GP(ard = false, kernel = :se), g ~ x1 + x2 + x3)
+check("three classes", accuracy(predict(G, te), te.g) > 0.6 && maximum(abs.(vec(sum(predict(G, te; type = :prob); dims = 2)) .- 1)) < 1e-12)
+k = tr |> fit(GP(), k ~ x1 + x2 + x3; outcome = :counts)
+P = predict(k, te; interval = :prediction)
+check("counts", mean((te.k .>= P.lower) .& (te.k .<= P.upper)) > 0.85)
+# fixed parameters stay as given
+a = tr |> fit(GP(lengthscale = [1.0, 2.0, 3.0], noise = 0.2), y ~ x1 + x2 + x3)
+check("fixed", exp.(a.state.parts[1].theta[[1, 2, 3, 5]]) ≈ [1.0, 2.0, 3.0, 0.2])
+s = shap(m, te[1:5, :]; rng = Xoshiro(1))
+check("shap", maximum(abs.(vec(sum(s.values; dims = 2)) .+ s.base .- predict(m, te[1:5, :]))) < 1e-8)
+for f in [() -> GP(kernel = :other), () -> GP(noise = -1), () -> tr |> fit(GP(lengthscale = [1.0, 2.0]), y ~ x1 + x2 + x3), () -> tr |> fit(GP(), y ~ x1; outcome = Quantile(0.5))]
+    try
+        f()
+        println("FAIL no error")
+    catch e
+        println(sprint(showerror, e))
+    end
+end

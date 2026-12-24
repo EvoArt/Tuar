@@ -1,0 +1,288 @@
+# Gaussian processes, as a model for `fit`. The linear algebra is in gp.rs.
+
+"""
+    GP(; kernel = :matern52, ard = true, lengthscale, sd, noise)
+
+Gaussian process: a smooth function of the predictors, with its uncertainty, for up to a few
+thousand rows. For numbers, classes and counts.
+
+    m = train |> fit(GP(), y ~ x1 + x2)
+    predict(m, test; interval = :prediction)    # prediction, lower, upper of new observations
+    predict(m, test; interval = :confidence)    # of their mean
+    predict(m, test; type = :draws)             # 1000 posterior draws of the mean, rows × draws
+
+`kernel` is `:matern52`, `:matern32`, `:exponential` (from smooth to rough) or `:se`, the squared
+exponential. Each predictor has a length scale of its own, or with `ard = false` all have the same.
+The length scales, the process's standard deviation and the noise's are those that maximise the
+marginal likelihood, with weak priors. Any of them can be fixed by giving its value, in standard
+deviations of the predictors (`lengthscale`) and of y (`sd`, `noise`; for classes and counts, `sd` is
+on the probit or log scale). Classes and counts use Laplace's approximation; three or more classes
+are modelled in turn, each against those after it.
+
+For a process as one part of a larger model, see [`GPPrior`](@ref).
+"""
+struct GP <: MLModel
+    kernel::Symbol
+    ard::Bool
+    lengthscale
+    sd
+    noise
+end
+function GP(; kernel = :matern52, ard = true, lengthscale = nothing, sd = nothing, noise = nothing)
+    _gp_kernel(kernel)
+    all(v -> v === nothing || all(>(0), v), (lengthscale, sd, noise)) || throw(ArgumentError("GP: lengthscale, sd and noise must be positive"))
+    GP(kernel, ard, lengthscale, sd, noise)
+end
+const _GP_KERNELS = (:se, :matern52, :matern32, :exponential)
+function _gp_kernel(k)
+    i = findfirst(==(k), _GP_KERNELS)
+    i === nothing && throw(ArgumentError("GP: kernel must be :se, :matern52, :matern32 or :exponential, not $(repr(k))"))
+    i - 1
+end
+_ml_name(::GP) = "Gaussian process"
+_ml_default(::GP) = GP()
+_ml_can(::GP, what) = what in (:weights, :counts)
+
+# one process: its parameters (logs of the length scales, sd and noise), and what predictions need
+struct _GPPart
+    theta::Vector{Float64}
+    alpha::Vector{Float64}
+    sw::Vector{Float64}
+    l::Vector{Float64}
+    rows::Vector{Int}           # of the training data
+    base::Float64               # added to the process
+    size::Float64               # what the process is multiplied by
+    value::Float64              # log marginal likelihood
+end
+struct _GPState
+    parts::Vector{_GPPart}      # one, or one for each class but the last
+    Z::Matrix{Float64}          # the training rows, standardised
+    scale
+    scales::Int                 # number of length scales
+    outcome
+end
+
+function ml_train(m::GP, X, y, K, rng, c::MLCases)
+    n, p = size(X)
+    n > 10_000 && throw(ArgumentError("fit: GP works with the covariance of every pair of rows, too many for $n rows (at most 10000). Use BART(), or a sample of the rows"))
+    K > 0 && !isempty(c.weights) && throw(ArgumentError("fit: GP cannot use weights for classes"))
+    sc = _ml_scale(X)
+    Z = _ml_standard(X, sc)
+    q = m.ard ? p : 1
+    m.lengthscale === nothing || length(m.lengthscale) in (1, q) || throw(ArgumentError("GP: $(length(m.lengthscale)) length scales for $p columns"))
+    parts = _GPPart[]
+    for l in 1:max(K - 1, 1)
+        rows = l == 1 ? collect(1:n) : findall(>=(l), y)
+        base, sz, e = 0.0, 1.0, Float64[]
+        if K > 0
+            z = K == 2 ? Float64.(y .== 2) : Float64.(y[rows] .== l)
+            base = quantile(Normal(), clamp(sum(z) / length(z), 1e-3, 1 - 1e-3))
+            e = fill(base, length(z))
+        elseif c.outcome === :counts
+            z = Float64.(y)
+            w = _ml_w(c, n)
+            base = log(sum(w .* y) / sum(w .* _ml_exposure(c, n)))
+            e = isempty(c.offset) ? fill(base, n) : base .+ c.offset
+        else
+            w = _ml_w(c, n)
+            base = _wmean(y, w)
+            sz = sqrt(sum(w .* (y .- base) .^ 2) / sum(w))
+            sz > 0 || (sz = 1.0)
+            z = (y .- base) ./ sz
+        end
+        push!(parts, _gp_part(m, l == 1 ? Z : Z[rows, :], z, c.weights, e, K > 0 ? 1 : c.outcome === :counts ? 2 : 0, q, rows, base, sz, rand(rng, 1:2147483646)))
+    end
+    _GPState(parts, Z, sc, q, c.outcome)
+end
+function _gp_part(m, Z, y, w, e, kind, q, rows, base, sz, seed)
+    p = size(Z, 2)
+    away = log(p) / 2           # (distances grow with the square root of the number of columns)
+    known(v, k) = v === nothing ? fill(NaN, k) : log.(Float64.(v isa Number ? fill(v, k) : length(v) == k ? collect(v) : fill(v[1], k)))
+    fixed = [known(m.lengthscale, q); known(m.sd, 1)]
+    mean = [fill(log(2) + away, q); 0.0]
+    sd = [fill(1.5, q); 1.0]
+    starts = [[fill(away + a, q); 0.0] for a in (0.0, -1.2, 1.2)]
+    if kind == 0
+        fixed = [fixed; known(m.noise, 1)]
+        push!(mean, log(0.3))
+        push!(sd, 1.5)
+        starts = [[s; v] for (s, v) in zip(starts, log.([0.3, 0.1, 1.0]))]
+    end
+    free = isnan.(fixed)
+    starts = [[free[i] ? s[i] : fixed[i] for i in eachindex(s)] for s in starts]
+    data = (; X = Z, y = y, w = w, offset = e, kind = kind, kernel = _gp_kernel(m.kernel))
+    theta = starts[1]
+    if any(free)
+        r = _gp_fit((; data..., starts = reduce(hcat, starts), mean = [free[i] ? mean[i] : fixed[i] for i in eachindex(mean)], sd = sd, free = Int.(free), few = 400, most = 100, seed = seed))
+        r === nothing && error("GP: the marginal likelihood could not be computed. Are there predictors or outcomes with extreme values?")
+        theta = r[1]
+    end
+    v = _gp_at((; data..., theta = theta, slope = 0))
+    v === nothing && error("GP: the marginal likelihood could not be computed at these parameters")
+    _GPPart(theta, v[3], v[4], v[5], rows, base, sz, v[1])
+end
+
+# mean and variance (or covariance) of process l at new rows, already standardised
+function _gp_process(m::GP, s::_GPState, l, Z, full = false)
+    p = s.parts[l]
+    n = size(s.Z, 1)
+    X = length(p.rows) == n ? s.Z : s.Z[p.rows, :]
+    mu, v = _gp_predict((; X = X, Z = Z, theta = p.theta, scales = s.scales, kernel = _gp_kernel(m.kernel), alpha = p.alpha, sw = p.sw, l = p.l, full = Int(full)))
+    p.base .+ p.size .* mu, p.size^2 .* v
+end
+function ml_score(m::GP, s, X, K)
+    Z = _ml_standard(X, s.scale)
+    n = size(X, 1)
+    K > 0 && return reduce(hcat, _in_turn([((mu, v) = _gp_process(m, s, l, Z); reshape(normcdf.(mu ./ sqrt.(1 .+ v)), n, 1)) for l in 1:(K - 1)]))
+    mu, v = _gp_process(m, s, 1, Z)
+    reshape(s.outcome === :counts ? exp.(mu .+ v ./ 2) : mu, n, 1)
+end
+
+function _model_draws(model::GP, m, X, offset)
+    K = _ml_K(m)
+    n = size(X, 1)
+    n > 5000 && throw(ArgumentError("predict: draws of a Gaussian process are for up to 5000 rows at a time"))
+    rng = Xoshiro(1)
+    Z = _ml_standard(X, m.state.scale)
+    fs = map(1:max(K - 1, 1)) do l
+        mu, V = _gp_process(model, m.state, l, Z, true)
+        s = maximum([V[i, i] for i in 1:n]; init = 0.0)
+        for i in 1:n
+            V[i, i] += 1e-9 * s + 1e-300
+        end
+        L = _cholL(V)
+        mu .+ tril(L) * randn(rng, n, 1000)
+    end
+    K > 2 && throw(ArgumentError("predict: type = :draws is for numbers, counts and two classes"))
+    K == 2 && return normcdf.(fs[1])
+    _ml_add_offset(m.cases.outcome === :counts ? exp.(fs[1]) : fs[1], m.cases.outcome, offset)
+end
+function _model_interval(model::GP, m, X, offset, level, kind)
+    m.classes === nothing || throw(ArgumentError("predict: intervals are for numbers. For classes, `type = :draws` gives the posterior draws of the probability"))
+    s = m.state
+    a = (1 - level) / 2
+    z = quantile(Normal(), 1 - a)
+    mu, v = _gp_process(model, s, 1, _ml_standard(X, s.scale))
+    e = isempty(offset) ? zeros(length(mu)) : offset
+    if s.outcome === :counts
+        f = exp.(mu .+ v ./ 2 .+ e)
+        if kind === :confidence
+            lo, hi = exp.(mu .- z .* sqrt.(v) .+ e), exp.(mu .+ z .* sqrt.(v) .+ e)
+        else
+            rng = Xoshiro(1)
+            N = [Float64[rand(rng, Poisson(exp(mu[i] + e[i] + sqrt(v[i]) * u))) for u in randn(rng, 2000)] for i in eachindex(mu)]
+            lo, hi = [quantile(r, a) for r in N], [quantile(r, 1 - a) for r in N]
+        end
+        return DataFrame(prediction = f, lower = lo, upper = hi)
+    end
+    p = s.parts[1]
+    kind === :prediction && (v = v .+ (p.size * exp(p.theta[end]))^2)
+    f = mu .+ e
+    DataFrame(prediction = f, lower = f .- z .* sqrt.(v), upper = f .+ z .* sqrt.(v))
+end
+
+# a column matters more the shorter its length scale
+function _ml_raw_importance(model::GP, m)
+    m.state.scales == size(m.X, 2) || throw(ArgumentError("importance: with ard = false every predictor has the same length scale. Give data to measure it by shuffling: `m |> importance(df)`"))
+    sum([exp.(-2 .* p.theta[1:m.state.scales]) for p in m.state.parts])
+end
+function _ml_facts(model::GP, m, ui)
+    s = m.state
+    p = s.parts[1]
+    it = [_sty(ui, "kernel "; color = _UI_KEY) * string(model.kernel)]
+    q = s.scales
+    ls = [_sig(exp(t), 2) for t in p.theta[1:min(q, 4)]]
+    push!(it, _sty(ui, q == 1 ? "length scale " : "length scales "; color = _UI_KEY) * join(ls, ", ") * (q > 4 ? ", …" : ""))
+    length(s.parts) == 1 && m.classes === nothing && s.outcome === nothing && push!(it, _sty(ui, "noise "; color = _UI_KEY) * _sig(p.size * exp(p.theta[end]), 3))
+    push!(it, _sty(ui, "log marginal likelihood "; color = _UI_KEY) * _fixed(sum([q.value for q in s.parts]), 1))
+    ("Process", it)
+end
+
+# ----------------------------------------------------------- a Gaussian process inside a model
+
+"""
+    f ~ GP(X; lengthscale, sd = 1, noise = 0, mean = 0, kernel = :matern52)
+
+A Gaussian process for use in a [`@model`](@ref): `f` is the vector of values of a random function at
+the rows of the matrix `X`. `lengthscale` (a number, or one for each column of `X`), `sd`, `noise` and
+`mean` may be parameters of the model. `kernel` as in [`GP`](@ref).
+
+For a normal response give the process to `y` itself, with `noise`; the function is then integrated
+out, which is faster and easier to sample:
+
+    @model function smooth(X, y)
+        l ~ LogNormal(0, 1)
+        s ~ Exponential(1)
+        noise ~ Exponential(1)
+        y ~ GP(X; lengthscale = l, sd = s, noise = noise)
+    end
+
+For any other likelihood, `f ~ GP(X; ...)` and then `y[i] ~ Poisson(exp(f[i]))`. NUTS moves in the
+independent standard normals behind f. `predict(model(Xnew, missing), chain)` gives the values at new
+rows, given those at the rows the chain was fitted to.
+"""
+GP(X::AbstractMatrix; lengthscale, sd = 1.0, noise = 0.0, mean = 0.0, kernel = :matern52) =
+    GPPrior(X, _gp_scales(lengthscale), sd, noise, mean, _gp_kernel(kernel))
+_gp_scales(l::Real) = [float(l)]
+_gp_scales(l::AbstractVector) = l
+
+"""
+    GPPrior
+
+What `GP(X; lengthscale, ...)` makes: the distribution of a Gaussian process's values at the rows of `X`.
+"""
+struct GPPrior <: _PPLFunction
+    X::Matrix{Float64}
+    lengthscale::Vector{Float64}
+    sd::Float64
+    noise::Float64
+    mean::Float64
+    kernel::Int
+    L::Matrix{Float64}          # lower Cholesky factor of the covariance
+    hlogdet::Float64
+    posdef::Bool
+end
+function GPPrior(X::AbstractMatrix, lengthscale, sd, noise, mean, kernel::Int)
+    L = _cholL(_gp_cov(X, lengthscale, sd, noise, kernel))
+    h, ok = _mv_hlogdet(L)
+    return GPPrior(X, lengthscale, sd, noise, mean, kernel, L, h, ok)
+end
+# (a little is added to the diagonal: the covariance of close points is singular to rounding)
+_gp_cov(X, lengthscale, sd, noise, kernel) = sd^2 .* _kern(X, X, lengthscale, kernel) .+ diagm(fill(noise^2 + 1e-8 * sd^2, size(X, 1)))
+Base.length(d::GPPrior) = size(d.X, 1)
+function logpdf(d::GPPrior, y::AbstractVector)
+    length(y) == size(d.X, 1) || throw(DimensionMismatch("logpdf: the process is at " * string(size(d.X, 1)) * " rows, the value has " * string(length(y))))
+    z = _lsolve(d.L, y .- d.mean)
+    return d.posdef ? -(dot(z, z) + length(y) * _log2π) / 2 - d.hlogdet : -Inf
+end
+rand(rng::AbstractRNG, d::GPPrior) = d.mean .+ d.L * randn(rng, size(d.X, 1))
+_ppl_ulen(d::GPPrior) = size(d.X, 1)
+function _gp_white(θ, k, d::GPPrior)
+    n = size(d.X, 1)
+    z = zeros(n)
+    for i in 1:n
+        z[i] = θ[k + i]
+    end
+    return copy(z)
+end
+_ppl_val(θ, k, d::GPPrior) = d.mean .+ d.L * _gp_white(θ, k, d)
+function _ppl_lpj(θ, k, d::GPPrior)
+    s = 0.0
+    for i in 1:size(d.X, 1)
+        s = s - θ[k + i]^2 / 2
+    end
+    return d.posdef ? s - size(d.X, 1) * _log2π / 2 : -Inf
+end
+_ppl_lpn(θ, k, d::GPPrior) = _ppl_lpj(θ, k, d) - d.hlogdet
+_ppl_invlink(d::GPPrior, u) = d.mean .+ d.L * u
+_ppl_link(d::GPPrior, x) = _lsolve(d.L, Float64.(x) .- d.mean)
+# the process at the rows of d.X, given its values at those of the chain
+function _ppl_at(rng, d::GPPrior, known, value)
+    X = known[1]
+    value !== nothing && size(X) == size(d.X) && X == d.X && return value
+    y = Float64.(value === nothing ? known[2] : value)
+    L = _cholL(_gp_cov(X, d.lengthscale, d.sd, d.noise, d.kernel))
+    V = _lsolve(L, d.sd^2 .* _kern(X, d.X, d.lengthscale, d.kernel))
+    mu = d.mean .+ V' * _lsolve(L, y .- d.mean)
+    return mu .+ _cholL(_gp_cov(d.X, d.lengthscale, d.sd, d.noise, d.kernel) .- V' * V) * randn(rng, size(d.X, 1))
+end

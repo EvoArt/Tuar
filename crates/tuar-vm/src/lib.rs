@@ -27,6 +27,7 @@ pub mod meta;
 pub mod mlkern;
 mod mltrees;
 mod bart;
+mod gp;
 pub mod par;
 mod workers;
 pub mod modules;

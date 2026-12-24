@@ -1942,6 +1942,18 @@ impl<'a> Rev<'a> {
                         }
                         Ok(())
                     }
+                    ("_kern", 4) => {
+                        if self.act(args[0]) || self.act(args[1]) {
+                            return bail("the derivative of a covariance with respect to the points");
+                        }
+                        if self.act(args[2]) {
+                            let mut xs = vec![s];
+                            xs.extend(self.prims_of(&args)?);
+                            let t = self.g.call("_kernrev", xs, Kind::VecF)?;
+                            self.add_arr(args[2], t)?;
+                        }
+                        Ok(())
+                    }
                     ("_lsolve" | "_lsolvet", 2) => {
                         // Z = L \ B: B̄ += L⁻ᵀ Z̄, L̄ -= tril(B̄ Zᵀ); Z = L' \ B: B̄ += L⁻¹ Z̄, L̄ -= tril(Z B̄ᵀ)
                         let (lm, bm) = (args[0], args[1]);

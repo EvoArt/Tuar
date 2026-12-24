@@ -236,6 +236,9 @@ const RT_NAMES: &[&str] = &[
     "_lsolve",
     "_lsolvet",
     "_cholrev",
+    "_kern",
+    "_kernrev",
+    "_kerntan",
     "_phi",
     "_sym",
     "_ltrilouter",
@@ -906,6 +909,10 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
         ("_symmetric" | "_symadj", [MatF, Bool]) => MatF,
         ("_lsolve" | "_lsolvet", [MatF, b @ (VecF | MatF)]) => *b,
         ("_cholrev", [MatF, MatF]) => MatF,
+        // covariances of Gaussian processes, for length scales in a vector
+        ("_kern", [MatF, MatF, VecF, Int]) => MatF,
+        ("_kernrev", [MatF, MatF, MatF, VecF, Int]) => VecF,
+        ("_kerntan", [VecF, MatF, MatF, VecF, Int]) => MatF,
         ("_cholcheck", [MatF, MatF]) => Nothing,
         // derivative code: the array tape and shadows of arrays created in loops (ad/rev.rs)
         ("_tpush", [VecF | MatF]) => Nothing,

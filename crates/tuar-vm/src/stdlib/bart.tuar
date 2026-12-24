@@ -117,11 +117,15 @@ end
 _bart_mean(s, X) = s.outcome === :counts ? exp.(_bart_link(s, 1, X)) : _bart_link(s, 1, X)
 # the probability of each class, for each draw
 function _bart_probs(s, X, K)
-    K == 2 && (p = normcdf.(_bart_link(s, 1, X)); return [1 .- p, p])
-    left = ones(size(X, 1), s.draws)
+    _in_turn([normcdf.(_bart_link(s, l, X)) for l in 1:(K - 1)])
+end
+# The probability of each class from models of the second against the first (two classes), or of each
+# class against those after it
+function _in_turn(ps)
+    length(ps) == 1 && return [1 .- ps[1], ps[1]]
+    left = ones(size(ps[1]))
     out = Matrix{Float64}[]
-    for l in 1:(K - 1)
-        p = normcdf.(_bart_link(s, l, X))
+    for p in ps
         push!(out, left .* p)
         left = left .* (1 .- p)
     end
@@ -224,4 +228,83 @@ function _shap(model::BART, s::_BARTState, m, X, k, samples, rng)
     t = s.parts[1]
     V, b = _shap_trees(_Trees(1, t.roots, ones(Int, length(t.outs)), t.feat, t.thr, t.left, t.right, t.miss, t.val, t.gain, t.count), m, X, 1, 1)
     V ./ s.draws, b / s.draws + s.base[1], _shap_what(m, k)
+end
+
+# ------------------------------------------------------------------------- BART inside a model
+
+"""
+    f ~ BART(X; mean = 0, sd = 1, trees = 50, alpha = 0.95, beta = 2, min_leaf = 5, bins = 100)
+
+A prior over functions, for use in a [`@model`](@ref): `f` is the vector of values, at the rows of the
+matrix `X`, of a sum of `trees` small regression trees (see [`BART`](@ref)). Each value has prior
+mean `mean` and standard deviation `sd`. The rest of the model can be anything: any likelihood, other
+parameters, random effects.
+
+    @model function counts(X, group, y)
+        s ~ Exponential(1)
+        a ~ filldist(Normal(0, s), maximum(group))
+        f ~ BART(X; mean = log(mean(y)), sd = 1)
+        for i in eachindex(y)
+            y[i] ~ Poisson(exp(f[i] + a[group[i]]))
+        end
+    end
+    chn = sample(counts(X, group, y), 2000)
+    predict(counts(Xnew, groupnew, fill(missing, n)), chn)      # f at the rows of Xnew
+
+`sample` draws the trees with [`BARTKernel`](@ref) in a Gibbs sampler, the other parameters with NUTS.
+The model's density in f must have a gradient. The settings and `X` must not depend on parameters: to
+learn the scale of f, multiply it by one. The trees take care of the level of f, so a model
+with an intercept as well mixes slowly. `:logjoint` leaves out the density of the trees.
+"""
+BART(X::AbstractMatrix; mean = 0.0, sd = 1.0, trees = 50, alpha = 0.95, beta = 2.0, min_leaf = 5, bins = 100) =
+    BARTPrior(X, Float64(mean), Float64(sd), trees, Float64(alpha), Float64(beta), min_leaf, bins)
+
+"""
+    BARTPrior
+
+What `BART(X; ...)` makes: the distribution of a function's values at the rows of `X`.
+"""
+struct BARTPrior <: _PPLFunction
+    X::Matrix{Float64}
+    mean::Float64
+    sd::Float64
+    trees::Int
+    alpha::Float64
+    beta::Float64
+    min_leaf::Int
+    bins::Int
+end
+Base.length(d::BARTPrior) = size(d.X, 1)
+
+"""
+    BARTKernel()
+
+The Gibbs kernel for a parameter with a BART prior, one update of every tree. The new shape and leaf values
+of a tree are proposed together, from a normal approximation of the model's density, and accepted
+or not by that density itself.
+"""
+struct BARTKernel <: AbstractGibbsKernel end
+
+_bart_settings(d::BARTPrior) = (; X = d.X, trees = d.trees, alpha = d.alpha, beta = d.beta, tau = d.sd / sqrt(d.trees), min_leaf = d.min_leaf, bins = d.bins)
+rand(rng::AbstractRNG, d::BARTPrior) = d.mean .+ _bart_step(nothing, zeros(length(d)), nothing, (; _bart_settings(d)..., seed = rand(rng, 1:2147483646)))[1]
+logpdf(d::BARTPrior, f::AbstractVector) = 0.0
+_ppl_iscont(d::BARTPrior) = false
+_ppl_ulen(d::BARTPrior) = size(d.X, 1)
+function _ppl_val(θ, k, d::BARTPrior)
+    n = size(d.X, 1)
+    x = zeros(n)
+    for i in 1:n
+        x[i] = d.mean + θ[k + i]
+    end
+    return copy(x)
+end
+_ppl_lpj(θ, k, d::BARTPrior) = 0.0
+_ppl_lpn(θ, k, d::BARTPrior) = 0.0
+_ppl_at(rng, d::BARTPrior, known, value) = d.mean .+ vec(_trees_predict(known[3], d.X, 1))
+# the settings are taken from the model's first run: do they hold at other values of the parameters?
+function _bart_check(m, name, d::BARTPrior, vals)
+    rec = _ppl_trace(Random.Xoshiro(1), m, vals)
+    e = rec.dists[findfirst(==(name), rec.names)]
+    all(s -> getfield(d, s) == getfield(e, s), fieldnames(BARTPrior)) ||
+        error("the settings of `" * string(name) * " ~ BART(X; ...)`, and X, must not depend on the model's parameters")
 end

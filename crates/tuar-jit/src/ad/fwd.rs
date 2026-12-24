@@ -431,6 +431,15 @@ impl<'a> Fwd<'a> {
                     }
                     None => Ok(None),
                 },
+                ("_kern", 4) => {
+                    if self.tn(args[0]).is_some() || self.tn(args[1]).is_some() {
+                        return bail("the derivative of a covariance with respect to the points");
+                    }
+                    match self.tn(args[2]) {
+                        Some(t) => Ok(Some(self.g.call("_kerntan", vec![t, args[0], args[1], args[2], args[3]], Kind::MatF)?)),
+                        None => Ok(None),
+                    }
+                }
                 ("\\" | "_lsolve" | "_lsolvet", 2) => {
                     // Ż = A \ (Ḃ - Ȧ Z) (Lᵀ for `_lsolvet`)
                     let (ta, tb) = (self.tn(args[0]), self.tn(args[1]));

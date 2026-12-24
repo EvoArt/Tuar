@@ -265,7 +265,7 @@ function _ml_allow(m::MLModel, c::MLCases)
     nm = nameof(typeof(m isa Tuned ? m.model : m))
     isempty(c.weights) || _ml_can(m, :weights) || throw(ArgumentError("fit: $nm cannot use weights"))
     o = c.outcome
-    o === :counts && !_ml_can(m, :counts) && throw(ArgumentError("fit: $nm cannot model counts. RandomForest, GradientBoosting, NeuralNet, ElasticNet, KNN and BART can"))
+    o === :counts && !_ml_can(m, :counts) && throw(ArgumentError("fit: $nm cannot model counts. RandomForest, GradientBoosting, NeuralNet, ElasticNet, KNN, BART and GP can"))
     o isa Quantile && !_ml_can(m, :quantile) && throw(ArgumentError("fit: $nm cannot predict quantiles. RandomForest, GradientBoosting, NeuralNet and KNN can"))
     o === :survival && !_ml_can(m, :survival) && throw(ArgumentError("fit: $nm cannot model survival times. RandomForest, GradientBoosting, NeuralNet and ElasticNet can"))
     nothing
