@@ -1053,6 +1053,9 @@ impl<'a> Rev<'a> {
             self.prims.clear();
             self.pdims.clear();
             let e = p.term(c).edges()[ei].clone();
+            // (all at once: in `a, b = b, a` an argument is another parameter's old value, so
+            // every adjoint is read before any is added to)
+            let mut moves: Vec<(V, V)> = Vec::new();
             for (pv, a) in p.blocks[e.to as usize].params.iter().zip(&e.args) {
                 if !self.act(*pv) {
                     continue;
@@ -1066,18 +1069,7 @@ impl<'a> Rev<'a> {
                             self.sh[i] = self.empty_shadow(i)?;
                         }
                         if self.act(*a) {
-                            let j = self.shadow_index(*a)?;
-                            self.sh[j] = if self.shads[j].dynamic {
-                                let k = self.shads[j].kind;
-                                self.g.call("_accum", vec![self.sh[j], s], k)?
-                            } else {
-                                let ds = self.g.dims(self.sh[j])?;
-                                let mut args = vec![s];
-                                args.extend(ds);
-                                let k = self.shads[j].kind;
-                                let s = self.g.call("_ensure", args, k)?;
-                                self.g.ew(BinOp::Add, self.sh[j], s)?
-                            };
+                            moves.push((*a, s));
                         }
                     } else if !self.act(*a) {
                         self.cur_c = c;
@@ -1086,8 +1078,26 @@ impl<'a> Rev<'a> {
                     continue;
                 }
                 if let Some(v) = self.take(*pv) {
-                    self.add(*a, v)?;
+                    moves.push((*a, v));
                 }
+            }
+            for (a, s) in moves {
+                if !is_arr(self.pk(a)) {
+                    self.add(a, s)?;
+                    continue;
+                }
+                let j = self.shadow_index(a)?;
+                self.sh[j] = if self.shads[j].dynamic {
+                    let k = self.shads[j].kind;
+                    self.g.call("_accum", vec![self.sh[j], s], k)?
+                } else {
+                    let ds = self.g.dims(self.sh[j])?;
+                    let mut args = vec![s];
+                    args.extend(ds);
+                    let k = self.shads[j].kind;
+                    let s = self.g.call("_ensure", args, k)?;
+                    self.g.ew(BinOp::Add, self.sh[j], s)?
+                };
             }
             if let Some(l) = self.loop_of[e.to as usize] {
                 // back edge: the previous iteration's counter
