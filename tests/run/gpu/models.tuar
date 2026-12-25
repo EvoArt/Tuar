@@ -75,6 +75,7 @@ end
     y ~ GP(X; lengthscale = l, sd = s, noise = noise)
 end
 for (name, m, v, data) in (("normal", normal, :s, (X, y)), ("mvnormal", mvnormal, :s, (X, y)), ("group effects", groups, :sa, (X, k, g)), ("addlogprob!", terms, :b, (z, X)), ("process", process, :l, (X, y)))
+    # (in either order: the code made for one must not be used for the other)
     p, q = [sample(Xoshiro(3), m(d...), NUTS(), 5; warmup = 5, progress = false) for d in (data, gpu.(data))]
     println(rpad(name, 18), near(vec(reduce(vcat, p[v])), vec(reduce(vcat, q[v])), 1e-5) ? "ok" : "WRONG $(vec(reduce(vcat, p[v]))) $(vec(reduce(vcat, q[v])))")
 end

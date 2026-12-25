@@ -82,14 +82,14 @@ for n in (1_000, 100_000)
 end
 
 # a whole fit: NUTS on a model with its data in either
-@model function logit(X, y)
+@model function logistic_reg(X, y)
     b ~ filldist(Normal(0, 1), size(X, 2))
     y .~ BernoulliLogit.(X * b)
 end
 let n = 50_000
     X = randn(rng, n, 10)
     y = Float64.(rand(rng, n) .< logistic.(X * (randn(rng, 10) ./ 3)))
-    fit(X, y) = sample(Xoshiro(1), logit(X, y), NUTS(), 100; warmup = 100, progress = false)
+    fit(X, y) = sample(Xoshiro(1), logistic_reg(X, y), NUTS(), 100; warmup = 100, progress = false)
     fit(X[1:100, :], y[1:100]), fit(gpu(X[1:100, :]), gpu(y[1:100]))
     t0 = time_ns(); a = fit(X, y); t1 = time_ns(); b = fit(gpu(X), gpu(y)); t2 = time_ns()
     ma, mb = [vec(sum(reduce(hcat, c[:b]); dims = 1)) for c in (a, b)]

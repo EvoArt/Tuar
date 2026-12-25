@@ -347,8 +347,9 @@ struct _PPLGen
     units       # :pointwise: loop number => the family's index in that loop (`_ppl_decomp`)
     attr        # Ref: the index the current terms belong to (inside a unit loop), or nothing
     loopno      # Ref: `for` loops seen so far, in the order `_ppl_decomp` numbers them
+    gpu::Bool   # some of the data are on the GPU
 end
-_PPLGen(mode, roles, indexed) = _PPLGen(mode, roles, indexed, Ref(0), nothing, nothing, Ref{Any}(nothing), Ref(0))
+_PPLGen(mode, roles, indexed) = _PPLGen(mode, roles, indexed, Ref(0), nothing, nothing, Ref{Any}(nothing), Ref(0), false)
 
 function _ppl_fresh(c::_PPLGen)
     c.n[] = c.n[] + 1
@@ -616,14 +617,15 @@ function _ppl_obs_vec(y, kind, d, n, c::_PPLGen, base = nothing)
     if kind == :fill && !own
         t = _ppl_addc(c, Expr(:call, :_ppl_fobs, di, nt, yt))
         t == :nothing && return :nothing
-        t = Expr(:if, Expr(:call, :_ongpu, yt), _ppl_addc(c, _ppl_gpudensity(yt, d)), t)
+        c.gpu && (t = Expr(:if, Expr(:call, :_ongpu, yt), _ppl_addc(c, _ppl_gpudensity(yt, d)), t))
         return Expr(:block, pre.stmts..., t)
     end
     own && push!(stmts, Expr(:call, :_ppl_checklen, _ppl_fixsym(c.fam), Expr(:call, :length, yt)))
     body = own ? _ppl_addc(c, term, (i,)) : _ppl_addc(c, term)
     body == :nothing && return :nothing
     loop = Expr(:for, Expr(:(=), i, Expr(:call, :eachindex, yt)), body)
-    own || (loop = Expr(:if, Expr(:call, :_ongpu, yt), _ppl_addc(c, _ppl_gpudensity(yt, d)), loop))
+    # (only then: ordinary models get no code for it)
+    c.gpu && !own && (loop = Expr(:if, Expr(:call, :_ongpu, yt), _ppl_addc(c, _ppl_gpudensity(yt, d)), loop))
     return Expr(:block, stmts..., loop)
 end
 
@@ -800,10 +802,11 @@ function _ppl_compile(m::Model, mode::Symbol, θnames, fam = nothing, units = no
         r = roles[v]
         (r == :cond || (r == :fixed && mode != :trace)) && push!(fixed, v)
     end
-    key = string(m.id, " ", mode, " ", θnames, " ", fam, " ", [(v, roles[v]) for v in tildes])
+    ongpu = any(a -> a isa GPUArray, values(m.args)) || any(a -> a isa GPUArray, values(m.conditioned))
+    key = string(m.id, " ", mode, " ", ongpu, " ", θnames, " ", fam, " ", [(v, roles[v]) for v in tildes])
     cache = _PPL_CACHE[]
     haskey(cache, key) && return (cache[key], fixed)
-    c = _PPLGen(mode, roles, indexed, Ref(0), fam, units, Ref{Any}(nothing), Ref(0))
+    c = _PPLGen(mode, roles, indexed, Ref(0), fam, units, Ref{Any}(nothing), Ref(0), ongpu)
     body = _ppl_rw(m.def.args[2], c)
     _PPL_COUNT[] = _PPL_COUNT[] + 1
     fname = Symbol("#ppl#", m.name, "#", mode, "#", _PPL_COUNT[])

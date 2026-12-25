@@ -340,8 +340,8 @@ impl Cuda {
         if m * n == 0 || k == 0 {
             return self.zeros(m * n);
         }
-        if ta && n == 1 && k > 8 * m {
-            return self.tall_tv(m, k, a, b);
+        if ta && !tb && n <= 8 && k > 8 * m {
+            return self.tall_tv(m, n, k, a, b);
         }
         let (l, h) = self.blas()?;
         let c = self.alloc(m * n)?;
@@ -357,15 +357,16 @@ impl Cuda {
         })?;
         Ok(c)
     }
-    /// A' b for A with many more rows (k) than columns (m), where cuBLAS is up to 100 times slower
-    /// than it need be: each block of threads sums a stretch of one column, then those are summed.
-    fn tall_tv(&self, m: usize, k: usize, a: Ptr, b: Ptr) -> Result<Rc<Mem>, String> {
-        const PART: &str = "extern \"C\" __global__ void k(double* out, const double* a, const double* b, long long k, long long parts) {
-long long c = blockIdx.x / parts, p = blockIdx.x % parts;
+    /// A' B for A with many more rows (k) than columns (m) and B with a few (n), where cuBLAS is up to 100 times slower
+    /// than it need be: each block of threads sums a stretch of one
+    /// column of each, then those are summed.
+    fn tall_tv(&self, m: usize, n: usize, k: usize, a: Ptr, b: Ptr) -> Result<Rc<Mem>, String> {
+        const PART: &str = "extern \"C\" __global__ void k(double* out, const double* a, const double* b, long long k, long long m, long long parts) {
+long long c = blockIdx.x / parts, p = blockIdx.x % parts, ca = c % m, cb = c / m;
 int h = threadIdx.x;
 __shared__ double sh[256];
 double s = 0;
-for (long long i = p * 256 + h; i < k; i += parts * 256) s += a[i + c * k] * b[i];
+for (long long i = p * 256 + h; i < k; i += parts * 256) s += a[i + ca * k] * b[i + cb * k];
 sh[h] = s;
 for (int w = 128; w > 0; w /= 2) { __syncthreads(); if (h < w) sh[h] += sh[h + w]; }
 if (h == 0) out[blockIdx.x] = sh[0];
@@ -379,11 +380,11 @@ for (long long p = 0; p < parts; p++) s += x[p + c * parts];
 out[c] = s;
 }
 ";
-        let parts = k.div_ceil(256).min((4096 / m).clamp(1, 128));
-        let x = self.alloc(m * parts)?;
-        self.run(PART, &[KArg::Ptr(x.ptr), KArg::Ptr(a), KArg::Ptr(b), KArg::I(k as i64), KArg::I(parts as i64)], m * parts, 256)?;
-        let out = self.alloc(m)?;
-        self.run(TOTAL, &[KArg::Ptr(out.ptr), KArg::Ptr(x.ptr), KArg::I(m as i64), KArg::I(parts as i64)], m.div_ceil(64), 64)?;
+        let parts = k.div_ceil(256).min((4096 / (m * n)).clamp(1, 128));
+        let x = self.alloc(m * n * parts)?;
+        self.run(PART, &[KArg::Ptr(x.ptr), KArg::Ptr(a), KArg::Ptr(b), KArg::I(k as i64), KArg::I(m as i64), KArg::I(parts as i64)], m * n * parts, 256)?;
+        let out = self.alloc(m * n)?;
+        self.run(TOTAL, &[KArg::Ptr(out.ptr), KArg::Ptr(x.ptr), KArg::I((m * n) as i64), KArg::I(parts as i64)], (m * n).div_ceil(64), 64)?;
         Ok(out)
     }
     /// L \ B, or L' \ B, for the lower-triangular n × n matrix L and B with `r` columns.
