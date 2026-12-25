@@ -16,6 +16,7 @@
 //! Hessian-vector products are reverse mode applied to the forward-mode function. The generated
 //! functions are ordinary SSA: they go through type inference, reference counting and Cranelift
 //! like any other specialisation, and are cached per method, argument kinds and mode.
+mod active;
 mod joins;
 mod objects;
 pub mod fwd;
@@ -33,6 +34,10 @@ use tuar_vm::value::{Sym, Type, Value};
 use rules::E;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+
+/// In the reason a derivative failed: `ignore_derivatives` is to be given a struct of the data, which
+/// `AdForm::Whole` passes.
+pub const NEEDS_WHOLE: &str = "`ignore_derivatives` needs the data whole";
 
 /// Rounds of inlining before giving up (a recursive function never runs out of calls).
 const MAX_ROUNDS: usize = 200;
@@ -191,7 +196,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         args = kinds[..kinds.len() - ga.kinds.len()].iter().map(|k| tuar_vm::tier::AdArg::Leaf(*k)).collect();
     }
     args.extend(ga.args);
-    expand_struct_params(&mut f, &args);
+    let whole = expand_struct_params(&mut f, &args);
     let mut data = HashSet::new();
     args.iter().for_each(|a| struct_types(a, &mut data));
     let kinds = &kinds[..];
@@ -282,6 +287,9 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
                 continue;
             }
             if remove_trivial_params(&mut f) | split_params(&mut f, &t) | scalar_replace(it, &mut f, &t)? {
+                continue;
+            }
+            if active::resolve(it, &mut f, &t) || active::ignored_data(it, &mut f, &t, &whole)? {
                 continue;
             }
             // a broadcast giving structs that `expand_broadcasts` could not fuse
@@ -526,10 +534,10 @@ fn struct_types(a: &tuar_vm::tier::AdArg, out: &mut HashSet<u32>) {
             }
         }
     }
-    if let AdArg::Struct(d, _) = a {
+    if let AdArg::Struct(d, _) | AdArg::Whole(d, _) = a {
         out.insert(*d);
     }
-    if let AdArg::Struct(_, g) | AdArg::Named(_, g) = a {
+    if let AdArg::Struct(_, g) | AdArg::Whole(_, g) | AdArg::Named(_, g) = a {
         go(g, out);
     }
 }
@@ -537,12 +545,14 @@ fn struct_types(a: &tuar_vm::tier::AdArg, out: &mut HashSet<u32>) {
 /// Structs and named tuples passed as data (`tuar_vm::tier::AdArgs`) arrive field by field: each
 /// such parameter becomes parameters for its fields, from which the entry block builds the value
 /// again (a field compiled code cannot take is `nothing` in a struct, `tier::DROPPED` in a named
-/// tuple, and reading it fails in inference). Scalar replacement then reads the fields from the
+/// tuple, and reading it fails in inference). Returns, for each struct also given whole
+/// (`AdForm::Whole`), the parameter that is it. Scalar replacement then reads the fields from the
 /// parameters.
-fn expand_struct_params(f: &mut Func, args: &[tuar_vm::tier::AdArg]) {
+fn expand_struct_params(f: &mut Func, args: &[tuar_vm::tier::AdArg]) -> HashMap<V, V> {
     use tuar_vm::tier::{AdArg, AdField};
+    let mut whole = HashMap::new();
     if args.iter().all(|a| matches!(a, AdArg::Leaf(_))) {
-        return;
+        return whole;
     }
     // `def`: a struct; `None`: a named tuple with these names
     fn build(f: &mut Func, def: Result<u32, &Rc<[Sym]>>, fs: &[AdField], dst: Option<V>, params: &mut Vec<V>, pre: &mut Vec<Inst>, line: u32) -> V {
@@ -580,6 +590,12 @@ fn expand_struct_params(f: &mut Func, args: &[tuar_vm::tier::AdArg]) {
             Some(AdArg::Struct(def, fs)) => {
                 build(f, Ok(*def), fs, Some(*p), &mut params, &mut pre, line);
             }
+            Some(AdArg::Whole(def, fs)) => {
+                build(f, Ok(*def), fs, Some(*p), &mut params, &mut pre, line);
+                let w = f.new_val(None);
+                params.push(w);
+                whole.insert(*p, w);
+            }
             Some(AdArg::Named(names, fs)) => {
                 build(f, Err(names), fs, Some(*p), &mut params, &mut pre, line);
             }
@@ -589,6 +605,7 @@ fn expand_struct_params(f: &mut Func, args: &[tuar_vm::tier::AdArg]) {
     f.blocks[0].params = params;
     pre.append(&mut f.blocks[0].insts);
     f.blocks[0].insts = pre;
+    whole
 }
 
 /// Built-ins the AD differentiates through a Tuar definition (stdlib/autodiff.tuar) instead of a
@@ -697,6 +714,8 @@ pub fn written_out(it: &Interp, f: &Value, name: &str, ks: &[Kind]) -> IResult<b
     let function = |k: &Kind| matches!(k, Kind::Func(_) | Kind::Closure(_) | Kind::Const(_));
     match (name, ks) {
         ("identity", [_]) if builtin => return Ok(true),
+        // (known once every call is inlined: `active::resolve`)
+        ("differentiating", [_]) if builtin => return Ok(true),
         ("values", [Kind::NTuple(_) | Kind::Tuple(_)]) if builtin => return Ok(true),
         ("convert", [Kind::Const(c), k]) if builtin => return Ok(matches!(tuar_vm::tier::const_value(*c), Value::Type(t) if conversion(&t, *k))),
         ("_ad_map", [g, ts @ ..]) if function(g) && !ts.is_empty() && ts.iter().all(tuple) => {
@@ -850,7 +869,7 @@ fn ad_ops(it: &Interp, jit: &mut Jit, f: &mut Func, t: &Typed) -> IResult<bool> 
                     Some(Kind::Struct(_)) => Some(call(f, global("-")?, "-", vec![*x])),
                     _ => None,
                 },
-                Op::Call { f: h, name, args, site, inout: false } if t.targets[*site as usize].is_none() && args.iter().all(|a| kind(*a).is_some()) && written_out(it, h, name, &args.iter().filter_map(|a| kind(*a)).collect::<Vec<_>>())? => {
+                Op::Call { f: h, name, args, site, inout: false } if &**name != "differentiating" && t.targets[*site as usize].is_none() && args.iter().all(|a| kind(*a).is_some()) && written_out(it, h, name, &args.iter().filter_map(|a| kind(*a)).collect::<Vec<_>>())? => {
                     let parts = |v: V| kind(v).and_then(Kind::elts).map_or(0, |e| e.len() as u32);
                     if &**name == "identity" {
                         finals.insert(inst.dst, args[0]);
@@ -1841,7 +1860,7 @@ pub fn varied(f: &Func, tys: &[Ty], active_params: &[V]) -> Vec<bool> {
         for &b in &f.rpo {
             for inst in &f.blocks[b as usize].insts {
                 let d = inst.dst as usize;
-                if !varied[d] && diff(inst.dst) && inst.op.operands().iter().any(|o| varied[*o as usize]) {
+                if !varied[d] && diff(inst.dst) && !active::ignores(&inst.op) && inst.op.operands().iter().any(|o| varied[*o as usize]) {
                     varied[d] = true;
                     changed = true;
                 }
@@ -1886,7 +1905,7 @@ pub fn activity(f: &Func, tys: &[Ty], active_params: &[V]) -> Vec<bool> {
                 }
             }
             for inst in f.blocks[b as usize].insts.iter().rev() {
-                if useful[inst.dst as usize] {
+                if useful[inst.dst as usize] && !active::ignores(&inst.op) {
                     for o in inst.op.operands() {
                         if !useful[o as usize] && diff(o) {
                             useful[o as usize] = true;

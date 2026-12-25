@@ -1,0 +1,27 @@
+falsefalse3.0
+(20.0, 10.0)
+(2.0, 1.0)
+(20.0, 10.0)
+(128.0, 12.0)
+(1013.0, 4.0)
+(119.0, 6.0)
+(165.0, [30.0, 0.0])
+(7.0, 4.0)
+(20.0, 10.0)
+(2.0, 1.0)
+(27.0, 9.0)
+(10.0, [2.0, 4.0])
+true 42.25 calls 1
+true 42.25 calls 1
+true 42.25 calls 1
+true 54.09 calls 2
+true 54.09 calls 2
+95.1 95.1 calls 2
+true calls 3
+value_and_gradient: cannot differentiate the anonymous function: `ignore_derivatives(f)` in derivative code needs the type of the result: `ignore_derivatives(f)::Vector{Float64}`
+TypeError: in typeassert, expected Float64, got a value of type Int64
+(6.0, 2.0)
+(15.0, 5.0)
+(6.0, 2.0)
+(9.0, 3.0)
+(18.0, 12.0)

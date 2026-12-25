@@ -761,7 +761,11 @@ impl Jit {
                 // (a definition to load first: the caller does, and tries again)
                 Err(why) if !why.contains("global `") => {
                     let mut mixed = None;
-                    for form in [AdForm::Mixed, AdForm::Refs] {
+                    let mut whole = why.contains(ad::NEEDS_WHOLE);
+                    for form in [AdForm::Mixed, AdForm::Whole, AdForm::Refs] {
+                        if form == AdForm::Whole && !whole {
+                            continue;
+                        }
                         self.ad_refs = form;
                         let r = self.derive_as(it, lam, closure, mode, args);
                         self.ad_refs = AdForm::Fields;
@@ -776,12 +780,17 @@ impl Jit {
                                 if self.log {
                                     eprintln!("[jit] derivative of {} with data passed as {form:?}: {w}", lam.name);
                                 }
-                                mixed.get_or_insert(w);
+                                whole |= w.contains(ad::NEEDS_WHOLE);
+                                if form == AdForm::Whole {
+                                    mixed = Some(w);
+                                } else {
+                                    mixed.get_or_insert(w);
+                                }
                             }
                         }
                     }
                     // (limits of the first form only: the reason the second gives is the one that matters)
-                    let limit = why.contains("two values of one struct type") || why.contains("a write to a field of a");
+                    let limit = why.contains("two values of one struct type") || why.contains("a write to a field of a") || why.contains(ad::NEEDS_WHOLE);
                     return Err(mixed.filter(|_| limit).unwrap_or(why));
                 }
                 r => return r,
