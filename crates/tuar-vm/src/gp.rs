@@ -7,9 +7,11 @@
 //!
 //! Matrices are kept as square tiles of their lower triangle and worked on a tile at a time by all
 //! threads. The tiles are always the same size, so results do not depend on how many there are.
+//! With `gpu = true` they are on the GPU instead (gpu/gp.rs); what uses them is the same (`Matrix`).
 //!
 //! `_kern`, `_kernrev` and `_kerntan` are the covariance of a GP inside a model and its derivatives.
 use crate::builtins::nargs;
+use crate::gpu::gp::Dense;
 use crate::interp::{Ctrl, Interp, R};
 use crate::jmath::Auto;
 use crate::mlkern::{Kw, floats, spec, vexp, vf, wide};
@@ -51,10 +53,10 @@ fn shape(kind: i64, r2: f64) -> (f64, f64) {
     }
 }
 /// Points as columns, each divided by its length scale (one for all columns, or one for each)
-struct Points {
-    p: usize,
-    n: usize,
-    x: Vec<f64>,
+pub(crate) struct Points {
+    pub p: usize,
+    pub n: usize,
+    pub x: Vec<f64>,
 }
 impl Points {
     fn new(x: &[f64], n: usize, ell: &[f64]) -> Points {
@@ -115,11 +117,42 @@ fn column(kind: i64, a: &Points, from: usize, to: usize, b: &Points, j: usize, s
 
 // ------------------------------------------------------------------------------------ tiles
 
-const TILE: usize = 96;
+/// A symmetric n × n matrix, or a triangular factor of one, and what a likelihood does with them.
+/// Errors are the GPU's.
+pub(crate) trait Matrix: Sized {
+    /// what the matrices are on
+    type On;
+    /// sd² k(r) + 1 between all rows
+    fn cov(on: &Self::On, pts: &Points, kernel: i64, sd2: f64) -> Result<Self, String>;
+    /// For K: the factor of I + √W K √W. None: not positive definite
+    fn factor(&self, sw: &[f64]) -> Result<Option<Self>, String>;
+    /// The symmetric matrix times v
+    fn times(&self, v: &[f64]) -> Result<Vec<f64>, String>;
+    /// For a factor L: L⁻¹ b in place
+    fn forward(&self, b: &mut Vec<f64>) -> Result<(), String>;
+    /// For a factor L: L'⁻¹ b in place
+    fn backward(&self, b: &mut Vec<f64>) -> Result<(), String>;
+    /// For a factor L: (L L')⁻¹
+    fn inverse(&self) -> Result<Self, String>;
+    fn diag(&self) -> Result<Vec<f64>, String>;
+    /// For (L L')⁻¹: with M as in `Slopes`, Σ M ∘ k'(r²) (x - x')² for each column of x, and Σ M ∘ k
+    fn slopes(self, s: &Slopes) -> Result<(Vec<f64>, f64), String>;
+    fn tiles(self) -> Result<Tiles, String>;
+}
+/// M = (α α' - √W B⁻¹ √W + u v' + v u') / 2, for B⁻¹ and the pairs (u, v) of `moved` (if any)
+pub(crate) struct Slopes<'a> {
+    pub pts: &'a Points,
+    pub kernel: i64,
+    pub alpha: &'a [f64],
+    pub sw: &'a [f64],
+    pub moved: &'a [(f64, f64)],
+}
+
+pub(crate) const TILE: usize = 96;
 /// The lower triangle of a symmetric or triangular matrix, in tiles: tile (i, j), i ≥ j, by columns
-struct Tiles {
-    n: usize,
-    k: usize,
+pub(crate) struct Tiles {
+    pub n: usize,
+    pub k: usize,
     t: Vec<Vec<f64>>,
 }
 fn place(i: usize, j: usize) -> usize {
@@ -135,16 +168,16 @@ fn tile_mut(d: &mut [f64], m: usize, n: usize) -> MatMut<'_, f64> {
     MatMut::from_column_major_slice_mut(d, m, n)
 }
 impl Tiles {
-    fn len(n: usize, i: usize) -> usize {
+    pub fn len(n: usize, i: usize) -> usize {
         TILE.min(n - i * TILE)
     }
-    fn size(&self, i: usize) -> usize {
+    pub fn size(&self, i: usize) -> usize {
         Tiles::len(self.n, i)
     }
-    fn at(&self, i: usize, j: usize) -> &[f64] {
+    pub fn at(&self, i: usize, j: usize) -> &[f64] {
         &self.t[place(i, j)]
     }
-    fn build(n: usize, f: impl Fn(usize, usize) -> Vec<f64> + Sync + Send) -> Tiles {
+    pub fn build(n: usize, f: impl Fn(usize, usize) -> Vec<f64> + Sync + Send) -> Tiles {
         let k = n.div_ceil(TILE);
         let at = grid(k);
         Tiles { n, k, t: par::map(at.len(), |q| f(at[q].0, at[q].1)) }
@@ -185,11 +218,8 @@ impl Tiles {
         }
         Some(self)
     }
-    fn logdiag(&self) -> f64 {
-        (0..self.k).map(|c| (0..self.size(c)).map(|i| crate::jmath::log(self.at(c, c)[i * (self.size(c) + 1)])).sum::<f64>()).sum()
-    }
     /// For a factor L: L⁻¹ B in place, B n × m
-    fn forward(&self, b: &mut [f64], m: usize) {
+    fn solve(&self, b: &mut [f64], m: usize) {
         let n = self.n;
         let mut done: Vec<Vec<f64>> = Vec::with_capacity(self.k);
         for i in 0..self.k {
@@ -208,8 +238,61 @@ impl Tiles {
             done.push(x);
         }
     }
-    /// For a factor L: L'⁻¹ b in place
-    fn backward(&self, b: &mut [f64]) {
+}
+impl Matrix for Tiles {
+    type On = ();
+    fn cov(_: &(), pts: &Points, kernel: i64, sd2: f64) -> Result<Tiles, String> {
+        let n = pts.n;
+        Ok(Tiles::build(n, |i, j| {
+            let (r, s) = (Tiles::len(n, i), Tiles::len(n, j));
+            let mut t = vec![0.0; r * s];
+            for (c, t) in t.chunks_exact_mut(r).enumerate() {
+                column(kernel, pts, i * TILE, i * TILE + r, pts, j * TILE + c, false, t);
+                t.iter_mut().for_each(|v| *v = sd2 * *v + 1.0);
+            }
+            t
+        }))
+    }
+    fn factor(&self, sw: &[f64]) -> Result<Option<Tiles>, String> {
+        Ok(Tiles::build(self.n, |i, j| {
+            let r = self.size(i);
+            let mut t = self.at(i, j).to_vec();
+            for (c, t) in t.chunks_exact_mut(r).enumerate() {
+                let s = sw[j * TILE + c];
+                t.iter_mut().zip(&sw[i * TILE..]).for_each(|(v, w)| *v *= s * w);
+                if i == j {
+                    t[c] += 1.0;
+                }
+            }
+            t
+        })
+        .cholesky())
+    }
+    fn times(&self, v: &[f64]) -> Result<Vec<f64>, String> {
+        let at = grid(self.k);
+        let parts = par::map(at.len(), |q| {
+            let (i, j) = at[q];
+            let (r, s) = (self.size(i), self.size(j));
+            let a = tile(&self.t[q], r, s);
+            let (mut x, mut y) = (vec![0.0; r], vec![0.0; if i == j { 0 } else { s }]);
+            matmul(tile_mut(&mut x, r, 1), Accum::Replace, a, tile(&v[j * TILE..j * TILE + s], s, 1), 1.0, Par::Seq);
+            if i != j {
+                matmul(tile_mut(&mut y, s, 1), Accum::Replace, a.transpose(), tile(&v[i * TILE..i * TILE + r], r, 1), 1.0, Par::Seq);
+            }
+            (x, y)
+        });
+        let mut out = vec![0.0; self.n];
+        for ((x, y), (i, j)) in parts.iter().zip(at) {
+            out[i * TILE..].iter_mut().zip(x).for_each(|(o, x)| *o += x);
+            out[j * TILE..].iter_mut().zip(y).for_each(|(o, y)| *o += y);
+        }
+        Ok(out)
+    }
+    fn forward(&self, b: &mut Vec<f64>) -> Result<(), String> {
+        self.solve(b, 1);
+        Ok(())
+    }
+    fn backward(&self, b: &mut Vec<f64>) -> Result<(), String> {
         for i in (0..self.k).rev() {
             let r = self.size(i);
             let (head, x) = b.split_at_mut(i * TILE);
@@ -219,9 +302,9 @@ impl Tiles {
                 matmul(tile_mut(&mut head[j * TILE..(j + 1) * TILE], TILE, 1), Accum::Add, tile(self.at(i, j), r, TILE).transpose(), tile(x, r, 1), -1.0, Par::Seq);
             }
         }
+        Ok(())
     }
-    /// For a factor L: the lower triangle of (L L')⁻¹
-    fn inverse(&self) -> Tiles {
+    fn inverse(&self) -> Result<Tiles, String> {
         let (n, k) = (self.n, self.k);
         // W = L⁻¹, by columns of tiles
         let cols = par::map(k, |j| {
@@ -242,7 +325,7 @@ impl Tiles {
             }
             w
         });
-        Tiles::build(n, |i, j| {
+        Ok(Tiles::build(n, |i, j| {
             let (r, s) = (Tiles::len(n, i), Tiles::len(n, j));
             let mut x = vec![0.0; r * s];
             for q in i..k {
@@ -250,31 +333,59 @@ impl Tiles {
                 matmul(tile_mut(&mut x, r, s), Accum::Add, tile(&cols[i][q - i], c, r).transpose(), tile(&cols[j][q - j], c, s), 1.0, Par::Seq);
             }
             x
-        })
+        }))
     }
-    /// The symmetric matrix times v
-    fn times(&self, v: &[f64]) -> Vec<f64> {
-        let at = grid(self.k);
-        let parts = par::map(at.len(), |q| {
-            let (i, j) = at[q];
-            let (r, s) = (self.size(i), self.size(j));
-            let a = tile(&self.t[q], r, s);
-            let (mut x, mut y) = (vec![0.0; r], vec![0.0; if i == j { 0 } else { s }]);
-            matmul(tile_mut(&mut x, r, 1), Accum::Replace, a, tile(&v[j * TILE..j * TILE + s], s, 1), 1.0, Par::Seq);
-            if i != j {
-                matmul(tile_mut(&mut y, s, 1), Accum::Replace, a.transpose(), tile(&v[i * TILE..i * TILE + r], r, 1), 1.0, Par::Seq);
+    fn diag(&self) -> Result<Vec<f64>, String> {
+        Ok((0..self.k).flat_map(|c| (0..self.size(c)).map(move |i| self.at(c, c)[i * (self.size(c) + 1)])).collect())
+    }
+    fn slopes(mut self, s: &Slopes) -> Result<(Vec<f64>, f64), String> {
+        let Slopes { pts, kernel, alpha, sw, moved } = *s;
+        let (n, p) = (pts.n, pts.p);
+        par::chunks(&mut self.t, 1, |q, t| {
+            let (i, j) = pair(q);
+            let m = Tiles::len(n, i);
+            for (c, t) in t[0].chunks_exact_mut(m).enumerate() {
+                let c = j * TILE + c;
+                for (r, v) in t.iter_mut().enumerate() {
+                    let r = i * TILE + r;
+                    *v = 0.5 * (alpha[r] * alpha[c] - sw[r] * sw[c] * *v);
+                    if !moved.is_empty() {
+                        *v += 0.5 * (moved[r].0 * moved[c].1 + moved[c].0 * moved[r].1);
+                    }
+                }
             }
-            (x, y)
         });
-        let mut out = vec![0.0; self.n];
-        for ((x, y), (i, j)) in parts.iter().zip(at) {
-            out[i * TILE..].iter_mut().zip(x).for_each(|(o, x)| *o += x);
-            out[j * TILE..].iter_mut().zip(y).for_each(|(o, y)| *o += y);
-        }
-        out
+        // (the lower triangle: a pair of rows counts twice)
+        let parts = par::map(self.t.len(), |at| {
+            let (i, j) = pair(at);
+            let m = self.size(i);
+            let mut g = vec![0.0; p + 1];
+            let (mut k0, mut c) = (vec![0.0; m], vec![0.0; m]);
+            for (col, t) in self.t[at].chunks_exact(m).enumerate() {
+                let z = j * TILE + col;
+                let from = if i == j { col } else { 0 };
+                let (k0, c, t) = (&mut k0[from..], &mut c[from..], &t[from..]);
+                let (lo, hi) = (i * TILE + from, i * TILE + m);
+                column(kernel, pts, lo, hi, pts, z, false, k0);
+                column(kernel, pts, lo, hi, pts, z, true, c);
+                let twice = |q: usize| if i == j && q == 0 { 1.0 } else { 2.0 };
+                g[p] += k0.iter().zip(t).enumerate().map(|(q, (k, t))| twice(q) * k * t).sum::<f64>();
+                c.iter_mut().zip(t).enumerate().for_each(|(q, (c, t))| *c *= t * twice(q));
+                for (d, g) in g[..p].iter_mut().enumerate() {
+                    *g += sum_sq(c, pts.col(d, lo, hi), pts.x[d * n + z]);
+                }
+            }
+            g
+        });
+        let mut g = parts.iter().fold(vec![0.0; p + 1], |mut a, g| {
+            a.iter_mut().zip(g).for_each(|(a, g)| *a += g);
+            a
+        });
+        let k = g.pop().unwrap_or(0.0);
+        Ok((g, k))
     }
-    fn diag(&self) -> Vec<f64> {
-        (0..self.k).flat_map(|c| (0..self.size(c)).map(move |i| self.at(c, c)[i * (self.size(c) + 1)])).collect()
+    fn tiles(self) -> Result<Tiles, String> {
+        Ok(self)
     }
 }
 
@@ -294,14 +405,14 @@ struct Data<'a> {
 }
 /// Parameters: the logs of the length scales, of sd, and (normal response) of the noise's standard
 /// deviation
-struct At {
+struct At<M> {
     value: f64,
     grad: Vec<f64>,
     /// K⁻¹ of the process's mean at the rows, the square roots of the likelihood's curvature there, and
     /// the factor of I + √W K √W
     alpha: Vec<f64>,
     sw: Vec<f64>,
-    l: Tiles,
+    l: M,
     f: Vec<f64>,
 }
 impl Data<'_> {
@@ -325,54 +436,35 @@ impl Data<'_> {
         };
         d.map(|v| v * w)
     }
-    fn cov(&self, pts: &Points, sd2: f64) -> Tiles {
-        let n = self.n;
-        Tiles::build(n, |i, j| {
-            let (r, s) = (Tiles::len(n, i), Tiles::len(n, j));
-            let mut t = vec![0.0; r * s];
-            for (c, t) in t.chunks_exact_mut(r).enumerate() {
-                column(self.kernel, pts, i * TILE, i * TILE + r, pts, j * TILE + c, false, t);
-                t.iter_mut().for_each(|v| *v = sd2 * *v + 1.0);
-            }
-            t
-        })
-    }
-    /// The factor of I + √W K √W
-    fn factor(&self, k: &Tiles, sw: &[f64]) -> Option<Tiles> {
-        Tiles::build(self.n, |i, j| {
-            let r = k.size(i);
-            let mut t = k.at(i, j).to_vec();
-            for (c, t) in t.chunks_exact_mut(r).enumerate() {
-                let s = sw[j * TILE + c];
-                t.iter_mut().zip(&sw[i * TILE..]).for_each(|(v, w)| *v *= s * w);
-                if i == j {
-                    t[c] += 1.0;
-                }
-            }
-            t
-        })
-        .cholesky()
-    }
     /// The log marginal likelihood at theta, with its gradient if `slope`. `start`: values of the
     /// process to look for its mode from.
-    fn at(&self, theta: &[f64], start: &[f64], slope: bool) -> Option<At> {
+    fn at<M: Matrix>(&self, on: &M::On, theta: &[f64], start: &[f64], slope: bool) -> Result<Option<At<M>>, String> {
         let (n, p) = (self.n, self.x.len() / self.n);
         let q = theta.len() - 1 - (self.kind == 0) as usize;
         let ell: Vec<f64> = theta[..q].iter().map(|t| t.exp()).collect();
         let sd2 = (2.0 * theta[q]).exp();
         let pts = Points::new(self.x, n, &ell);
-        let k = self.cov(&pts, sd2);
+        let k = M::cov(on, &pts, self.kernel, sd2)?;
+        let logdiag = |l: &M| l.diag().map(|d| d.iter().map(|d| crate::jmath::log(*d)).sum::<f64>());
+        macro_rules! some {
+            ($x:expr) => {
+                match $x {
+                    Some(x) => x,
+                    None => return Ok(None),
+                }
+            };
+        }
         let (value, alpha, sw, l, f, push);
         if self.kind == 0 {
             let s2 = (2.0 * theta[q + 1]).exp();
             sw = (0..n).map(|i| (self.w(i) / s2).sqrt()).collect::<Vec<f64>>();
-            l = self.factor(&k, &sw)?;
+            l = some!(k.factor(&sw)?);
             let mut b: Vec<f64> = self.y.iter().zip(&sw).map(|(y, s)| y * s).collect();
-            l.forward(&mut b, 1);
+            l.forward(&mut b)?;
             let quad: f64 = b.iter().map(|b| b * b).sum();
-            l.backward(&mut b);
+            l.backward(&mut b)?;
             alpha = b.iter().zip(&sw).map(|(b, s)| b * s).collect::<Vec<f64>>();
-            value = -0.5 * quad - l.logdiag() + sw.iter().map(|s| s.ln()).sum::<f64>() - 0.5 * n as f64 * LOG_2PI;
+            value = -0.5 * quad - logdiag(&l)? + sw.iter().map(|s| s.ln()).sum::<f64>() - 0.5 * n as f64 * LOG_2PI;
             f = vec![];
             push = None;
         } else {
@@ -382,7 +474,7 @@ impl Data<'_> {
             let mut m = vec![0.0; n];
             let mut best = psi(&a, &m);
             if start.len() == n {
-                let m2 = k.times(start);
+                let m2 = k.times(start)?;
                 let v = psi(start, &m2);
                 if v > best {
                     (a, m, best) = (start.to_vec(), m2, v);
@@ -392,11 +484,11 @@ impl Data<'_> {
             for _ in 0..60 {
                 let d: Vec<[f64; 4]> = (0..n).map(|i| self.point(i, m[i])).collect();
                 let s: Vec<f64> = d.iter().map(|d| (-d[2]).max(0.0).sqrt()).collect();
-                let lb = self.factor(&k, &s)?;
+                let lb = some!(k.factor(&s)?);
                 let b: Vec<f64> = (0..n).map(|i| s[i] * s[i] * m[i] + d[i][1]).collect();
-                let mut c: Vec<f64> = k.times(&b).iter().zip(&s).map(|(v, s)| v * s).collect();
-                lb.forward(&mut c, 1);
-                lb.backward(&mut c);
+                let mut c: Vec<f64> = k.times(&b)?.iter().zip(&s).map(|(v, s)| v * s).collect();
+                lb.forward(&mut c)?;
+                lb.backward(&mut c)?;
                 let new: Vec<f64> = (0..n).map(|i| b[i] - s[i] * c[i]).collect();
                 // the full step, or half of it until it is one upwards
                 let mut step = 1.0;
@@ -404,7 +496,7 @@ impl Data<'_> {
                 let old = best;
                 while step > 1e-6 {
                     let a2: Vec<f64> = a.iter().zip(&new).map(|(a, b)| a + step * (b - a)).collect();
-                    let m2 = k.times(&a2);
+                    let m2 = k.times(&a2)?;
                     let v = psi(&a2, &m2);
                     if v.is_finite() && v >= best - 1e-12 * best.abs() {
                         (a, m, best, moved) = (a2, m2, v, true);
@@ -417,77 +509,43 @@ impl Data<'_> {
                     break;
                 }
             }
-            found?;
+            some!(found);
             let d: Vec<[f64; 4]> = (0..n).map(|i| self.point(i, m[i])).collect();
             sw = d.iter().map(|d| (-d[2]).max(0.0).sqrt()).collect::<Vec<f64>>();
-            l = self.factor(&k, &sw)?;
-            value = best - l.logdiag();
+            l = some!(k.factor(&sw)?);
+            value = best - logdiag(&l)?;
             alpha = a;
             f = m;
             push = Some(d);
         }
         if !value.is_finite() {
-            return None;
+            return Ok(None);
         }
         let mut grad = vec![0.0; theta.len()];
         if slope {
             // d value = Σ M ∘ dK with M = (α α' - R) / 2 + the change of the mode, R = √W B⁻¹ √W
-            let mut r = l.inverse();
-            let moved = push.map(|d| {
+            let r = l.inverse()?;
+            let inv = r.diag()?;
+            let moved = if let Some(d) = push {
                 // half the change of -log |B| as the mode moves, through B⁻¹'s diagonal
-                let inv = r.diag();
                 let s2: Vec<f64> = (0..n).map(|i| if sw[i] > 1e-10 { 0.5 * (1.0 - inv[i]) / (sw[i] * sw[i]) * d[i][3] } else { 0.0 }).collect();
-                let c: Vec<f64> = k.times(&s2).iter().zip(&sw).map(|(v, s)| v * s).collect();
-                let c = r.times(&c);
+                let c: Vec<f64> = k.times(&s2)?.iter().zip(&sw).map(|(v, s)| v * s).collect();
+                let c = r.times(&c)?;
                 (0..n).map(|i| (s2[i] - sw[i] * c[i], d[i][1])).collect::<Vec<(f64, f64)>>()
-            });
-            par::chunks(&mut r.t, 1, |q, t| {
-                let (i, j) = pair(q);
-                let m = Tiles::len(n, i);
-                for (c, t) in t[0].chunks_exact_mut(m).enumerate() {
-                    let c = j * TILE + c;
-                    for (r, v) in t.iter_mut().enumerate() {
-                        let r = i * TILE + r;
-                        *v = 0.5 * (alpha[r] * alpha[c] - sw[r] * sw[c] * *v);
-                        if let Some(u) = &moved {
-                            *v += 0.5 * (u[r].0 * u[c].1 + u[c].0 * u[r].1);
-                        }
-                    }
-                }
-            });
-            // (the lower triangle: a pair of rows counts twice)
-            let parts = par::map(r.t.len(), |at| {
-                let (i, j) = pair(at);
-                let m = r.size(i);
-                let mut g = vec![0.0; p + 1];
-                let (mut k0, mut c) = (vec![0.0; m], vec![0.0; m]);
-                for (col, t) in r.t[at].chunks_exact(m).enumerate() {
-                    let z = j * TILE + col;
-                    let from = if i == j { col } else { 0 };
-                    let (k0, c, t) = (&mut k0[from..], &mut c[from..], &t[from..]);
-                    let (lo, hi) = (i * TILE + from, i * TILE + m);
-                    column(self.kernel, &pts, lo, hi, &pts, z, false, k0);
-                    column(self.kernel, &pts, lo, hi, &pts, z, true, c);
-                    let twice = |q: usize| if i == j && q == 0 { 1.0 } else { 2.0 };
-                    g[p] += k0.iter().zip(t).enumerate().map(|(q, (k, t))| twice(q) * k * t).sum::<f64>();
-                    c.iter_mut().zip(t).enumerate().for_each(|(q, (c, t))| *c *= t * twice(q));
-                    for (d, g) in g[..p].iter_mut().enumerate() {
-                        *g += sum_sq(c, pts.col(d, lo, hi), pts.x[d * n + z]);
-                    }
-                }
-                g
-            });
-            for g in parts {
-                for d in 0..p {
-                    grad[if q == 1 { 0 } else { d }] -= 2.0 * sd2 * g[d];
-                }
-                grad[q] += 2.0 * sd2 * g[p];
-            }
+            } else {
+                vec![]
+            };
+            drop(k);
             if self.kind == 0 {
-                grad[q + 1] = r.diag().iter().zip(&sw).map(|(m, s)| 2.0 * m / (s * s)).sum();
+                grad[q + 1] = (0..n).map(|i| alpha[i] * alpha[i] / (sw[i] * sw[i]) - inv[i]).sum();
             }
+            let (g, t) = r.slopes(&Slopes { pts: &pts, kernel: self.kernel, alpha: &alpha, sw: &sw, moved: &moved })?;
+            for d in 0..p {
+                grad[if q == 1 { 0 } else { d }] -= 2.0 * sd2 * g[d];
+            }
+            grad[q] = 2.0 * sd2 * t;
         }
-        Some(At { value, grad, alpha, sw, l, f })
+        Ok(Some(At { value, grad, alpha, sw, l, f }))
     }
 }
 /// The tile at place q
@@ -513,11 +571,11 @@ struct Priors<'a> {
 }
 /// The maximum of the marginal likelihood times the priors from `theta`, by BFGS: the parameters, value
 /// and number of evaluations
-fn climb(d: &Data, theta: &[f64], pr: &Priors, most: usize) -> Option<(Vec<f64>, f64, usize)> {
+fn climb<M: Matrix>(d: &Data, on: &M::On, theta: &[f64], pr: &Priors, most: usize) -> Result<Option<(Vec<f64>, f64, usize)>, String> {
     let k = theta.len();
     let mut start: Vec<f64> = vec![];
     let mut eval = |t: &[f64]| {
-        let a = d.at(t, &start, true)?;
+        let Some(a) = d.at::<M>(on, t, &start, true)? else { return Ok::<_, String>(None) };
         let (mut v, mut g) = (a.value, a.grad);
         for i in 0..k {
             let z = (t[i] - pr.mean[i]) / pr.sd[i];
@@ -527,10 +585,10 @@ fn climb(d: &Data, theta: &[f64], pr: &Priors, most: usize) -> Option<(Vec<f64>,
         if d.kind != 0 {
             start = a.alpha;
         }
-        (v.is_finite() && g.iter().all(|g| g.is_finite())).then_some((v, g))
+        Ok((v.is_finite() && g.iter().all(|g| g.is_finite())).then_some((v, g)))
     };
     let mut x = theta.to_vec();
-    let (mut v, mut g) = eval(&x)?;
+    let Some((mut v, mut g)) = eval(&x)? else { return Ok(None) };
     let mut h = vec![0.0; k * k];
     let reset = |h: &mut Vec<f64>, g: &[f64]| {
         h.fill(0.0);
@@ -557,7 +615,7 @@ fn climb(d: &Data, theta: &[f64], pr: &Priors, most: usize) -> Option<(Vec<f64>,
         while step > 1e-8 && calls < most {
             let x2: Vec<f64> = x.iter().zip(&s).map(|(x, s)| (x + step * s).clamp(-12.0, 12.0)).collect();
             calls += 1;
-            if let Some((v2, g2)) = eval(&x2) {
+            if let Some((v2, g2)) = eval(&x2)? {
                 if v2 >= v + 1e-4 * step * up {
                     next = Some((x2, v2, g2));
                     break;
@@ -585,13 +643,17 @@ fn climb(d: &Data, theta: &[f64], pr: &Priors, most: usize) -> Option<(Vec<f64>,
             break;
         }
     }
-    Some((x, v, calls))
+    Ok(Some((x, v, calls)))
 }
 
-fn state(it: &Interp, a: At) -> Value {
-    let _ = it;
-    let packed: Vec<f64> = a.l.t.concat();
-    Value::tuple(vec![Value::Float(a.value), vf(a.grad), vf(a.alpha), vf(a.sw), vf(packed), vf(a.f)])
+fn state<M: Matrix>(a: Option<At<M>>) -> Result<Value, String> {
+    let Some(a) = a else { return Ok(Value::Nothing) };
+    let packed = a.l.tiles()?.t.concat();
+    Ok(Value::tuple(vec![Value::Float(a.value), vf(a.grad), vf(a.alpha), vf(a.sw), vf(packed), vf(a.f)]))
+}
+/// The GPU, if `gpu` asks for it (and the CPU does not stand in for one)
+fn device(s: &crate::mlkern::Spec) -> Result<Option<std::rc::Rc<crate::gpu::cuda::Cuda>>, String> {
+    if s.int("gpu").is_ok_and(|g| g != 0) { crate::gpu::cuda_device() } else { Ok(None) }
 }
 fn data<'v>(s: &crate::mlkern::Spec<'v>) -> Result<Data<'v>, Ctrl> {
     let d = Data { x: s.floats("X")?, n: s.floats("y")?.len(), y: s.floats("y")?, offset: s.floats("offset")?, w: s.floats("w")?, kind: s.int("kind")?, kernel: s.int("kernel")? };
@@ -599,7 +661,7 @@ fn data<'v>(s: &crate::mlkern::Spec<'v>) -> Result<Data<'v>, Ctrl> {
     s.check(d.n > 0 && !d.x.is_empty() && d.x.len() % d.n == 0 && some(d.offset) && some(d.w) && (0..=2).contains(&d.kind))?;
     Ok(d)
 }
-/// `_gp_at((; X, y, w, offset, kind, kernel, theta, slope))`: the log marginal likelihood at `theta`:
+/// `_gp_at((; X, y, w, offset, kind, kernel, theta, slope, gpu))`: the log marginal likelihood at `theta`:
 /// (value, gradient, α, √W, packed factor, mode)
 pub fn b_gp_at(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "_gp_at", a, 1, 1)?;
@@ -608,15 +670,16 @@ pub fn b_gp_at(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let q = theta.len().wrapping_sub(1 + (d.kind == 0) as usize);
     s.check(q == 1 || q == d.x.len() / d.n)?;
     let slope = s.int("slope")? != 0;
-    match d.at(theta, &[], slope) {
-        Some(a) => Ok(state(it, a)),
-        None => Ok(Value::Nothing),
-    }
+    let v = device(&s).and_then(|c| match c {
+        Some(c) => state(d.at::<Dense>(&c, theta, &[], slope)?),
+        None => state(d.at::<Tiles>(&(), theta, &[], slope)?),
+    });
+    v.map_err(|e| it.err(e))
 }
-/// `_gp_fit((; X, y, w, offset, kind, kernel, starts, mean, sd, free, few, most, seed))`: the parameters
+/// `_gp_fit((; X, y, w, offset, kind, kernel, starts, mean, sd, free, few, most, seed, gpu))`: the parameters
 /// that maximise the marginal likelihood times normal priors on their logs, from the columns of
 /// `starts`: (parameters, value, evaluations), or `nothing`. With more than `few` rows the best start
-/// is found on that many of them.
+/// is found on that many of them, always on the CPU.
 pub fn b_gp_fit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "_gp_fit", a, 1, 1)?;
     let s = spec(it, &a[0])?;
@@ -639,7 +702,7 @@ pub fn b_gp_fit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         Some((x, y, o, w)) => Data { x, n: few, y, offset: o, w, ..d },
         None => Data { ..d },
     };
-    let tried = par::map(starts.len() / k, |i| climb(&first, &starts[i * k..(i + 1) * k], &pr, most));
+    let tried = par::map(starts.len() / k, |i| climb::<Tiles>(&first, &(), &starts[i * k..(i + 1) * k], &pr, most).ok().flatten());
     let mut calls = 0;
     let mut best: Option<(Vec<f64>, f64)> = None;
     for (x, v, c) in tried.into_iter().flatten() {
@@ -649,7 +712,11 @@ pub fn b_gp_fit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         }
     }
     if let (Some(b), true) = (&best, some.is_some()) {
-        best = climb(&d, &b.0, &pr, most).map(|(x, v, c)| {
+        let last = device(&s).and_then(|c| match c {
+            Some(c) => climb::<Dense>(&d, &c, &b.0, &pr, most),
+            None => climb::<Tiles>(&d, &(), &b.0, &pr, most),
+        });
+        best = last.map_err(|e| it.err(e))?.map(|(x, v, c)| {
             calls += c;
             (x, v)
         });
@@ -660,7 +727,7 @@ pub fn b_gp_fit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     })
 }
 
-/// `_gp_predict((; X, Z, theta, kernel, alpha, sw, l, full))`: mean of the process at the rows of Z
+/// `_gp_predict((; X, Z, theta, kernel, alpha, sw, l, full, gpu))`: mean of the process at the rows of Z
 /// and its variance, or covariance if `full`.
 pub fn b_gp_predict(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "_gp_predict", a, 1, 1)?;
@@ -688,6 +755,11 @@ pub fn b_gp_predict(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let ell: Vec<f64> = theta[..q].iter().map(|t| t.exp()).collect();
     let sd2 = (2.0 * theta[q]).exp();
     let (px, pz) = (Points::new(x, n, &ell), Points::new(z, m, &ell));
+    if let Some(c) = device(&s).map_err(|e| it.err(e))? {
+        let (mean, var) = crate::gpu::gp::predict(&c, &l, &px, &pz, kernel, sd2, alpha, sw, full).map_err(|e| it.err(e))?;
+        let var = if full { Value::arr(Array { dims: vec![m, m], data: ArrData::F64(var) }) } else { vf(var) };
+        return Ok(Value::tuple(vec![vf(mean), var]));
+    }
     const SOME: usize = 64;
     // for some rows of Z at a time: their mean, and V = L⁻¹ √W K(X, Z)
     let parts = par::map(m.div_ceil(SOME), |c| {
@@ -700,7 +772,7 @@ pub fn b_gp_predict(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             mean.push(v.iter().zip(alpha).map(|(v, a)| v * a).sum::<f64>());
             v.iter_mut().zip(sw).for_each(|(v, s)| *v *= s);
         }
-        l.forward(&mut v, to - from);
+        l.solve(&mut v, to - from);
         (mean, v)
     });
     let mean = parts.iter().flat_map(|p| p.0.iter().copied()).collect::<Vec<f64>>();

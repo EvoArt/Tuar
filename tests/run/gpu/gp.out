@@ -1,0 +1,18 @@
+kind 0 kernel 0           ok
+kind 0 kernel 1           ok
+kind 0 kernel 2           ok
+kind 0 kernel 3           ok
+kind 1 kernel 0           ok
+kind 1 kernel 1           ok
+kind 1 kernel 2           ok
+kind 1 kernel 3           ok
+kind 2 kernel 0           ok
+kind 2 kernel 1           ok
+kind 2 kernel 2           ok
+kind 2 kernel 3           ok
+no value                  ok
+fit, numbers              ok
+draws                     ok
+fit, classes              ok
+fit, counts               ok
+GP(gpu = true)

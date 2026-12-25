@@ -1,0 +1,46 @@
+# Gaussian processes on the GPU (`GP(gpu = true)`) against the CPU's: the marginal likelihood with its
+# gradient and the factor behind it, the maximum, predictions, and `fit`.
+near(a, b, tol) = length(a) == length(b) && maximum(abs.(a .- b) ./ (1 .+ abs.(b)); init = 0.0) < tol
+say(what, ok) = println(rpad(what, 26), ok ? "ok" : "WRONG")
+rng = Xoshiro(1)
+n = 230                             # (more than two tiles of gp.rs, and than a block's threads)
+X = randn(rng, n, 3)
+f = sin.(2 .* X[:, 1]) .+ 0.5 .* X[:, 2]
+w = rand(rng, n) .+ 0.5
+e = 0.3 .* randn(rng, n)
+ys = [f .+ 0.3 .* randn(rng, n), Float64[rand(rng) < normcdf(2 * v) for v in f], Float64[rand(rng, Poisson(exp(v))) for v in f]]
+Z = randn(rng, 45, 3)
+for kind in 0:2, k in 0:3
+    q = k == 1 ? 1 : 3
+    th = [q == 1 ? [0.3] : [0.3, 0.7, 1.1]; 0.2; kind == 0 ? [-1.0] : Float64[]]
+    data = (; X, y = ys[kind + 1], w = w, offset = kind == 0 ? Float64[] : e, kind, kernel = k)
+    a, b = [_gp_at((; data..., theta = th, slope = 1, gpu)) for gpu in 0:1]
+    say("kind $kind kernel $k", all(near(b[i], a[i], 1e-9) for i in 1:6))
+    for full in 0:1
+        p, r = [_gp_predict((; X, Z, theta = th, scales = q, kernel = k, alpha = a[3], sw = a[4], l = a[5], full, gpu)) for gpu in 0:1]
+        near(vec(r[1]), vec(p[1]), 1e-9) && near(vec(r[2]), vec(p[2]), 1e-9) && size(r[2]) == size(p[2]) || say("predictions", false)
+    end
+    starts = reshape([fill(0.8, q); 0.0; kind == 0 ? [-1.2] : Float64[]], :, 1)
+    m = length(starts)
+    a, b = [_gp_fit((; data..., starts, mean = zeros(m), sd = fill(1.5, m), free = ones(Int, m), few = 60, most = 100, seed = 3, gpu)) for gpu in 0:1]
+    near(b[1], a[1], 1e-4) && near(b[2], a[2], 1e-8) || say("maximum", false)
+end
+bad = (; X, y = ys[1], w = Float64[], offset = Float64[], kind = 0, kernel = 0, theta = [NaN, 0.0, 0.0], slope = 1)
+say("no value", _gp_at((; bad..., gpu = 0)) === nothing && _gp_at((; bad..., gpu = 1)) === nothing)
+
+# through `fit`, with enough rows for the GPU to be used
+n = 440
+X = randn(rng, n, 2)
+f = sin.(2 .* X[:, 1]) .+ 0.5 .* X[:, 2]
+d = DataFrame(a = X[:, 1], b = X[:, 2], y = 3 .+ f .+ 0.2 .* randn(rng, n), k = Int.(rand.(rng, Poisson.(exp.(f)))), c = [v > 0 ? "yes" : "no" for v in f .+ 0.3 .* randn(rng, n)])
+new = d[1:30, :]
+both(g) = [g(GP(; gpu)) for gpu in (false, true)]
+a, b = both(m -> fit(m, y ~ a + b, d; rng = Xoshiro(2)))
+P, Q = [predict(m, new; interval = :prediction) for m in (a, b)]
+say("fit, numbers", near(Q.prediction, P.prediction, 1e-4) && near(Q.upper, P.upper, 1e-4))
+say("draws", near(vec(predict(b, new; type = :draws)), vec(predict(a, new; type = :draws)), 1e-2))
+a, b = both(m -> fit(m, c ~ a + b, d; rng = Xoshiro(2)))
+say("fit, classes", near(vec(predict(b, new; type = :prob)), vec(predict(a, new; type = :prob)), 1e-4))
+a, b = both(m -> fit(m, k ~ a + b, d; rng = Xoshiro(2), outcome = :counts))
+say("fit, counts", near(predict(b, new), predict(a, new), 1e-4))
+println(b.model)

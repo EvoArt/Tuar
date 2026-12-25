@@ -14,6 +14,7 @@
 //! `TUAR_GPU=host` runs all of this on the CPU, one element at a time: a slow reference for tests on
 //! machines without a GPU. `TUAR_GPU=off` behaves as if there was none.
 pub mod cuda;
+pub(crate) mod gp;
 pub(crate) mod nn;
 use crate::builtins::{nargs, to_f64, to_i64, MATH1};
 use crate::interp::{Ctrl, Interp, R};

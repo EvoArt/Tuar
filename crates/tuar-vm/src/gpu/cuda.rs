@@ -66,6 +66,9 @@ api!(Blas {
     sgemm = "cublasSgemm_v2"(P, c_int, c_int, c_int, c_int, c_int, *const f32, Ptr, c_int, Ptr, c_int, *const f32, Ptr, c_int);
     gemv = "cublasDgemv_v2"(P, c_int, c_int, c_int, *const f64, Ptr, c_int, Ptr, c_int, *const f64, Ptr, c_int);
     trsm = "cublasDtrsm_v2"(P, c_int, c_int, c_int, c_int, c_int, c_int, *const f64, Ptr, c_int, Ptr, c_int);
+    trsv = "cublasDtrsv_v2"(P, c_int, c_int, c_int, c_int, Ptr, c_int, Ptr, c_int);
+    symv = "cublasDsymv_v2"(P, c_int, c_int, *const f64, Ptr, c_int, Ptr, c_int, *const f64, Ptr, c_int);
+    syrk = "cublasDsyrk_v2"(P, c_int, c_int, c_int, c_int, *const f64, Ptr, c_int, *const f64, Ptr, c_int);
 });
 api!(Solver {
     create = "cusolverDnCreate"(*mut P);
@@ -424,20 +427,51 @@ out[c] = s;
     /// L \ B, or L' \ B, for the lower-triangular n × n matrix L and B with `r` columns.
     pub fn trsm(&self, trans: bool, n: usize, r: usize, l: Ptr, b: Ptr) -> Result<Rc<Mem>, String> {
         let x = self.copy(b, n * r)?;
-        if n * r > 0 {
-            let (f, h) = self.blas()?;
-            let one = 1.0;
-            // SAFETY: the matrices have these sizes
-            check("cublasDtrsm", unsafe { (f.trsm)(*h as P, 0, 0, trans as c_int, 0, n as c_int, r as c_int, &one, l, n as c_int, x.ptr, n as c_int) })?;
-        }
+        self.trsm_in(trans, n, r, l, x.ptr)?;
         Ok(x)
+    }
+    /// `trsm` in the memory of B.
+    pub fn trsm_in(&self, trans: bool, n: usize, r: usize, l: Ptr, b: Ptr) -> Result<(), String> {
+        if n * r == 0 {
+            return Ok(());
+        }
+        let (f, h) = self.blas()?;
+        // SAFETY: the matrices have these sizes
+        check("cublasDtrsm", unsafe { (f.trsm)(*h as P, 0, 0, trans as c_int, 0, n as c_int, r as c_int, &1.0, l, n as c_int, b, n as c_int) })
+    }
+    /// `trsm` for one column, in its memory.
+    pub fn trsv_in(&self, trans: bool, n: usize, l: Ptr, b: Ptr) -> Result<(), String> {
+        let (f, h) = self.blas()?;
+        // SAFETY: as above
+        check("cublasDtrsv", unsafe { (f.trsv)(*h as P, 0, trans as c_int, 0, n as c_int, l, n as c_int, b, 1) })
+    }
+    /// A x, for A symmetric with its lower triangle filled.
+    pub fn symv(&self, n: usize, a: Ptr, x: Ptr) -> Result<Rc<Mem>, String> {
+        let y = self.alloc(n)?;
+        let (f, h) = self.blas()?;
+        // SAFETY: as above
+        check("cublasDsymv", unsafe { (f.symv)(*h as P, 0, n as c_int, &1.0, a, n as c_int, x, 1, &0.0, y.ptr, 1) })?;
+        Ok(y)
+    }
+    /// The lower triangle of A' A (the upper one is undefined), for A k × n.
+    pub fn syrk(&self, n: usize, k: usize, a: Ptr) -> Result<Rc<Mem>, String> {
+        let c = self.alloc(n * n)?;
+        let (f, h) = self.blas()?;
+        // SAFETY: as above
+        check("cublasDsyrk", unsafe { (f.syrk)(*h as P, 0, 1, n as c_int, k as c_int, &1.0, a, k as c_int, &0.0, c.ptr, n as c_int) })?;
+        Ok(c)
     }
     /// The Cholesky factor of A in the lower triangle (the upper one is left as it was), and whether
     /// A was positive definite.
     pub fn potrf(&self, n: usize, a: Ptr) -> Result<(Rc<Mem>, bool), String> {
         let x = self.copy(a, n * n)?;
+        let ok = self.potrf_in(n, x.ptr)?;
+        Ok((x, ok))
+    }
+    /// `potrf` in the memory of A.
+    pub fn potrf_in(&self, n: usize, a: Ptr) -> Result<bool, String> {
         if n == 0 {
-            return Ok((x, true));
+            return Ok(true);
         }
         let (s, h) = self.solver.get_or_init(|| {
             let s = Solver::load(&self.library("cusolver", if self.rtc_major >= 12 { &["12", "11"] } else if self.rtc_major == 11 { &["11"] } else { &["10", "10.2", "10.1", "10.0"] })?)?;
@@ -450,11 +484,10 @@ out[c] = s;
         let mut size = 0;
         // SAFETY: the matrix has this size, the workspace the size asked for
         unsafe {
-            check("cusolverDnDpotrf_bufferSize", (s.potrf_size)(*h as P, 0, n as c_int, x.ptr, n as c_int, &mut size))?;
+            check("cusolverDnDpotrf_bufferSize", (s.potrf_size)(*h as P, 0, n as c_int, a, n as c_int, &mut size))?;
             let work = self.alloc(size as usize)?;
-            check("cusolverDnDpotrf", (s.potrf)(*h as P, 0, n as c_int, x.ptr, n as c_int, work.ptr, size, info.ptr))?;
+            check("cusolverDnDpotrf", (s.potrf)(*h as P, 0, n as c_int, a, n as c_int, work.ptr, size, info.ptr))?;
         }
-        let ok = self.download(info.ptr, 1)?[0].to_bits() as u32 == 0;
-        Ok((x, ok))
+        Ok(self.download(info.ptr, 1)?[0].to_bits() as u32 == 0)
     }
 }

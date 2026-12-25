@@ -50,3 +50,7 @@ fn gpu_networks() {
 fn gpu_brm() {
     check("brm.tuar");
 }
+#[test]
+fn gpu_gp() {
+    check("gp.tuar");
+}
