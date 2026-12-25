@@ -63,6 +63,7 @@ api!(Rtc {
 api!(Blas {
     create = "cublasCreate_v2"(*mut P);
     gemm = "cublasDgemm_v2"(P, c_int, c_int, c_int, c_int, c_int, *const f64, Ptr, c_int, Ptr, c_int, *const f64, Ptr, c_int);
+    sgemm = "cublasSgemm_v2"(P, c_int, c_int, c_int, c_int, c_int, *const f32, Ptr, c_int, Ptr, c_int, *const f32, Ptr, c_int);
     gemv = "cublasDgemv_v2"(P, c_int, c_int, c_int, *const f64, Ptr, c_int, Ptr, c_int, *const f64, Ptr, c_int);
     trsm = "cublasDtrsm_v2"(P, c_int, c_int, c_int, c_int, c_int, c_int, *const f64, Ptr, c_int, Ptr, c_int);
 });
@@ -71,6 +72,12 @@ api!(Solver {
     potrf_size = "cusolverDnDpotrf_bufferSize"(P, c_int, c_int, Ptr, c_int, *mut c_int);
     potrf = "cusolverDnDpotrf"(P, c_int, c_int, Ptr, c_int, Ptr, c_int, Ptr);
 });
+
+/// Numbers that can be copied to and from the device as they are.
+pub trait Number: Copy + Default {}
+impl Number for f64 {}
+impl Number for f32 {}
+impl Number for u32 {}
 
 /// Memory on the device; given back to the pool when dropped.
 pub struct Mem {
@@ -238,18 +245,30 @@ impl Cuda {
         Ok(Rc::new(Mem { ptr, bytes }))
     }
     pub fn upload(&self, x: &[f64]) -> Result<Rc<Mem>, String> {
-        let m = self.alloc(x.len())?;
-        if !x.is_empty() {
-            // SAFETY: both sides have the length
-            check("cuMemcpyHtoD", unsafe { (self.d.to_device)(m.ptr, x.as_ptr().cast(), x.len() * 8) })?;
-        }
-        Ok(m)
+        self.upload_as(x)
     }
     pub fn download(&self, p: Ptr, n: usize) -> Result<Vec<f64>, String> {
-        let mut out = vec![0.0f64; n];
+        self.download_as(p, n)
+    }
+    /// `upload` for numbers of any type (`download_as` back).
+    pub fn upload_as<T: Number>(&self, x: &[T]) -> Result<Rc<Mem>, String> {
+        let m = self.alloc(std::mem::size_of_val(x).div_ceil(8))?;
+        self.send(m.ptr, x)?;
+        Ok(m)
+    }
+    /// `x` to memory there is already, which must have the room.
+    pub fn send<T: Number>(&self, p: Ptr, x: &[T]) -> Result<(), String> {
+        if x.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: both sides have the length
+        check("cuMemcpyHtoD", unsafe { (self.d.to_device)(p, x.as_ptr().cast(), std::mem::size_of_val(x)) })
+    }
+    pub fn download_as<T: Number>(&self, p: Ptr, n: usize) -> Result<Vec<T>, String> {
+        let mut out = vec![T::default(); n];
         if n > 0 {
-            // SAFETY: `p` has at least `n` numbers
-            check("cuMemcpyDtoH", unsafe { (self.d.to_host)(out.as_mut_ptr().cast(), p, n * 8) })?;
+            // SAFETY: `p` has at least `n` numbers, for which any bytes will do
+            check("cuMemcpyDtoH", unsafe { (self.d.to_host)(out.as_mut_ptr().cast(), p, std::mem::size_of_val(&out[..])) })?;
         }
         Ok(out)
     }
@@ -356,6 +375,21 @@ impl Cuda {
             }
         })?;
         Ok(c)
+    }
+    /// C = op(A) op(B) as `gemm`, into the memory of C, for Float32 (`single`) or Float64 matrices with the
+    /// column strides `lda`, `ldb` and `ldc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_into(&self, single: bool, ta: bool, tb: bool, m: usize, n: usize, k: usize, a: Ptr, lda: usize, b: Ptr, ldb: usize, c: Ptr, ldc: usize) -> Result<(), String> {
+        let (l, h) = self.blas()?;
+        let [m, n, k, lda, ldb, ldc] = [m, n, k, lda, ldb, ldc].map(|x| x as c_int);
+        // SAFETY: the matrices have these sizes and strides (the caller's promise)
+        check("cublasXgemm", unsafe {
+            if single {
+                (l.sgemm)(*h as P, ta as c_int, tb as c_int, m, n, k, &1.0, a, lda, b, ldb, &0.0, c, ldc)
+            } else {
+                (l.gemm)(*h as P, ta as c_int, tb as c_int, m, n, k, &1.0, a, lda, b, ldb, &0.0, c, ldc)
+            }
+        })
     }
     /// A' B for A with many more rows (k) than columns (m) and B with a few (n), where cuBLAS is up to 100 times slower
     /// than it need be: each block of threads sums a stretch of one

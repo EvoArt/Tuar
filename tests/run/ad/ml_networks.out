@@ -1,6 +1,9 @@
 ok   network gradient, tanh and relu
 ok   network gradient, sigmoid and softplus
 ok   network gradient, gelu and swish
+ok   network gradient, dropout after tanh
+ok   network gradient, dropout after sigmoid
+ok   network gradient, dropout after swish
 ok   network gradient, counts
 ok   network gradient, quantile
 ok   network gradient, survival

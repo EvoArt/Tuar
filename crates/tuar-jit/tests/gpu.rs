@@ -43,6 +43,10 @@ fn gpu_models() {
     check("models.tuar");
 }
 #[test]
+fn gpu_networks() {
+    check("networks.tuar");
+}
+#[test]
 fn gpu_brm() {
     check("brm.tuar");
 }

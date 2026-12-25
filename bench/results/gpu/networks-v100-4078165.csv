@@ -1,0 +1,7 @@
+what,rows,cpu_ms,gpu_ms,speedup
+64-32, batch 32,20000,7.03,40.0,0.176
+64-32, batch 1024,20000,5.6,2.5,2.23
+512-512, batch 128,20000,282.0,19.1,14.8
+512-512, batch 1024,20000,296.0,6.23,47.5
+Bayesian network, per draw,1000,42.5,8.94,4.75
+Bayesian network, per draw,20000,366.0,3.78,96.8

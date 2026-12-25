@@ -2203,6 +2203,10 @@ impl<'a> Gen<'a> {
                 let u = self.ew(BinOp::Div, t, r)?;
                 if i == 0 { Ok(u) } else { self.neg(u) }
             }
+            ("_nnact", 0) => {
+                let d = self.ecall("_nndact", x.to_vec())?;
+                self.ew(BinOp::Mul, s, d)
+            }
             ("xlogy" | "xlog1py", 0) => {
                 let l = self.ecall(if name == "xlogy" { "log" } else { "log1p" }, vec![x[1]])?;
                 self.ew(BinOp::Mul, s, l)

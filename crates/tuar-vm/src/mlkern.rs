@@ -193,6 +193,17 @@ fn vexpf(x: f32) -> f32 {
     p * f32::from_bits((t.to_bits() << 23).wrapping_add(127 << 23))
 }
 
+/// The activation with code `act` (see `_ACT_NAMES` in mlnets.tuar) of z, and its derivative.
+pub fn activation(z: f64, act: f64) -> f64 {
+    let mut h = [0.0];
+    act_body(&mut h, &[z], act as i64);
+    h[0]
+}
+pub fn dactivation(z: f64, act: f64) -> f64 {
+    let mut d = [1.0];
+    dact_body(&mut d, &[z], &[activation(z, act)], act as i64);
+    d[0]
+}
 /// Outputs `h` of the activation with code `act` (see `_ACT_NAMES` in mlnets.tuar) for inputs `z`.
 #[inline(always)]
 fn act_body<T: Real>(h: &mut [T], z: &[T], act: i64) {
@@ -229,15 +240,19 @@ fn dact_body<T: Real>(d: &mut [T], z: &[T], h: &[T], act: i64) {
         }),
     }
 }
-/// c: the scale of the gradient, the learning rate, and Adam's two bias corrections
+/// c: the scale of the gradient, the learning rate, and Adam's two bias corrections. The averages of a
+/// weight whose gradient stays 0 (a dead unit's) would shrink into the denormal numbers, on which
+/// arithmetic is many times slower: numbers with no effect on a step count as 0 before that.
 #[inline(always)]
 fn adam_body<T: Real>(w: &mut [T], m: &mut [T], v: &mut [T], g: &[T], decay: &[T], c: [T; 4]) {
     let [scale, lr, c1, c2] = c;
+    let (least, tiny) = (T::of(1.0e-16), T::of(1.0e-35));
+    let some = |x: T, least: T| if x < least && x > T::of(0.0) - least { T::of(0.0) } else { x };
     let (b1, a1, b2, a2, eps) = (T::of(0.9), T::of(0.1), T::of(0.999), T::of(0.001), T::of(1.0e-8));
     for ((((w, m), v), g), d) in w.iter_mut().zip(m).zip(v).zip(g).zip(decay) {
-        let u = *g * scale;
-        *m = b1 * *m + a1 * u;
-        *v = b2 * *v + a2 * u * u;
+        let u = some(*g * scale, least);
+        *m = some(b1 * *m + a1 * u, tiny);
+        *v = some(b2 * *v + a2 * u * u, tiny);
         *w = *w - lr * ((*m * c1) / ((*v * c2).root() + eps) + *d * *w);
     }
 }
@@ -294,6 +309,20 @@ struct Truth<'v, T> {
     w: &'v [f64],
     offset: &'v [f64],
     event: &'v [f64],
+    times: &'v [f64],
+}
+/// Cox's partial likelihood with the observations `obs` as the risk set, their scores being `f` + offset:
+/// minus its log per event, the number (or weight) of events, and its derivatives by f.
+pub(crate) fn cox_of(times: &[f64], w: &[f64], event: &[f64], offset: &[f64], obs: &[u32], f: &[f64]) -> (f64, f64, Vec<f64>) {
+    let b = obs.len();
+    let at = |v: &[f64], or: f64| obs.iter().map(|i| v.get(*i as usize).copied().unwrap_or(or)).collect::<Vec<f64>>();
+    let (y, w, event, offset) = (at(times, 0.0), at(w, 1.0), at(event, 0.0), at(offset, 0.0));
+    let f: Vec<f64> = f.iter().zip(&offset).map(|(f, o)| f + o).collect();
+    let events: f64 = w.iter().zip(&event).map(|(w, e)| w * e).sum();
+    let (mut g, mut h) = (vec![0.0; b], vec![0.0; b]);
+    let rows = by_time(&y);
+    let loss = crate::mltrees::cox(&crate::mltrees::Cases { y: &y, w: &w, event: &event, rows }, &f, Some((&mut g, &mut h)));
+    (loss, events, g)
 }
 /// A network's shape and the space for one mini-batch: per layer, units × observations.
 struct Net<'v, T> {
@@ -304,6 +333,8 @@ struct Net<'v, T> {
     z: Vec<Vec<T>>,
     d: Vec<Vec<T>>,
     seed: i64,
+    /// per layer with dropout: 0 for an input dropped, or else what its value is multiplied by
+    masks: Vec<Vec<T>>,
 }
 impl<'v, T: Real> Net<'v, T> {
     fn new(s: &Spec<'v>, batch: usize) -> Result<(Net<'v, T>, Truth<'v, T>), Ctrl> {
@@ -322,10 +353,11 @@ impl<'v, T: Real> Net<'v, T> {
             w: s.floats("w")?,
             offset: s.floats("offset")?,
             event: s.floats("event")?,
+            times: y,
         };
         let fits = |v: &[f64]| v.is_empty() || v.len() == n;
         s.check(x.len() == n * p && y.len() == n * q && fits(t.w) && fits(t.offset) && (t.loss != 4 || t.event.len() == n) && (t.loss < 2 || q == 1))?;
-        Ok((Net { h: space(), z: space(), d: space(), acts, drops, seed: 1, sizes }, t))
+        Ok((Net { h: space(), z: space(), d: space(), acts, drops, seed: 1, masks: vec![vec![]; sizes.len()], sizes }, t))
     }
     fn weights(&self) -> usize {
         self.sizes.windows(2).map(|s| (s[0] + 1) * s[1]).sum()
@@ -342,9 +374,12 @@ impl<'v, T: Real> Net<'v, T> {
             let (p, q) = (s[l], s[l + 1]);
             if training && self.drops[l] > 0.0 {
                 let keep = 1.0 - self.drops[l];
-                for h in &mut self.h[l][..p * b] {
+                let (below, scale) = (keep * 2147483647.0, T::of(1.0 / keep));
+                self.masks[l].resize(p * b, scale);
+                for (h, m) in self.h[l][..p * b].iter_mut().zip(&mut self.masks[l]) {
                     self.seed = (self.seed * 48271) % 2147483647;
-                    *h = if (self.seed as f64) < keep * 2147483647.0 { *h / T::of(keep) } else { T::of(0.0) };
+                    *m = if (self.seed as f64) < below { scale } else { T::of(0.0) };
+                    *h *= *m;
                 }
             }
             let z = &mut self.z[l + 1][..q * b];
@@ -367,16 +402,8 @@ impl<'v, T: Real> Net<'v, T> {
         let (one, zero) = (T::of(1.0), T::of(0.0));
         if t.loss == 4 {
             // Cox's partial likelihood, with the batch as the risk set
-            let b = obs.len();
-            let at = |v: &[f64], or: f64| obs.iter().map(|i| v.get(*i as usize).copied().unwrap_or(or)).collect::<Vec<f64>>();
-            let y: Vec<f64> = obs.iter().map(|i| t.y[*i as usize].f()).collect();
-            let (w, event, offset) = (at(t.w, 1.0), at(t.event, 0.0), at(t.offset, 0.0));
-            let f: Vec<f64> = self.h[layers][..b].iter().zip(&offset).map(|(f, o)| f.f() + o).collect();
-            let mut rows: Vec<u32> = (0..b as u32).collect();
-            rows.sort_by(|i, j| y[*i as usize].total_cmp(&y[*j as usize]));
-            let (mut g, mut h) = (vec![0.0; b], vec![0.0; b]);
-            let events: f64 = w.iter().zip(&event).map(|(w, e)| w * e).sum();
-            let loss = crate::mltrees::cox(&crate::mltrees::Cases { y: &y, w: &w, event: &event, rows }, &f, Some((&mut g, &mut h)));
+            let f: Vec<f64> = self.h[layers][..obs.len()].iter().map(|f| f.f()).collect();
+            let (loss, events, g) = cox_of(t.times, t.w, t.event, t.offset, obs, &f);
             self.d[layers].iter_mut().zip(&g).for_each(|(d, g)| *d = T::of(-g));
             return if events > 0.0 { loss * events } else { 0.0 };
         }
@@ -444,11 +471,12 @@ impl<'v, T: Real> Net<'v, T> {
             if l > 0 {
                 let d = &mut before[l][..p * b];
                 matmul(tmat_mut(d, p, b), Accum::Replace, tmat(&w[off..], p, q), tmat(e, q, b), T::of(1.0), Par::Seq);
-                // through dropout: the scale of the inputs kept (a dropped input is exactly 0)
+                // through dropout; h loses its scale, as the activation's derivative needs its own output
                 if self.drops[l] > 0.0 {
                     let keep = T::of(1.0 - self.drops[l]);
-                    for (d, h) in d.iter_mut().zip(&self.h[l]) {
-                        *d = if *h == T::of(0.0) { T::of(0.0) } else { *d / keep };
+                    for ((d, h), m) in d.iter_mut().zip(&mut self.h[l]).zip(&self.masks[l]) {
+                        *d *= *m;
+                        *h *= keep;
                     }
                 }
             }
@@ -478,7 +506,7 @@ pub fn b_nn_grad(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
 /// half squared error, 1 cross-entropy of the softmax, 2 Poisson with log link, 3 the pinball loss
 /// of quantile `tau`, 4 Cox's partial likelihood), weights `w`, `offset`, `event`, `held` (1: kept
 /// for early stopping), `epochs`, `batch`, `rate`, `decay`, `patience`, `single` (Float32) and
-/// `seed`. Returns (weights, training loss and loss of the rows held out after each epoch, epoch
+/// `seed`; `gpu` trains it there (gpu/nn.rs). Returns (weights, training loss and loss of the rows held out after each epoch, epoch
 /// kept).
 pub fn b_nn_fit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     nargs(it, "_nn_fit", a, 2, 2)?;
@@ -486,72 +514,123 @@ pub fn b_nn_fit(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let s = spec(it, &a[1])?;
     if s.int("single")? != 0 { nn_fit::<f32>(w, &s) } else { nn_fit::<f64>(w, &s) }
 }
+/// A network being trained, on the CPU or the GPU.
+pub(crate) trait Trainer {
+    /// One pass over the observations in this order, `step` counting the mini-batches: the summed loss.
+    fn epoch(&mut self, order: &[u32], step: &mut i32) -> Result<f64, String>;
+    /// The mean loss of the observations held out (always the same ones).
+    fn held_out(&mut self, valid: &[u32]) -> Result<f64, String>;
+    /// The weights are the best so far.
+    fn keep(&mut self) -> Result<(), String>;
+    /// The weights kept last, or else the present ones.
+    fn result(&self) -> Result<Vec<f64>, String>;
+}
+struct OnCpu<'v, T> {
+    net: Net<'v, T>,
+    t: Truth<'v, T>,
+    w: Vec<T>,
+    m: Vec<T>,
+    v: Vec<T>,
+    g: Vec<T>,
+    decay: Vec<T>,
+    kept: Vec<T>,
+    batch: usize,
+    lr: f64,
+    some: f64,
+}
+/// Observations run through the network together when only the loss is wanted.
+const CHECK: usize = 256;
+impl<T: Real> Trainer for OnCpu<'_, T> {
+    fn epoch(&mut self, order: &[u32], step: &mut i32) -> Result<f64, String> {
+        let mut total = 0.0;
+        for obs in order.chunks(self.batch) {
+            total += self.net.gradient(&mut self.g, &self.w, &self.t, obs);
+            *step += 1;
+            let c = |beta: f64| T::of(1.0 / (1.0 - beta.powi(*step)));
+            T::adam(&mut self.w, &mut self.m, &mut self.v, &self.g, &self.decay, [T::of(1.0 / obs.len() as f64), T::of(self.lr), c(0.9), c(0.999)]);
+        }
+        Ok(total)
+    }
+    fn held_out(&mut self, valid: &[u32]) -> Result<f64, String> {
+        let (net, t, w) = (&mut self.net, &self.t, &self.w);
+        if t.loss == 4 {
+            let mut f = Vec::with_capacity(valid.len());
+            for obs in valid.chunks(CHECK) {
+                net.forward(w, t, obs, false);
+                f.extend(net.h[net.acts.len()][..obs.len()].iter().map(|h| h.f()));
+            }
+            return Ok(cox_of(t.times, t.w, t.event, t.offset, valid, &f).0);
+        }
+        let mut total = 0.0;
+        for obs in valid.chunks(CHECK) {
+            net.forward(w, t, obs, false);
+            total += net.compare(t, obs);
+        }
+        Ok(total / self.some)
+    }
+    fn keep(&mut self) -> Result<(), String> {
+        self.kept.clone_from(&self.w);
+        Ok(())
+    }
+    fn result(&self) -> Result<Vec<f64>, String> {
+        Ok(if self.kept.is_empty() { &self.w } else { &self.kept }.iter().map(|w| w.f()).collect())
+    }
+}
 fn nn_fit<T: Real>(w: &[f64], s: &Spec) -> R {
     let held = s.ints("held")?;
     let which = |k: i64| (0..held.len() as u32).filter(|i| held[*i as usize] == k).collect::<Vec<u32>>();
     let (mut order, valid) = (which(0), which(1));
     let batch = (s.int("batch")?.max(1) as usize).min(order.len().max(1));
-    const CHECK: usize = 256;
-    let (mut net, t) = Net::<T>::new(s, batch.max(CHECK))?;
+    let (mut net, t) = Net::<T>::new(s, if s.int("gpu")? != 0 { 1 } else { batch.max(CHECK) })?;
     let decay = s.floats("decay")?;
     let np = net.weights();
     s.check(!order.is_empty() && w.len() == np && decay.len() == np && held.len() == t.x.len() / net.sizes[0])?;
     let (epochs, patience, lr, seed) = (s.int("epochs")?.max(0) as usize, s.int("patience")?.max(1) as usize, s.num("rate")?, s.int("seed")?);
     let mut rng = crate::par::Rng::new(seed, 1);
     net.seed = seed.clamp(1, 2147483646);
-    let single = |v: &[f64]| v.iter().map(|x| T::of(*x)).collect::<Vec<T>>();
-    let (mut w, decay) = (single(w), single(decay));
-    let (mut m, mut v, mut g) = (vec![T::of(0.0); np], vec![T::of(0.0); np], vec![T::of(0.0); np]);
     // what a mean loss is a mean over: observations, or events for Cox's
     let size = |rows: &[u32]| rows.iter().map(|i| t.w.get(*i as usize).copied().unwrap_or(1.0) * if t.loss == 4 { t.event[*i as usize] } else { 1.0 }).sum::<f64>();
     let (all, some) = (size(&order), size(&valid));
+    let up = |e: String| s.it.err(e);
+    // (no network here: the CPU stands in for a GPU)
+    let there = if s.int("gpu")? != 0 { crate::gpu::nn::Net::new(s, w, net.sizes.clone(), batch, some).map_err(up)? } else { None };
+    let mut by: Box<dyn Trainer> = match there {
+        Some(n) => Box::new(n),
+        None => {
+            if s.int("gpu")? != 0 {
+                net = Net::<T>::new(s, batch.max(CHECK))?.0;
+                net.seed = seed.clamp(1, 2147483646);
+            }
+            let single = |v: &[f64]| v.iter().map(|x| T::of(*x)).collect::<Vec<T>>();
+            let zeros = || vec![T::of(0.0); np];
+            Box::new(OnCpu { net, t, w: single(w), m: zeros(), v: zeros(), g: zeros(), decay: single(decay), kept: vec![], batch, lr, some })
+        }
+    };
     let (mut tl, mut vl) = (Vec::with_capacity(epochs), Vec::new());
-    let mut best = (f64::INFINITY, epochs, Vec::new());
+    let mut best = (f64::INFINITY, epochs);
     let mut step = 0;
     for e in 1..=epochs {
         for i in (1..order.len()).rev() {
             order.swap(i, rng.below(i + 1));
         }
-        let mut total = 0.0;
-        for obs in order.chunks(batch) {
-            total += net.gradient(&mut g, &w, &t, obs);
-            step += 1;
-            let c = |beta: f64| T::of(1.0 / (1.0 - beta.powi(step)));
-            T::adam(&mut w, &mut m, &mut v, &g, &decay, [T::of(1.0 / obs.len() as f64), T::of(lr), c(0.9), c(0.999)]);
-        }
+        let total = by.epoch(&order, &mut step).map_err(up)?;
         tl.push(total / all);
         if !total.is_finite() {
             best.1 = e;
             break;
         }
         if !valid.is_empty() {
-            let l = if t.loss == 4 {
-                let f: Vec<f64> = valid.chunks(CHECK).flat_map(|obs| {
-                    net.forward(&w, &t, obs, false);
-                    let h = &net.h[net.acts.len()][..obs.len()];
-                    obs.iter().zip(h).map(|(i, h)| h.f() + t.offset.get(*i as usize).copied().unwrap_or(0.0)).collect::<Vec<f64>>()
-                }).collect();
-                let at = |v: &[f64], or: f64| valid.iter().map(|i| v.get(*i as usize).copied().unwrap_or(or)).collect::<Vec<f64>>();
-                let y: Vec<f64> = valid.iter().map(|i| t.y[*i as usize].f()).collect();
-                let mut rows: Vec<u32> = (0..valid.len() as u32).collect();
-                rows.sort_by(|i, j| y[*i as usize].total_cmp(&y[*j as usize]));
-                crate::mltrees::cox(&crate::mltrees::Cases { y: &y, w: &at(t.w, 1.0), event: &at(t.event, 0.0), rows }, &f, None)
-            } else {
-                valid.chunks(CHECK).map(|obs| {
-                    net.forward(&w, &t, obs, false);
-                    net.compare(&t, obs)
-                }).sum::<f64>() / some
-            };
+            let l = by.held_out(&valid).map_err(up)?;
             vl.push(l);
             if l < best.0 {
-                best = (l, e, w.clone());
+                best = (l, e);
+                by.keep().map_err(up)?;
             } else if e - best.1.min(e) >= patience {
                 break;
             }
         }
     }
-    let kept = if best.2.is_empty() { &w } else { &best.2 };
-    Ok(Value::tuple(vec![vf(kept.iter().map(|w| w.f()).collect()), vf(tl), vf(vl), Value::Int(best.1 as i64)]))
+    Ok(Value::tuple(vec![vf(by.result().map_err(up)?), vf(tl), vf(vl), Value::Int(best.1 as i64)]))
 }
 
 /// `_cox(time, event, w, f)`: minus the log partial likelihood (Breslow's for ties) per event at the

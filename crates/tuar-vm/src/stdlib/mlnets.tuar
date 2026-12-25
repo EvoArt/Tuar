@@ -220,6 +220,19 @@ _nn6(X, w, s, a, o) = _nn_layer(_nn5(X, w, s, a, o), w, o[6], s[6], s[7], a[6])
 (net::Network5)(X::Matrix{Float64}, w) = _nn5(X, w, net.sizes, net.acts, net.offs)
 (net::Network6)(X::Matrix{Float64}, w) = _nn6(X, w, net.sizes, net.acts, net.offs)
 
+# On the GPU a layer is a matrix product and one kernel, for `gradient` too.
+function _nn_layer(H::GPUMatrix, w, off, p, q, a)
+    W = reshape(w[(off + 1):(off + p * q)], p, q)
+    b = reshape(w[(off + p * q + 1):(off + p * q + q)], 1, q)
+    _nnact.(H * W .+ b, a)
+end
+(net::Network1)(X::GPUMatrix, w) = _nn1(X, w, net.sizes, net.acts, net.offs)
+(net::Network2)(X::GPUMatrix, w) = _nn2(X, w, net.sizes, net.acts, net.offs)
+(net::Network3)(X::GPUMatrix, w) = _nn3(X, w, net.sizes, net.acts, net.offs)
+(net::Network4)(X::GPUMatrix, w) = _nn4(X, w, net.sizes, net.acts, net.offs)
+(net::Network5)(X::GPUMatrix, w) = _nn5(X, w, net.sizes, net.acts, net.offs)
+(net::Network6)(X::GPUMatrix, w) = _nn6(X, w, net.sizes, net.acts, net.offs)
+
 # ------------------------------------------------------------------------------- training
 
 # (backpropagation and Adam are `_nn_grad` and `_nn_fit` in mlkern.rs)

@@ -1,0 +1,52 @@
+# Networks on the GPU: `net(X, w)` with X there, in gradients and models, and training. The CPU
+# version of each is the reference: training takes the same steps, so it ends up in the same place.
+using PPL
+near(a, b, tol) = maximum(abs.(a .- b)) < tol
+rng = Xoshiro(1)
+n = 60
+X = randn(rng, n, 3)
+Xg = gpu(X)
+
+for (p, q) in ((identity, tanh), (relu, sigmoid), (softplus, gelu), (swish, tanh))
+    net = Chain(3, Dense(5, p), Dense(4, q), Dense(2))
+    w = initial_weights(net; rng) .+ 0.1 .* randn(rng, nparams(net))
+    loss(w, X, net) = sum(abs2.(net(X, w) .- 0.5))
+    a, ga = value_and_gradient(loss, w, X, net)
+    b, gb = value_and_gradient(loss, w, Xg, net)
+    println(rpad("$(nameof(p)), $(nameof(q))", 18), near(cpu(net(Xg, w)), net(X, w), 1e-12) && near(a, b, 1e-10) && near(ga, gb, 1e-10) ? "ok" : "WRONG")
+end
+
+# a Bayesian network
+y = sin.(X[:, 1]) .+ 0.1 .* randn(rng, n)
+@model function bnn(X, y, net)
+    s ~ Exponential(1)
+    w ~ filldist(Normal(0, 1), nparams(net))
+    y .~ Normal.(vec(net(X, w)), s)
+end
+net = Chain(3, Dense(4, tanh), Dense(1))
+p, q = [sample(Xoshiro(3), bnn(d..., net), NUTS(), 5; warmup = 5, progress = false) for d in ((X, y), (Xg, gpu(y)))]
+println(rpad("Bayesian network", 18), near(vec(reduce(vcat, p[:s])), vec(reduce(vcat, q[:s])), 1e-5) ? "ok" : "WRONG")
+
+# training
+d = DataFrame(a = X[:, 1], b = X[:, 2], c = X[:, 3], y = y, k = rand.(rng, Poisson.(exp.(0.3 .* X[:, 1]))),
+              g = [x > 0.4 ? "u" : x > -0.4 ? "v" : "w" for x in X[:, 2]], t = rand(rng, n), e = rand(rng, n) .< 0.7, v = 0.5 .+ rand(rng, n))
+layers = (Dense(8, tanh), Dropout(0.3), Dense(6, swish), Dense(5, sigmoid), Dropout(0.2), Dense(4, relu))
+function same(name, f; kw...)
+    a, b = [f(NeuralNet(layers...; epochs = 12, batch = 16, learning_rate = 0.01, precision = :double, gpu, kw...)) for gpu in (false, true)]
+    s, t = a.state, b.state
+    ok = near(s.w, t.w, 1e-7) && near(s.train, t.train, 1e-7) && length(s.valid) == length(t.valid) && (isempty(s.valid) || near(s.valid, t.valid, 1e-7)) && s.epoch == t.epoch
+    println(rpad(name, 18), ok ? "ok" : "WRONG $(maximum(abs.(s.w .- t.w))) $(s.train[end]) $(t.train[end])")
+    a, b
+end
+r() = Xoshiro(5)
+same("numbers", m -> fit(m, y ~ a + b + c, d; rng = r()); validation = 0.25, weight_decay = 0.01)
+a, b = same("classes", m -> fit(m, g ~ a + b + c, d; rng = r(), weights = :v); validation = 0.25)
+println(rpad("predictions", 18), near(predict(a, d; type = :prob), predict(b, d; type = :prob), 1e-7) ? "ok" : "WRONG")
+same("counts", m -> fit(m, k ~ a + b + c, d; rng = r(), outcome = Poisson(), offset = :a))
+same("quantile", m -> fit(m, y ~ a + b + c, d; rng = r(), outcome = Quantile(0.8)); validation = 0.25)
+same("survival", m -> fit(m, Surv(t, e) ~ a + b + c, d; rng = r(), weights = :v); validation = 0.25)
+s = same("all rows a batch", m -> fit(m, y ~ a, d; rng = r()); batch = 1000)[2]
+println(s.model)
+# in Float32, as by default
+a, b = [fit(NeuralNet(Dense(8, relu); epochs = 5, gpu), y ~ a + b + c, d; rng = r()).state.w for gpu in (false, true)]
+println(rpad("Float32", 18), near(a, b, 1e-4) ? "ok" : "WRONG $(maximum(abs.(a .- b)))")

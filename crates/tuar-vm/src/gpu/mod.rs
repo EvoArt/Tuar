@@ -14,6 +14,7 @@
 //! `TUAR_GPU=host` runs all of this on the CPU, one element at a time: a slow reference for tests on
 //! machines without a GPU. `TUAR_GPU=off` behaves as if there was none.
 pub mod cuda;
+pub(crate) mod nn;
 use crate::builtins::{nargs, to_f64, to_i64, MATH1};
 use crate::interp::{Ctrl, Interp, R};
 use crate::lower::BinOp;
@@ -122,6 +123,8 @@ static FUNS: &[Fun] = &[
     Fun { name: "hypot", elt: Some(Elt::F), c: "hypot(a, b)", h: H::F2(f64::hypot) },
     Fun { name: "xlogy", elt: Some(Elt::F), c: "a == 0 && b == b ? 0.0 : a * log(b)", h: H::F2(crate::specfun::xlogy) },
     Fun { name: "xlog1py", elt: Some(Elt::F), c: "a == 0 && b == b ? 0.0 : a * log1p(b)", h: H::F2(crate::specfun::xlog1py) },
+    Fun { name: "_nnact", elt: Some(Elt::F), c: "act_((I)b, a)", h: H::F2(crate::mlkern::activation) },
+    Fun { name: "_nndact", elt: Some(Elt::F), c: "dact_((I)b, a)", h: H::F2(crate::mlkern::dactivation) },
     Fun { name: "ifelse", elt: None, c: "a != 0 ? b : c", h: H::F3(|a, b, c| if a != 0.0 { b } else { c }) },
     Fun { name: "clamp", elt: None, c: "a > c ? c : a < b ? b : a", h: H::F3(|a, b, c| if a > c { c } else if a < b { b } else { a }) },
     Fun { name: "muladd", elt: None, c: "a * b + c", h: H::F3(|a, b, c| a * b + c) },
@@ -184,6 +187,7 @@ static FUNS: &[Fun] = &[
 ];
 /// Functions the kernels may call, written out only for those that do.
 const HELPERS: &[(&str, &str)] = &[
+    ("act_(", concat!("typedef double R;\ntypedef long long I;\n", nn::activations!())),
     ("digamma_(", "__device__ double digamma_(double x) { double r = 0; if (x <= 0) { if (x == floor(x)) return NAN; r = -M_PI_ * cospi(x) / sinpi(x); x = 1 - x; } while (x < 10) { r -= 1 / x; x += 1; } double f = 1 / (x * x); return r + log(x) - 0.5 / x - f * (1.0/12 - f * (1.0/120 - f * (1.0/252 - f * (1.0/240 - f * (1.0/132 - f * (691.0/32760 - f / 12)))))); }\n"),
     ("trigamma_(", "__device__ double trigamma_(double x) { double r = 0, s = 1; if (x <= 0) { if (x == floor(x)) return INFINITY; double q = sinpi(x); r = M_PI_ * M_PI_ / (q * q); s = -1; x = 1 - x; } while (x < 10) { r += s / (x * x); x += 1; } double f = 1 / (x * x); return r + s * (1 / x + f / 2 + f / x * (1.0/6 - f * (1.0/30 - f * (1.0/42 - f * (1.0/30 - f * (5.0/66 - f * (691.0/2730 - f * 7.0/6))))))); }\n"),
     ("log1pexp_(", "__device__ double log1pexp_(double x) { return x <= -37 ? exp(x) : x <= 18 ? log1p(exp(x)) : x <= 33.3 ? x + exp(-x) : x; }\n"),

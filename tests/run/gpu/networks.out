@@ -1,0 +1,14 @@
+identity, tanh    ok
+relu, sigmoid     ok
+softplus, gelu    ok
+swish, tanh       ok
+Bayesian network  ok
+numbers           ok
+classes           ok
+predictions       ok
+counts            ok
+quantile          ok
+survival          ok
+all rows a batch  ok
+NeuralNet(Dense(8, tanh), Dropout(0.3), Dense(6, swish), Dense(5, sigmoid), Dropout(0.2), Dense(4, relu), epochs = 12, learning_rate = 0.01, batch = 1000, precision = double, gpu = true)
+Float32           ok

@@ -1380,6 +1380,9 @@ pub const MATH2: &[(&str, fn(f64, f64) -> f64)] = &[
     // regularized incomplete gamma P(a, x) and Q(a, x), one at a time (compiled code has no tuples)
     ("_gamma_p", |a, x| crate::specfun::gamma_inc(a, x).0),
     ("_gamma_q", |a, x| crate::specfun::gamma_inc(a, x).1),
+    // activations of the library's networks by number
+    ("_nnact", crate::mlkern::activation),
+    ("_nndact", crate::mlkern::dactivation),
 ];
 
 /// Three-argument Float64 functions compiled code calls natively (and T0 builtins).

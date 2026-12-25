@@ -8,7 +8,7 @@
 //! numbers and the kernel: worth it from some tens of thousands of observations.
 use super::density::{GWork, Model};
 use super::family::Fam;
-use crate::gpu::cuda::{self, Cuda, KArg, Mem};
+use crate::gpu::cuda::{Cuda, KArg, Mem};
 use std::fmt::Write;
 use std::rc::Rc;
 

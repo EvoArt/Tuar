@@ -1,0 +1,43 @@
+# Training the library's networks and sampling a Bayesian one, on the CPU and on the GPU.
+# Prints CSV: what, rows, ms on the CPU, ms on the GPU, speed-up. Training is one epoch, timed by
+# the difference between 1 and 1 + k epochs, so without starting up.
+using PPL
+rng = Xoshiro(1)
+row(name, n, c, g) = (println(join([name, n, round(c; sigdigits = 3), round(g; sigdigits = 3), round(c / g; sigdigits = 3)], ",")); flush(stdout))
+quick(f) = minimum([(t = time_ns(); f(); (time_ns() - t) / 1e6) for _ in 1:3])
+println("what,rows,cpu_ms,gpu_ms,speedup")
+function data(n, p)
+    X = randn(rng, n, p)
+    X, sin.(X[:, 1]) .+ X[:, 2] .* X[:, 3] .+ 0.1 .* randn(rng, n)
+end
+function epoch(d, layers, batch, k; gpu)
+    t(e) = quick(() -> fit(NeuralNet(layers...; epochs = e, batch, gpu), d[1], d[2]; rng = Xoshiro(1)))
+    (t(1 + k) - t(1)) / k
+end
+small, wide = (Dense(64, relu), Dense(32, relu)), (Dense(512, relu), Dense(512, relu))
+warm = data(200, 20)
+for gpu in (false, true)
+    fit(NeuralNet(small...; epochs = 1, gpu), warm[1], warm[2])
+end
+d = data(20_000, 20)
+for (name, layers, batch, kc, kg) in (("64-32, batch 32", small, 32, 2, 1), ("64-32, batch 1024", small, 1024, 3, 20), ("512-512, batch 128", wide, 128, 1, 5), ("512-512, batch 1024", wide, 1024, 1, 20))
+    row(name, length(d[2]), epoch(d, layers, batch, kc; gpu = false), epoch(d, layers, batch, kg; gpu = true))
+end
+
+# a Bayesian network: the time of a draw with a fixed number of steps
+@model function bnn(X, y, net)
+    s ~ Exponential(1)
+    w ~ filldist(Normal(0, 1), nparams(net))
+    y .~ Normal.(vec(net(X, w)), s)
+end
+net = Chain(5, Dense(16, tanh), Dense(16, tanh), Dense(1))
+draw(X, y, k) = sample(Xoshiro(1), bnn(X, y, net), NUTS(0.8; max_depth = 4), k; warmup = k, progress = false)
+for n in (1_000, 20_000)
+    X = randn(rng, n, 5)
+    y = sin.(X[:, 1]) .+ 0.1 .* randn(rng, n)
+    Xg, yg = gpu(X), gpu(y)
+    draw(X[1:50, :], y[1:50], 2), draw(gpu(X[1:50, :]), gpu(y[1:50]), 2)
+    k = 20
+    t0 = time_ns(); a = draw(X, y, k); t1 = time_ns(); b = draw(Xg, yg, k); t2 = time_ns()
+    row("Bayesian network, per draw", n, (t1 - t0) / 2e6 / k, (t2 - t1) / 2e6 / k)
+end

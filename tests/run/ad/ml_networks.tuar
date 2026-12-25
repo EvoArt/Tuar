@@ -13,6 +13,16 @@ for (p, q) in ((tanh, relu), (sigmoid, softplus), (gelu, swish))
     check("network gradient, $(nameof(p)) and $(nameof(q))", near(g, gradient(loss, w, X, Y, net), 1e-10) && near(l, loss(w, X, Y, net), 1e-10))
 end
 
+# through dropout, whose draws are the same in every call: against finite differences
+for a in (tanh, sigmoid, swish)
+    net = Chain(2, Dropout(0.2), Dense(6, a), Dropout(0.4), Dense(5, a), Dropout(0.3), Dense(1))
+    w = initial_weights(net; rng)
+    data = (; X = randn(rng, 2, 20), Y = randn(rng, 1, 20), net.sizes, net.acts, net.drops, loss = 0, tau = 0.5, w = Float64[], offset = Float64[], event = Float64[])
+    f(w) = _nn_grad(w, collect(1:20), data)[2]
+    d = [(z = zeros(length(w)); z[i] = 1e-5; (f(w .+ z) - f(w .- z)) / 2e-5) for i in eachindex(w)]
+    check("network gradient, dropout after $(nameof(a))", near(_nn_grad(w, collect(1:20), data)[1], d, 1e-7))
+end
+
 # the losses of the other outcomes, with weights and an offset
 let net = Chain(2, Dense(5, tanh), Dense(1)), n = 20
     w = initial_weights(net; rng)

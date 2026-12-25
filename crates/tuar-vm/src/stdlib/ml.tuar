@@ -136,14 +136,16 @@ GradientBoosting(; rounds = 200, learning_rate = 0.1, max_depth = 4, min_weight 
 
 """
     NeuralNet(layers...; epochs = 200, learning_rate = 0.003, batch = 32, weight_decay = 0,
-              validation = 0, patience = 20, precision = :single)
+              validation = 0, patience = 20, precision = :single, gpu = false)
 
 A feed-forward network with the given hidden layers (`Dense`, `Dropout`; default
 `Dense(32, relu)`). The output layer is added: one unit for regression (the log of the mean for
 counts, of the hazard for survival), a softmax over the classes for classification. Inputs (and a numeric response) are standardised. Training is Adam on
 mini-batches with decoupled weight decay. `validation` and `patience` stop it early, as in
 `GradientBoosting`, and keep the best weights. Training runs in single precision (Float32), which is about twice as fast
-as `precision = :double`; predictions are in Float64.
+as `precision = :double`; predictions are in Float64. `gpu = true` trains on the GPU, with the same
+steps. That pays for wide layers and large batches (`batch = 1024` or more): a step on the GPU takes
+a fixed time to start.
 
     NeuralNet(Dense(64, relu), Dropout(0.2), Dense(32, relu); epochs = 100)
 """
@@ -156,10 +158,11 @@ struct NeuralNet <: MLModel
     validation::Float64
     patience::Int
     precision
+    gpu::Bool
 end
-function NeuralNet(layers...; epochs = 200, learning_rate = 0.003, batch = 32, weight_decay = 0.0, validation = 0.0, patience = 20, precision = :single)
+function NeuralNet(layers...; epochs = 200, learning_rate = 0.003, batch = 32, weight_decay = 0.0, validation = 0.0, patience = 20, precision = :single, gpu = false)
     precision in (:single, :double) || throw(ArgumentError("NeuralNet: precision must be :single or :double"))
-    NeuralNet(isempty(layers) ? (Dense(32, relu),) : layers, epochs, Float64(learning_rate), batch, Float64(weight_decay), Float64(validation), patience, precision)
+    NeuralNet(isempty(layers) ? (Dense(32, relu),) : layers, epochs, Float64(learning_rate), batch, Float64(weight_decay), Float64(validation), patience, precision, gpu)
 end
 
 """
@@ -287,7 +290,7 @@ _ml_default(m::KMeans) = KMeans(m.k == 0 ? 1 : 0)
 _ml_default(m) = nothing
 function _ml_settings(m::NeuralNet)
     d = NeuralNet()
-    String[[string(l) for l in m.layers]; ["$f = $(getfield(m, f))" for f in (:epochs, :learning_rate, :batch, :weight_decay, :validation, :patience, :precision) if getfield(m, f) != getfield(d, f)]]
+    String[[string(l) for l in m.layers]; ["$f = $(getfield(m, f))" for f in (:epochs, :learning_rate, :batch, :weight_decay, :validation, :patience, :precision, :gpu) if getfield(m, f) != getfield(d, f)]]
 end
 _ml_settings(m::Tuned) = String[_ml_settings(m.model); "tuned over " * join([string(k) for k in keys(m.grid)], ", ")]
 Base.show(io::IO, m::MLModel) = print(io, nameof(typeof(m)), "(", join(_ml_settings(m), ", "), ")")
@@ -1447,13 +1450,14 @@ function ml_train(m::NeuralNet, X, y, K, rng, c::MLCases)
     w[end] += first
     data = (; X = Z, Y = Y, sizes = net.sizes, acts = net.acts, drops = net.drops, loss = K > 0 ? 1 : o === :counts ? 2 : o isa Quantile ? 3 : o === :survival ? 4 : 0,
             tau = o isa Quantile ? o.tau : 0.5, w = isempty(c.weights) ? Float64[] : wt, offset = c.offset, event = c.event, held = use, epochs = m.epochs, batch = m.batch,
-            rate = m.learning_rate, decay = m.weight_decay .* _nn_isweight(net), patience = m.patience, single = m.precision === :single, seed = rand(rng, 1:2147483646))
+            rate = m.learning_rate, decay = m.weight_decay .* _nn_isweight(net), patience = m.patience, single = m.precision === :single, gpu = m.gpu, seed = rand(rng, 1:2147483646))
     w, tl, vl, kept = _nn_fit(w, data)
     all(isfinite, w) && all(isfinite, tl) || throw(ArgumentError("NeuralNet: training diverged in epoch $(length(tl)). Try a smaller learning_rate"))
     _NetState(net, w, sc, (ym, ys), tl, vl, kept, o)
 end
 function ml_score(m::NeuralNet, s, X, K)
-    F = s.net(_ml_standard(X, s.scale), s.w)
+    Z = _ml_standard(X, s.scale)
+    F = m.gpu && has_gpu() ? cpu(s.net(gpu(Z), s.w)) : s.net(Z, s.w)
     K > 0 && return _softmax_rows(F)
     s.outcome === :counts ? exp.(F) : F .* s.yscale[2] .+ s.yscale[1]
 end
