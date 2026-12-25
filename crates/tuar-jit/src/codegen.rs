@@ -44,8 +44,8 @@ fn kind_types(k: Kind) -> Vec<Type> {
         Kind::Bool => vec![types::I8],
         Kind::Int => vec![types::I64],
         Kind::Float => vec![types::F64],
-        Kind::VecF | Kind::VecI | Kind::VecB => vec![types::I64; 3],
-        Kind::MatF | Kind::MatI => vec![types::I64; 4],
+        Kind::VecF | Kind::VecI | Kind::VecB | Kind::VecG | Kind::IdxG => vec![types::I64; 3],
+        Kind::MatF | Kind::MatI | Kind::MatG => vec![types::I64; 4],
         Kind::Arr3F | Kind::Arr3I => vec![types::I64; 5],
         Kind::Struct(def) => tuar_vm::tier::struct_layout(def).expect("struct layout").iter().flat_map(|f| kind_types(*f)).collect(),
         Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) => k.elts().unwrap().iter().flat_map(|e| kind_types(*e)).collect(),
@@ -1560,7 +1560,7 @@ impl<'a, 'b> Gen<'a, 'b> {
 
     fn arr_len(&mut self, k: Kind, arr: &[Cv]) -> Cv {
         match k {
-            Kind::MatF | Kind::MatI => self.b.ins().imul(arr[2], arr[3]),
+            Kind::MatF | Kind::MatI | Kind::MatG => self.b.ins().imul(arr[2], arr[3]),
             Kind::Arr3F | Kind::Arr3I => {
                 let n = self.b.ins().imul(arr[2], arr[3]);
                 self.b.ins().imul(n, arr[4])

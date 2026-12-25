@@ -757,6 +757,7 @@ fn rand_impl(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
                             ArrData::I64(_) => ArrData::I64(vals.iter().map(|v| v.as_i64().unwrap()).collect()),
                             ArrData::Bool(_) => ArrData::Bool(vals.iter().map(|v| matches!(v, Value::Bool(true))).collect()),
                             ArrData::Any(d) => ArrData::Any(d.with(vals)),
+                            ArrData::Gpu(_) => unreachable!("an array on the GPU"),
                         },
                         _ => return Ok(Value::arr(Array::from_values(vals, dims))),
                     };
@@ -810,6 +811,7 @@ fn shuffled(it: &mut Interp, v: &Value) -> R {
                 ArrData::I64(d) => it.rng.shuffle(d),
                 ArrData::Bool(d) => it.rng.shuffle_bool(d),
                 ArrData::Any(d) => it.rng.shuffle(d),
+                ArrData::Gpu(_) => unreachable!("an array on the GPU"),
             }
             Ok(Value::arr(x))
         }

@@ -1754,6 +1754,10 @@ function _mv_hlogdet(L)
     end
     return h, ok
 end
+function _mv_hlogdet(L::GPUMatrix)
+    d = diag(L)
+    return sum(log.(abs.(d))), minimum(d) > 0
+end
 function MvNormal(μ::AbstractVector, Σ::AbstractMatrix)
     n = length(μ)
     _check_arg(size(Σ, 1) == n, "MvNormal", "size(Σ) == (length(μ), length(μ))")
@@ -1794,6 +1798,19 @@ MvNormal(F::Cholesky) = MvNormal(zeros(size(F.factors, 1)), F)
 PDMat(F::Cholesky) = F
 PDMat(A::AbstractMatrix) = A
 MvNormal(μ::AbstractVector, σ::Real) = MvNormal(μ, diagm(fill(float(σ)^2, length(μ))))
+# (independent normals with their means on the GPU)
+struct _MvNormalGPU <: ContinuousMultivariateDistribution
+    μ::GPUVector
+    σ::Float64
+end
+MvNormal(μ::GPUVector, σ::Real) = _MvNormalGPU(μ, σ)
+MvNormal(μ::GPUVector, J::UniformScaling) = _MvNormalGPU(μ, sqrt(J.λ))
+Base.length(d::_MvNormalGPU) = length(d.μ)
+function logpdf(d::_MvNormalGPU, y::AbstractVector)
+    length(y) == length(d.μ) || throw(DimensionMismatch("logpdf: the distribution and the value have different lengths"))
+    r = y .- d.μ
+    return -dot(r, r) / (2 * d.σ^2) - length(y) * (log(d.σ) + _log2π / 2)
+end
 MvNormal(μ::AbstractVector, J::UniformScaling) = MvNormal(μ, diagm(fill(float(J.λ), length(μ))))
 function Base.show(io::IO, d::MvNormal)
     print(io, "FullNormal(\ndim: ", length(d.μ), "\nμ: ")

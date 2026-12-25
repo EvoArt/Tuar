@@ -1,0 +1,45 @@
+# `brm(...; gpu = true)`: the likelihood of each family on the GPU, with its gradient, against the
+# CPU's. (With the CPU standing in for a GPU this only checks the plumbing.)
+using Random
+rng = Xoshiro(8)
+n = 700
+d = DataFrame(x = randn(rng, n), z = randn(rng, n), g = [1 + 3i % 7 for i in 1:n], h = [1 + i % 11 for i in 1:n], w = 0.5 .+ rand(rng, n))
+e = 0.3 .+ 0.5 .* d.x
+d.real = e .+ randn(rng, n)
+d.positive = exp.(e .+ 0.4 .* randn(rng, n))
+d.unit = 0.02 .+ 0.96 .* rand(rng, n)
+d.binary = Int.(rand(rng, n) .< logistic.(e))
+d.count = [rand(rng, Poisson(exp(v))) + (i % 50 == 0 ? 12 : 0) for (i, v) in enumerate(e)]
+d.size = fill(40, n)
+near(a, b) = all(abs.(a .- b) .<= 1e-9 .* max.(1, abs.(b)))
+function check(name, f, fam)
+    m = _brm_model(f, d, _brms_family(fam, nothing), nothing)
+    spec, gspec = _brm_spec(m), _brm_spec(m; gpu = true)
+    ok = true
+    for k in 1:3
+        th = 0.4 .* randn(rng, _brm_dims(spec)[1])
+        (v, g), (u, h) = _brm_grad(spec, th), _brm_grad(gspec, th)
+        ok = ok && near([u], [v]) && near(h, g)
+    end
+    println(rpad(name, 22), ok ? "ok" : "WRONG")
+end
+check("gaussian", @formula(real ~ x + z), gaussian())
+check("student", @formula(real ~ x + z), student())
+check("lognormal", @formula(positive ~ x), lognormal())
+check("bernoulli", @formula(binary ~ x + z), bernoulli())
+check("bernoulli, probit", @formula(binary ~ x + z), bernoulli(link = :probit))
+check("binomial", @formula(count | trials(size) ~ x), Binomial())
+check("poisson", @formula(count ~ x + z), poisson())
+check("negative binomial", @formula(count ~ x + z), negbinomial())
+check("gamma", @formula(positive ~ x), Gamma())
+check("exponential", @formula(positive ~ x), Exponential())
+check("beta", @formula(unit ~ x), Beta())
+check("weibull", @formula(positive ~ x), weibull())
+check("intercept only", @formula(real ~ 1), gaussian())
+check("groups", @formula(count ~ x + (1 | g)), poisson())
+check("groups, slopes", @formula(real ~ x + (1 + x | g) + (1 | h)), gaussian())
+check("groups, weights", @formula(real | weights(w) ~ x + (1 + x || g)), gaussian())
+
+a, b = [brm(@formula(count ~ x + (1 | g)), d, poisson(); chains = 2, iter = 300, seed = 1, gpu = g) for g in (false, true)]
+ma, mb = [vec(sum(f.draws; dims = 1)) ./ size(f.draws, 1) for f in (a, b)]
+println("a fit ", maximum(abs.(ma .- mb)) < 0.1 ? "ok" : "WRONG $ma $mb")

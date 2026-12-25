@@ -28,6 +28,9 @@ pub fn broadcast(it: &mut Interp, f: &Value, op: Option<BinOp>, args: Vec<Value>
 }
 
 pub fn broadcast_kw(it: &mut Interp, f: &Value, op: Option<BinOp>, mut args: Vec<Value>, kw: &[(Sym, Value)]) -> R {
+    if crate::gpu::any(&args) {
+        return crate::gpu::broadcast(it, f, op, args, kw);
+    }
     // fixed-size arrays: the result is one when every array argument is (Julia gives a
     // `SizedVector` for `SVector .+ Vector`; Tuar an ordinary vector)
     if args.iter().any(|a| matches!(a, Value::SArr(_))) {

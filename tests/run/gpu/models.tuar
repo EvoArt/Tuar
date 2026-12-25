@@ -1,0 +1,80 @@
+# Models with their data on the GPU give what they give in ordinary memory. (Needs the JIT.)
+using Random, LinearAlgebra
+near(a, b, tol) = all(abs.(a .- b) .<= tol .* max.(1, abs.(b)))
+rng = Xoshiro(4)
+n = 40
+X = randn(rng, n, 2)
+Xg = gpu(X)
+
+# each density, with parameters that change by row and then with constant ones: value and gradient
+# against `logpdf`
+u, c = rand(rng, n), Float64.(rand(rng, 0:6, n))
+z = Float64.(rand(rng, n) .< 0.4)
+z[1], z[2] = 0.0, 1.0
+t0 = [0.3, -0.4]
+function density(name, y, cpu_lp, gpu_lp)
+    yg = gpu(y)
+    ok = true
+    for (A, B) in ((X, Xg), (zeros(n, 2), gpu(zeros(n, 2))))
+        v, g = value_and_gradient(t -> cpu_lp(y, A * t, exp(t[1]), exp(t[2])), t0)
+        w, h = value_and_gradient(t -> gpu_lp(yg, B * t, exp(t[1]), exp(t[2])), t0)
+        ok = ok && near([w], [v], 1e-9) && near(h, g, 1e-8)
+        ok || println(v, " ", w, " ", g, " ", h)
+    end
+    println(rpad(name, 18), ok ? "ok" : "WRONG")
+end
+density("Normal", c, (y, e, a, b) -> sum(logpdf.(Normal.(e, a), y)), (y, e, a, b) -> _glp_Normal(y, e, a))
+density("LogNormal", u, (y, e, a, b) -> sum(logpdf.(LogNormal.(e, a), y)), (y, e, a, b) -> _glp_LogNormal(y, e, a))
+density("LocationScale", c, (y, e, a, b) -> sum(logpdf.(LocationScale.(e, a, 3b), y)), (y, e, a, b) -> _glp_LocationScale(y, e, a, 3b))
+density("TDist", c, (y, e, a, b) -> sum(logpdf.(TDist.(exp.(e)), y)), (y, e, a, b) -> _glp_TDist(y, exp.(e)))
+density("Cauchy", c, (y, e, a, b) -> sum(logpdf.(Cauchy.(e, a), y)), (y, e, a, b) -> _glp_Cauchy(y, e, a))
+density("Laplace", c .+ 0.1, (y, e, a, b) -> sum(logpdf.(Laplace.(e, a), y)), (y, e, a, b) -> _glp_Laplace(y, e, a))
+density("Logistic", c .+ 0.1, (y, e, a, b) -> sum(logpdf.(Logistic.(e, a), y)), (y, e, a, b) -> _glp_Logistic(y, e, a))
+density("Exponential", c, (y, e, a, b) -> sum(logpdf.(Exponential.(exp.(e)), y)), (y, e, a, b) -> _glp_Exponential(y, exp.(e)))
+density("Gamma", u, (y, e, a, b) -> sum(logpdf.(Gamma.(a, exp.(e)), y)), (y, e, a, b) -> _glp_Gamma(y, a, exp.(e)))
+density("InverseGamma", u, (y, e, a, b) -> sum(logpdf.(InverseGamma.(a, exp.(e)), y)), (y, e, a, b) -> _glp_InverseGamma(y, a, exp.(e)))
+density("Weibull", u, (y, e, a, b) -> sum(logpdf.(Weibull.(a, exp.(e)), y)), (y, e, a, b) -> _glp_Weibull(y, a, exp.(e)))
+density("Beta", u, (y, e, a, b) -> sum(logpdf.(Beta.(a, exp.(e)), y)), (y, e, a, b) -> _glp_Beta(y, a, exp.(e)))
+density("Bernoulli", z, (y, e, a, b) -> sum(logpdf.(Bernoulli.(logistic.(e)), y)), (y, e, a, b) -> _glp_Bernoulli(y, logistic.(e)))
+density("BernoulliLogit", z, (y, e, a, b) -> sum(logpdf.(BernoulliLogit.(e), y)), (y, e, a, b) -> _glp_BernoulliLogit(y, e))
+density("Binomial", c, (y, e, a, b) -> sum(logpdf.(Binomial.(9, logistic.(e)), y)), (y, e, a, b) -> _glp_Binomial(y, 9, logistic.(e)))
+density("BinomialLogit", c, (y, e, a, b) -> sum(logpdf.(BinomialLogit.(9, e), y)), (y, e, a, b) -> _glp_BinomialLogit(y, 9, e))
+density("Poisson", c, (y, e, a, b) -> sum(logpdf.(Poisson.(exp.(e)), y)), (y, e, a, b) -> _glp_Poisson(y, exp.(e)))
+density("NegativeBinomial", c, (y, e, a, b) -> sum(logpdf.(NegativeBinomial.(a, logistic.(e)), y)), (y, e, a, b) -> _glp_NegativeBinomial(y, a, logistic.(e)))
+println("outside the support ", _glp_Poisson(gpu([-1.0]), 1.0), " ", _glp_Bernoulli(gpu([0.5]), 0.3), " ", _glp_Gamma(gpu([-1.0]), 1.0, 1.0))
+
+# models: the same draws (whatever the order of the sums, to a few digits this early)
+g = [1 + i % 4 for i in 1:n]
+y = X * [0.5, -1.0] .+ 0.3 .* randn(rng, n)
+k = rand.(rng, Poisson.(exp.(0.4 .* X[:, 1])))
+@model function normal(X, y)
+    s ~ Exponential(1)
+    b ~ filldist(Normal(0, 1), size(X, 2))
+    y .~ Normal.(X * b, s)
+end
+@model function mvnormal(X, y)
+    s ~ Exponential(1)
+    b ~ filldist(Normal(0, 1), size(X, 2))
+    y ~ MvNormal(X * b, s)
+end
+@model function groups(X, k, g)
+    sa ~ Exponential(1)
+    a ~ filldist(Normal(0, 1), 4)
+    b ~ filldist(Normal(0, 1), size(X, 2))
+    k .~ Poisson.(exp.(X * b .+ (sa .* a)[g]))
+end
+@model function terms(z, X)
+    b ~ filldist(Normal(0, 1), size(X, 2))
+    e = X * b
+    @addlogprob! sum(z .* e .- log1pexp.(e))
+end
+@model function process(X, y)
+    l ~ LogNormal(0, 1)
+    s ~ Exponential(1)
+    noise ~ Exponential(1)
+    y ~ GP(X; lengthscale = l, sd = s, noise = noise)
+end
+for (name, m, v, data) in (("normal", normal, :s, (X, y)), ("mvnormal", mvnormal, :s, (X, y)), ("group effects", groups, :sa, (X, k, g)), ("addlogprob!", terms, :b, (z, X)), ("process", process, :l, (X, y)))
+    p, q = [sample(Xoshiro(3), m(d...), NUTS(), 5; warmup = 5, progress = false) for d in (data, gpu.(data))]
+    println(rpad(name, 18), near(vec(reduce(vcat, p[v])), vec(reduce(vcat, q[v])), 1e-5) ? "ok" : "WRONG $(vec(reduce(vcat, p[v]))) $(vec(reduce(vcat, q[v])))")
+end

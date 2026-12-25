@@ -616,12 +616,38 @@ function _ppl_obs_vec(y, kind, d, n, c::_PPLGen, base = nothing)
     if kind == :fill && !own
         t = _ppl_addc(c, Expr(:call, :_ppl_fobs, di, nt, yt))
         t == :nothing && return :nothing
+        t = Expr(:if, Expr(:call, :_ongpu, yt), _ppl_addc(c, _ppl_gpudensity(yt, d)), t)
         return Expr(:block, pre.stmts..., t)
     end
     own && push!(stmts, Expr(:call, :_ppl_checklen, _ppl_fixsym(c.fam), Expr(:call, :length, yt)))
     body = own ? _ppl_addc(c, term, (i,)) : _ppl_addc(c, term)
     body == :nothing && return :nothing
-    return Expr(:block, stmts..., Expr(:for, Expr(:(=), i, Expr(:call, :eachindex, yt)), body))
+    loop = Expr(:for, Expr(:(=), i, Expr(:call, :eachindex, yt)), body)
+    own || (loop = Expr(:if, Expr(:call, :_ongpu, yt), _ppl_addc(c, _ppl_gpudensity(yt, d)), loop))
+    return Expr(:block, stmts..., loop)
+end
+
+# The log density of `y`, an array on the GPU, under `D(args...)` or `D.(args...)`: a whole-array
+# function (gpu.tuar).
+const _PPL_GPU = [:Normal, :LogNormal, :LocationScale, :TDist, :Cauchy, :Laplace, :Logistic, :Exponential, :Gamma, :InverseGamma, :Weibull, :Beta,
+                  :Bernoulli, :BernoulliLogit, :Binomial, :BinomialLogit, :Poisson, :NegativeBinomial]
+function _ppl_gpudensity(y, d)
+    D, args = _ppl_distcall(d)
+    if D == :LocationScale && length(args) == 3
+        T, ν = _ppl_distcall(args[3])
+        T == :TDist && length(ν) == 1 && (args = Any[args[1], args[2], ν[1]])
+    end
+    D in _PPL_GPU || return Expr(:call, :_glp_none)
+    return Expr(:call, Symbol("_glp_", D), y, args...)
+end
+# `D(args...)` or `D.(args...)` as (D, args)
+function _ppl_distcall(d)
+    if d isa Expr && d.head == :. && length(d.args) == 2 && d.args[2] isa Expr && d.args[2].head == :tuple
+        return d.args[1], d.args[2].args
+    elseif d isa Expr && d.head == :call
+        return d.args[1], d.args[2:end]
+    end
+    return nothing, Any[]
 end
 
 # Does the broadcast `e` read `z` element by element (as `_ppl_elementwise` takes it apart)?
@@ -1277,7 +1303,7 @@ abstract type _PPLFunction <: ContinuousMultivariateDistribution end
 _ppl_isfunction(d) = d isa Expr && d.head == :call && d.args[1] in (:GP, :BART)
 _ppl_hasfunction(e) = e isa Expr && (_ppl_isfunction(e) || any(_ppl_hasfunction, e.args))
 # their settings, with defaults, by position (the AD does not take keyword arguments)
-const _PPL_FUNCTIONS = (GP = (:GPPrior, (lengthscale = nothing, sd = 1.0, noise = 0.0, mean = 0.0, kernel = QuoteNode(:matern52))),
+const _PPL_FUNCTIONS = (GP = (:_gp_prior, (lengthscale = nothing, sd = 1.0, noise = 0.0, mean = 0.0, kernel = QuoteNode(:matern52))),
                         BART = (:BARTPrior, (mean = 0.0, sd = 1.0, trees = 50, alpha = 0.95, beta = 2.0, min_leaf = 5, bins = 100)))
 function _ppl_function(d)
     _ppl_isfunction(d) || return d

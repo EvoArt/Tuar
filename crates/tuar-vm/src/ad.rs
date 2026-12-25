@@ -43,6 +43,7 @@ pub fn register(it: &mut Interp) {
         it.def_builtin(name, *f);
     }
     crate::adlinalg::register(it);
+    crate::gpu::register(it);
 }
 
 /// The method `f(args...)` runs, and the arguments its derivative code takes after `x` and the

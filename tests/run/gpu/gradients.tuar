@@ -1,0 +1,58 @@
+# Gradients through arrays on the GPU agree with those on the CPU. (Needs the JIT.)
+using Random, LinearAlgebra
+near(a, b) = size(a) == size(b) && all(abs.(vec(collect(a)) .- vec(collect(b))) .<= 1e-8 .* max.(1, abs.(vec(collect(b)))))
+# f(x, data...) with the data on the CPU, then on the GPU
+function check(name, f, x, data...; on_cpu = f)
+    v, g = value_and_gradient(on_cpu, x, data...)
+    w, h = value_and_gradient(f, x, map(d -> d isa AbstractArray ? gpu(d) : d, data)...)
+    println(rpad(name, 26), abs(v - w) <= 1e-8 * max(1, abs(v)) && near(h, g) ? "ok" : "WRONG\n $v $w\n $g\n $h", " ", typeof(h))
+end
+rng = Xoshiro(2)
+n, p = 400, 5
+X = randn(rng, n, p)
+b = randn(rng, p)
+y = Float64.(rand(rng, n) .< logistic.(X * b))
+g = [1 + (3i) % 7 for i in 1:n]
+z = randn(rng, n)
+
+check("logistic regression", (b, X, y) -> (e = X * b; sum(y .* e .- log1pexp.(e)) - sum(abs2, b) / 2), b, X, y)
+check("normal, unknown sd", (t, X, y) -> (r = (y .- X * t[1:5]) ./ exp(t[6]); -sum(abs2, r) / 2 - length(y) * t[6]), [b; 0.3], X, z)
+check("poisson, with groups", (t, X, y, g) -> (e = X * t[1:5] .+ t[6:12][g]; sum(y .* e .- exp.(e)) - sum(abs2, t) / 2), 0.1 .* randn(rng, 12), X, y, g)
+check("a function under a dot", (b, X, y) -> sum(((e, y) -> y * e - log1pexp(e)).(X * b, y)), b, X, y)
+check("ifelse", (b, X, y) -> (e = X * b; sum(ifelse.(e .> 0, e .^ 2, sin.(e)))), b, X, y)
+check("two layers", (w, X, y) -> (W = reshape(w[1:15], 5, 3); h = tanh.(X * W .+ w[16:18]'); e = h * w[19:21]; sum(y .* e .- log1pexp.(e))), randn(rng, 21), X, y)
+check("X' * X", (b, X, y) -> (A = X' * (X .* b[1]); sum(abs2, A * b)), b, X, y)
+check("transposed products", (b, X, y) -> sum(abs2, X' * (y .- X * b)), b, X, y)
+check("maximum in a sum", (b, X, y) -> sum(max.(X * b, y)), b, X, y)
+check("relu matrix", (w, X, y) -> (H = X * reshape(w[1:10], 5, 2); sum(ifelse.(H .> 0, H, 0.1 .* H) * w[11:12] .* y)), randn(rng, 12), X, y;
+    on_cpu = (w, X, y) -> (H = X * reshape(w[1:10], 5, 2); sum((0.55 .* H .+ 0.45 .* abs.(H)) * w[11:12] .* y)))
+check("clamp, xlogy, atan", (b, X, y) -> (e = X * b; sum(clamp.(e, -0.5, 0.7)) + sum(xlogy.(y, logistic.(e))) + sum(atan.(e, 2 .+ y)) + sum(hypot.(e, y .+ 1)) + sum(muladd.(e, y, e))), b, X, y)
+check("a closure under a dot", (b, X, y) -> (s = exp(b[1]); sum((e -> s * e^2 + b[2]).(X * b))), b, X, y)
+check("sum of a function", (b, X, y) -> (s = exp(b[1]); r = y .- X * b; sum(r -> log1p(r^2 / s), r)), b, X, y)
+check("arguments not used", (b, X, y) -> sum((e -> 2.0).(X * b)) * b[1] + sum(((e, y) -> e^2).(b, X')), b, X, y;
+    on_cpu = (b, X, y) -> 2.0 * length(y) * b[1] + size(X, 1) * sum(abs2, b))
+check("to and fro", (b, X, y) -> (c = gpu(b .^ 2); r = cpu(X * c); sum(r .* sin.(r)) + sum(cpu(y)[1:3]) + dot(c, c)), b, X, y;
+    on_cpu = (b, X, y) -> (c = b .^ 2; r = X * c; sum(r .* sin.(r)) + sum(y[1:3]) + dot(c, c)))
+check("means", (b, X, y) -> sum(abs2, X .* b') + mean(X * b), b, X, y)
+
+# what cannot be done says so
+for f in ((b, X) -> (w = [1.0, 2.0]; sum((e -> sum(w .* e)).(X * b))), (b, X) -> sum((e -> e > 0 ? e : 0.0).(X * b)), (b, X) -> (s = 0.0; for e in X * b; s += e; end; s))
+    try
+        println(value_and_gradient(f, b, gpu(X)))
+    catch e
+        println(sprint(showerror, e))
+    end
+end
+
+# a Gaussian process: its covariance, Cholesky factor and solve on the GPU
+Z = randn(rng, 60, 2)
+f = sin.(Z[:, 1])
+function process(t, Z, f, kind)
+    n = length(f)
+    L = _cholL(exp(2 * t[3]) .* _kern(Z, Z, exp.(t[1:2]), kind) .+ diagm(fill(exp(2 * t[4]), n)))
+    z = _lsolve(L, f)
+    return -dot(z, z) / 2 - sum(log.(diag(L)))
+end
+for kind in 0:3
+    check("process, kernel $kind", (t, Z, f) -> process(t, Z, f, kind), [0.1, 0.3, 0.2, -1.0], Z, f)
+end

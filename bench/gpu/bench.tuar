@@ -1,0 +1,98 @@
+# The same work in ordinary memory and on the GPU: `tuar bench.tuar`. Prints task, size, CPU ms, GPU
+# ms and the ratio. The fastest of several runs, after one that compiles; the results of the two are
+# compared as well.
+using Random, LinearAlgebra
+rng = Xoshiro(1)
+function best(f, reps)
+    f()
+    t = Inf
+    for _ in 1:reps
+        t0 = time_ns()
+        f()
+        t = min(t, (time_ns() - t0) / 1e6)
+    end
+    t
+end
+close(a, b) = maximum(abs.(collect(a) .- collect(b))) <= 1e-6 * (1 + maximum(abs.(collect(b))))
+function row(task, size, f, g; reps = 5)
+    a, b = f(), g()
+    ok = all(close(x, y) for (x, y) in zip(b, a))
+    c, d = best(f, reps), best(g, reps)
+    println(join([task, size, round(c; sigdigits = 3), round(d; sigdigits = 3), round(c / d; sigdigits = 3), ok ? "same" : "DIFFERENT"], ","))
+end
+println("task,size,cpu_ms,gpu_ms,ratio,results")
+
+for n in (500, 2000)
+    A = randn(rng, n, n)
+    G = gpu(A)
+    row("matrix product", n, () -> (sum(A * A),), () -> (sum(G * G),); reps = 3)
+end
+
+# the gradient of a logistic regression written with whole arrays
+loglik(b, X, y) = (e = X * b; sum(y .* e .- log1pexp.(e)) - sum(abs2, b) / 2)
+for n in (1_000, 10_000, 100_000, 1_000_000)
+    X = randn(rng, n, 10)
+    b = randn(rng, 10) ./ 3
+    y = Float64.(rand(rng, n) .< logistic.(X * b))
+    Xg, yg = gpu(X), gpu(y)
+    row("logistic gradient", n, () -> value_and_gradient(loglik, b, X, y), () -> value_and_gradient(loglik, b, Xg, yg))
+end
+
+# `brm`: a gradient of its Poisson model with two group terms
+for n in (1_000, 10_000, 100_000, 1_000_000)
+    d = DataFrame(x = randn(rng, n), z = randn(rng, n), g = rand(rng, 1:50, n), h = rand(rng, 1:200, n))
+    d.y = [rand(rng, Poisson(exp(0.3 + 0.2v))) for v in d.x]
+    m = _brm_model(@formula(y ~ x + z + (1 + x | g) + (1 | h)), d, poisson(), nothing)
+    s, t = _brm_spec(m), _brm_spec(m; gpu = true)
+    th = 0.2 .* randn(rng, _brm_dims(s)[1])
+    a, b = _brm_grad(s, th), _brm_grad(t, th)
+    reps = max(3, 200_000 ÷ n)
+    c, e = _brm_grad_ns(s, reps)[1] / 1e6, _brm_grad_ns(t, max(reps, 20))[1] / 1e6
+    println(join(["brm gradient", n, round(c; sigdigits = 3), round(e; sigdigits = 3), round(c / e; sigdigits = 3), close(a[2], b[2]) ? "same" : "DIFFERENT"], ","))
+end
+
+# a Gaussian process's marginal likelihood and gradient
+function process(t, Z, f)
+    n = length(f)
+    L = _cholL(exp(2 * t[3]) .* _kern(Z, Z, exp.(t[1:2]), 1) .+ diagm(fill(exp(2 * t[4]), n)))
+    z = _lsolve(L, f)
+    return -dot(z, z) / 2 - sum(log.(diag(L)))
+end
+for n in (500, 2000)
+    Z = randn(rng, n, 2)
+    f = sin.(Z[:, 1]) .+ 0.1 .* randn(rng, n)
+    Zg, fg = gpu(Z), gpu(f)
+    t = [0.1, 0.3, 0.2, -1.0]
+    row("GP gradient", n, () -> value_and_gradient(process, t, Z, f), () -> value_and_gradient(process, t, Zg, fg); reps = 2)
+end
+
+# a network with one hidden layer of 64
+function net(w, X, y)
+    W = reshape(w[1:1280], 20, 64)
+    h = tanh.(X * W .+ w[1281:1344]')
+    e = h * w[1345:1408]
+    return sum(y .* e .- log1pexp.(e))
+end
+for n in (1_000, 100_000)
+    X = randn(rng, n, 20)
+    y = Float64.(X[:, 1] .> 0)
+    w = 0.1 .* randn(rng, 1408)
+    Xg, yg = gpu(X), gpu(y)
+    row("network gradient", n, () -> value_and_gradient(net, w, X, y), () -> value_and_gradient(net, w, Xg, yg); reps = 3)
+end
+
+# a whole fit: NUTS on a model with its data in either
+@model function logit(X, y)
+    b ~ filldist(Normal(0, 1), size(X, 2))
+    y .~ BernoulliLogit.(X * b)
+end
+let n = 50_000
+    X = randn(rng, n, 10)
+    y = Float64.(rand(rng, n) .< logistic.(X * (randn(rng, 10) ./ 3)))
+    fit(X, y) = sample(Xoshiro(1), logit(X, y), NUTS(), 100; warmup = 100, progress = false)
+    fit(X[1:100, :], y[1:100]), fit(gpu(X[1:100, :]), gpu(y[1:100]))
+    t0 = time_ns(); a = fit(X, y); t1 = time_ns(); b = fit(gpu(X), gpu(y)); t2 = time_ns()
+    ma, mb = [vec(sum(reduce(hcat, c[:b]); dims = 1)) for c in (a, b)]
+    c, d = (t1 - t0) / 1e6, (t2 - t1) / 1e6
+    println(join(["model fit (200 draws)", n, round(c; sigdigits = 3), round(d; sigdigits = 3), round(c / d; sigdigits = 3), "-"], ","))
+end

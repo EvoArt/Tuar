@@ -19,6 +19,7 @@
 pub mod density;
 pub mod diag;
 pub mod family;
+pub mod gpu;
 pub mod nuts;
 pub mod prior;
 
@@ -47,6 +48,7 @@ pub(crate) fn floats(it: &Interp, v: &Value, what: &str) -> Result<(Vec<f64>, Ve
             ArrData::I64(d) => Ok((d.iter().map(|&x| x as f64).collect(), a.dims.clone())),
             ArrData::Bool(d) => Ok((d.iter().map(|&x| x as u8 as f64).collect(), a.dims.clone())),
             ArrData::Any(d) => Ok((d.iter().map(|x| x.as_f64().unwrap_or(f64::NAN)).collect(), a.dims.clone())),
+            ArrData::Gpu(_) => unreachable!("an array on the GPU"),
         },
         _ => Err(it.err(format!("_brm: `{what}` must be an array"))),
     }
@@ -179,6 +181,7 @@ fn model_from(it: &Interp, spec: &Value) -> Result<Model, Ctrl> {
         groups,
         aux_priors: priors(it, spec, "aux_priors", fam.naux())?,
         prior_only: boolean(it, spec, "prior_only")?,
+        gpu: field(it, spec, "gpu").is_ok_and(|v| matches!(v, Value::Bool(true))),
         b0: 0,
         aux0: 0,
         dim: 0,
@@ -206,7 +209,7 @@ struct ChainResult {
 
 fn run_chain(m: &Model, c: usize, seed: i64, init_r: f64, s: &nuts::Settings) -> Result<ChainResult, String> {
     let mut rng = Xoshiro::from_seed(seed.wrapping_mul(1_000_003).wrapping_add(c as i64));
-    let mut ws = m.work();
+    let mut ws = m.work_dev()?;
     let mut g = vec![0.0; m.dim];
     // Stan's initialisation: uniform(-2, 2) on the unconstrained scale, retried until finite
     let mut x0 = vec![0.0; m.dim];
@@ -221,11 +224,18 @@ fn run_chain(m: &Model, c: usize, seed: i64, init_r: f64, s: &nuts::Settings) ->
             break;
         }
     }
+    let failed = |ws: &density::Work| ws.dev.as_ref().and_then(|d| d.failed.clone());
+    if let Some(e) = failed(&ws) {
+        return Err(e);
+    }
     if !ok {
         return Err("could not find initial values with a finite log density in 100 attempts".into());
     }
     let mut f = |x: &[f64], g: &mut [f64]| m.logdensity_grad(&mut ws, x, g);
     let out = nuts::chain(&mut f, &x0, &mut rng, s)?;
+    if let Some(e) = failed(&ws) {
+        return Err(e);
+    }
     let p = m.n_constrained();
     let mut ws = m.work();
     let mut constrained = Vec::with_capacity(p * s.nkeep);
@@ -529,7 +539,7 @@ fn b_brm_grad_ns(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     let reps = a.get(1).and_then(|v| v.as_f64()).unwrap_or(1000.0) as usize;
     let mut rng = Xoshiro::from_seed(1);
     let th: Vec<f64> = (0..m.dim).map(|_| rng.next_f64() - 0.5).collect();
-    let mut ws = m.work();
+    let mut ws = m.work_dev().map_err(|e| it.err(e))?;
     let mut g = vec![0.0; m.dim];
     let mut best = f64::INFINITY;
     let mut sink = 0.0;
@@ -542,6 +552,22 @@ fn b_brm_grad_ns(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
     }
     std::hint::black_box(sink);
     Ok(Value::tuple(vec![Value::Float(best), Value::Int(m.dim as i64)]))
+}
+
+/// `_brm_grad(spec, θ)`: the log density and its gradient, for tests.
+fn b_brm_grad(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
+    let m = model_from(it, &a[0])?;
+    let (th, _) = floats(it, a.get(1).unwrap_or(&Value::Nothing), "θ")?;
+    if th.len() != m.dim {
+        return Err(it.err(format!("_brm_grad: θ must have {} elements", m.dim)));
+    }
+    let mut ws = m.work_dev().map_err(|e| it.err(e))?;
+    let mut g = vec![0.0; m.dim];
+    let lp = m.logdensity_grad(&mut ws, &th, &mut g);
+    if let Some(e) = ws.dev.and_then(|d| d.failed) {
+        return Err(it.err(e));
+    }
+    Ok(Value::tuple(vec![Value::Float(lp), Value::arr(Array::vec_f64(g))]))
 }
 
 /// `_brm_simd(on::Bool)`: use the AVX2/FMA copy of the gradient when the CPU has it (default), or
@@ -589,6 +615,7 @@ pub fn register(it: &mut Interp) {
         ("_ess_tail", b_ess_tail),
         ("_cpu_threads", b_cpu_threads),
         ("_brm_grad_ns", b_brm_grad_ns),
+        ("_brm_grad", b_brm_grad),
         ("_brm_simd", b_brm_simd),
     ];
     for (name, f) in table {

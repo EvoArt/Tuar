@@ -505,14 +505,14 @@ end
 # The model as the compiled sampler takes it (crates/tuar-vm/src/bayes/mod.rs `model_from`).
 function _brm_spec(m::_BrmModel; X = m.X, y = m.y, trials = m.trials, weights = m.weights, groups = nothing,
                    chains = 1, iter = 0, warmup = 0, thin = 1, seed = 0, delta = 0.8, max_depth = 10, dense = false,
-                   cores = 1, init = 2.0, prior_only = false)
+                   cores = 1, init = 2.0, prior_only = false, gpu = false)
     gs = groups === nothing ? [(idx = g.idx, nlev = length(g.levels), Z = g.Z, correlated = g.correlated,
                                 sd_priors = g.sd_priors, lkj = g.lkj) for g in m.groups] : groups
     return (family = m.family.name, link = m.family.link, y = y, trials = trials, weights = weights, offset = Float64[],
             intercept = m.intercept, int_prior = m.int_prior, X = X, means = m.means, b_priors = m.b_priors,
             groups = gs, aux_priors = m.aux_priors, prior_only = prior_only, chains = chains, iter = iter,
             warmup = warmup, thin = thin, seed = seed, delta = delta, max_depth = max_depth, dense = dense,
-            cores = cores, init = init)
+            cores = cores, init = init, gpu = gpu)
 end
 
 # names of the reported parameters, in the order the sampler returns them
@@ -575,10 +575,13 @@ brms's; set them with `prior = [prior("normal(0, 1)"; class = :b), ...]` or a Na
 Sampling: `chains`, `iter` (per chain, warm-up included), `warmup`, `thin`, `seed`, `delta`
 (brms's adapt_delta), `max_depth` (max_treedepth), `metric = :diag` or `:dense`, `init` (radius
 of the uniform initial values), `cores` (chains run in parallel; default: all of them).
+
+`gpu = true` computes the likelihood on the GPU, one chain after another. It pays off with many
+observations (some tens of thousands); with few, sending the parameters takes longer than the sums.
 """
 function brm(f::FormulaTerm, data, fam = nothing, link = nothing; family = nothing, prior = nothing, chains::Int = 4,
              iter::Int = 2000, warmup::Int = iter ÷ 2, thin::Int = 1, seed = nothing, delta = 0.8, max_depth::Int = 10,
-             metric = :diag, init = 2.0, cores = nothing, threads::Bool = true, sample_prior = :no)
+             metric = :diag, init = 2.0, cores = nothing, threads::Bool = true, sample_prior = :no, gpu::Bool = false)
     t0 = time()
     (data isa DataFrame || data isa NamedTuple) || throw(ArgumentError("brm: data must be a DataFrame or a named tuple of columns. Got $(typeof(data)). Load CSV files with CSV.read(path, DataFrame)."))
     df = data isa DataFrame ? data : DataFrame(; data...)
@@ -594,10 +597,10 @@ function brm(f::FormulaTerm, data, fam = nothing, link = nothing; family = nothi
     metric in (:diag, :dense) || throw(ArgumentError("brm: `metric` must be :diag or :dense, got $(repr(metric))."))
     m = _brm_model(f, df, fm, prior)
     sd = seed === nothing ? rand(1:(2^31)) : Int(seed)
-    nc = cores === nothing ? (threads ? min(chains, _cpu_threads()) : 1) : Int(cores)
+    nc = gpu ? 1 : cores === nothing ? (threads ? min(chains, _cpu_threads()) : 1) : Int(cores)
     spec = _brm_spec(m; chains = chains, iter = nk, warmup = warmup, thin = thin, seed = sd, delta = Float64(delta),
                      max_depth = max_depth, dense = metric === :dense, cores = nc, init = Float64(init),
-                     prior_only = Symbol(sample_prior) === :only)
+                     prior_only = Symbol(sample_prior) === :only, gpu = gpu)
     r = _brm_sample(spec)
     return BrmsFit(m, _brm_names(m), r.draws, r.udraws, r.stats, chains, iter, warmup, thin, r.times, sd, Float64(delta),
                    max_depth, metric, time() - t0, length(m.y))

@@ -228,7 +228,11 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
             }
         }
         let t = t?;
-        if ad_defs(it, &mut f, Some(&t))? || ad_ops(it, &mut f, &t)? {
+        if ad_defs(it, &mut f, Some(&t))? || ad_ops(it, jit, &mut f, &t)? {
+            continue;
+        }
+        if expand_broadcasts(it, &mut f, &t, true) {
+            f.compute_rpo();
             continue;
         }
         // direct calls of functions and closures, known values, unreachable code
@@ -268,7 +272,7 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
                 }
             }
         }
-        if calls.is_empty() && (expand_gathers(it, &mut f, &t) || expand_broadcasts(it, &mut f, &t)) {
+        if calls.is_empty() && (expand_gathers(it, &mut f, &t) || expand_broadcasts(it, &mut f, &t, false)) {
             f.compute_rpo();
             continue;
         }
@@ -375,6 +379,100 @@ pub fn flatten(jit: &mut Jit, it: &Interp, lam: &Lambda, closure: bool, kinds: &
         }
         f.compute_rpo();
     }
+}
+
+/// The kind of an element of an array, here or on the GPU; other kinds as they are.
+fn elt_of(k: Kind) -> Kind {
+    let k = k.as_cpu();
+    infer::elt_kind(k).unwrap_or(k)
+}
+
+/// The body of the function `g`, for a dotted call of it over arrays on the GPU: each operation
+/// becomes the dotted one, written to `out`, except those that do not depend on the elements.
+/// `arrays`: which arguments are dotted over (others are numbers, or captured values);
+/// `kinds`: of the elements and those values. Returns the operation giving the result.
+#[allow(clippy::too_many_arguments)]
+fn lifted(it: &Interp, jit: &mut Jit, f: &mut Func, g: &Rc<Lambda>, args: &[V], arrays: &[bool], kinds: &[Kind], line: u32, out: &mut Vec<Inst>) -> IResult<Op> {
+    let b = build::build_for(it, g, false, true, kinds).map_err(|e| infer::Bail(format!("{}: {}", g.name, e.0).into()))?;
+    let what = |w: &str| bail(format!("{} is called with a dot on arrays on the GPU, and {w}", g.name));
+    let ret = match (&b.rpo[..], b.term(0)) {
+        ([0], Term::Ret(r, _)) => *r,
+        _ => return what("has a branch or a loop: use `ifelse(condition, x, y)`"),
+    };
+    let ps = &b.blocks[0].params;
+    if ps.len() != args.len() {
+        return what("has optional or captured arguments that are not supported there");
+    }
+    let t = infer::infer(it, jit, &b, kinds)?;
+    let mut of: HashMap<V, V> = ps.iter().copied().zip(args.iter().copied()).collect();
+    // the dotted arguments each value depends on
+    let mut dep: HashMap<V, u64> = ps.iter().zip(arrays).enumerate().map(|(i, (p, a))| (*p, if *a { 1u64 << i.min(63) } else { 0 })).collect();
+    let dotted = |name: &str, op: Option<BinOp>, args: Vec<V>| match it.builtin_id(name) {
+        Some(g) => Ok(Op::Bcast { f: Value::Func(g), op, args }),
+        None => bail(format!("derivative code needs `{name}`, which is not defined")),
+    };
+    for i in &b.blocks[0].insts {
+        let xs = i.op.operands();
+        let on = xs.iter().fold(0, |m, x| m | dep[x]);
+        dep.insert(i.dst, on);
+        if on == 0 {
+            let mut op = i.op.clone();
+            op.map_operands(&mut |v| of[&v]);
+            match &mut op {
+                Op::NewVec { like, .. } => *like = of[like],
+                Op::Call { site, .. } | Op::CallVal { site, .. } | Op::BcastVal { site, .. } => {
+                    *site = f.ncalls;
+                    f.ncalls += 1;
+                }
+                Op::Bail(w) => return bail(w.to_string()),
+                _ => {}
+            }
+            let d = f.new_val(None);
+            out.push(Inst::new(d, op, line));
+            of.insert(i.dst, d);
+            continue;
+        }
+        // (an array among the operands would be dotted over as well)
+        if xs.iter().any(|x| !matches!(t.tys[*x as usize], Ty::K(Kind::Float | Kind::Int | Kind::Bool))) {
+            return what("combines an element with something that is not a number");
+        }
+        let to = |v: &V| of[v];
+        let op = match &i.op {
+            Op::Bin(o, x, y) => dotted(o.name(), Some(*o), vec![to(x), to(y)])?,
+            Op::Neg(x) => {
+                let d = f.new_val(None);
+                out.push(Inst::new(d, Op::Const(Lit::Int(-1)), line));
+                dotted("*", Some(BinOp::Mul), vec![d, to(x)])?
+            }
+            Op::Select(c, x, y) => dotted("ifelse", None, vec![to(c), to(x), to(y)])?,
+            Op::Not(x) => dotted("!", None, vec![to(x)])?,
+            Op::Call { f: h, args, inout: false, .. } => Op::Bcast { f: h.clone(), op: None, args: args.iter().map(to).collect() },
+            Op::TypeAssert(x, _) | Op::Cut(x) => {
+                of.insert(i.dst, to(x));
+                continue;
+            }
+            op => return what(&format!("uses {}, which has no GPU version", rev::op_desc(op))),
+        };
+        let d = f.new_val(None);
+        out.push(Inst::new(d, op, line));
+        of.insert(i.dst, d);
+    }
+    if !matches!(t.tys[ret as usize], Ty::K(Kind::Float | Kind::Int | Kind::Bool)) {
+        return what("does not give a number");
+    }
+    // the result has the shape of all the arguments, used or not
+    let mut r = of[&ret];
+    for (_, a) in args.iter().enumerate().filter(|(i, _)| arrays[*i] && dep[&ret] & (1u64 << (*i).min(63)) == 0) {
+        let c = f.new_val(None);
+        out.push(Inst::new(c, dotted("==", Some(BinOp::Eq), vec![*a, *a])?, line));
+        let d = f.new_val(None);
+        out.push(Inst::new(d, dotted("ifelse", None, vec![c, r, r])?, line));
+        r = d;
+    }
+    // (it may be an argument itself)
+    let zero = f.new_val(None);
+    out.push(Inst::new(zero, Op::Const(Lit::Int(0)), line));
+    dotted("+", Some(BinOp::Add), vec![r, zero])
 }
 
 /// Can the function return without running block `b`?
@@ -624,7 +722,7 @@ fn conversion(t: &Type, k: Kind) -> bool {
 /// known: Bools in arithmetic as 0 and 1, the negation of an array, a Bool vector as an index,
 /// operators that are methods of a struct (`μ + σ * TDist(ν)`, `A + λ * I`), and `push!` and
 /// `append!`, which become new vectors.
-fn ad_ops(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
+fn ad_ops(it: &Interp, jit: &mut Jit, f: &mut Func, t: &Typed) -> IResult<bool> {
     let kind = |v: V| match t.tys.get(v as usize) {
         Some(Ty::K(k)) => Some(*k),
         _ => None,
@@ -669,7 +767,59 @@ fn ad_ops(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
                 f.ncalls += 1;
                 Op::Call { f: g, name: Rc::from(name), args, site, inout: false }
             };
+            let on_gpu = |v: &V| kind(*v).is_some_and(|k| k.on_gpu());
             let op = match &inst.op {
+                // arrays on the GPU: whole-array operations, where ordinary ones become loops
+                Op::Call { f: g, name, args, inout: false, .. } if matches!(&**name, "sum" | "mean") && args.len() == 2 && on_gpu(&args[1]) => {
+                    let site = f.ncalls;
+                    f.ncalls += 1;
+                    let y = new(f, &mut out, Op::BcastVal { f: args[0], args: vec![args[1]], site });
+                    Some(call(f, g.clone(), name, vec![y]))
+                }
+                Op::Call { name, args, inout: false, .. } if &**name == "sum" && args.len() == 2 && matches!(kind(args[1]), Some(Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF)) => {
+                    Some(call(f, global("_ad_sum_of")?, "_ad_sum_of", args.clone()))
+                }
+                Op::Index(a, idx) if idx.len() == 1 && (on_gpu(a) || on_gpu(&idx[0])) => {
+                    let Some(g) = it.builtin_id("#getindex") else { return bail("indexing of an array on the GPU") };
+                    Some(call(f, Value::Func(g), "#getindex", vec![*a, idx[0]]))
+                }
+                Op::BcastVal { f: g, args, .. } if args.iter().any(on_gpu) && matches!(kind(*g), Some(Kind::Closure(_))) => {
+                    let (g, mut args) = (*g, args.clone());
+                    let gk = kind(g).unwrap();
+                    let Some(fv) = tuar_vm::tier::callable(gk) else { return bail("a dotted call of a value on the GPU") };
+                    let Some(mut elts) = args.iter().map(|a| kind(*a).map(elt_of)).collect::<Option<Vec<Kind>>>() else {
+                        out.push(inst);
+                        continue;
+                    };
+                    let mut arrays: Vec<bool> = args.iter().map(|a| is_arr(kind(*a))).collect();
+                    for (i, k) in gk.elts().unwrap().iter().enumerate() {
+                        args.push(new(f, &mut out, Op::Part(g, i as u32)));
+                        elts.push(*k);
+                        arrays.push(false);
+                    }
+                    match infer::resolve(it, &fv, &elts)? {
+                        Target::User { fid, m } => {
+                            let g = tuar_vm::tier::lambda_of(it, fid, m);
+                            Some(lifted(it, jit, f, &g, &args, &arrays, &elts, line, &mut out)?)
+                        }
+                        _ => None,
+                    }
+                }
+                Op::Bcast { f: g @ Value::Func(fid), op: None, args } if args.iter().any(on_gpu) && !it.fns[*fid as usize].methods.is_empty() => {
+                    let elts: Option<Vec<Kind>> = args.iter().map(|a| kind(*a).map(elt_of)).collect();
+                    let Some(elts) = elts else {
+                        out.push(inst);
+                        continue;
+                    };
+                    let arrays: Vec<bool> = args.iter().map(|a| is_arr(kind(*a))).collect();
+                    match infer::resolve(it, g, &elts)? {
+                        Target::User { fid, m } => {
+                            let (g, args) = (tuar_vm::tier::lambda_of(it, fid, m), args.clone());
+                            Some(lifted(it, jit, f, &g, &args, &arrays, &elts, line, &mut out)?)
+                        }
+                        _ => None,
+                    }
+                }
                 Op::Bin(op, x, y) => match (kind(*x), kind(*y)) {
                     (Some(p), Some(q)) if matches!(p, Kind::Struct(_)) || matches!(q, Kind::Struct(_)) => {
                         if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Egal | BinOp::NotEgal) {
@@ -1053,7 +1203,7 @@ impl Arg {
 /// gives the scalar). A broadcast giving structs (`Normal.(μ, σ)`) is fused into the one that
 /// uses it (`logpdf.(Normal.(μ, σ), y)`), as Julia fuses dotted calls, so no array of structs is
 /// made. Returns whether any was expanded.
-fn expand_broadcasts(it: &Interp, f: &mut Func, t: &Typed) -> bool {
+fn expand_broadcasts(it: &Interp, f: &mut Func, t: &Typed, closures: bool) -> bool {
     let kind = |v: V| match t.tys.get(v as usize) {
         Some(Ty::K(k)) => Some(*k),
         _ => None,
@@ -1068,13 +1218,21 @@ fn expand_broadcasts(it: &Interp, f: &mut Func, t: &Typed) -> bool {
     // uses of each value, and the expandable broadcasts by result
     let mut uses: HashMap<V, usize> = HashMap::new();
     let mut bcasts: HashMap<V, (Value, Rc<str>, Vec<V>)> = HashMap::new();
+    // (`closures`: those of closures instead, each called as the value it is)
+    let mut called: HashMap<V, V> = HashMap::new();
     for &b in &f.rpo {
         let blk = &f.blocks[b as usize];
         for inst in &blk.insts {
             for v in inst.op.operands() {
                 *uses.entry(v).or_default() += 1;
             }
-            if let Op::Bcast { f: fv, op: None, args } = &inst.op {
+            if let (true, Op::BcastVal { f: g, args, .. }) = (closures, &inst.op) {
+                if matches!(kind(*g), Some(Kind::Closure(_))) && args.iter().all(|a| kind(*a).is_some()) {
+                    called.insert(inst.dst, *g);
+                    bcasts.insert(inst.dst, (Value::Nothing, Rc::from("a function"), args.clone()));
+                }
+            }
+            if let (false, Op::Bcast { f: fv, op: None, args }) = (closures, &inst.op) {
                 if let Some(name) = callee(fv, args.len()) {
                     bcasts.insert(inst.dst, (fv.clone(), name, args.clone()));
                 }
@@ -1130,7 +1288,10 @@ fn expand_broadcasts(it: &Interp, f: &mut Func, t: &Typed) -> bool {
             if let Some(leaves) = leaves {
                 let site = f.ncalls;
                 f.ncalls += 1;
-                f.blocks[b as usize].insts[k].op = Op::Call { f: fv, name, args: leaves, site, inout: false };
+                f.blocks[b as usize].insts[k].op = match called.get(&dst) {
+                    Some(g) => Op::CallVal { f: *g, args: leaves, site, inout: false },
+                    None => Op::Call { f: fv, name, args: leaves, site, inout: false },
+                };
                 any = true;
             }
             continue;
@@ -1212,7 +1373,11 @@ fn expand_broadcasts(it: &Interp, f: &mut Func, t: &Typed) -> bool {
         let cargs: Vec<V> = xs.iter().map(|x| emit(f, body, line, x, &elt)).collect();
         let site = f.ncalls;
         f.ncalls += 1;
-        let r = push(f, body, Op::Call { f: fv, name, args: cargs, site, inout: false });
+        let call = match called.get(&dst) {
+            Some(g) => Op::CallVal { f: *g, args: cargs, site, inout: false },
+            None => Op::Call { f: fv, name, args: cargs, site, inout: false },
+        };
+        let r = push(f, body, call);
         // the element type of the result is that of the calls
         if let Op::NewVec { like, .. } = &mut f.blocks[b as usize].insts[y0_at].op {
             *like = r;
@@ -1652,7 +1817,7 @@ fn scalar_replace(it: &Interp, f: &mut Func, t: &Typed) -> IResult<bool> {
 /// Can values of this kind carry a derivative?
 pub fn diff_kind(k: Kind) -> bool {
     match k {
-        Kind::Float | Kind::VecF | Kind::MatF => true,
+        Kind::Float | Kind::VecF | Kind::MatF | Kind::VecG | Kind::MatG => true,
         Kind::Struct(def) => tuar_vm::tier::struct_ad_layout(def).is_some_and(|l| l.iter().any(|k| matches!(k, Kind::Float | Kind::VecF | Kind::MatF))),
         Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) => k.elts().unwrap().iter().any(|k| diff_kind(*k)),
         _ => false,
@@ -1660,7 +1825,7 @@ pub fn diff_kind(k: Kind) -> bool {
 }
 
 pub fn is_arr(k: Option<Kind>) -> bool {
-    matches!(k, Some(Kind::VecF | Kind::MatF))
+    matches!(k, Some(Kind::VecF | Kind::MatF | Kind::VecG | Kind::MatG))
 }
 
 /// The values that depend on the parameters `active_params` (and can carry a derivative).
@@ -1915,6 +2080,14 @@ impl<'a> Gen<'a> {
     /// A call of the built-in function `name` returning kind `k`.
     pub fn call(&mut self, name: &str, args: Vec<V>, k: Kind) -> IResult<V> {
         let f = self.func(name)?;
+        // of arrays on the GPU: the same there (`infer::gpu_kind`)
+        let to = args.last().and_then(|a| self.kind(*a));
+        let k = match name {
+            "cpu" | "_kernrev" => k,
+            "_unbcast" | "_reshapeas" | "_bassign" | "_bcastto" if args.iter().any(|a| self.kind(*a).is_some_and(|k| k.on_gpu())) => to.unwrap_or(k),
+            _ if args.iter().any(|a| self.kind(*a).is_some_and(|k| k.on_gpu())) && k.is_array() => k.as_gpu().unwrap_or(k),
+            _ => k,
+        };
         let site = self.f.ncalls;
         self.f.ncalls += 1;
         Ok(self.emit(Op::Call { f, name: Rc::from(name), args, site, inout: false }, Some(k)))
@@ -1934,13 +2107,15 @@ impl<'a> Gen<'a> {
     }
 
     fn bcast_kind(&self, args: &[V]) -> Kind {
-        if args.iter().any(|a| self.kind(*a) == Some(Kind::MatF)) {
+        let any = |ks: &[Kind]| args.iter().any(|a| self.kind(*a).is_some_and(|k| ks.contains(&k)));
+        let k = if any(&[Kind::MatF, Kind::MatG]) {
             Kind::MatF
-        } else if args.iter().any(|a| self.kind(*a) == Some(Kind::VecF)) {
+        } else if any(&[Kind::VecF, Kind::VecG, Kind::IdxG]) {
             Kind::VecF
         } else {
-            Kind::Float
-        }
+            return Kind::Float;
+        };
+        if any(&[Kind::MatG, Kind::VecG, Kind::IdxG]) { k.as_gpu().unwrap() } else { k }
     }
 
     /// Elementwise `op`: a scalar operation, or a broadcast if either operand is an array.
@@ -1963,6 +2138,66 @@ impl<'a> Gen<'a> {
         Ok(self.emit(Op::Bcast { f, op: None, args }, Some(k)))
     }
 
+    /// `s` times the derivative of the elementwise function `name` in its argument `i`, at `x`.
+    fn partial(&mut self, name: &str, i: usize, x: &[V], s: V) -> IResult<V> {
+        // `s` where `c` holds (or does not), else 0
+        fn only(g: &mut Gen, c: V, holds: bool, s: V) -> IResult<V> {
+            let z = g.fc(0.0);
+            g.ecall("ifelse", if holds { vec![c, s, z] } else { vec![c, z, s] })
+        }
+        // (conditions over ordinary arrays have no kind here)
+        if matches!(name, "min" | "max" | "ifelse" | "clamp") && !x.iter().chain([&s]).any(|v| self.kind(*v).is_some_and(|k| k.on_gpu())) {
+            return bail(format!("no derivative rule for `{name}.` over a matrix"));
+        }
+        match (name, i) {
+            ("min" | "max", _) => {
+                let c = self.ew(if name == "min" { BinOp::Le } else { BinOp::Ge }, x[0], x[1])?;
+                only(self, c, i == 0, s)
+            }
+            ("ifelse", 1 | 2) => only(self, x[0], i == 1, s),
+            ("clamp", 1) => {
+                let c = self.ew(BinOp::Lt, x[0], x[1])?;
+                only(self, c, true, s)
+            }
+            ("clamp", 2) => {
+                let c = self.ew(BinOp::Gt, x[0], x[2])?;
+                only(self, c, true, s)
+            }
+            ("clamp", 0) => {
+                let below = self.ew(BinOp::Lt, x[0], x[1])?;
+                let above = self.ew(BinOp::Gt, x[0], x[2])?;
+                let t = only(self, below, false, s)?;
+                only(self, above, false, t)
+            }
+            ("muladd" | "fma", 2) => Ok(s),
+            ("muladd" | "fma", _) => self.ew(BinOp::Mul, s, x[1 - i]),
+            ("hypot", _) => {
+                let y = self.ecall("hypot", x.to_vec())?;
+                let t = self.ew(BinOp::Mul, s, x[i])?;
+                self.ew(BinOp::Div, t, y)
+            }
+            ("atan", _) => {
+                let a = self.ew(BinOp::Mul, x[0], x[0])?;
+                let b = self.ew(BinOp::Mul, x[1], x[1])?;
+                let r = self.ew(BinOp::Add, a, b)?;
+                let t = self.ew(BinOp::Mul, s, x[1 - i])?;
+                let u = self.ew(BinOp::Div, t, r)?;
+                if i == 0 { Ok(u) } else { self.neg(u) }
+            }
+            ("xlogy" | "xlog1py", 0) => {
+                let l = self.ecall(if name == "xlogy" { "log" } else { "log1p" }, vec![x[1]])?;
+                self.ew(BinOp::Mul, s, l)
+            }
+            ("xlogy" | "xlog1py", 1) => {
+                let one = self.fc(1.0);
+                let den = if name == "xlogy" { x[1] } else { self.ew(BinOp::Add, one, x[1])? };
+                let t = self.ew(BinOp::Mul, s, x[0])?;
+                self.ew(BinOp::Div, t, den)
+            }
+            _ => bail(format!("no derivative rule for `{name}.` over whole arrays")),
+        }
+    }
+
     pub fn neg(&mut self, a: V) -> IResult<V> {
         if is_arr(self.kind(a)) {
             let m = self.fc(-1.0);
@@ -1982,8 +2217,8 @@ impl<'a> Gen<'a> {
     /// Dimensions of an array value.
     pub fn dims(&mut self, a: V) -> IResult<Vec<V>> {
         match self.kind(a) {
-            Some(Kind::VecF) => Ok(vec![self.emit(Op::Len(a), Some(Kind::Int))]),
-            Some(Kind::MatF) => {
+            Some(Kind::VecF | Kind::VecG) => Ok(vec![self.emit(Op::Len(a), Some(Kind::Int))]),
+            Some(Kind::MatF | Kind::MatG) => {
                 let one = self.ic(1);
                 let two = self.ic(2);
                 let m = self.call("size", vec![a, one], Kind::Int)?;
@@ -1996,6 +2231,9 @@ impl<'a> Gen<'a> {
 
     /// An array shaped like `like` filled with the scalar `x`.
     pub fn fill_like(&mut self, like: V, x: V) -> IResult<V> {
+        if let Some(k @ (Kind::VecG | Kind::MatG)) = self.kind(like) {
+            return self.call("_bcastto", vec![x, like], k);
+        }
         let ds = self.dims(like)?;
         let k = self.kind(like);
         Ok(self.emit(Op::Fill(x, ds), k))

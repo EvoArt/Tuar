@@ -3,6 +3,16 @@
 # one argument becomes a call of the Tuar definition here, which the AD inlines and differentiates
 # like any other code. Each gives the same result as the built-in (up to rounding).
 
+# sum(f, v), where compiled code did not write the loop itself (programs that use a GPU)
+function _ad_sum_of(f, v)
+    isempty(v) && return 0.0
+    s = float(f(v[1]))
+    for i in 2:length(v)
+        s = s + f(v[i])
+    end
+    return s
+end
+
 function _ad_prod(v)
     p = 1.0
     for i in 1:length(v)

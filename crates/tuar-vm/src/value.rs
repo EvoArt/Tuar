@@ -122,6 +122,8 @@ pub enum Value {
     /// A fixed-size array (`SVector`, `SMatrix`, StaticArrays' names): its size is part of its
     /// type and it cannot be written into. Builtins see it as an `Arr` (`Interp::call_builtin_static`).
     SArr(Rc<Array>),
+    /// An array on the GPU (`gpu.rs`): its data is an `ArrData::Gpu`, and only its is.
+    Gpu(Rc<Array>),
 }
 
 thread_local! {
@@ -161,6 +163,7 @@ pub fn shape(v: &Value) -> u64 {
             std::mem::discriminant(&a.data).hash(&mut h);
             a.dims.hash(&mut h);
         }
+        Value::Gpu(a) => a.dims.len().hash(&mut h),
         Value::Range(r) => std::mem::discriminant(&**r).hash(&mut h),
         Value::Tuple(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
         Value::NamedTuple(x) => (Rc::as_ptr(x) as usize).hash(&mut h),
@@ -430,6 +433,8 @@ pub enum ArrData {
     I64(Vec<i64>),
     Bool(Vec<bool>),
     Any(AnyVec),
+    /// Only in a `Value::Gpu`, never in a `Value::Arr`.
+    Gpu(crate::gpu::GpuBuf),
 }
 
 /// Elements of any type. `t`: the declared element type (`String[]`, `Vector{Shape}(undef, n)`);
@@ -496,6 +501,7 @@ impl Array {
             ArrData::I64(v) => v.len(),
             ArrData::Bool(v) => v.len(),
             ArrData::Any(v) => v.len(),
+            ArrData::Gpu(_) => self.dims.iter().product(),
         }
     }
     pub fn get(&self, i: usize) -> Value {
@@ -504,6 +510,7 @@ impl Array {
             ArrData::I64(v) => Value::Int(v[i]),
             ArrData::Bool(v) => Value::Bool(v[i]),
             ArrData::Any(v) => v[i].clone(),
+            ArrData::Gpu(_) => unreachable!("an array on the GPU"),
         }
     }
     pub fn vec_f64(v: Vec<f64>) -> Array {
@@ -585,6 +592,7 @@ impl Array {
                 }
                 t.unwrap_or(Type::Any)
             }
+            ArrData::Gpu(_) => unreachable!("an array on the GPU"),
         }
     }
     pub fn to_values(&self) -> Vec<Value> {
@@ -684,6 +692,8 @@ pub enum Type {
     /// A subtype of `AbstractArray{T, N}` only without its element type: Tuar's `Vector{T}` is
     /// also Julia's `AbstractVector{T}`, which an `SVector` is not a `Vector`.
     SArr(Option<u8>, Option<Vec<usize>>, Option<Box<Type>>),
+    /// `GPUArray` (`None`), `GPUVector`, `GPUMatrix`: a subtype of `AbstractArray`, as `SArr` is.
+    Gpu(Option<u8>),
 }
 
 /// The built-in generic types of `dict.rs`.
@@ -956,6 +966,7 @@ pub fn type_of_simple(v: &Value) -> Type {
         Value::Foreign(_) => Type::Foreign,
         Value::Val(p) => Type::Val(Some((**p).clone())),
         Value::SArr(a) => sarr_type(a),
+        Value::Gpu(a) => Type::Gpu(Some(a.dims.len() as u8)),
     }
 }
 
@@ -1068,6 +1079,11 @@ impl TypeRegistry {
             }
             Type::Abstract(i) => self.abstracts[*i as usize].name.to_string(),
             Type::Foreign => "ForeignObject".into(),
+            // (what a function called with a dot sees: `gpu.rs`)
+            Type::Gpu(Some(0)) => "an element of a GPU array: use `ifelse(condition, x, y)`, not a branch".into(),
+            Type::Gpu(Some(1)) => "GPUVector".into(),
+            Type::Gpu(Some(2)) => "GPUMatrix".into(),
+            Type::Gpu(_) => "GPUArray".into(),
             Type::Union(ts) => format!("Union{{{}}}", ts.iter().map(|t| self.type_name(t)).collect::<Vec<_>>().join(", ")),
             Type::Val(None) => "Val".into(),
             Type::Val(Some(p)) => format!("Val{{{}}}", self.show(&p.value())),
@@ -1186,6 +1202,7 @@ impl TypeRegistry {
                 nb.is_none_or(|n| Some(n) == *na) && db.as_ref().is_none_or(|d| da.as_ref() == Some(d)) && eb.as_ref().is_none_or(|e| ea.as_ref() == Some(e))
             }
             (Type::SArr(na, ..), Type::Array(None, nb)) => nb.is_none_or(|n| Some(n) == *na),
+            (Type::Gpu(na), Type::Gpu(nb) | Type::Array(None, nb)) => nb.is_none_or(|n| Some(n) == *na),
             (Type::StructP(i, _), Type::Struct(j)) => i == j,
             // parameters not recorded: a bound cannot be checked, so it does not exclude
             (Type::Struct(i), Type::StructP(j, ys)) if i == j => ys.iter().all(|y| matches!(y, None | Some(Type::TypeSub(_)))),
@@ -1413,6 +1430,14 @@ impl TypeRegistry {
                 out.push_str("()");
             }
             Value::SArr(a) => self.show_array_inline(a, out),
+            Value::Gpu(a) => match crate::gpu::host(a) {
+                Ok(h) if !a.dims.is_empty() => {
+                    out.push_str("gpu(");
+                    self.show_array_inline(&h, out);
+                    out.push(')');
+                }
+                _ => out.push_str("<an element of a GPU array>"),
+            },
         }
         let _ = in_container;
     }
@@ -1590,6 +1615,12 @@ impl TypeRegistry {
                 let t = format!("{} with indices {}", self.type_name(&sarr_type(a)), axes.join("×"));
                 self.display_matrix(a, None, Some(&t))
             }
+            Value::Gpu(a) if !a.dims.is_empty() => match crate::gpu::host(a) {
+                Ok(h) => {
+                    self.display_matrix(&h, None, Some(&self.type_name(&type_of_simple(v))))
+                }
+                Err(e) => e,
+            },
             Value::Dict(d) => self.display_dict(d),
             Value::Range(_) => self.show(v),
             Value::Func(_) | Value::Closure(_) => self.show(v),

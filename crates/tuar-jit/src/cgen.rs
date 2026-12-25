@@ -512,7 +512,7 @@ impl Types {
             Kind::Nothing | Kind::Bool | Kind::Func(_) | Kind::Const(_) => "uint8_t".into(),
             Kind::Int => "int64_t".into(),
             Kind::Float => "double".into(),
-            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I => "jarr *".into(),
+            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I | Kind::VecG | Kind::MatG | Kind::IdxG => "jarr *".into(),
             Kind::Struct(def) => {
                 if self.structs.insert(def, ()).is_none() {
                     let layout = tuar_vm::tier::struct_layout(def).expect("struct layout");
@@ -580,6 +580,7 @@ fn const_array(id: u32) -> String {
         ArrData::I64(v) => ("int64_t", "JRT_I64", v.iter().map(|x| c_int(*x)).collect()),
         ArrData::Bool(v) => ("uint8_t", "JRT_BOOL", v.iter().map(|x| (*x as u8).to_string()).collect()),
         ArrData::Any(_) => ("double", "JRT_F64", vec![]),
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     };
     let n = vals.len();
     let mut s = format!("static const {ty} JD{id}[{}] = {{", n.max(1));

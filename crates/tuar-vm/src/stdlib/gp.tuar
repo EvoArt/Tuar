@@ -222,7 +222,9 @@ independent standard normals behind f. `predict(model(Xnew, missing), chain)` gi
 rows, given those at the rows the chain was fitted to.
 """
 GP(X::AbstractMatrix; lengthscale, sd = 1.0, noise = 0.0, mean = 0.0, kernel = :matern52) =
-    GPPrior(X, _gp_scales(lengthscale), sd, noise, mean, _gp_kernel(kernel))
+    _gp_prior(X, _gp_scales(lengthscale), sd, noise, mean, _gp_kernel(kernel))
+_gp_prior(X, l, sd, noise, mean, kernel) = GPPrior(X, l, sd, noise, mean, kernel)
+_gp_prior(X::GPUMatrix, l, sd, noise, mean, kernel) = _GPPriorGPU(X, l, sd, noise, mean, kernel)
 _gp_scales(l::Real) = [float(l)]
 _gp_scales(l::AbstractVector) = l
 
@@ -247,6 +249,32 @@ function GPPrior(X::AbstractMatrix, lengthscale, sd, noise, mean, kernel::Int)
     h, ok = _mv_hlogdet(L)
     return GPPrior(X, lengthscale, sd, noise, mean, kernel, L, h, ok)
 end
+# The same with X, and so the covariance and the work on it, on the GPU. Only for a process given to
+# data (`y ~ GP(X; ...)`): the values of a latent one are parameters, which are in ordinary memory.
+struct _GPPriorGPU <: _PPLFunction
+    X::GPUMatrix
+    lengthscale::Vector{Float64}
+    sd::Float64
+    noise::Float64
+    mean::Float64
+    kernel::Int
+    L::GPUMatrix
+    hlogdet::Float64
+    posdef::Bool
+end
+function _GPPriorGPU(X, lengthscale, sd, noise, mean, kernel::Int)
+    L = _cholL(sd^2 .* _kern(X, X, lengthscale, kernel) .+ diagm(gpu(fill(noise^2 + 1e-8 * sd^2, size(X, 1)))))
+    h, ok = _mv_hlogdet(L)
+    return _GPPriorGPU(X, lengthscale, sd, noise, mean, kernel, L, h, ok)
+end
+Base.length(d::_GPPriorGPU) = size(d.X, 1)
+function logpdf(d::_GPPriorGPU, y::AbstractVector)
+    length(y) == size(d.X, 1) || throw(DimensionMismatch("logpdf: the process is at " * string(size(d.X, 1)) * " rows, the value has " * string(length(y))))
+    z = _lsolve(d.L, y .- d.mean)
+    return d.posdef ? -(dot(z, z) + length(y) * _log2π) / 2 - d.hlogdet : -Inf
+end
+# (predictions are made in ordinary memory)
+_ppl_at(rng, d::_GPPriorGPU, known, value) = _ppl_at(rng, GPPrior(cpu(d.X), d.lengthscale, d.sd, d.noise, d.mean, d.kernel), known, value)
 # (a little is added to the diagonal: the covariance of close points is singular to rounding)
 _gp_cov(X, lengthscale, sd, noise, kernel) = sd^2 .* _kern(X, X, lengthscale, kernel) .+ diagm(fill(noise^2 + 1e-8 * sd^2, size(X, 1)))
 Base.length(d::GPPrior) = size(d.X, 1)
@@ -278,9 +306,9 @@ _ppl_invlink(d::GPPrior, u) = d.mean .+ d.L * u
 _ppl_link(d::GPPrior, x) = _lsolve(d.L, Float64.(x) .- d.mean)
 # the process at the rows of d.X, given its values at those of the chain
 function _ppl_at(rng, d::GPPrior, known, value)
-    X = known[1]
+    X = cpu(known[1])
     value !== nothing && size(X) == size(d.X) && X == d.X && return value
-    y = Float64.(value === nothing ? known[2] : value)
+    y = Float64.(cpu(value === nothing ? known[2] : value))
     L = _cholL(_gp_cov(X, d.lengthscale, d.sd, d.noise, d.kernel))
     V = _lsolve(L, d.sd^2 .* _kern(X, d.X, d.lengthscale, d.kernel))
     mu = d.mean .+ V' * _lsolve(L, y .- d.mean)

@@ -1850,6 +1850,9 @@ impl Interp {
                 if has_foreign(args, kw) {
                     return self.call_builtin_foreign(fid, b, args, kw);
                 }
+                if crate::gpu::any(args) {
+                    return self.call_builtin_gpu(fid, b, args, kw);
+                }
                 if has_static(args) {
                     return self.call_builtin_static(fid, b, args, kw);
                 }
@@ -1897,6 +1900,9 @@ impl Interp {
                 if has_foreign(args, kw) {
                     return self.call_builtin_foreign(fid, b, args, kw);
                 }
+                if crate::gpu::any(args) {
+                    return self.call_builtin_gpu(fid, b, args, kw);
+                }
                 if has_static(args) {
                     return self.call_builtin_static(fid, b, args, kw);
                 }
@@ -1933,6 +1939,36 @@ impl Interp {
         let lam = self.fns[fid as usize].methods[m as usize].lambda.clone();
         let out = if out == 0 { lam.inout as u64 } else { out };
         self.invoke(&lam, args, kw, &[], out)
+    }
+
+    /// A builtin called with an array on the GPU.
+    #[inline(never)]
+    fn call_builtin_gpu(&mut self, fid: u32, b: Builtin, args: &mut Vec<Value>, kw: &[(Sym, Value)]) -> R {
+        let name = self.fns[fid as usize].name.clone();
+        if crate::gpu::knows(&name, args) {
+            return crate::gpu::builtin(self, &name, args, kw);
+        }
+        // (`println(x)`, `typeof(x)`, `(x, y)`: any value will do)
+        match b(self, args, kw) {
+            Err(Ctrl::Err(e)) if e.msg.starts_with("MethodError") => Err(self.err(crate::gpu::no_version(&name))),
+            r => r,
+        }
+    }
+
+    /// The name of function `fid` if it is a builtin.
+    pub fn builtin_name(&self, fid: u32) -> Option<Sym> {
+        let f = &self.fns[fid as usize];
+        f.builtin.map(|_| f.name.clone())
+    }
+
+    /// `b[idx...]`
+    fn getindex_of(&self, b: &Value, idx: &[Value]) -> R {
+        match b {
+            Value::Gpu(a) => crate::gpu::getindex(self, a, idx),
+            // (indices on the GPU: so is the result)
+            Value::Arr(a) if crate::gpu::any(idx) => crate::gpu::getindex(self, &crate::gpu::put(self, a)?, idx),
+            b => crate::index::getindex(b, idx).map_err(|m| self.err(m)),
+        }
     }
 
     /// A builtin called with a foreign argument: if it fails, the object's owner gets a go
@@ -2796,9 +2832,9 @@ impl Interp {
                     }
                 }
                 if let Some(iv) = self.cartesian(b, std::slice::from_ref(&i)) {
-                    return crate::index::getindex(b, &iv).map_err(|m| self.err(m));
+                    return self.getindex_of(b, &iv);
                 }
-                return crate::index::getindex(b, std::slice::from_ref(&i)).map_err(|m| self.err(m));
+                return self.getindex_of(b, std::slice::from_ref(&i));
             }
             let mut iv = Vec::with_capacity(idx.len());
             for x in idx {
@@ -2807,9 +2843,9 @@ impl Interp {
             self.colon_indices(&mut iv);
             let b = &self.stack[self.base + s as usize];
             if let Some(iv) = self.cartesian(b, &iv) {
-                return crate::index::getindex(b, &iv).map_err(|m| self.err(m));
+                return self.getindex_of(b, &iv);
             }
-            return crate::index::getindex(b, &iv).map_err(|m| self.err(m));
+            return self.getindex_of(b, &iv);
         }
         let b = self.eval(base)?;
         let mut iv = Vec::with_capacity(idx.len());
@@ -2946,7 +2982,7 @@ impl Interp {
                 if let Some(x) = self.cartesian(b, &iv) {
                     iv = x;
                 }
-                crate::index::getindex(b, &iv).map_err(|m| self.err(m))
+                self.getindex_of(b, &iv)
             }
         }
     }
@@ -3722,9 +3758,21 @@ impl Interp {
                 crate::broadcast::broadcast_kw(self, &fv, *op, av, &kwv)
             }
             Node::BroadcastAssign { target, val } => {
-                let v = self.eval(val)?;
+                let mut v = self.eval(val)?;
                 let lv = *target;
                 let line = self.line;
+                if crate::gpu::used() {
+                    let slot = self.lv_slot(lv).clone();
+                    match (&slot, &v) {
+                        (Value::Gpu(_), _) => {
+                            let r = crate::gpu::builtin(self, "_bassign", &mut vec![v, slot], &[])?;
+                            *self.lv_slot(lv) = r.clone();
+                            return Ok(r);
+                        }
+                        (_, Value::Gpu(_)) => v = crate::gpu::builtin(self, "cpu", &mut vec![v.clone()], &[])?,
+                        _ => {}
+                    }
+                }
                 let vals = match &v {
                     Value::Struct(_) | Value::MStruct(_) if matches!(self.lv_slot(lv), Value::Arr(_)) => self.array_like_values(&v)?,
                     _ => None,

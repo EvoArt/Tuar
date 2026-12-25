@@ -144,6 +144,7 @@ fn probe() -> Option<Layout> {
             ArrData::I64(v) => addr(v),
             ArrData::Bool(v) => addr(v),
             ArrData::Any(_) => return None,
+            ArrData::Gpu(_) => unreachable!("an array on the GPU"),
         };
         i32::try_from(v - addr(a)).ok().map(|o| o + vec_ptr)
     };

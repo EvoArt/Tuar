@@ -95,6 +95,7 @@ pub fn native_data(a: &Array) -> Option<usize> {
         ArrData::I64(v) => Some(v.as_ptr() as usize),
         ArrData::Bool(v) => Some(v.as_ptr() as usize),
         ArrData::Any(_) => None,
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     }
 }
 

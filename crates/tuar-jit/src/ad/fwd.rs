@@ -501,6 +501,13 @@ impl<'a> Fwd<'a> {
                     Some(t) => Ok(Some(self.g.call("diagm", vec![t], Kind::MatF)?)),
                     None => Ok(None),
                 },
+                ("gpu" | "cpu", 1) => match t0 {
+                    Some(t) => {
+                        let k = self.pk(d).ok_or_else(|| infer::Bail("internal: the kind of an array".into()))?;
+                        Ok(Some(self.g.call(&name, vec![t], k)?))
+                    }
+                    None => Ok(None),
+                },
                 ("diag", 1) => match t0 {
                     Some(t) => Ok(Some(self.g.call("diag", vec![t], Kind::VecF)?)),
                     None => Ok(None),
@@ -644,7 +651,26 @@ impl<'a> Fwd<'a> {
                 let dd = self.g.expr(&e, Some(args[0]), Some(d))?;
                 Ok(Some(self.g.ew(BinOp::Mul, dd, t)?))
             }
+            (Some(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne), _) => Ok(None),
             (Some(op), _) => bail(format!("no derivative rule for the broadcast operator .{}", op.name())),
+            // (over arrays on the GPU; ordinary ones are loops)
+            (None, 2 | 3) if matches!(f, Value::Func(_)) => {
+                let Value::Func(fid) = f else { unreachable!() };
+                let name = self.g.it.fns[*fid as usize].name.clone();
+                if matches!(&*name, "&" | "|") {
+                    return Ok(None);
+                }
+                let mut parts = Vec::with_capacity(ts.len());
+                for (i, t) in ts.iter().enumerate() {
+                    parts.push(match t {
+                        // (the condition of an `ifelse` has no derivative)
+                        Some(_) if i == 0 && &*name == "ifelse" => None,
+                        Some(t) => Some(self.g.partial(&name, i, args, *t)?),
+                        None => None,
+                    });
+                }
+                self.sum(parts)
+            }
             (None, n) => bail(format!("no derivative rule for a broadcast of a function of {n} arguments")),
         }
     }

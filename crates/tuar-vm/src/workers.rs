@@ -50,6 +50,7 @@ fn pack(it: &Interp, v: &Value) -> Option<Wire> {
             ArrData::Bool(d) => Wire::Bools(a.dims.clone(), d.clone()),
             ArrData::Any(d) if !d.is_empty() => Wire::Any(a.dims.clone(), all(&d.v)?),
             ArrData::Any(_) => return None, // (its element type would be lost)
+            ArrData::Gpu(_) => unreachable!("an array on the GPU"),
         },
         Value::Tuple(t) => Wire::Tuple(all(t)?),
         Value::NamedTuple(t) => Wire::Named(t.0.iter().map(|s| s.to_string()).collect(), all(&t.1)?),

@@ -239,6 +239,9 @@ const RT_NAMES: &[&str] = &[
     "_kern",
     "_kernrev",
     "_kerntan",
+    "gpu",
+    "cpu",
+    "_scatter",
     "_phi",
     "_sym",
     "_ltrilouter",
@@ -451,6 +454,9 @@ fn bool_bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
 pub fn arr_bin_kind(op: BinOp, a: Kind, b: Kind) -> Option<Kind> {
     use BinOp::*;
     use Kind::*;
+    if a.on_gpu() || b.on_gpu() {
+        return arr_bin_kind(op, a.as_cpu(), b.as_cpu()).and_then(|k| k.as_gpu());
+    }
     let num = |k: Kind| matches!(k, Int | Float);
     Some(match (op, a, b) {
         (Mul, MatF, VecF) => VecF,
@@ -828,6 +834,9 @@ fn elt_call(it: &Interp, jit: &mut Jit, f: &Value, elts: &[Kind]) -> IResult<Ty>
 fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IResult<Ty> {
     use Kind::*;
     let name = &*it.fns[fid as usize].name;
+    if ks.iter().any(|k| k.on_gpu()) || name == "gpu" {
+        return gpu_kind(it, jit, fid, ks, inout);
+    }
     let num = |k: Kind| matches!(k, Int | Float);
     let arr = |k: Kind| elt_kind(k).is_some();
     let k = match (name, ks) {
@@ -1020,9 +1029,54 @@ fn is_task_rng(it: &Interp, def: u32) -> bool {
     matches!(it.global_value("TaskLocalRNG"), Some(Value::Type(t)) if **t == tuar_vm::value::Type::Struct(def))
 }
 
+/// Result kind of a builtin called with an array on the GPU: what it is for ordinary arrays, on the GPU.
+fn gpu_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IResult<Ty> {
+    let name = &*it.fns[fid as usize].name;
+    let cpu: Vec<Kind> = ks.iter().map(|k| k.as_cpu()).collect();
+    match (name, ks) {
+        ("gpu", [k]) => return k.as_gpu().map(Ty::K).ok_or_else(|| Bail(format!("gpu of a {}", k.name()))),
+        ("cpu" | "collect", [_]) => return Ok(Ty::K(cpu[0])),
+        ("_scatter", [_, _, Kind::Int]) => return Ok(Ty::K(Kind::VecG)),
+        // (a view of one array's values in another's shape: where that one is)
+        ("_unbcast" | "_reshapeas" | "_bassign" | "_bcastto", [_, to]) if matches!(to, Kind::VecF | Kind::MatF | Kind::VecG | Kind::MatG) => return Ok(Ty::K(*to)),
+        ("_kernrev", _) => return Ok(Ty::K(Kind::VecF)),
+        ("#getindex", [a, i]) if matches!(i, Kind::IdxG | Kind::VecI) && matches!(a.as_cpu(), Kind::VecF | Kind::VecI) => return Ok(Ty::K(a.as_gpu().unwrap())),
+        ("_accum", [a, b]) if a.as_cpu() != b.as_cpu() => return bail("adjoints of different kinds"),
+        _ => {}
+    }
+    if name != "#getindex" && !tuar_vm::gpu::handles(name) {
+        return bail(format!("`{name}` of an array on the GPU"));
+    }
+    Ok(match rt_kind(it, jit, fid, &cpu, inout)? {
+        Ty::K(k) => Ty::K(if k.is_array() { k.as_gpu().ok_or_else(|| Bail(format!("`{name}` of an array on the GPU")))? } else { k }),
+        t => t,
+    })
+}
+
 /// Result type of a broadcast: elementwise over arrays (vectors and matrices), scalars repeat.
 fn bcast_kind(it: &Interp, jit: &mut Jit, f: &Value, op: Option<BinOp>, ks: &[Kind]) -> IResult<Ty> {
     use Kind::*;
+    if ks.iter().any(|k| k.on_gpu()) {
+        let cpu: Vec<Kind> = ks.iter().map(|k| k.as_cpu()).collect();
+        // conditions: numbers 0 and 1 there, in a matrix as well as in a vector
+        let name = match (op, f) {
+            (Some(op), _) => op.name(),
+            (None, Value::Func(fid)) if it.fns[*fid as usize].methods.is_empty() => &*it.fns[*fid as usize].name,
+            _ => "",
+        };
+        let two = cpu.iter().any(|k| matches!(k, MatF | MatI));
+        if matches!(name, "<" | "<=" | ">" | ">=" | "==" | "!=" | "&" | "|" | "!" | "isnan" | "isfinite" | "isinf") {
+            return Ok(Ty::K(if two { MatG } else { IdxG }));
+        }
+        if let ("ifelse", [_, x, y]) = (name, &cpu[..]) {
+            let whole = |k: &Kind| matches!(k, VecI | VecB | MatI | Int | Bool);
+            return Ok(Ty::K(if two { MatG } else if whole(x) && whole(y) { IdxG } else { VecG }));
+        }
+        return Ok(match bcast_kind(it, jit, f, op, &cpu)? {
+            Ty::K(k) => Ty::K(k.as_gpu().ok_or_else(|| Bail("a broadcast over arrays on the GPU".into()))?),
+            t => t,
+        });
+    }
     let mut nd = 0;
     let mut elts = Vec::with_capacity(ks.len());
     let mut shape: Option<Rc<[usize]>> = None;
@@ -1656,6 +1710,8 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
             let (Some(ks), Ty::K(fk)) = (kinds(t, args), ty(f)) else { return Ok(Ty::Bottom) };
             let Some(fv) = tuar_vm::tier::callable(fk) else { return bail(format!("broadcast of a value of type {}", fk.name())) };
             match fk {
+                // (`ad::ad_ops`, `ad::expand_broadcasts`)
+                Kind::Closure(_) if jit.ad_fusing && (ks.iter().any(|k| k.on_gpu()) || !ks.iter().any(|k| matches!(k, Kind::MatF | Kind::MatI))) => Ty::Bottom,
                 Kind::Closure(_) => {
                     // a loop over one vector (`comptime::specialise`)
                     let vecs = ks.iter().filter(|k| k.is_array()).count();
@@ -1937,6 +1993,11 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
         // it into a loop of scalar reads (compiled code without AD leaves it to the runtime)
         // (an index not yet typed may still turn out to be a vector)
         Op::Index(_, idx) if jit.ad_fusing && idx.iter().any(|i| ty(i) == Ty::Bottom) => Ty::Bottom,
+        // (a gather on the GPU: `ad::ad_ops`)
+        Op::Index(a, idx) if jit.ad_fusing && idx.len() == 1 && matches!((ty(a), ty(&idx[0])), (Ty::K(k), Ty::K(i)) if (k.on_gpu() || i.on_gpu()) && matches!(k.as_cpu(), Kind::VecF | Kind::VecI) && i.as_cpu() == Kind::VecI) => {
+            let Ty::K(k) = ty(a) else { unreachable!() };
+            Ty::K(k.as_gpu().unwrap())
+        }
         Op::Index(a, idx) if jit.ad_fusing && idx.len() == 1 && matches!(ty(&idx[0]), Ty::K(Kind::VecI | Kind::VecB)) && matches!(ty(a), Ty::K(Kind::VecF | Kind::VecI | Kind::VecB)) => ty(a),
         Op::Index(a, idx)
             if jit.ad_fusing
@@ -1977,6 +2038,7 @@ fn plain_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap
                 (Ty::K(Kind::VecI), 1) | (Ty::K(Kind::MatI), 1 | 2) | (Ty::K(Kind::Arr3I), 1 | 3) => Ty::K(Kind::Int),
                 (Ty::K(Kind::VecB), 1) => Ty::K(Kind::Bool),
                 (Ty::Bottom, _) => Ty::Bottom,
+                (Ty::K(k), _) if k.on_gpu() => return bail("a GPU array read one element at a time, or in a way that has no derivative there: work on whole arrays, or use `cpu(x)`"),
                 _ => return bail("unsupported indexing"),
             }
         }

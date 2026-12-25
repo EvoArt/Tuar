@@ -81,6 +81,25 @@ impl Fam {
         }
     }
 
+    /// `Kernel::pre` of the family.
+    pub fn pre(self, aux: &[f64]) -> [f64; 6] {
+        use crate::jmath::Auto;
+        match self {
+            Fam::Gaussian => Gauss::pre::<Auto>(aux),
+            Fam::Student => StudentT::pre::<Auto>(aux),
+            Fam::Lognormal => LogNorm::pre::<Auto>(aux),
+            Fam::BernoulliLogit => BernLogit::pre::<Auto>(aux),
+            Fam::BernoulliProbit => BernProbit::pre::<Auto>(aux),
+            Fam::BinomialLogit => BinomLogit::pre::<Auto>(aux),
+            Fam::PoissonLog => PoisLog::pre::<Auto>(aux),
+            Fam::NegBinomialLog => NegBinLog::pre::<Auto>(aux),
+            Fam::GammaLog => GamLog::pre::<Auto>(aux),
+            Fam::ExponentialLog => ExpLog::pre::<Auto>(aux),
+            Fam::BetaLogit => BetaLgt::pre::<Auto>(aux),
+            Fam::WeibullLog => WeibLog::pre::<Auto>(aux),
+        }
+    }
+
     /// Lower bound of each auxiliary parameter: its natural value is `lb + exp(u)`.
     pub fn aux_lb(self, k: usize) -> f64 {
         if self == Fam::Student && k == 1 {

@@ -1,0 +1,24 @@
+Normal            ok
+LogNormal         ok
+LocationScale     ok
+TDist             ok
+Cauchy            ok
+Laplace           ok
+Logistic          ok
+Exponential       ok
+Gamma             ok
+InverseGamma      ok
+Weibull           ok
+Beta              ok
+Bernoulli         ok
+BernoulliLogit    ok
+Binomial          ok
+BinomialLogit     ok
+Poisson           ok
+NegativeBinomial  ok
+outside the support -Inf -Inf -Inf
+normal            ok
+mvnormal          ok
+group effects     ok
+addlogprob!       ok
+process           ok

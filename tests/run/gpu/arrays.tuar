@@ -1,0 +1,66 @@
+# Arrays on the GPU give what ordinary arrays do. (Run with TUAR_GPU=host where there is no GPU.)
+using Random, LinearAlgebra, Statistics
+near(a::Number, b::Number) = a == b || abs(a - b) <= 1e-10 * max(1, abs(b))
+near(a, b) = size(a) == size(b) && all(near.(vec(collect(a)), vec(collect(b))))
+check(name, g, c) = println(rpad(name, 22), near(cpu(g), c) ? "ok" : "WRONG $(cpu(g)) $c")
+
+rng = Xoshiro(1)
+n = 1000
+x, y, w = randn(rng, n), rand(rng, n), randn(rng, 6)
+X = randn(rng, n, 6)
+gx, gy, gX = gpu(x), gpu(y), gpu(X)
+println(typeof(gx), " ", typeof(gX), " ", size(gX), " ", length(gx), " ", eltype(gx), " ", gx isa AbstractVector)
+
+check("round trip", gx, x)
+check("arithmetic", 2 .* gx .+ gy ./ 3 .- 1, 2 .* x .+ y ./ 3 .- 1)
+check("whole arrays", 2gx + gy / 3 - gx, 2x + y / 3 - x)
+check("powers", gx .^ 2 .+ gy .^ 1.5 .+ gx .^ 5, x .^ 2 .+ y .^ 1.5 .+ x .^ 5)
+check("mixed", gx .+ y, x .+ y)
+check("row and column", gx .+ gy', x .+ y')
+check("matrix and vector", gX .* gx, X .* x)
+check("matrix and row", gX .- w', X .- w')
+check("comparison", gx .> 0, x .> 0)
+check("count", sum(gx .> 0), sum(x .> 0))
+check("ifelse", ifelse.(gx .> 0, gx, -gy), ifelse.(x .> 0, x, -y))
+check("user function", ((a, b) -> a * exp(-b^2 / 2) + max(a, 0.0)).(gx, gy), ((a, b) -> a * exp(-b^2 / 2) + max(a, 0.0)).(x, y))
+for f in (sqrt, exp, log, log1p, expm1, sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, asinh, cbrt, loggamma, digamma, erf, erfc,
+          logistic, log1pexp, logit, abs, abs2, sign, floor, ceil, round, inv, exp2, exp10, log2, log10, sinpi, cospi, trigamma, erfinv, erfcx)
+    check(string(f), f.(gy), f.(y))
+end
+check("digamma, negative", digamma.(gx .- 2.5), digamma.(x .- 2.5))
+check("sum", sum(gx), sum(x))
+check("sum of a function", sum(abs2, gx), sum(abs2, x))
+check("log likelihood", sum(gy .* gx .- log1pexp.(gx)), sum(y .* x .- log1pexp.(x)))
+check("largest, smallest", [maximum(gx), minimum(gx)], [maximum(x), minimum(x)])
+check("mean, var, std", [mean(gx), var(gx), std(gx)], [mean(x), var(x), std(x)])
+check("dot, norm", [dot(gx, gy), norm(gx)], [dot(x, y), norm(x)])
+check("sum, dims = 1", sum(gX; dims = 1), sum(X; dims = 1))
+check("mean, dims = 2", mean(gX; dims = 2), mean(X; dims = 2))
+check("X * w", gX * gpu(w), X * w)
+check("X * w, w not on it", gX * w, X * w)
+check("X' * x", gX' * gx, X' * x)
+check("X' * X", gX' * gX, X' * X)
+check("X * X'", gX * gX', X * X')
+check("x' * y", gx' * gy, x' * y)
+check("transpose", permutedims(gX), permutedims(X))
+check("reshape", reshape(gX, 6, :), reshape(X, 6, n))
+g = [1 + (7i) % 6 for i in 1:n]
+check("w[g]", gpu(w)[gpu(g)], w[g])
+check("w[g], g not on it", gpu(w)[g], w[g])
+check("rows", gX[2:5, :], X[2:5, :])
+check("a column", gX[:, 3], X[:, 3])
+check("rows and columns", gX[[3, 1], [6, 2]], X[[3, 1], [6, 2]])
+z = gx
+z .= gy .* 2
+check("in place", z, y .* 2)
+check("and not elsewhere", gx, x)
+println(gpu([1.5, 2.0]))
+display(gpu([1 2; 3 4]))
+for bad in (() -> gx[1], () -> sort(gx), () -> (a -> a > 0 ? a : 0.0).(gx), () -> gpu(w)[[1, 7]], () -> gx + gpu(w), () -> gpu(["a"]))
+    try
+        bad()
+        println("no error")
+    catch e
+        println(split(sprint(showerror, e), "\n")[1])
+    end
+end

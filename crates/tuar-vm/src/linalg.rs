@@ -540,6 +540,7 @@ pub fn b_diag(it: &mut Interp, a: &mut Vec<Value>, _: &[(Sym, Value)]) -> R {
         ArrData::I64(_) => ArrData::I64(vals.iter().map(|v| v.as_i64().unwrap()).collect()),
         ArrData::Bool(_) => ArrData::Bool(vals.iter().map(|v| matches!(v, Value::Bool(true))).collect()),
         ArrData::Any(d) => ArrData::Any(d.with(vals)),
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     };
     Ok(Value::arr(Array { dims: vec![uz(len)], data }))
 }
@@ -592,6 +593,7 @@ fn tri(it: &mut Interp, a: &mut Vec<Value>, upper: bool) -> R {
                 ArrData::I64(d) => d[idx] = 0,
                 ArrData::Bool(d) => d[idx] = false,
                 ArrData::Any(d) => d[idx] = Value::Int(0),
+                ArrData::Gpu(_) => unreachable!("an array on the GPU"),
             }
         }
     }

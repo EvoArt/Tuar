@@ -36,6 +36,12 @@ pub enum Kind {
     Arr3F,
     /// `Array{Int64, 3}`
     Arr3I,
+    /// `GPUVector` and `GPUMatrix` of Float64 (`gpu.rs`): held as `VecF` and `MatF` are, with a data
+    /// pointer of 0. Every operation on them is a call of the runtime.
+    VecG,
+    MatG,
+    /// `GPUVector` of whole numbers or Bools (data and indices)
+    IdxG,
     /// A known function (a compile-time constant, no run-time representation).
     Func(u32),
     /// Another compile-time constant (a type, a string, ...), by index into the constant pool
@@ -844,6 +850,7 @@ fn ragged(v: &Value) -> Option<(usize, Vec<Value>)> {
                 2
             }
             ArrData::Any(_) => return None,
+            ArrData::Gpu(_) => unreachable!("an array on the GPU"),
         };
         if *which.get_or_insert(k) != k {
             return None;
@@ -981,6 +988,13 @@ impl Kind {
                 (ArrData::I64(_), 3) => Kind::Arr3I,
                 _ => return None,
             },
+            Value::Gpu(a) => match (&a.data, a.dims.len()) {
+                (ArrData::Gpu(b), 1) if b.elt == crate::gpu::Elt::F => Kind::VecG,
+                (ArrData::Gpu(b), 2) if b.elt == crate::gpu::Elt::F => Kind::MatG,
+                (_, 1) => Kind::IdxG,
+                (_, 2) => Kind::MatG,
+                _ => return None,
+            },
             Value::Struct(st) if struct_layout(st.def).is_some() => Kind::Struct(st.def),
             // (structs of other structs and arrays, named tuples: worked out once per object,
             // while no write changes what it holds)
@@ -1003,6 +1017,7 @@ impl Kind {
                 ArrData::I64(_) => sarr_kind(&a.dims, Kind::Int),
                 ArrData::Bool(_) => sarr_kind(&a.dims, Kind::Bool),
                 ArrData::Any(_) => return None,
+                ArrData::Gpu(_) => unreachable!("an array on the GPU"),
             },
             Value::Func(f) => Kind::Func(*f),
             Value::Type(_) | Value::Val(_) => Kind::Const(const_id(v)),
@@ -1068,8 +1083,8 @@ impl Kind {
         match self {
             Kind::Nothing | Kind::Func(_) | Kind::Const(_) => 0,
             Kind::Bool | Kind::Int | Kind::Float => 1,
-            Kind::VecF | Kind::VecI | Kind::VecB => 3,
-            Kind::MatF | Kind::MatI => 4,
+            Kind::VecF | Kind::VecI | Kind::VecB | Kind::VecG | Kind::IdxG => 3,
+            Kind::MatF | Kind::MatI | Kind::MatG => 4,
             Kind::Arr3F | Kind::Arr3I => 5,
             Kind::Struct(def) => struct_layout(def).map_or(0, |l| l.len()),
             Kind::Tuple(_) | Kind::Closure(_) | Kind::SArr(_) | Kind::NTuple(_) => self.elts().unwrap().iter().map(|k| k.words()).sum(),
@@ -1077,7 +1092,28 @@ impl Kind {
         }
     }
     pub fn is_array(self) -> bool {
-        matches!(self, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I)
+        matches!(self, Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I) || self.on_gpu()
+    }
+    pub fn on_gpu(self) -> bool {
+        matches!(self, Kind::VecG | Kind::MatG | Kind::IdxG)
+    }
+    /// The kind of the same array fetched from the GPU; other kinds as they are.
+    pub fn as_cpu(self) -> Kind {
+        match self {
+            Kind::VecG => Kind::VecF,
+            Kind::MatG => Kind::MatF,
+            Kind::IdxG => Kind::VecI,
+            k => k,
+        }
+    }
+    /// The kind of the same array on the GPU, if compiled code has one.
+    pub fn as_gpu(self) -> Option<Kind> {
+        match self {
+            Kind::VecF | Kind::VecG => Some(Kind::VecG),
+            Kind::MatF | Kind::MatG => Some(Kind::MatG),
+            Kind::VecI | Kind::VecB | Kind::IdxG => Some(Kind::IdxG),
+            _ => None,
+        }
     }
     /// Does the flattened value hold array references (an array, or a tuple or closure with one
     /// inside)?
@@ -1118,6 +1154,8 @@ impl Kind {
             Kind::MatI => Type::Array(Some(Box::new(Type::Int64)), Some(2)),
             Kind::Arr3F => Type::Array(Some(Box::new(Type::Float64)), Some(3)),
             Kind::Arr3I => Type::Array(Some(Box::new(Type::Int64)), Some(3)),
+            Kind::VecG | Kind::IdxG => Type::Gpu(Some(1)),
+            Kind::MatG => Type::Gpu(Some(2)),
             Kind::Func(f) => Type::FnOf(f),
             Kind::Closure(_) => Type::Function,
             Kind::Const(id) => match const_value(id) {
@@ -1159,6 +1197,8 @@ impl Kind {
             Kind::MatI => "Matrix{Int64}",
             Kind::Arr3F => "Array{Float64, 3}",
             Kind::Arr3I => "Array{Int64, 3}",
+            Kind::VecG | Kind::IdxG => "GPUVector",
+            Kind::MatG => "GPUMatrix",
             Kind::Func(_) => "Function",
             Kind::Const(_) => "constant",
             Kind::Closure(_) => "closure",
@@ -1202,8 +1242,9 @@ impl Kind {
                 ArrData::I64(d) => words.extend(d.iter().map(|x| *x as u64)),
                 ArrData::Bool(d) => words.extend(d.iter().map(|x| *x as u64)),
                 ArrData::Any(_) => unreachable!("fixed-size array kind of an untyped array"),
+                ArrData::Gpu(_) => unreachable!("an array on the GPU"),
             },
-            (k, Value::Arr(rc)) if k.is_array() => {
+            (k, Value::Arr(rc) | Value::Gpu(rc)) if k.is_array() => {
                 words.push(Rc::as_ptr(rc) as u64);
                 words.push(arr_data_ptr(rc));
                 words.extend(rc.dims.iter().map(|d| *d as u64));
@@ -1223,14 +1264,14 @@ impl Kind {
             Kind::Bool => Value::Bool(w[0] & 0xff != 0),
             Kind::Int => Value::Int(w[0] as i64),
             Kind::Float => Value::Float(f64::from_bits(w[0])),
-            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I => {
+            Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I | Kind::VecG | Kind::MatG | Kind::IdxG => {
                 let p = w[0] as *const Array;
                 // SAFETY: (caller) a live array pointer holding a reference for us if `take`
                 unsafe {
                     if !take {
                         Rc::increment_strong_count(p);
                     }
-                    Value::Arr(Rc::from_raw(p))
+                    if self.on_gpu() { Value::Gpu(Rc::from_raw(p)) } else { Value::Arr(Rc::from_raw(p)) }
                 }
             }
             Kind::Struct(def) => struct_from_words(def, &w[..self.words()]),
@@ -1825,6 +1866,7 @@ pub fn arr_data_ptr(a: &Array) -> u64 {
         ArrData::I64(v) => v.as_ptr() as u64,
         ArrData::Bool(v) => v.as_ptr() as u64,
         ArrData::Any(v) => v.as_ptr() as u64,
+        ArrData::Gpu(_) => 0,
     }
 }
 

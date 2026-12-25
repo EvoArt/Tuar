@@ -15,6 +15,7 @@ fn arr_desc(a: &Array) -> String {
         ArrData::I64(_) => Type::Int64,
         ArrData::Bool(_) => Type::Bool,
         ArrData::Any(_) => Type::Any,
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     })), Some(a.dims.len() as u8)));
     if a.dims.len() == 1 {
         format!("{}-element {t}", a.dims[0])
@@ -96,6 +97,7 @@ fn select(a: &Array, positions: Vec<usize>, dims: Vec<usize>) -> Array {
         ArrData::I64(v) => ArrData::I64(positions.iter().map(|&i| v[i]).collect()),
         ArrData::Bool(v) => ArrData::Bool(positions.iter().map(|&i| v[i]).collect()),
         ArrData::Any(v) => ArrData::Any(v.with(positions.iter().map(|&i| v[i].clone()).collect())),
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     };
     Array { dims, data }
 }
@@ -344,6 +346,7 @@ fn set_elem(data: &mut ArrData, i: usize, v: Value) -> Result<(), String> {
             };
             d[i] = v
         }
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     }
     Ok(())
 }

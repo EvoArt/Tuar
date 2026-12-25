@@ -1,0 +1,23 @@
+logistic regression       ok Vector{Float64}
+normal, unknown sd        ok Vector{Float64}
+poisson, with groups      ok Vector{Float64}
+a function under a dot    ok Vector{Float64}
+ifelse                    ok Vector{Float64}
+two layers                ok Vector{Float64}
+X' * X                    ok Vector{Float64}
+transposed products       ok Vector{Float64}
+maximum in a sum          ok Vector{Float64}
+relu matrix               ok Vector{Float64}
+clamp, xlogy, atan        ok Vector{Float64}
+a closure under a dot     ok Vector{Float64}
+sum of a function         ok Vector{Float64}
+arguments not used        ok Vector{Float64}
+to and fro                ok Vector{Float64}
+means                     ok Vector{Float64}
+value_and_gradient: cannot differentiate the anonymous function: #anonymous is called with a dot on arrays on the GPU, and combines an element with something that is not a number
+value_and_gradient: cannot differentiate the anonymous function: #anonymous is called with a dot on arrays on the GPU, and has a branch or a loop: use `ifelse(condition, x, y)`
+value_and_gradient: cannot differentiate the anonymous function: a GPU array read one element at a time, or in a way that has no derivative there: work on whole arrays, or use `cpu(x)`
+process, kernel 0         ok Vector{Float64}
+process, kernel 1         ok Vector{Float64}
+process, kernel 2         ok Vector{Float64}
+process, kernel 3         ok Vector{Float64}

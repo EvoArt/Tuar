@@ -165,6 +165,11 @@ pub fn encode(it: &Interp, w: &mut Writer, v: &Value, dest: u8) {
     match v {
         Value::Nothing | Value::Undef => w.u8(tag::NOTHING),
         Value::Missing => w.u8(tag::MISSING),
+        // (an array on the GPU goes as an ordinary one)
+        Value::Gpu(a) => match tuar_vm::gpu::host(a) {
+            Ok(a) => encode(it, w, &Value::Arr(Rc::new(a)), dest),
+            Err(_) => w.u8(tag::NOTHING),
+        },
         // (a pair goes as a tuple)
         Value::Pair(p) => {
             w.u8(tag::TUPLE);
@@ -250,6 +255,7 @@ fn encode_array(it: &Interp, w: &mut Writer, a: &Array, dest: u8) {
         ArrData::F64(_) => elt::FLOAT,
         ArrData::Any(_) if all_str => elt::STRING,
         ArrData::Any(_) => elt::ANY,
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     };
     w.u8(e);
     w.u64(a.dims.len() as u64);
@@ -282,6 +288,7 @@ fn encode_array(it: &Interp, w: &mut Writer, a: &Array, dest: u8) {
                 encode(it, w, x, dest);
             }
         }
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     }
 }
 

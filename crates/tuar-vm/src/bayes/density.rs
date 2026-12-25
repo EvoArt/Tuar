@@ -69,6 +69,8 @@ pub struct Model {
     pub groups: Vec<Group>,
     pub aux_priors: Vec<Prior>,
     pub prior_only: bool,
+    /// the likelihood on the GPU (gpu.rs)
+    pub gpu: bool,
     // θ layout
     pub b0: usize,
     pub aux0: usize,
@@ -77,8 +79,8 @@ pub struct Model {
 
 pub struct GWork {
     m: Vec<f64>, // L z      (q × J)
-    r: Vec<f64>, // diag(sd) M
-    g: Vec<f64>, // d loglik / d r, then d / d M
+    pub(super) r: Vec<f64>, // diag(sd) M
+    pub(super) g: Vec<f64>, // d loglik / d r, then d / d M
     l: Vec<f64>, // Cholesky factor of the correlation matrix (q × q)
     a: Vec<f64>, // d loglik / d L
     gc: Vec<f64>,
@@ -88,6 +90,7 @@ pub struct Work {
     pub eta: Vec<f64>,
     pub w: Vec<f64>,
     gs: Vec<GWork>,
+    pub dev: Option<super::gpu::Device>,
 }
 
 impl Model {
@@ -129,7 +132,17 @@ impl Model {
                     GWork { m: vec![0.0; qj], r: vec![0.0; qj], g: vec![0.0; qj], l, a: vec![0.0; g.q * g.q], gc: vec![0.0; g.ncorr] }
                 })
                 .collect(),
+            dev: None,
         }
+    }
+
+    /// `work`, with the model's data on the GPU if it is to be fitted there.
+    pub fn work_dev(&self) -> Result<Work, String> {
+        let mut ws = self.work();
+        if self.gpu && !self.prior_only {
+            ws.dev = super::gpu::Device::new(self)?;
+        }
+        Ok(ws)
     }
 
     /// Number of constrained (reported) values per draw.
@@ -212,13 +225,29 @@ impl Model {
     #[inline(always)]
     fn lg_body<F: Special>(&self, ws: &mut Work, th: &[f64], g: &mut [f64]) -> f64 {
         g.fill(0.0);
-        self.eta(ws, th);
         let naux = self.fam.naux();
         let aux = &th[self.aux0..self.aux0 + naux];
-        let (ll, sw, ga) = if self.prior_only {
+        let mut xw = None;
+        let (ll, sw, ga) = if let Some(dev) = &mut ws.dev {
+            for (gb, gw) in self.groups.iter().zip(ws.gs.iter_mut()) {
+                group_forward(gb, gw, th);
+            }
+            match dev.eval(self, th, &mut ws.gs) {
+                Ok(s) => {
+                    xw = Some(s.xw);
+                    (s.ll, s.w, s.aux)
+                }
+                Err(e) => {
+                    dev.failed.get_or_insert(e);
+                    return f64::NEG_INFINITY;
+                }
+            }
+        } else if self.prior_only {
+            self.eta(ws, th);
             ws.w.fill(0.0);
             (0.0, 0.0, [0.0, 0.0])
         } else {
+            self.eta(ws, th);
             self.obs_loop::<F>(ws, aux)
         };
         let mut lp = ll;
@@ -230,7 +259,10 @@ impl Model {
         }
         let n = self.n;
         for kk in 0..self.k {
-            g[self.b0 + kk] += dot(&self.xc[kk * n..(kk + 1) * n], w);
+            g[self.b0 + kk] += match &xw {
+                Some(xw) => xw[kk],
+                None => dot(&self.xc[kk * n..(kk + 1) * n], w),
+            };
             if self.any_b_prior {
                 let (v, d) = self.b_priors[kk].kernel_grad(th[self.b0 + kk]);
                 g[self.b0 + kk] += d;
@@ -238,7 +270,10 @@ impl Model {
             }
         }
         for (gb, gw) in self.groups.iter().zip(ws.gs.iter_mut()) {
-            lp += group_pullback(gb, gw, w, th, g);
+            if xw.is_none() {
+                group_sums(gb, gw, w);
+            }
+            lp += group_pullback(gb, gw, th, g);
         }
         for k in 0..naux {
             let i = self.aux0 + k;
@@ -458,8 +493,9 @@ fn group_forward(gb: &Group, gw: &mut GWork, th: &[f64]) {
 }
 
 #[inline]
-fn group_pullback(gb: &Group, gw: &mut GWork, w: &[f64], th: &[f64], g: &mut [f64]) -> f64 {
-    let (q, nj) = (gb.q, gb.nlev);
+/// Σ Z w by level, into `gw.g`.
+fn group_sums(gb: &Group, gw: &mut GWork, w: &[f64]) {
+    let q = gb.q;
     let gg = &mut gw.g;
     gg.fill(0.0);
     if gb.unit {
@@ -474,6 +510,13 @@ fn group_pullback(gb: &Group, gw: &mut GWork, w: &[f64], th: &[f64], g: &mut [f6
             }
         }
     }
+}
+
+/// From the sums in `gw.g` back to the group's parameters; returns its priors' part of the density.
+#[inline]
+fn group_pullback(gb: &Group, gw: &mut GWork, th: &[f64], g: &mut [f64]) -> f64 {
+    let (q, nj) = (gb.q, gb.nlev);
+    let gg = &mut gw.g;
     let mut lp = 0.0;
     for k in 0..q {
         // r[k, :] = sd_k M[k, :], sd_k = exp(u_k)
@@ -669,6 +712,7 @@ mod tests {
             groups: vec![Group { idx, nlev: 5, q, zt, unit: false, correlated, sd_priors: vec![t3; q], lkj: 1.5, sd0: 0, corr0: 0, ncorr: 0, z0: 0 }],
             aux_priors: vec![t3; fam.naux()],
             prior_only: false,
+            gpu: false,
             b0: 0,
             aux0: 0,
             dim: 0,

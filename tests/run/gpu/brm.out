@@ -1,0 +1,17 @@
+gaussian              ok
+student               ok
+lognormal             ok
+bernoulli             ok
+bernoulli, probit     ok
+binomial              ok
+poisson               ok
+negative binomial     ok
+gamma                 ok
+exponential           ok
+beta                  ok
+weibull               ok
+intercept only        ok
+groups                ok
+groups, slopes        ok
+groups, weights       ok
+a fit ok

@@ -505,6 +505,13 @@ fn unbox(v: Value, k: Kind, out: *mut u64) -> Result<(), Value> {
             }
             put(0, Rc::into_raw(a) as u64);
         }
+        (k, Value::Gpu(a)) if fits(k, &Value::Gpu(a.clone())) => {
+            put(1, 0);
+            for (i, d) in a.dims.iter().enumerate() {
+                put(2 + i, *d as u64);
+            }
+            put(0, Rc::into_raw(a) as u64);
+        }
         (_, v) => return Err(v),
     }
     Ok(())
@@ -522,6 +529,8 @@ fn fits(k: Kind, v: &Value) -> bool {
             *ns == nt.0[..] && es.iter().zip(nt.1.iter()).all(|(k, x)| fits(*k, x))
         }
         (Kind::VecF | Kind::VecI | Kind::VecB | Kind::MatF | Kind::MatI | Kind::Arr3F | Kind::Arr3I, Value::Arr(a)) => (a.len() == 0 && matches!(a.data, ArrData::Any(_))) || Kind::of(v) == Some(k),
+        // (the element type does not matter to compiled code, which only passes these on)
+        (_, Value::Gpu(a)) => matches!((k, a.dims.len()), (Kind::VecG | Kind::IdxG, 1) | (Kind::MatG, 2)),
         (Kind::Struct(def), Value::Struct(st)) => st.def == def,
         (Kind::Rec(id), Value::Struct(st)) => {
             let (def, fs) = tuar_vm::tier::rec_parts(id);
@@ -582,6 +591,7 @@ impl Plan {
             Kind::Arr3I => Plan::Arr(Kind::Int, 3),
             Kind::Rec(_) => Plan::Rec,
             Kind::MRef(_) => Plan::MRef,
+            Kind::VecG | Kind::MatG | Kind::IdxG => return None,
             Kind::Tuple(_) | Kind::NTuple(_) | Kind::Closure(_) => Plan::Seq(holder(k)?, k.elts()?.iter().map(|k| Plan::of(*k)).collect::<Option<_>>()?),
             Kind::Struct(_) | Kind::SArr(_) => return None,
         })

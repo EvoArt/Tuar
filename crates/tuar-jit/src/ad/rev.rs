@@ -633,6 +633,13 @@ impl<'a> Rev<'a> {
         if !self.act(v) {
             return Ok(());
         }
+        // the adjoint of an ordinary array that was used with ones on the GPU
+        let c = match (self.g.kind(c), self.pk(v)) {
+            (Some(k), Some(p)) if k.on_gpu() && !p.on_gpu() => self.g.call("cpu", vec![c], k.as_cpu())?,
+            // (and the other way, for `cpu(x)`)
+            (Some(k), Some(p)) if k.is_array() && !k.on_gpu() && p.on_gpu() => self.g.call("gpu", vec![c], k.as_gpu().unwrap())?,
+            _ => c,
+        };
         let i = self.shadow_index(v)?;
         self.sh[i] = if self.shads[i].dynamic && !is_arr(self.g.kind(c)) {
             // a number added to every element (`sum`)
@@ -1669,7 +1676,25 @@ impl<'a> Rev<'a> {
                 let t = self.g.ew(BinOp::Mul, s, dd)?;
                 self.contrib(args[0], t)
             }
+            (Some(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne), _) => Ok(()),
             (Some(op), _) => bail(format!("no derivative rule for the broadcast operator .{}", op.name())),
+            // (over arrays on the GPU; ordinary ones are loops)
+            (None, 2 | 3) if matches!(f, Value::Func(_)) => {
+                let Value::Func(fid) = f else { unreachable!() };
+                let name = self.g.it.fns[*fid as usize].name.clone();
+                if matches!(&*name, "&" | "|") {
+                    return Ok(());
+                }
+                let xs = args.iter().map(|a| self.prim(*a)).collect::<IResult<Vec<V>>>()?;
+                for (i, a) in args.iter().enumerate() {
+                    // (the condition of an `ifelse` has no derivative)
+                    if self.act(*a) && !(i == 0 && &*name == "ifelse") {
+                        let t = self.g.partial(&name, i, &xs, s)?;
+                        self.contrib(*a, t)?;
+                    }
+                }
+                Ok(())
+            }
             (None, n) => bail(format!("no derivative rule for a broadcast of a function of {n} arguments")),
         }
     }
@@ -1692,7 +1717,8 @@ impl<'a> Rev<'a> {
         match &inst.op {
             Op::Bin(op, a, b) => {
                 let (a, b) = (*a, *b);
-                let (ka, kb) = (self.pk(a), self.pk(b));
+                let cpu = |k: Option<Kind>| k.map(|k| k.as_cpu());
+                let (ka, kb) = (cpu(self.pk(a)), cpu(self.pk(b)));
                 let arr = |k: Option<Kind>| matches!(k, Some(Kind::VecF | Kind::MatF | Kind::VecI));
                 match (op, ka, kb) {
                     (BinOp::Add, ..) if arr(ka) && arr(kb) => {
@@ -1832,7 +1858,7 @@ impl<'a> Rev<'a> {
                         Ok(())
                     }
                     ("permutedims" | "adjoint" | "transpose", 1)
-                        if self.pk(args[0]) == Some(Kind::MatF) =>
+                        if self.pk(args[0]).map(|k| k.as_cpu()) == Some(Kind::MatF) =>
                     {
                         if self.act(args[0]) {
                             let t = self.g.call("permutedims", vec![s], Kind::MatF)?;
@@ -1850,17 +1876,17 @@ impl<'a> Rev<'a> {
                         }
                         Ok(())
                     }
-                    ("diagm", 1) if self.pk(args[0]) == Some(Kind::VecF) => {
+                    ("diagm", 1) if self.pk(args[0]).map(|k| k.as_cpu()) == Some(Kind::VecF) => {
                         if self.act(args[0]) {
                             let t = self.g.call("diag", vec![s], Kind::VecF)?;
                             self.add_arr(args[0], t)?;
                         }
                         Ok(())
                     }
-                    ("_tmul", 2) if self.pk(args[1]) == Some(Kind::MatF) => {
+                    ("_tmul", 2) if self.pk(args[1]).map(|k| k.as_cpu()) == Some(Kind::MatF) => {
                         // Y = A'B (A a matrix, or a vector: a 1 × n row): Ā += B Y̅', B̄ += A Y̅
                         let (am, bm) = (args[0], args[1]);
-                        let vec_a = self.pk(am) == Some(Kind::VecF);
+                        let vec_a = self.pk(am).map(|k| k.as_cpu()) == Some(Kind::VecF);
                         if self.act(am) {
                             let pb = self.prim(bm)?;
                             let t = if vec_a {
@@ -1884,7 +1910,8 @@ impl<'a> Rev<'a> {
                         }
                         Ok(())
                     }
-                    ("diag", 1) if self.pk(args[0]) == Some(Kind::MatF) => {
+                    ("gpu" | "cpu", 1) => self.add_arr(args[0], s),
+                    ("diag", 1) if self.pk(args[0]).map(|k| k.as_cpu()) == Some(Kind::MatF) => {
                         if self.act(args[0]) {
                             let pa = self.prim(args[0])?;
                             let t = self.g.call("_diagadj", vec![s, pa], Kind::MatF)?;
@@ -1892,7 +1919,7 @@ impl<'a> Rev<'a> {
                         }
                         Ok(())
                     }
-                    ("\\", 2) if self.pk(args[0]) == Some(Kind::MatF) => {
+                    ("\\", 2) if self.pk(args[0]).map(|k| k.as_cpu()) == Some(Kind::MatF) => {
                         // Z = A \ B: B̄ += A⁻ᵀ Z̄, Ā -= (A⁻ᵀ Z̄) Zᵀ
                         let (am, bm) = (args[0], args[1]);
                         let pa = self.prim(am)?;
@@ -1904,7 +1931,7 @@ impl<'a> Rev<'a> {
                         }
                         if self.act(am) {
                             let pz = self.prim(d)?;
-                            let t = if kb == Kind::VecF {
+                            let t = if kb.as_cpu() == Kind::VecF {
                                 self.g.call("_outer", vec![bc, pz], Kind::MatF)?
                             } else {
                                 let zt = self.g.call("permutedims", vec![pz], Kind::MatF)?;
@@ -1915,7 +1942,7 @@ impl<'a> Rev<'a> {
                         }
                         Ok(())
                     }
-                    ("inv", 1) if self.pk(args[0]) == Some(Kind::MatF) => {
+                    ("inv", 1) if self.pk(args[0]).map(|k| k.as_cpu()) == Some(Kind::MatF) => {
                         // Y = A⁻¹: Ā -= Yᵀ Ȳ Yᵀ
                         if self.act(args[0]) {
                             let py = self.prim(d)?;
@@ -1984,6 +2011,16 @@ impl<'a> Rev<'a> {
                         }
                         Ok(())
                     }
+                    // (a gather on the GPU; ordinary ones are loops)
+                    ("#getindex", 2) => {
+                        if self.act(args[0]) {
+                            let (pi, pv) = (self.prim(args[1])?, self.shadow(args[0])?);
+                            let n = self.g.emit(Op::Len(pv), Some(Kind::Int));
+                            let t = self.g.call("_scatter", vec![s, pi, n], Kind::VecG)?;
+                            self.add_arr(args[0], t)?;
+                        }
+                        Ok(())
+                    }
                     ("_unbcast", 2) => {
                         // the pullback of summing down is extending back
                         if self.act(args[0]) {
@@ -2010,7 +2047,7 @@ impl<'a> Rev<'a> {
                         }
                         Ok(())
                     }
-                    ("_tmul", 2) if self.pk(args[0]) == Some(Kind::MatF) && self.pk(args[1]) == Some(Kind::VecF) => {
+                    ("_tmul", 2) if self.pk(args[0]).map(|k| k.as_cpu()) == Some(Kind::MatF) && self.pk(args[1]).map(|k| k.as_cpu()) == Some(Kind::VecF) => {
                         // y = X'r: r̄ += X s, X̄ += r s'
                         let (xm, r) = (args[0], args[1]);
                         if self.act(r) {

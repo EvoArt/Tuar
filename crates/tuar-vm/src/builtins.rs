@@ -73,6 +73,7 @@ pub fn f64s(it: &mut Interp, v: &Value) -> Result<Vec<f64>, Ctrl> {
             ArrData::I64(d) => Ok(d.iter().map(|x| *x as f64).collect()),
             ArrData::Bool(d) => Ok(d.iter().map(|x| *x as i64 as f64).collect()),
             ArrData::Any(d) => d.iter().map(|x| to_f64(it, x)).collect(),
+            ArrData::Gpu(_) => unreachable!("an array on the GPU"),
         },
         Value::Range(r) => Ok((0..r.len()).map(|i| r.get(i).as_f64().unwrap()).collect()),
         other => {
@@ -346,6 +347,7 @@ pub fn egal(a: &Value, b: &Value) -> bool {
         (Value::Type(x), Value::Type(y)) => x == y,
         (Value::Val(x), Value::Val(y)) => x == y,
         // (immutable, compared by contents as Julia's bits types are)
+        (Value::Gpu(x), Value::Gpu(y)) => Rc::ptr_eq(x, y),
         (Value::SArr(x), Value::SArr(y)) => x.dims == y.dims && (0..x.len()).all(|i| egal(&x.get(i), &y.get(i))),
         (Value::Range(x), Value::Range(y)) => x == y,
         (Value::Foreign(x), Value::Foreign(y)) => Rc::ptr_eq(x, y) || (x.rt == y.rt && x.id == y.id),
@@ -3347,6 +3349,7 @@ fn push_value(it: &mut Interp, arr: &mut Array, v: Value) -> Result<(), Ctrl> {
                 ArrData::I64(_) => "Int64",
                 ArrData::Bool(_) => "Bool",
                 ArrData::Any(_) => "Any",
+                ArrData::Gpu(_) => unreachable!("an array on the GPU"),
             };
             let t = it.type_name_of(&v);
             return Err(it.err(format!("MethodError: Cannot `convert` an object of type {t} to an object of type {et}")));
@@ -3407,6 +3410,7 @@ fn b_pop(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         ArrData::Any(d) => {
             d.pop();
         }
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     }
     arr.dims = vec![n];
     Ok(v)
@@ -3442,6 +3446,7 @@ fn b_popat(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         ArrData::Any(d) => {
             d.remove(k);
         }
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     }
     arr.dims = vec![arr.len()];
     Ok(v)
@@ -3467,6 +3472,7 @@ fn b_popfirst(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
         ArrData::Any(d) => {
             d.remove(0);
         }
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     }
     arr.dims = vec![arr.len()];
     Ok(v)
@@ -3549,6 +3555,7 @@ fn b_resize(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
             };
             d.resize(n, fill)
         }
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     }
     arr.dims = vec![n];
     a.truncate(1);
@@ -5213,6 +5220,7 @@ fn b_transpose(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
                 ArrData::I64(d) => Some(ArrData::I64(tr(d, m, n))),
                 ArrData::Bool(d) => Some(ArrData::Bool(tr(d, m, n))),
                 ArrData::Any(_) => None,
+                ArrData::Gpu(_) => unreachable!("an array on the GPU"),
             };
             if let Some(data) = data {
                 return Ok(Value::arr(Array { dims: vec![n, m], data }));
@@ -6038,6 +6046,9 @@ pub fn register(it: &mut Interp) {
         ("AbstractMatrix", Type::Array(None, Some(2))),
         ("DenseArray", Type::Array(None, None)),
         ("DenseVector", Type::Array(None, Some(1))),
+        ("GPUArray", Type::Gpu(None)),
+        ("GPUVector", Type::Gpu(Some(1))),
+        ("GPUMatrix", Type::Gpu(Some(2))),
         ("DenseMatrix", Type::Array(None, Some(2))),
         ("BitVector", Type::Array(Some(Box::new(Type::Bool)), Some(1))),
         ("BitMatrix", Type::Array(Some(Box::new(Type::Bool)), Some(2))),

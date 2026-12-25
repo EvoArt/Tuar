@@ -11,6 +11,7 @@ pub mod ffi;
 mod ffi_builtins;
 mod ffi_stub;
 pub mod foreign;
+pub mod gpu;
 pub mod builtins;
 pub mod clock;
 pub(crate) mod host;

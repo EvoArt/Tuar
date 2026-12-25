@@ -1506,6 +1506,10 @@ impl<'a> Builder<'a> {
         if !matches!(&*func.name, "sum" | "prod" | "maximum" | "minimum") {
             return Ok(None);
         }
+        // (x may be on the GPU, where there are no loops: `ad::ad_ops` decides, knowing its kind)
+        if self.ad && &*func.name == "sum" && tuar_vm::gpu::used() && colon_args(self.it, &args[1].node).is_none() && !matches!(args[1].node, Node::Comprehension { .. }) {
+            return Ok(None);
+        }
         let g = match callee_value(self.it, &args[0].node) {
             Some(g @ Value::Func(_)) => Node::Const(g),
             Some(_) => return Ok(None),

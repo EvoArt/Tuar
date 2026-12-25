@@ -1,0 +1,86 @@
+GPUVector GPUMatrix (1000, 6) 1000 Float64 true
+round trip            ok
+arithmetic            ok
+whole arrays          ok
+powers                ok
+mixed                 ok
+row and column        ok
+matrix and vector     ok
+matrix and row        ok
+comparison            ok
+count                 ok
+ifelse                ok
+user function         ok
+sqrt                  ok
+exp                   ok
+log                   ok
+log1p                 ok
+expm1                 ok
+sin                   ok
+cos                   ok
+tan                   ok
+asin                  ok
+acos                  ok
+atan                  ok
+sinh                  ok
+cosh                  ok
+tanh                  ok
+asinh                 ok
+cbrt                  ok
+loggamma              ok
+digamma               ok
+erf                   ok
+erfc                  ok
+logistic              ok
+log1pexp              ok
+logit                 ok
+abs                   ok
+abs2                  ok
+sign                  ok
+floor                 ok
+ceil                  ok
+round                 ok
+inv                   ok
+exp2                  ok
+exp10                 ok
+log2                  ok
+log10                 ok
+sinpi                 ok
+cospi                 ok
+trigamma              ok
+erfinv                ok
+erfcx                 ok
+digamma, negative     ok
+sum                   ok
+sum of a function     ok
+log likelihood        ok
+largest, smallest     ok
+mean, var, std        ok
+dot, norm             ok
+sum, dims = 1         ok
+mean, dims = 2        ok
+X * w                 ok
+X * w, w not on it    ok
+X' * x                ok
+X' * X                ok
+X * X'                ok
+x' * y                ok
+transpose             ok
+reshape               ok
+w[g]                  ok
+w[g], g not on it     ok
+rows                  ok
+a column              ok
+rows and columns      ok
+in place              ok
+and not elsewhere     ok
+gpu([1.5, 2.0])
+2×2 GPUMatrix:
+ 1  2
+ 3  4
+a GPU array cannot be read one element at a time: that would be very slow. Work on whole arrays (dots, sum, products), take a part with a range, or fetch it with `cpu(x)`
+`sort` has no GPU version for these arguments. Fetch the array first: `sort(cpu(x))`
+TypeError: non-boolean (an element of a GPU array: use `ifelse(condition, x, y)`, not a branch) used in boolean context
+BoundsError: attempt to access 6 elements at index [7]
+DimensionMismatch: dimensions must match: a has dims [1000], b has dims [6]
+ArgumentError: only arrays of numbers can be put on the GPU

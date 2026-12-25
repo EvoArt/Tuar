@@ -1,0 +1,48 @@
+# Models with data on the GPU: `y .~ Normal.(X * b, σ)` in a `@model` is one loop over the elements
+# for ordinary arrays (`_ppl_obs_vec`, ppl.tuar), and one of the whole-array densities below when
+# y is on the GPU. Each is the sum of `logpdf` over y: elementwise operations, which run as one
+# kernel, with no branches (`ifelse`), so that they can be differentiated there too.
+
+_ongpu(y::GPUArray) = true
+_ongpu(y) = false
+
+_glp_none() = error("this distribution has no GPU version. On the GPU, `y .~ D.(...)` can use Normal, LogNormal, LocationScale, TDist, Cauchy, Laplace, Logistic, Exponential, Gamma, InverseGamma, Weibull, Beta, Bernoulli, BernoulliLogit, Binomial, BinomialLogit, Poisson and NegativeBinomial. For another, add its log density with `@addlogprob!`, or keep y in ordinary memory")
+
+_glp_Normal(y) = _glp_Normal(y, 0.0, 1.0)
+_glp_Normal(y, μ) = _glp_Normal(y, μ, 1.0)
+_glp_Normal(y, μ, σ) = sum(0 .- log.(σ) .- abs2.((y .- μ) ./ σ) ./ 2) - length(y) * _log2π / 2
+_glp_LogNormal(y) = _glp_LogNormal(y, 0.0, 1.0)
+_glp_LogNormal(y, μ) = _glp_LogNormal(y, μ, 1.0)
+_glp_LogNormal(y, μ, σ) = sum(ifelse.(y .> 0, 0 .- log.(σ) .- abs2.((log.(y) .- μ) ./ σ) ./ 2 .- log.(y), -Inf)) - length(y) * _log2π / 2
+_glp_LocationScale(y, μ, σ, ν) = _glp_TDist((y .- μ) ./ σ, ν) - sum(0 .* y .+ log.(σ))
+_glp_TDist(y, ν) = sum(loggamma.((ν .+ 1) ./ 2) .- loggamma.(ν ./ 2) .- (_logπ .+ log.(ν)) ./ 2 .- (ν .+ 1) ./ 2 .* log1p.(abs2.(y) ./ ν))
+_glp_Cauchy(y) = _glp_Cauchy(y, 0.0, 1.0)
+_glp_Cauchy(y, μ) = _glp_Cauchy(y, μ, 1.0)
+_glp_Cauchy(y, μ, σ) = sum(0 .- log1p.(abs2.((y .- μ) ./ σ)) .- log.(σ)) - length(y) * _logπ
+_glp_Laplace(y) = _glp_Laplace(y, 0.0, 1.0)
+_glp_Laplace(y, μ) = _glp_Laplace(y, μ, 1.0)
+_glp_Laplace(y, μ, θ) = sum(0 .- abs.((y .- μ) ./ θ) .- log.(2 .* θ))
+_glp_Logistic(y) = _glp_Logistic(y, 0.0, 1.0)
+_glp_Logistic(y, μ) = _glp_Logistic(y, μ, 1.0)
+function _glp_Logistic(y, μ, θ)
+    z = abs.((y .- μ) ./ θ)
+    return sum(0 .- z .- log.(θ) .- 2 .* log1pexp.(0 .- z))
+end
+_glp_Exponential(y) = _glp_Exponential(y, 1.0)
+_glp_Exponential(y, θ) = sum(ifelse.(y .< 0, -Inf, 0 .- log.(θ) .- y ./ θ))
+_glp_Gamma(y, α) = _glp_Gamma(y, α, 1.0)
+_glp_Gamma(y, α, θ) = sum(ifelse.(y .< 0, -Inf, xlogy.(α .- 1, max.(y, 0) ./ θ) .- y ./ θ .- loggamma.(α) .- log.(θ)))
+_glp_InverseGamma(y, α) = _glp_InverseGamma(y, α, 1.0)
+_glp_InverseGamma(y, α, θ) = sum(ifelse.(y .> 0, α .* log.(θ) .- loggamma.(α) .- (α .+ 1) .* log.(y) .- θ ./ y, -Inf))
+_glp_Weibull(y, α) = _glp_Weibull(y, α, 1.0)
+_glp_Weibull(y, α, θ) = sum(ifelse.(y .< 0, -Inf, log.(α ./ θ) .+ xlogy.(α .- 1, abs.(y) ./ θ) .- (abs.(y) ./ θ) .^ α))
+_glp_Beta(y, α) = _glp_Beta(y, α, α)
+_glp_Beta(y, α, β) = sum(ifelse.((y .< 0) .| (y .> 1), -Inf, xlogy.(α .- 1, y) .+ xlog1py.(β .- 1, 0 .- y) .+ loggamma.(α .+ β) .- loggamma.(α) .- loggamma.(β)))
+
+_glp_Bernoulli(y, p) = sum(log.(ifelse.(y .== 1, p, ifelse.(y .== 0, 1 .- p, 0.0))))
+_glp_BernoulliLogit(y, e) = sum(ifelse.((y .== 0) .| (y .== 1), y .* e .- log1pexp.(e), -Inf))
+_glp_choose(y, n) = loggamma.(n .+ 1) .- loggamma.(y .+ 1) .- loggamma.(n .- y .+ 1)
+_glp_Binomial(y, n, p) = sum(ifelse.((y .>= 0) .& (y .<= n), _glp_choose(y, n) .+ xlogy.(y, p) .+ xlog1py.(n .- y, 0 .- p), -Inf))
+_glp_BinomialLogit(y, n, e) = sum(ifelse.((y .>= 0) .& (y .<= n), _glp_choose(y, n) .+ y .* e .- n .* log1pexp.(e), -Inf))
+_glp_Poisson(y, λ) = sum(ifelse.(y .>= 0, xlogy.(y, λ) .- λ .- loggamma.(y .+ 1), -Inf))
+_glp_NegativeBinomial(y, r, p) = sum(ifelse.(y .>= 0, xlogy.(r, p) .+ xlog1py.(y, 0 .- p) .+ loggamma.(y .+ r) .- loggamma.(r) .- loggamma.(y .+ 1), -Inf))

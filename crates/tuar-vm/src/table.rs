@@ -317,6 +317,7 @@ fn col_type(c: &Array, has_missing: bool) -> String {
                 "Missing"
             }
         }
+        ArrData::Gpu(_) => unreachable!("an array on the GPU"),
     };
     if has_missing && t != "Any" && t != "Missing" { format!("{t}?") } else { t.to_string() }
 }
@@ -359,6 +360,7 @@ fn b_df_show(it: &mut Interp, a: &mut Vec<Value>, _: Kw) -> R {
                     ArrData::F64(_) => Align::Point(7, 0),
                     ArrData::I64(_) | ArrData::Bool(_) => Align::Right,
                     ArrData::Any(_) => Align::Left,
+                    ArrData::Gpu(_) => unreachable!("an array on the GPU"),
                 };
                 col.push(("missing".to_string(), a));
                 continue;
