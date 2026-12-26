@@ -77,7 +77,9 @@ notebooks for [Statistical Rethinking](https://evoart.github.io/statistical-reth
   CeTZ.
 - **PracticalProbability:** symbolic probability, causal graphs, discrete Bayesian networks,
   information measures and finite Markov chains. Load it with `using PracticalProbability`.
-- **Machine learning:** trees, forests, boosting, neural networks, elastic net and clustering.
+- **Machine learning:** trees, forests, boosting, BART, Gaussian processes, neural networks, elastic
+  net and nearest neighbours, all with the same `fit`, `predict` and `evaluate`. Also k-means, principal
+  components, prediction intervals (`Conformal`) and SHAP values.
 - **C libraries:** `ccall`, `@ccall` and Julia's `_jll` packages. [Plotato](https://github.com/cvanelteren/plotato)
   runs from its Julia source.
 - **Interop:** `interop/TuarCall.jl` (call Tuar from Julia), `interop/R/TuarCall` (call Tuar from
@@ -89,6 +91,39 @@ notebooks for [Statistical Rethinking](https://evoart.github.io/statistical-reth
   `tuar notebook file.tuar --wasm target/wasm32-wasip1/release/tuar_wasm.wasm`.
 
 There are complete scripts in `examples/`.
+
+## Arrays on the GPU
+
+`gpu(x)` copies an array to an NVIDIA GPU and `cpu(x)` brings it back. Whole-array code in between is
+unchanged, and so are its gradients. For a Bayesian model, pass the data with `gpu`:
+
+```julia
+@model function logreg(X, y)
+    b ~ filldist(Normal(0, 1), size(X, 2))
+    y .~ BernoulliLogit.(X * b)
+end
+
+X = randn(50_000, 10)
+y = rand(50_000) .< 0.5
+chain = sample(logreg(gpu(X), gpu(y)), NUTS(), 1000)
+```
+
+`brm`, `NeuralNet` and `GP` take `gpu = true` instead. Times in ms on a V100, against two threads of a
+Xeon Gold 6130 (`bench/results/gpu`):
+
+| | rows | CPU | GPU |
+|---|---|---|---|
+| gradient, logistic regression with 10 predictors | 1,000 | 0.04 | 0.07 |
+| | 1,000,000 | 59 | 0.44 |
+| gradient, `brm` Poisson model with two group terms | 1,000,000 | 22 | 1.4 |
+| whole fit, `GP` with 5 predictors | 3,000 | 18,300 | 1,180 |
+
+Small regressions are faster on the CPU, as the first row shows.
+
+This needs the NVIDIA driver and a CUDA toolkit no newer than the driver supports, but nothing extra
+when building Tuar. Set `TUAR_CUDA` to the toolkit's folder if it is not found (before version 11, also add its
+`lib64` to `LD_LIBRARY_PATH`). So far it has been run only on Linux, on a V100 with CUDA 10.0. Reading
+single elements of a GPU array (`x[i]`) is an error, and trees do not train there.
 
 ## PracticalProbability
 
