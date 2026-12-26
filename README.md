@@ -148,7 +148,8 @@ counterfactuals and transportability remain unported.
 ## How it differs from Julia
 
 - **Arrays are values.** `y = x` is an independent copy (made lazily). A function whose name ends
-  in `!` writes its first argument back to the caller's variable.
+  in `!` writes every argument it changes in place back to the caller's variables. Other functions
+  change only their own copy.
 - **Closures capture by value.** A closure cannot assign to a variable outside it, or change an array
   it captured: use a `Ref`, or return the new value.
 - **Closed dispatch.** You can add methods to standard-library functions only for your own types.
