@@ -828,7 +828,7 @@ pub fn specialise(it: &Interp, f: &Func, t: &Typed, fold: bool) -> IResult<Optio
                     break;
                 }
                 // `(o::T)(x...)`: the call method (`#functor`), the object first
-                Op::CallVal { f: g, ref args, .. } if matches!(s.kind(g), Some(Kind::Struct(_))) => {
+                Op::CallVal { f: g, ref args, .. } if matches!(s.kind(g), Some(Kind::Struct(_) | Kind::Rec(_) | Kind::MRef(_))) => {
                     let Some(fv @ Value::Func(_)) = it.global_value("#functor").cloned() else { return bail("call of a struct that has no call method") };
                     let name = s.name(&fv);
                     let Op::CallVal { site, .. } = inst.op else { unreachable!() };

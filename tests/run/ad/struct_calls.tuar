@@ -1,0 +1,29 @@
+# The derivative through a call of a struct that holds integer matrices, with an
+# integer matrix read as an index.
+
+struct Weights{A}
+    y::A
+    group::Matrix{Int}
+end
+(w::Weights)(p, X, i) = [1 - p[1], p[1], p[2]][X[i, 1]] * w.y[w.group[i, 1]]
+
+struct Density{W}
+    w::W
+    n::Int
+end
+function (d::Density)(p, X)
+    s = zero(p[1])
+    for i in 1:d.n
+        s += log(d.w(p, X, i))
+    end
+    s
+end
+
+d = Density(Weights([1.0, 2.0], [1 0; 2 0; 1 0]), 3)
+X = [2 1; 1 1; 3 1]
+f(p) = d(p, X)
+g(p, d, X) = d(p, X)
+r(t) = (round(t[1]; digits=8), round.(t[2]; digits=8))
+println(r(value_and_gradient(p -> d(p, X), [0.25, 0.5])))
+println(r(value_and_gradient(p -> g(p, d, X), [0.25, 0.5])))
+println(round(d([0.25, 0.5], X); digits=10))

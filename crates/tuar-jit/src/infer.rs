@@ -905,9 +905,10 @@ fn rt_kind(it: &Interp, jit: &mut Jit, fid: u32, ks: &[Kind], inout: bool) -> IR
                 ("sum", Bool) => Int,
                 ("sum" | "prod" | "maximum" | "minimum", Int | Float) => y,
                 ("mean", Int | Float) => Float,
-                ("map", Float) if *a == MatF => MatF,
-                ("map", Float) => VecF,
-                ("map", Int) if *a != MatF => VecI,
+                ("map", Float) if matches!(a, MatF | MatI) => MatF,
+                ("map", Int) if *a == MatI => MatI,
+                ("map", Float) if matches!(a, VecF | VecI | VecB) => VecF,
+                ("map", Int) if matches!(a, VecF | VecI | VecB) => VecI,
                 ("count", Bool) => Int,
                 ("any" | "all", Bool) => Bool,
                 _ => return bail(format!("{name} of a function returning {}", y.name())),
@@ -1576,7 +1577,7 @@ fn op_ty(it: &Interp, jit: &mut Jit, op: &Op, t: &mut Typed, finals: &HashMap<(V
             if *inout && !matches!(fk, Kind::Closure(_) | Kind::Func(_)) {
                 return bail(format!("in-out call of a value of type {}", fk.name()));
             }
-            if let Kind::Struct(_) = fk {
+            if let Kind::Struct(_) | Kind::Rec(_) | Kind::MRef(_) = fk {
                 // `(o::T)(x...)`: a method of `#functor`, the object first (as T0)
                 let Some(g @ Value::Func(_)) = it.global_value("#functor").cloned() else { return bail("call of a struct that has no call method") };
                 let mut ls = lits(t, args);

@@ -1,0 +1,49 @@
+# Calling a struct that holds arrays, and mapping over an integer matrix, in compiled code.
+
+struct Table{A}
+    x::A
+    k::Matrix{Int}
+end
+(t::Table)(i, j) = t.x[t.k[i, j]]
+
+mutable struct Counter
+    n::Int
+    k::Matrix{Int}
+end
+(c::Counter)(i) = (c.n += c.k[i, 1]; c.n)
+
+function total(t, n)
+    s = 0.0
+    for i in 1:n, j in 1:2
+        s += t(i, j)
+    end
+    s
+end
+
+function run!(c, n)
+    s = 0
+    for i in 1:n
+        s += c(i)
+    end
+    s
+end
+
+t = Table([0.5, 1.5, 2.5], [1 2; 3 1])
+println(total(t, 2))
+c = Counter(0, [1 0; 2 0; 3 0])
+println(run!(c, 3), " ", c.n)
+
+# through a field
+struct Outer{T}
+    inner::T
+end
+(o::Outer)(i, j) = 2 * o.inner(i, j)
+println(total(Outer(t), 2))
+
+shifted(m, d) = map(x -> x + d, m)
+halved(m) = map(x -> x / 2, m)
+println(shifted([1 2; 3 4], 1))
+println(shifted([1.0 2.0; 3.0 4.0], 1))
+println(halved([1 2; 3 4]))
+println(shifted([1, 2], 1), " ", halved([1, 2]))
+println(shifted(reshape(collect(1:8), 2, 2, 2), 1)[:, :, 2])
